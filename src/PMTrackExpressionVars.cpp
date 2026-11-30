@@ -706,32 +706,184 @@ bool PMTrackExpressionVars::dense_tracks_only() const
     return true;
 }
 
-bool PMTrackExpressionVars::set_vars_bins(const GInterval &interval, int64_t first_bin, unsigned num_bins,
+// The value read_interval() gives an interval of a plain dense track whose bins are vals[0], ...,
+// vals[n - 1]: the finite values summed in bin order in a double, divided by their number and rounded
+// to float, or NaN when there is none
+static inline double avg_of_bins(const float *vals, int64_t n)
+{
+    double sum = 0;
+    uint64_t num_vs = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (std::isfinite(vals[i])) {
+            sum += vals[i];
+            ++num_vs;
+        }
+    }
+    return num_vs ? (double)(float)(sum / num_vs) : (double)std::numeric_limits<float>::quiet_NaN();
+}
+
+// avg_of_bins of four tracks' bins, vals[k][0], ..., vals[k][n[k] - 1], into *avgs[k]: the four sums'
+// adds interleaved in one loop, each sum still adding its own track's finite bins in bin order
+static inline void avg_of_bins4(const float *const *vals, const int64_t *n, double *const *avgs)
+{
+    const float *v0 = vals[0], *v1 = vals[1], *v2 = vals[2], *v3 = vals[3];
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    const int64_t num = std::min(std::min(n[0], n[1]), std::min(n[2], n[3]));
+
+    for (int64_t i = 0; i < num; ++i) {
+        if (std::isfinite(v0[i])) {
+            s0 += v0[i];
+            ++c0;
+        }
+        if (std::isfinite(v1[i])) {
+            s1 += v1[i];
+            ++c1;
+        }
+        if (std::isfinite(v2[i])) {
+            s2 += v2[i];
+            ++c2;
+        }
+        if (std::isfinite(v3[i])) {
+            s3 += v3[i];
+            ++c3;
+        }
+    }
+
+    const double sums[4] = {s0, s1, s2, s3};
+    const uint64_t counts[4] = {c0, c1, c2, c3};
+    for (int k = 0; k < 4; ++k) {
+        double sum = sums[k];
+        uint64_t num_vs = counts[k];
+        for (int64_t i = num; i < n[k]; ++i) {
+            if (std::isfinite(vals[k][i])) {
+                sum += vals[k][i];
+                ++num_vs;
+            }
+        }
+        *avgs[k] = num_vs ? (double)(float)(sum / num_vs) : (double)std::numeric_limits<float>::quiet_NaN();
+    }
+}
+
+void PMTrackExpressionVars::set_vars_bins(const GInterval *intervals, int64_t first_bin, unsigned num_bins,
                                           int64_t bin_size, unsigned idx)
 {
-    // every track of this chromosome must hold bins of the iterator's size, each interval then
-    // lying in one bin
+    const GInterval &interval = intervals[num_bins - 1];
+
     for (auto &var : m_track_vars) {
         if (var.cur_chromid != interval.chromid)
             load_dense_chrom(var, interval.chromid);
-        if (var.cur_chromid_valid && var.bin_size != bin_size)
-            return false;
-    }
 
-    for (auto &var : m_track_vars) {
         double *vals = var.values + idx;
-        int64_t num_read = 0;
-        if (var.cur_chromid_valid)
-            num_read = static_cast<GenomeTrackFixedBin *>(var.track.get())->read_bins_bulk(first_bin, num_bins, m_bin_vals);
+        if (!var.cur_chromid_valid) {
+            for (unsigned i = 0; i < num_bins; ++i)
+                vals[i] = std::numeric_limits<double>::quiet_NaN();
+            continue;
+        }
 
-        // The value read_interval() gives for one bin, (float)(0. + v): NaN for a stored NaN or
-        // inf, +0 for a stored -0, and NaN for a bin past the end of the data
-        for (int64_t i = 0; i < num_read; ++i)
-            vals[i] = std::isnan(m_bin_vals[i]) ? std::numeric_limits<double>::quiet_NaN() : 0. + m_bin_vals[i];
-        for (int64_t i = num_read; i < (int64_t)num_bins; ++i)
-            vals[i] = std::numeric_limits<double>::quiet_NaN();
+        GenomeTrackFixedBin *track = static_cast<GenomeTrackFixedBin *>(var.track.get());
+        const int64_t track_bin_size = var.bin_size;
+        if (track_bin_size == bin_size) {
+            // One bin an interval, in place when the track is mapped
+            int64_t num_read = 0;
+            const float *bin_vals = track->mapped_bins(first_bin, num_bins, num_read);
+            if (!bin_vals) {
+                num_read = track->read_bins_bulk(first_bin, num_bins, m_bin_vals);
+                bin_vals = m_bin_vals.data();
+            }
+
+            // The value read_interval() gives for one bin, (float)(0. + v): NaN for a stored NaN or
+            // inf, +0 for a stored -0, and NaN for a bin past the end of the data
+            for (int64_t i = 0; i < num_read; ++i)
+                vals[i] = std::isfinite(bin_vals[i]) ? 0. + bin_vals[i] : std::numeric_limits<double>::quiet_NaN();
+            for (int64_t i = num_read; i < (int64_t)num_bins; ++i)
+                vals[i] = std::numeric_limits<double>::quiet_NaN();
+        } else {
+            // The track's bins sbin, ..., ebin - 1 of each interval, as read_interval() finds them; in
+            // place from one read of the run when the track is mapped
+            const int64_t run_sbin = intervals[0].start / track_bin_size;
+            const int64_t run_ebin = (int64_t)ceil(interval.end / (double)track_bin_size);
+            int64_t num_read = 0;
+            const float *bin_vals = track->mapped_bins(run_sbin, run_ebin - run_sbin, num_read);
+
+            for (unsigned i = 0; i < num_bins; ++i) {
+                const int64_t sbin = intervals[i].start / track_bin_size;
+                const int64_t ebin = (int64_t)ceil(intervals[i].end / (double)track_bin_size);
+
+                if (bin_vals) {
+                    const int64_t n = std::min(ebin, run_sbin + num_read) - sbin;
+                    vals[i] = n > 0 ? avg_of_bins(bin_vals + (sbin - run_sbin), n)
+                                    : (double)std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    const int64_t n = track->read_bins_bulk(sbin, ebin - sbin, m_bin_vals);
+                    vals[i] = avg_of_bins(m_bin_vals.data(), n);
+                }
+            }
+        }
     }
-    return true;
+}
+
+void PMTrackExpressionVars::set_vars_intervals(const GInterval *intervals, unsigned num_intervals)
+{
+    struct DenseTrack {
+        GenomeTrackFixedBin *track;
+        int64_t bin_size;
+        double *vals;
+    };
+    std::vector<DenseTrack> tracks;
+
+    // a run of intervals of one chromosome at a time
+    for (unsigned first = 0, last; first < num_intervals; first = last) {
+        const int chromid = intervals[first].chromid;
+        for (last = first + 1; last < num_intervals && intervals[last].chromid == chromid; ++last)
+            ;
+
+        tracks.clear();
+        for (auto &var : m_track_vars) {
+            if (var.cur_chromid != chromid)
+                load_dense_chrom(var, chromid);
+            if (var.cur_chromid_valid)
+                tracks.push_back({static_cast<GenomeTrackFixedBin *>(var.track.get()), var.bin_size, var.values});
+            else {
+                for (unsigned i = first; i < last; ++i)
+                    var.values[i] = std::nan("");
+            }
+        }
+
+        // Interval by interval, every track's bins of the interval: the tracks' reads of one interval
+        // are independent of each other, which a track at a time over the run would not overlap. Mapped
+        // tracks are averaged four at a time in one loop, so that their loads and add chains overlap too.
+        for (unsigned i = first; i < last; ++i) {
+            const float *held_vals[4];
+            int64_t held_n[4];
+            double *held_avgs[4];
+            int num_held = 0;
+
+            for (const DenseTrack &t : tracks) {
+                // the bins read_interval() reads, and their average
+                const int64_t sbin = intervals[i].start / t.bin_size;
+                const int64_t ebin = (int64_t)ceil(intervals[i].end / (double)t.bin_size);
+                int64_t num_read = 0;
+                const float *bin_vals = t.track->mapped_bins(sbin, ebin - sbin, num_read);
+                if (!bin_vals) {
+                    num_read = t.track->read_bins_bulk(sbin, ebin - sbin, m_bin_vals);
+                    t.vals[i] = avg_of_bins(m_bin_vals.data(), num_read);
+                    continue;
+                }
+
+                held_vals[num_held] = bin_vals;
+                held_n[num_held] = num_read;
+                held_avgs[num_held] = t.vals + i;
+                if (++num_held == 4) {
+                    avg_of_bins4(held_vals, held_n, held_avgs);
+                    num_held = 0;
+                }
+            }
+
+            for (int k = 0; k < num_held; ++k)
+                *held_avgs[k] = avg_of_bins(held_vals[k], held_n[k]);
+        }
+    }
 }
 
 const PMTrackExpressionVars::TrackVar *PMTrackExpressionVars::var(const char *name) const

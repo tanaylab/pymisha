@@ -35,11 +35,14 @@ void extract_sub_intervals(const std::vector<SplitInterval> &split, std::vector<
 // are consecutive runs of the scope, so the kids' rows in kid order are the rows one process
 // gives. iterator_policy: a bin size or an iterator of intervals (-1) scans the scope in its order;
 // the implicit iterator (0) of a sparse or array track reads it a chromosome at a time instead.
+// split_by_bp: the work grows with bp rather than with bins (a motif scan) and the caller's result
+// does not depend on where the scope is split, so the range split drops its cap of one kid per
+// 50000 bins and keeps only the bp floor per kid.
 // Empty when the call runs in this process: multitasking is off, the plan has fewer than two
 // kids, or the scope's chromosomes are out of order with the implicit iterator, which would give
 // the rows in another order (a range split keeps a bin iterator's order).
 std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &intervals, int64_t range_split_bin,
-                                                  int64_t iterator_policy);
+                                                  int64_t iterator_policy, bool split_by_bp = false);
 
 // Runs work() in a forked kid and ends the kid: _exit(0), or _exit(1) once the error is handed to the
 // parent. No exception leaves it for the caller's frames, whose destructors would call into Python.

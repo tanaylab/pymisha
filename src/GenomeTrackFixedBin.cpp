@@ -407,6 +407,10 @@ void GenomeTrackFixedBin::read_interval(const GInterval &interval)
 	int64_t ebin = (int64_t)ceil(interval.end / (double)m_bin_size);
 
 	const bool single_bin = ebin == sbin + 1;
+	// The functions that come from the sum, the count, the minimum and the maximum of the bins
+	// (which this path always gives)
+	constexpr uint32_t plain_mask = (1u << AVG) | (1u << NEAREST) | (1u << SUM) | (1u << MIN) | (1u << MAX) |
+		(1u << EXISTS) | (1u << SIZE) | (1u << WEIGHTED_SUM);
 	float cached_val = numeric_limits<float>::quiet_NaN();
 	bool use_cache = false;
 	bool have_value = false;
@@ -474,6 +478,47 @@ void GenomeTrackFixedBin::read_interval(const GInterval &interval)
 			if (has_function(MIN_POS))
 				m_last_min_pos = numeric_limits<double>::quiet_NaN();
 		}
+	} else if (m_mmap_data && !m_use_quantile && !(m_func_mask & ~plain_mask)) {
+		// No other function, on a mapped track: one pass over the mapped bins, giving what the loop
+		// below gives (the same values in the same order, a stored inf a missing value)
+		float min_v = numeric_limits<float>::max();
+		float max_v = -numeric_limits<float>::max();
+		double sum_accum = 0;
+		uint64_t num_vs = 0;
+		// the bins read_bins_bulk reads, clamped to the samples
+		const int64_t bins_read = sbin < 0 ? 0 : std::min(ebin - sbin, m_num_samples - sbin);
+		if (bins_read > 0) {
+			const float *vals = m_mmap_data + sbin;
+			for (int64_t i = 0; i < bins_read; ++i) {
+				const float v = vals[i];
+				if (std::isfinite(v)) {
+					sum_accum += v;
+					if (v < min_v)
+						min_v = v;
+					if (v > max_v)
+						max_v = v;
+					++num_vs;
+				}
+			}
+			const float last_v = vals[bins_read - 1];
+			m_cached_bin_idx = sbin + bins_read - 1;
+			m_cached_bin_val = std::isinf(last_v) ? numeric_limits<float>::quiet_NaN() : last_v;
+			m_cache_valid = true;
+			m_cur_bin = sbin + bins_read;
+			m_cur_coord = (sbin + bins_read) * m_bin_size;
+		}
+
+		if (num_vs > 0) {
+			m_last_sum = (float)sum_accum;
+			m_last_avg = m_last_nearest = (float)(sum_accum / num_vs);
+			m_last_min = min_v;
+			m_last_max = max_v;
+		} else
+			m_last_avg = m_last_nearest = m_last_min = m_last_max = m_last_sum = numeric_limits<float>::quiet_NaN();
+		if (has_function(EXISTS))
+			m_last_exists = num_vs > 0;
+		if (has_function(SIZE))
+			m_last_size = num_vs;
 	} else {
 		uint64_t num_vs = 0;
 		double stddev_mean = 0;
@@ -798,6 +843,16 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 	m_cache_valid = false;
 	reset_sliding_state();
 
+	// Reset the mmap read window up front, before any early return. Otherwise a reused object
+	// (an indexed track keeps one GenomeTrackFixedBin across all chromosomes) that reads a
+	// non-empty chromosome and then an empty contig would keep m_mmap_data / m_mmap_num_bins
+	// pointing at the previous chromosome, and read_next_bin / goto_bin (which bound on
+	// m_mmap_num_bins, not m_num_samples) would return the previous chromosome's values instead of
+	// NaN. Set up again below for a non-empty chromosome.
+	m_mmap_data = nullptr;
+	m_mmap_num_bins = 0;
+	m_cur_bin = 0;
+
 	// Check for indexed format FIRST.
 	// E.1.4: get_track_index() already caches loaded indexes and returns
 	// nullptr silently when no track.idx exists (TrackIndex::load returns
@@ -891,10 +946,7 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 
 	// Set up mmap for read-only mode (naryn pattern)
 	// For indexed format: reuse existing mmap if same file (avoid re-mmap per chromosome)
-	m_mmap_data = nullptr;
-	m_mmap_num_bins = 0;
-	m_cur_bin = 0;
-
+	// (m_mmap_data / m_mmap_num_bins / m_cur_bin were reset at the top of init_read_once.)
 	if (strcmp(mode, "rb") == 0 && m_num_samples > 0) {
 		const std::string file_path = m_dat_open ? m_dat_path : std::string(filename);
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.25.1 (2026-11-30)
+
+### Performance
+
+* Faster `gextract` on dense tracks and their virtual tracks, and on PWM virtual tracks over coarse bins, at any number of processes; results are unchanged (as in R misha 5.21.2).
+* The check that warns about an overlapping intervals iterator runs in one pass instead of once per chromosome: `gextract` of four dense tracks over intervals on a 20,000-contig database 10.1 s -> 0.9 s.
+
+### Fixes
+
+* Reading an indexed dense track on an empty contig that follows a populated one returns NaN, not the previous contig's values (as R misha 5.10.3).
+* `gtrack_modify` over an empty contig of an indexed track raises an error; it used to silently overwrite another chromosome's values.
+
 ## v0.25.0 (2026-11-27)
 
 ### Features

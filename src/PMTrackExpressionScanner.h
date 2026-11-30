@@ -78,6 +78,19 @@ public:
         return m_eval_bools[expr_idx][m_eval_buf_idx];
     }
 
+    // The evaluated rows from the current one to the end of the batch, for a caller that copies
+    // them a batch at a time: batch_size() rows, each expression's values (as vdouble() gives
+    // them), the intervals and their interval ids (as last_interval_id() gives them). skip_batch()
+    // steps past them as batch_size() calls of next() would.
+    unsigned batch_size() const { return m_eval_buf_size - m_eval_buf_idx; }
+    const double *batch_doubles(int expr_idx) const { return m_eval_doubles[expr_idx] + m_eval_buf_idx; }
+    const GInterval *batch_intervals() const { return &m_expr_itr_intervals[m_eval_buf_idx]; }
+    const uint64_t *batch_interval_ids() const { return &m_expr_itr_interval_ids[m_eval_buf_idx]; }
+    bool skip_batch() {
+        m_eval_buf_idx = m_eval_buf_size - 1;
+        return next_batch();
+    }
+
     // Get current interval
     const GInterval &last_interval() const {
         return m_expr_itr_intervals[m_eval_buf_idx];
@@ -125,6 +138,8 @@ private:
 
     // whether eval_next() fills the buffers with fill_bins_bulk() (see can_fill_bins_bulk())
     bool m_bulk_bins{false};
+    // whether eval_next() sets a batch's values after its intervals (see can_fill_intervals_bulk())
+    bool m_bulk_intervals{false};
 
     // Iterator intervals buffer
     std::vector<GInterval> m_expr_itr_intervals;
@@ -186,9 +201,10 @@ private:
     void prepopulate_chrom_cache(const std::vector<GInterval> &intervals);
     bool next_batch();
     bool eval_next();
-    void fill_slot(unsigned idx);
+    void fill_slot(unsigned idx, bool set_vars = true);
     void set_coord_arrays(unsigned idx, const GInterval &interval);
     bool can_fill_bins_bulk() const;
+    bool can_fill_intervals_bulk() const;
     void fill_bins_bulk();
     void report_progress_impl();
     void call_progress_callback(int progress, bool final);

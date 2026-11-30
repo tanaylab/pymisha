@@ -122,12 +122,17 @@ public:
     // the default avg-over-all-columns reduction. (Also used by pm_vtrack_compute.)
     static void configure_array_slice(GenomeTrackArray &track, PyObject *spec);
 
-    // The values of num_bins consecutive bins of bin_size bp from first_bin on, of the chromosome
-    // of interval, into slots idx on, one read per track (dense_tracks_only; the scanner's dense
-    // bulk read). Returns false, having set no value, if a track of that chromosome holds bins of
-    // another size.
-    bool set_vars_bins(const GInterval &interval, int64_t first_bin, unsigned num_bins, int64_t bin_size,
+    // For dense_tracks_only() variables (the scanner's dense bulk read): sets slots idx, idx + 1, ...
+    // of every variable as set_vars() sets them for intervals[0], intervals[1], ... (num_bins of
+    // them), the intervals of bins first_bin, first_bin + 1, ... of a fixed-bin iterator of bin size
+    // bin_size, clipped to one scope interval: the mean of the track's bins each interval overlaps,
+    // the value of the one bin it lies in when the track's bin size is the iterator's.
+    void set_vars_bins(const GInterval *intervals, int64_t first_bin, unsigned num_bins, int64_t bin_size,
                        unsigned idx);
+
+    // For dense_tracks_only() variables: sets slots 0, ..., num_intervals - 1 of every variable as
+    // set_vars() sets them for intervals[0], ..., intervals[num_intervals - 1], any 1D intervals.
+    void set_vars_intervals(const GInterval *intervals, unsigned num_intervals);
 
     // Get number of track variables
     unsigned get_num_track_vars() const { return m_track_vars.size(); }
@@ -176,6 +181,14 @@ public:
     bool has_sequence_vtracks() const {
         for (const auto &v : m_vtrack_vars)
             if (v.scorer)
+                return true;
+        return false;
+    }
+    // a vtrack that scores a motif along the sequence (pwm, pwm edit distance, potts): work that
+    // grows with bp, not with iterator bins
+    bool has_motif_vars() const {
+        for (const auto &v : m_vtrack_vars)
+            if (v.scorer && (v.func.rfind("pwm", 0) == 0 || v.func.rfind("potts", 0) == 0))
                 return true;
         return false;
     }

@@ -9,7 +9,7 @@
  *   PMDirectAccumulator acc;
  *   acc.init(estimated_rows, num_expr_cols, colnames);
  *   // ... scan loop ...
- *   acc.write_row(chromid, start, end, values_ptr, interval_id);
+ *   acc.write_rows(n, intervals, values, interval_ids);   // a batch of rows
  *   // ... end of scan ...
  *   return acc.finalize();   // returns PMPY list in pymisha internal format
  */
@@ -27,6 +27,7 @@
 #include "pymisha.h"
 #include "PMObject.h"
 #include "PMDb.h"
+#include "GInterval.h"
 #include "TGLException.h"
 
 class PMDirectAccumulator {
@@ -46,33 +47,6 @@ public:
         alloc_arrays(m_alloc_size);
     }
 
-    // Write one row of data directly into the pre-allocated arrays.
-    // values must point to m_num_expr_cols doubles.
-    inline void write_row(int chromid, int64_t start, int64_t end,
-                          const double *values, uint64_t interval_id)
-    {
-        if (m_row >= m_alloc_size) {
-            grow();
-        }
-
-        // Chrom: store chromid as int32_t, we'll convert to strings in finalize()
-        m_p_chromids[m_row] = static_cast<int32_t>(chromid);
-
-        // Start, End
-        m_p_starts[m_row] = start;
-        m_p_ends[m_row] = end;
-
-        // Expression values
-        for (size_t i = 0; i < m_num_expr_cols; ++i) {
-            m_p_values[i][m_row] = values[i];
-        }
-
-        // IntervalID
-        m_p_interval_ids[m_row] = static_cast<long>(interval_id);
-
-        ++m_row;
-    }
-
     // Writes n rows given by columns (values[i] points to the n values of expression i)
     void append_rows(size_t n, const int32_t *chromids, const int64_t *starts, const int64_t *ends,
                      const double *const *values, const int64_t *interval_ids)
@@ -87,6 +61,24 @@ public:
         for (size_t i = 0; i < m_num_expr_cols; ++i)
             std::memcpy(m_p_values[i] + m_row, values[i], n * sizeof(double));
         std::memcpy(m_p_interval_ids + m_row, interval_ids, n * sizeof(int64_t));
+        m_row += n;
+    }
+
+    // Writes n rows: the intervals, values[i][0], ..., values[i][n - 1] of expression i, and the
+    // interval ids
+    void write_rows(size_t n, const GInterval *intervals, const double *const *values, const uint64_t *interval_ids)
+    {
+        while (m_row + n > m_alloc_size)
+            grow();
+        for (size_t j = 0; j < n; ++j) {
+            m_p_chromids[m_row + j] = static_cast<int32_t>(intervals[j].chromid);
+            m_p_starts[m_row + j] = intervals[j].start;
+            m_p_ends[m_row + j] = intervals[j].end;
+        }
+        for (size_t i = 0; i < m_num_expr_cols; ++i)
+            std::memcpy(m_p_values[i] + m_row, values[i], n * sizeof(double));
+        static_assert(sizeof(long) == sizeof(uint64_t), "intervalID is a long");
+        std::memcpy(m_p_interval_ids + m_row, interval_ids, n * sizeof(long));
         m_row += n;
     }
 

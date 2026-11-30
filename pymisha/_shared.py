@@ -1236,22 +1236,36 @@ def _warn_overlapping_iterator(iterator, rows):
     if len(iterator) < 2 or len(rows) == 0:
         return
     itr = iterator[["chrom", "start", "end"]]
+    # The iterator's intervals of each chromosome, in the order of the groupby (its groups' order,
+    # each group's rows in their order), and the positions of each chromosome's rows: one pass
+    # over each frame, not a filter of the whole frame per chromosome
+    itr_groups = itr.groupby("chrom", sort=False, observed=True)
+    codes = itr_groups.ngroup().to_numpy()
+    order = _numpy.argsort(codes, kind="stable")
+    bounds = _numpy.searchsorted(codes[order], _numpy.arange(itr_groups.ngroups + 1))
+    itr_chroms = itr["chrom"].to_numpy()[order]
+    itr_starts = itr["start"].to_numpy(_numpy.int64)[order]
+    itr_ends = itr["end"].to_numpy(_numpy.int64)[order]
+    row_positions = rows.groupby("chrom", sort=False, observed=True).indices
+    row_starts = rows["start"].to_numpy(_numpy.int64)
+    row_ends = rows["end"].to_numpy(_numpy.int64)
     n_blocks = 0
     found = None  # (row, block chrom, block rows)
-    for chrom, g in itr.groupby("chrom", sort=False, observed=True):
-        s = g["start"].to_numpy(_numpy.int64)
-        e = g["end"].to_numpy(_numpy.int64)
+    for lo, hi in zip(bounds[:-1], bounds[1:], strict=True):
+        chrom = itr_chroms[lo]
+        s = itr_starts[lo:hi]
+        e = itr_ends[lo:hi]
         o = _numpy.lexsort((e, s))
         s, e = s[o], e[o]
         pmax = _numpy.maximum.accumulate(e)
         n_blocks += 1 + int(_numpy.sum(s[1:] >= pmax[:-1]))  # touching intervals stay apart
         if found is not None:
             continue
-        r = rows[rows["chrom"] == chrom]
-        if len(r) == 0:
+        r = row_positions.get(chrom)
+        if r is None or len(r) == 0:
             continue
-        rs = r["start"].to_numpy(_numpy.int64)
-        re_ = r["end"].to_numpy(_numpy.int64)
+        rs = row_starts[r]
+        re_ = row_ends[r]
         ro = _numpy.argsort(rs, kind="stable")
         rs, re_ = rs[ro], re_[ro]
         # (a) a row no single interval contains

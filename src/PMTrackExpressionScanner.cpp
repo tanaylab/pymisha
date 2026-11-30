@@ -697,6 +697,7 @@ bool PMTrackExprScanner::start(const std::vector<GInterval> &intervals)
 
     m_itr->begin();
     m_bulk_bins = can_fill_bins_bulk();
+    m_bulk_intervals = can_fill_intervals_bulk();
 
     return next();
 }
@@ -753,8 +754,9 @@ void PMTrackExprScanner::set_progress_callback(PyObject *cb)
     }
 }
 
-// Fills slot idx of the buffers from the iterator's current interval and moves the iterator on.
-void PMTrackExprScanner::fill_slot(unsigned idx)
+// Fills slot idx of the buffers from the iterator's current interval and moves the iterator on;
+// the variables' values too unless set_vars is false.
+void PMTrackExprScanner::fill_slot(unsigned idx, bool set_vars)
 {
     const GInterval &interval = m_itr->last_interval();
     m_expr_itr_intervals[idx] = interval;
@@ -762,9 +764,11 @@ void PMTrackExprScanner::fill_slot(unsigned idx)
     set_coord_arrays(idx, interval);
 
     // Set track variable values
-    if (m_row_subs)
-        m_expr_vars.set_substitution((*m_row_subs)[m_itr->idx()]);
-    m_expr_vars.set_vars(interval, idx);
+    if (set_vars) {
+        if (m_row_subs)
+            m_expr_vars.set_substitution((*m_row_subs)[m_itr->idx()]);
+        m_expr_vars.set_vars(interval, idx);
+    }
 
     m_itr->next();
 }
@@ -791,11 +795,12 @@ void PMTrackExprScanner::set_coord_arrays(unsigned idx, const GInterval &interva
         m_end_array[idx] = interval.end;
 }
 
-// With a fixed-bin iterator whose bin size is that of every track, and only dense tracks named as
-// they are in the expressions (PMTrackExpressionVars::dense_tracks_only), every iterator interval
-// lies in one bin and takes its value. fill_bins_bulk() then fills a run of bins with one read per
-// track, not a read_interval() per interval and track (as misha 5.17.0). The environment variable
-// MISHA_DISABLE_DENSE_BULK_READ=1 turns this off, so that tests can compare the two.
+// With a fixed-bin iterator and only dense tracks named as they are in the expressions
+// (PMTrackExpressionVars::dense_tracks_only), the value of an iterator interval is the mean of the
+// track's bins it overlaps: the value of the one bin it lies in when the track's bin size is the
+// iterator's. fill_bins_bulk() then fills a run of iterator bins with one loop per track, not a
+// read_interval() per interval and track. The environment variable MISHA_DISABLE_DENSE_BULK_READ=1
+// turns this off, so that tests can compare the two.
 bool PMTrackExprScanner::can_fill_bins_bulk() const
 {
     if (m_row_subs)
@@ -804,14 +809,18 @@ bool PMTrackExprScanner::can_fill_bins_bulk() const
     if (!itr || itr->is_interval_relative() || !m_expr_vars.dense_tracks_only())
         return false;
     const char *disable = std::getenv("MISHA_DISABLE_DENSE_BULK_READ");
-    if (disable && !strcmp(disable, "1"))
+    return !disable || strcmp(disable, "1");
+}
+
+// With an intervals iterator and the same expressions, eval_next() fills a batch's intervals first
+// and then sets the variables' values for all of them (PMTrackExpressionVars::set_vars_intervals),
+// not set_vars() per interval. The same environment variable turns this off.
+bool PMTrackExprScanner::can_fill_intervals_bulk() const
+{
+    if (m_row_subs || !dynamic_cast<const PMIntervalsIterator *>(m_itr.get()) || !m_expr_vars.dense_tracks_only())
         return false;
-    for (unsigned ivar = 0; ivar < m_expr_vars.get_num_track_vars(); ++ivar) {
-        const PMTrackExpressionVars::TrackVar *var = m_expr_vars.var(m_expr_vars.get_track_name(ivar).c_str());
-        if (!var || var->bin_size != itr->get_bin_size())
-            return false;
-    }
-    return true;
+    const char *disable = std::getenv("MISHA_DISABLE_DENSE_BULK_READ");
+    return !disable || strcmp(disable, "1");
 }
 
 // Fills the buffers as fill_slot() would, a run of bins of one scope interval at a time: the
@@ -849,14 +858,7 @@ void PMTrackExprScanner::fill_bins_bulk()
             set_coord_arrays(first + i, interval);
         }
 
-        if (!m_expr_vars.set_vars_bins(m_expr_itr_intervals[first + num_bins - 1], first_bin, (unsigned)num_bins,
-                                       binsize, first)) {
-            // a track holds bins of another size on this chromosome: from here on, one interval at a time
-            m_bulk_bins = false;
-            while (m_eval_buf_size < m_eval_buf_limit && !itr.isend())
-                fill_slot(m_eval_buf_size++);
-            return;
-        }
+        m_expr_vars.set_vars_bins(&m_expr_itr_intervals[first], first_bin, (unsigned)num_bins, binsize, first);
         m_eval_buf_size += num_bins;
         itr.advance(num_bins);
     }
@@ -875,7 +877,9 @@ bool PMTrackExprScanner::eval_next()
             fill_bins_bulk();
         else {
             for (m_eval_buf_size = 0; m_eval_buf_size < m_eval_buf_limit && !m_itr->isend(); ++m_eval_buf_size)
-                fill_slot(m_eval_buf_size);
+                fill_slot(m_eval_buf_size, !m_bulk_intervals);
+            if (m_bulk_intervals)
+                m_expr_vars.set_vars_intervals(m_expr_itr_intervals.data(), m_eval_buf_size);
         }
 
         if (m_eval_buf_size < m_eval_buf_limit) {

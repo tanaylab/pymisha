@@ -181,6 +181,34 @@ class TestOverlappingIteratorWarning:
         assert len(res) == 4
         assert not [w for w in caught if "Overlapping intervals" in str(w.message)]
 
+    def test_overlaps_checked_per_chromosome(self):
+        # An iterator over several chromosomes, not in their order: the example named is the first
+        # overlap in the iterator's order of chromosomes (chr2 before chr1), the block count covers
+        # them all; the same chromosomes without an overlap stay silent.
+        scope = pd.DataFrame({"chrom": ["1", "2", "X"], "start": [0] * 3, "end": [5000] * 3})
+        it = pd.DataFrame({"chrom": ["X", "2", "1", "X", "2", "1"],
+                           "start": [100, 1000, 3000, 3000, 1500, 3500],
+                           "end": [200, 2000, 4000, 3100, 2500, 3600]})
+
+        def extract(iterator):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = pm.gextract("dense_track", intervals=scope, iterator=iterator)
+            return res, [str(w.message) for w in caught
+                         if "Overlapping intervals were used as an iterator" in str(w.message)]
+
+        res, msgs = extract(it)
+        assert len(res) == 4
+        assert len(msgs) == 1
+        assert "6 intervals were merged into 4 non-overlapping blocks" in msgs[0]
+        assert "chr2 1000-2000 and chr2 1500-2500" in msgs[0]
+        assert "single row chr2 1000-2500" in msgs[0]
+
+        disjoint = it.assign(start=[100, 1000, 3000, 3000, 2500, 4500], end=[200, 2000, 4000, 3100, 2600, 4600])
+        res, msgs = extract(disjoint)
+        assert len(res) == 6
+        assert msgs == []
+
     def test_exact_duplicates_stay_silent(self):
         # Both copies come back as the same row, so no interval is missing.
         it = pd.DataFrame({"chrom": ["1"] * 2, "start": [1000, 1000],

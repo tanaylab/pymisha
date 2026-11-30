@@ -1138,6 +1138,11 @@ PyObject *pm_modify(PyObject *self, PyObject *args)
             }
 
             uint64_t bin_idx = interv.start / gtrack.get_bin_size();
+            // A bin the track does not hold (an empty contig of an indexed track): there the write
+            // would land in another chromosome's bytes of the shared track.dat
+            if (bin_idx >= (uint64_t)gtrack.get_num_samples())
+                verror("Cannot modify track %s: it holds no data on %s", track,
+                       g_pmdb->chromkey().id2chrom(interv.chromid).c_str());
             gtrack.goto_bin(bin_idx);
             float v = (float)scanner.vdouble();
             gtrack.write_next_bin(v);

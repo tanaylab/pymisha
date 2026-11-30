@@ -1259,7 +1259,7 @@ static int64_t total_intervals_scope(const std::vector<GInterval> &intervals) {
 
 // See PMMultitask.h
 std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &intervals, int64_t range_split_bin,
-                                                  int64_t iterator_policy)
+                                                  int64_t iterator_policy, bool split_by_bp)
 {
     std::vector<std::vector<SplitInterval>> kids;
     if (!g_pymisha->multitasking_avail() || intervals.empty())
@@ -1278,9 +1278,14 @@ std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &
         const uint64_t scope_floor = std::max<uint64_t>(min_scope, 500000);
         const uint64_t total_bins = (uint64_t)((range + range_split_bin - 1) / range_split_bin);
         const uint64_t by_bins = std::max<uint64_t>(1, (total_bins + 49999) / 50000);
+        // A motif scan (pwm, pwm edit distance, potts) costs per bp of the bin and its flanks, not
+        // per bin: pwm.max at iterator 1000 over 40 Mb is 40000 bins, one kid by the bins cap,
+        // though seconds of work. The bp floor alone sizes its kids. Not for k-mer and masked
+        // counts: at 2-15 ns per bp a 500 kbp kid is less work than its fork, so they keep the
+        // bins cap.
         if ((uint64_t)range > scope_floor) {
             uint64_t by_scope = ((uint64_t)range + scope_floor - 1) / scope_floor;
-            int desired = (int)std::min<uint64_t>(max_kids, std::min(by_scope, by_bins));
+            int desired = (int)std::min<uint64_t>(max_kids, split_by_bp ? by_scope : std::min(by_scope, by_bins));
             if (desired >= 2)
                 split_intervals_by_range(intervals, desired, range_split_bin, kids);
         }
@@ -1453,21 +1458,20 @@ static void run_extract_direct(PMDirectAccumulator &acc,
     uint64_t est_size = scanner.get_iterator()->size();
     acc.init(est_size, colnames);
 
-    // Temporary buffer for per-row expression values
-    std::vector<double> row_values(num_exprs);
+    // The scanner's evaluated rows, a batch at a time
+    const uint64_t max_rows = g_pymisha->max_data_size();
+    std::vector<const double *> values(num_exprs);
 
-    for (; !scanner.isend(); scanner.next()) {
-        const GInterval &interval = scanner.last_interval();
+    while (!scanner.isend()) {
+        const size_t n = scanner.batch_size();
+        for (size_t iexpr = 0; iexpr < num_exprs; ++iexpr)
+            values[iexpr] = scanner.batch_doubles(iexpr);
+        acc.write_rows(n, scanner.batch_intervals(), values.data(), scanner.batch_interval_ids());
 
-        for (size_t iexpr = 0; iexpr < num_exprs; ++iexpr) {
-            row_values[iexpr] = scanner.vdouble(iexpr);
-        }
-
-        acc.write_row(interval.chromid, interval.start, interval.end,
-                      row_values.data(), scanner.last_interval_id());
-
-        g_pymisha->verify_max_data_size(acc.size(), "Result", "rows");
+        // a check per row stops at row max_rows + 1 and names it
+        g_pymisha->verify_max_data_size(std::min<uint64_t>(acc.size(), max_rows + 1), "Result", "rows");
         check_interrupt();
+        scanner.skip_batch();
     }
 }
 
@@ -1493,9 +1497,57 @@ static void run_extract_kids(PMDirectAccumulator &acc,
         std::vector<int32_t> chromids;
         std::vector<std::vector<double>> values(num_exprs);
 
+        scanner.start(sub);
+        const uint64_t max_rows = g_pymisha->max_data_size();
+
+        // The rows of a fixed-bin iterator, counted in advance as PMFixedBinIterator steps through the
+        // bins of each interval (one row for an interval of no bin), are written straight into the
+        // kid's block, a batch of each column at a time
+        const PMFixedBinIterator *bin_itr = dynamic_cast<const PMFixedBinIterator *>(scanner.get_iterator());
+        if (bin_itr && !bin_itr->is_interval_relative()) {
+            const double binsize = (double)bin_itr->get_bin_size();
+            uint64_t capacity = 0;
+            for (const GInterval &interval : sub) {
+                const int64_t first_bin = (int64_t)(interval.start / binsize);
+                const int64_t end_bin = (int64_t)ceil(interval.end / binsize);
+                capacity += end_bin > first_bin ? end_bin - first_bin : 1;
+            }
+            // the per-row check of the scan, made once for all the rows: it fails with the message
+            // that check gives when the scan reaches the limit
+            g_pymisha->verify_max_data_size(std::min<uint64_t>(capacity, max_rows + 1), "Result", "rows");
+
+            char *res = (char *)PyMisha::allocate_res(capacity);
+            int64_t *starts_col = (int64_t *)res;
+            int64_t *ends_col = starts_col + capacity;
+            int64_t *ids_col = ends_col + capacity;
+            double *vals_col = (double *)(ids_col + capacity);
+            int32_t *chroms_col = (int32_t *)(vals_col + num_exprs * capacity);
+            uint64_t row = 0;
+            while (!scanner.isend()) {
+                const size_t n = scanner.batch_size();
+                if (n > capacity - row)
+                    verror("gextract: a kid's scan gave more rows than counted");
+                const GInterval *intervals = scanner.batch_intervals();
+                const uint64_t *local_ids = scanner.batch_interval_ids();
+                for (size_t i = 0; i < n; ++i) {
+                    starts_col[row + i] = intervals[i].start;
+                    ends_col[row + i] = intervals[i].end;
+                    chroms_col[row + i] = intervals[i].chromid;
+                    ids_col[row + i] = (int64_t)(local_ids[i] >= 1 && local_ids[i] <= ids.size() ? ids[local_ids[i] - 1] + 1
+                                                                                              : local_ids[i]);
+                }
+                for (size_t iexpr = 0; iexpr < num_exprs; ++iexpr)
+                    memcpy(vals_col + iexpr * capacity + row, scanner.batch_doubles(iexpr), n * sizeof(double));
+                row += n;
+                scanner.skip_batch();
+            }
+            if (row != capacity)
+                verror("gextract: a kid's scan gave fewer rows than counted");
+            return;
+        }
+
         // as many rows as the iterator's intervals (0 where they are not known), which one process
         // reserves too; more than max_data_size fail anyway
-        scanner.start(sub);
         const size_t est_rows = std::min<uint64_t>(scanner.get_iterator()->size(), g_pymisha->max_data_size());
         starts.reserve(est_rows);
         ends.reserve(est_rows);
@@ -1504,16 +1556,30 @@ static void run_extract_kids(PMDirectAccumulator &acc,
         for (auto &vals : values)
             vals.reserve(est_rows);
 
-        for (; !scanner.isend(); scanner.next()) {
-            const GInterval &interval = scanner.last_interval();
-            starts.push_back(interval.start);
-            ends.push_back(interval.end);
-            chromids.push_back(interval.chromid);
-            row_ids.push_back((int64_t)scope_row_id(scanner, ids));
-            for (size_t iexpr = 0; iexpr < num_exprs; ++iexpr)
-                values[iexpr].push_back(scanner.vdouble(iexpr));
-            g_pymisha->verify_max_data_size(starts.size(), "Result", "rows");
-            PyMisha::update_res_data_size(starts.size());
+        // the scanner's evaluated rows, a batch at a time
+        while (!scanner.isend()) {
+            const size_t n = scanner.batch_size();
+            const uint64_t prev_rows = starts.size();
+            const GInterval *intervals = scanner.batch_intervals();
+            const uint64_t *local_ids = scanner.batch_interval_ids();
+            for (size_t i = 0; i < n; ++i) {
+                starts.push_back(intervals[i].start);
+                ends.push_back(intervals[i].end);
+                chromids.push_back(intervals[i].chromid);
+                // the scope's row of the interval, as scope_row_id()
+                row_ids.push_back((int64_t)(local_ids[i] >= 1 && local_ids[i] <= ids.size() ? ids[local_ids[i] - 1] + 1
+                                                                                         : local_ids[i]));
+            }
+            for (size_t iexpr = 0; iexpr < num_exprs; ++iexpr) {
+                const double *vals = scanner.batch_doubles(iexpr);
+                values[iexpr].insert(values[iexpr].end(), vals, vals + n);
+            }
+            // a check per row stops at row max_rows + 1 and names it
+            g_pymisha->verify_max_data_size(std::min<uint64_t>(starts.size(), max_rows + 1), "Result", "rows");
+            // the last count update_res_data_size() takes per row would have written
+            if ((prev_rows >> 16) != (starts.size() >> 16))
+                PyMisha::update_res_data_size(starts.size() & ~(uint64_t)0xFFFF);
+            scanner.skip_batch();
         }
 
         const size_t n = starts.size();
@@ -1695,8 +1761,11 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
 
         // A kid's scan does not call into Python, so a scan that evaluates an expression in Python runs here
         std::vector<std::vector<SplitInterval>> plan;
+        // gextract's rows do not depend on where the scope is split, so a motif scan's kids are
+        // sized by bp (plan_kids)
         if (scanner.kid_can_scan())
-            plan = plan_kids(intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
+            plan = plan_kids(intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy,
+                             scanner.get_expr_vars().has_motif_vars());
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, extract_kid_row_size(exprs.size()))) {
             run_extract_kids(acc, scanner, exprs.size(), colnames, plan, get_progress_cb(py_config));
