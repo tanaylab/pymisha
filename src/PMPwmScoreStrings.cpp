@@ -4,6 +4,8 @@
 #include "pymisha.h"
 #include "PWMScorer.h"
 #include "DnaPSSM.h"
+#include "GenomeUtils.h"
+#include "util.h"
 #include <vector>
 #include <string>
 #include <cstring>
@@ -119,6 +121,58 @@ PyObject *pm_pwm_score_strings(PyObject *self, PyObject *args)
         // Set bidirectional mode
         pssm.set_bidirect(bidirect != 0);
         char strand = (bidirect != 0) ? 0 : (char)strand_mode;
+
+        if (strcmp(mode_str, "scores") == 0) {
+            // One float32 array per string: the score of each window, the float terms in the
+            // order the pwm virtual track adds them at iterator = 1. bidirect: calc_like and
+            // calc_like_rc, joined by log_sum_log; strand = -1 alone: calc_like over the
+            // reverse-complemented string (calc_like_rc adds the same terms in the opposite
+            // order, which can differ in the last bit).
+            const int w = pssm.size();
+            const bool reverse_only = !bidirect && strand_mode == -1;
+            PMPY list(PyList_New(n_seqs), true);
+            if (!list) return nullptr;
+            for (Py_ssize_t i = 0; i < n_seqs; ++i) {
+                PyObject *py_seq = PyList_GetItem(py_seqs, i);
+                if (!py_seq || !PyUnicode_Check(py_seq)) {
+                    PyErr_SetString(PyExc_TypeError, "seqs must be a list of strings");
+                    return nullptr;
+                }
+                Py_ssize_t len = 0;
+                const char *p = py_seq_bytes(py_seq, &len);
+                if (!p) return nullptr;
+                const std::string seq(p, (size_t)len);
+                const std::string rc = reverse_only ? seq2reverse_complementary(seq) : std::string();
+                const npy_intp nw = len >= w ? (npy_intp)(len - w + 1) : 0;
+                PMPY arr(PyArray_SimpleNew(1, &nw, NPY_FLOAT), true);
+                if (!arr) {
+                    PyErr_SetString(PyExc_MemoryError, "Failed to allocate result array");
+                    return nullptr;
+                }
+                float *o = (float *)PyArray_DATA((PyArrayObject *)*arr);
+                for (npy_intp j = 0; j < nw; ++j) {
+                    if ((j & 0xFFFFF) == 0)
+                        check_interrupt();
+                    std::string::const_iterator pos = seq.begin() + j;
+                    float val;
+                    if (bidirect) {
+                        float tr;
+                        pssm.calc_like(pos, val);
+                        pssm.calc_like_rc(pos, tr);
+                        log_sum_log(val, tr);
+                    } else if (reverse_only) {
+                        std::string::const_iterator rpos = rc.begin() + (len - j - w);
+                        pssm.calc_like(rpos, val);
+                    } else {
+                        pssm.calc_like(pos, val);
+                    }
+                    o[j] = val;
+                }
+                arr.to_be_stolen();
+                PyList_SetItem(*list, i, *arr);
+            }
+            return_py(list);
+        }
 
         // Map scoring mode
         PWMScorer::ScoringMode pwm_mode = PWMScorer::TOTAL_LIKELIHOOD;

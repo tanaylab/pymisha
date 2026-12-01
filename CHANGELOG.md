@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.26.0 (2026-12-01)
+
+### Features
+
+* `gseq_pwm()` gains `mode="scores"`, the score of every window of a sequence: the same values as a `pwm` virtual track at `iterator=1`, 3x to 6x faster than `gextract()` there (as R misha's `gseq.pwm(mode = "scores")`).
+
 ## v0.25.1 (2026-11-30)
 
 ### Performance

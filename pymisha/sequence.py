@@ -1399,6 +1399,54 @@ def _pwm_score_sequence(
     return count if has_valid else float("nan")
 
 
+def _gseq_pwm_scores(seqs, pssm, bidirect, strand, start_pos, end_pos, extend, prior,
+                     skip_gaps, gap_chars, neutral_chars, has_spat):
+    """gseq_pwm(mode="scores"): per sequence, the score of the window anchored at each base."""
+    if has_spat:
+        raise ValueError('gseq_pwm(mode="scores") does not take spat_factor, spat_min or spat_max.')
+    if neutral_chars:
+        raise ValueError('gseq_pwm(mode="scores") does not take neutral_chars.')
+    if not bidirect and strand == 0:
+        raise ValueError(
+            "gseq_pwm(bidirect=False) needs an explicit strand: "
+            "1 for the forward strand, -1 for the reverse."
+        )
+    if any(x is not None and not _is_na(x) and not isinstance(x, str) for x in seqs):
+        raise ValueError('gseq_pwm(mode="scores") needs strings (or None) as sequences.')
+    seqs = [None if x is None or _is_na(x) else _seq_bytes(x) for x in seqs]
+    if skip_gaps:
+        gaps = ["-", "."] if gap_chars is None else list(gap_chars)
+        if any(g in s for s in seqs if s is not None for g in gaps):
+            raise ValueError('gseq_pwm(mode="scores") does not skip gap characters: '
+                             "remove them from the sequences or use skip_gaps=False.")
+    cpp_pssm = _pssm_wx4(pssm)
+    w = cpp_pssm.shape[0]
+    n = len(seqs)
+    starts = None if start_pos is None else _numpy.resize(_numpy.asarray(start_pos, dtype=_numpy.int64), n)
+    ends = None if end_pos is None else _numpy.resize(_numpy.asarray(end_pos, dtype=_numpy.int64), n)
+    e = (w - 1 if extend else 0) if isinstance(extend, bool) else int(extend)
+
+    # the part of each sequence holding every window to score, and where it starts
+    parts: list[str] = []
+    lows: list[int] = []
+    for i, s in enumerate(seqs):
+        L = 0 if s is None else len(s)
+        lo = max(1, int(starts[i])) - 1 if starts is not None else 0
+        roi_end = min(L, int(ends[i])) if ends is not None else L
+        lows.append(lo)
+        parts.append(s[lo:min(roi_end + e, L)] if s is not None and lo < roi_end else "")
+    res = _pymisha.pm_pwm_score_strings(parts, cpp_pssm, float(prior), "scores", int(bidirect), int(strand))
+    out: list = []
+    for s, lo, r in zip(seqs, lows, res, strict=True):
+        if s is None:
+            out.append(None)
+            continue
+        v = _numpy.full(len(s), _numpy.nan, dtype=_numpy.float32)
+        v[lo:lo + len(r)] = r
+        out.append(v)
+    return out
+
+
 def gseq_pwm(
     seqs: str | list[str],
     pssm: _numpy.ndarray | _pandas.DataFrame,
@@ -1442,6 +1490,7 @@ def gseq_pwm(
         - ``"max"``: maximum per-position score.
         - ``"pos"``: 1-based position of best match.
         - ``"count"``: number of positions with score >= *score_thresh*.
+        - ``"scores"``: the score of every window (see Returns).
     bidirect : bool, default True
         If True, score both forward and reverse complement strands.
         Overrides *strand*.
@@ -1509,7 +1558,19 @@ def gseq_pwm(
     Returns
     -------
     numpy.ndarray or pandas.DataFrame
-        Array of scores (one per input sequence). For ``mode="pos"`` with
+        With ``mode="scores"``, a list with one ``float32`` array of
+        ``len(seq)`` per sequence: element ``i`` (0-based) is the score of the
+        window anchored at base ``i`` (its leftmost base, on either strand), as
+        a ``pwm`` virtual track gives at ``iterator=1``, bit for bit when
+        called with ``extend=True``. Elements where no window is anchored
+        (before ``start_pos``, past the last anchor ``end_pos`` and *extend*
+        allow, or too close to the end of the sequence) are ``NaN``; a window
+        holding a base other than A, C, G or T scores ``-inf``; a ``None``
+        sequence gives ``None``. ``spat_factor``, ``spat_min``, ``spat_max``,
+        ``neutral_chars`` and, while ``skip_gaps`` is True, sequences holding a
+        gap character are refused.
+
+        Otherwise, an array of scores (one per input sequence). For ``mode="pos"`` with
         ``return_strand=True``, returns a DataFrame with columns ``pos``
         and ``strand``. A sequence whose windows are all unscorable (for
         example all ``N``) gives 0 for ``"count"``, as ``pwm.count`` does. A
@@ -1552,8 +1613,8 @@ def gseq_pwm(
     gseq_kmer, gseq_kmer_dist, gseq_extract
     """
     # --- Validation ---
-    if mode not in ("lse", "max", "pos", "count"):
-        raise ValueError(f"mode must be 'lse', 'max', 'pos', or 'count', got '{mode}'")
+    if mode not in ("lse", "max", "pos", "count", "scores"):
+        raise ValueError(f"mode must be 'lse', 'max', 'pos', 'count', or 'scores', got '{mode}'")
     if mode == "count":
         if score_thresh is None:
             raise ValueError(
@@ -1585,6 +1646,10 @@ def gseq_pwm(
     # --- Single-string convenience ---
     if isinstance(seqs, str):
         seqs = [seqs]
+    if mode == "scores":
+        return _gseq_pwm_scores(seqs, pssm, bidirect, strand, start_pos, end_pos, extend,
+                                prior, skip_gaps, gap_chars, neutral_chars,
+                                spat_factor is not None or spat_min is not None or spat_max is not None)
     # one character per byte, as R reads a string (Latin-1); a None, NaN or pd.NA
     # (R's NA) has no window: NaN in every mode, as an empty string. Anything else
     # that is not a str is left for the scan to refuse.
