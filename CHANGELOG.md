@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.26.1 (2026-12-02)
+
+### Performance
+
+* Faster `pwm`, `pwm.max`, `pwm.max.pos` and `pwm.count` virtual tracks (about 2.7x on typical scans); results are unchanged.
+* Faster `pwm` virtual tracks with `strand=-1` and `bidirect=False` over bins wider than one base; results are unchanged.
+
 ## v0.26.0 (2026-12-01)
 
 ### Features

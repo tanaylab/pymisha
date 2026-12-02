@@ -172,6 +172,8 @@ void DnaPSSM::calc_like_rc(const string &target, float &logp) const
 		i++;
 	}
 }
+// PWMScorer::score_block() adds the same weights in the same order as the two
+// iterator overloads below, for a block of anchors at once; change them together.
 void DnaPSSM::calc_like(string::const_iterator &j, float &logp) const
 {
 
