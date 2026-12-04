@@ -93,9 +93,9 @@ def test_build_seq_local_rejects_existing_target(tmp_path):
 
 
 def test_build_seq_unknown_source_raises_notimplemented(tmp_path):
-    with pytest.raises(NotImplementedError, match="ucsc"):
+    with pytest.raises(NotImplementedError, match="nosuch"):
         _build_seq(
-            {"source": "ucsc", "assembly": "hg38"},
+            {"source": "nosuch", "assembly": "hg38"},
             tmp_path / "out",
         )
 

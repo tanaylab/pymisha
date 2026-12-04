@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* `gdb_build_genome()` builds the bundled UCSC genomes (hg19, hg38, mm9, mm10, mm39, rn6, rn7, dm6, ce11, sacCer3, danRer11) and any registry recipe with `source: ucsc`; these raised `NotImplementedError` before. The build downloads the whole-genome `<assembly>.fa.gz` from the UCSC Golden Path and keeps every contig under its UCSC name (as R misha's `gdb.build_genome`).
+
+### Documentation
+
+* The genomes tutorial covers `gdb_build_genome`, custom registries and `gdb_install_intervals`; the API reference lists `gdb_build_genome` and `gdb_install_intervals`.
+* The advanced agent guide no longer says `gdb_install_intervals` accepts local or S3 sources; only `ucsc`, `ucsc-hub` and `ncbi` recipes provide annotations.
+
 ## v0.26.1 (2026-12-02)
 
 ### Performance

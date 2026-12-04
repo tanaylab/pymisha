@@ -1,6 +1,10 @@
 # Creating Genome Databases
 
-This tutorial covers how to create a PyMisha genomic database from UCSC genome assemblies. PyMisha supports five commonly used genomes out of the box: **hg19**, **hg38**, **mm9**, **mm10**, and **mm39**.
+This tutorial covers how to create a PyMisha genomic database. There are three routes:
+
+- `pm.gdb_create_genome()` downloads a prebuilt database for **hg19**, **hg38**, **mm9**, **mm10** or **mm39**.
+- `pm.gdb_build_genome()` builds a database from the upstream source of a registered genome (UCSC, a UCSC GenArk hub or NCBI), optionally with gene, repeat, CpG-island and cytoband interval sets.
+- `pm.gdb_create()` builds a database from FASTA files you already have.
 
 ## Quick Start: Prebuilt Genomes
 
@@ -32,6 +36,51 @@ After `gdb_create_genome` completes, the database is already initialized -- you 
 pm.gdb_create_genome("hg38", path="/data/genomes")
 pm.gchrom_sizes()  # Shows chromosome names and sizes
 ```
+
+## Building From Source: `gdb_build_genome`
+
+`pm.gdb_build_genome()` looks a genome name up in a registry, downloads its sequence from the upstream source, builds the database and initializes it. With `sets=` it also installs annotation interval sets (`genes` gives `tss` / `exons` / `utr3` / `utr5`; `rmsk`, `cgi` and `cytoband` give the repeat, CpG-island and cytoband sets).
+
+```python
+import pymisha as pm
+
+# Sequence only
+pm.gdb_build_genome("hg38", path="/data/genomes/hg38")
+
+# Sequence plus annotations
+pm.gdb_build_genome(
+    "mm39",
+    path="/data/genomes/mm39",
+    sets=("genes", "rmsk", "cgi", "cytoband"),
+)
+```
+
+The bundled registry builds these names from the UCSC Golden Path: **hg19**, **hg38**, **mm9**, **mm10**, **mm39**, **rn6**, **rn7**, **dm6**, **ce11**, **sacCer3** and **danRer11**. `pm.gdb_list_genomes()` lists every name the registry chain resolves and `pm.gdb_genome_info("hg38")` shows its recipe.
+
+For a UCSC assembly the build downloads the whole-genome `https://hgdownload.soe.ucsc.edu/goldenPath/<assembly>/bigZips/<assembly>.fa.gz` (about 1 GB for hg38) into a temporary directory. Every contig in that file is kept under its UCSC name, including the `_random`, `chrUn_` and `_alt` contigs, as R misha's `gdb.build_genome` does. Use `format="per-chromosome"` for the per-chromosome layout; the default is `"indexed"`.
+
+!!! tip "Prebuilt or from source?"
+    `gdb_create_genome("hg38")` downloads a database that is ready to use, with annotations, and is the faster choice for the five genomes it covers. `gdb_build_genome` covers the other registered genomes, genomes you add to a registry of your own, and fresh builds from the current upstream files.
+
+### Other sources and custom registries
+
+A registry is a YAML file mapping names to recipes. Pass one with `registry=`, set `$PYMISHA_GENOME_REGISTRY`, or put a `misha.yaml` in the working directory; the bundled registry is consulted last. Each recipe names a `source`:
+
+```yaml
+version: 1
+genome:
+  hg38:     {source: ucsc, assembly: hg38}                  # UCSC Golden Path
+  t2t:      {source: ucsc-hub, accession: GCA_009914755.4}  # UCSC GenArk hub
+  grcm39:   {source: ncbi, accession: GCF_000001635.27}     # NCBI Datasets
+  mm10_s3:  {source: s3, name: mm10}                        # prebuilt archive
+  mydb:     /shared/genomes/mydb                            # existing groot
+```
+
+```python
+pm.gdb_build_genome("t2t", registry="genomes.yaml", path="/data/genomes/t2t")
+```
+
+To add annotation sets to a database that already exists, use `pm.gdb_install_intervals(groot, source, sets=...)`. Only `ucsc`, `ucsc-hub` and `ncbi` recipes provide annotations.
 
 ## Manual Database Creation from UCSC
 
@@ -281,6 +330,9 @@ pm.gdb_convert_to_indexed(
 | Function | Description |
 |---|---|
 | [`pm.gdb_create_genome()`][pymisha.gdb_create_genome] | Download and initialize a prebuilt genome |
+| [`pm.gdb_build_genome()`][pymisha.gdb_build_genome] | Build a registered genome from its upstream source |
+| [`pm.gdb_install_intervals()`][pymisha.gdb_install_intervals] | Install annotation interval sets into an existing database |
+| [`pm.gdb_list_genomes()`][pymisha.gdb_list_genomes] | List the genomes the registry chain resolves |
 | [`pm.gdb_create()`][pymisha.gdb_create] | Create a database from local FASTA files |
 | [`pm.gdb_create_linked()`][pymisha.gdb_create_linked] | Create a linked database sharing sequence data |
 | [`pm.gdb_convert_to_indexed()`][pymisha.gdb_convert_to_indexed] | Convert per-chromosome format to indexed |

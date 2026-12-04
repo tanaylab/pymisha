@@ -67,6 +67,16 @@ Functions for initializing, configuring, and managing genomic databases, includi
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gdb_build_genome
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gdb_install_intervals
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gdb_get_readonly_attrs
     options:
       show_root_heading: true

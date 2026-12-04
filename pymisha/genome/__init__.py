@@ -3,10 +3,10 @@
 This package implements the registry-based genome resolution and
 backend dispatch used by ``gdb_build_genome`` and ``gdb_install_intervals``.
 
-Public API (v0.1.46):
-- ``gdb_build_genome`` - build a genome database from a recipe (``manual``,
-  ``local``, ``s3``, ``ucsc-hub``, ``ncbi`` sequence-side backends;
-  intervals via ``ucsc``, ``ucsc-hub``, or ``ncbi``).
+Public API:
+- ``gdb_build_genome`` - build a genome database from a recipe (``ucsc``,
+  ``ucsc-hub``, ``ncbi``, ``s3``, ``manual``, ``local`` sequence-side
+  backends; intervals via ``ucsc``, ``ucsc-hub``, or ``ncbi``).
 - ``gdb_install_intervals`` - install annotation sets (``genes``, ``rmsk``,
   ``cgi``, ``cytoband``) into an existing groot from ``ucsc``,
   ``ucsc-hub``, or ``ncbi`` sources.
@@ -57,9 +57,9 @@ def gdb_install_intervals(
         and ``seq/``).
     source : str or dict
         Either a registry key (string) or a normalized recipe dict.
-        v0.1.45 supports ``source='ucsc'`` and ``source='ucsc-hub'``;
-        ``ncbi`` lands in v0.1.46. ``local`` and ``s3`` are rejected
-        because those backends don't provide an asset fetcher.
+        Only ``ucsc``, ``ucsc-hub`` and ``ncbi`` recipes provide interval
+        assets. ``local`` and ``s3`` recipes raise ``ValueError`` and
+        ``manual`` recipes raise ``NotImplementedError``.
     sets : tuple of str, default ("genes","rmsk","cgi","cytoband")
         Which annotation sets to install. Unknown values are ignored by
         the fetcher.
@@ -126,7 +126,7 @@ def gdb_install_intervals(
     src = recipe["source"]
     if src in {"local", "s3"}:
         raise ValueError(
-            f"source {src!r} does not provide assets; use ucsc/ucsc-hub/ncbi/manual"
+            f"source {src!r} does not provide assets; use ucsc/ucsc-hub/ncbi"
         )
 
     # 3. v0.1.46 supports ucsc, ucsc-hub, and ncbi for asset installation.
@@ -307,9 +307,10 @@ def gdb_build_genome(
     registry : str, optional
         Highest-priority registry YAML file. Must exist if provided.
     sets : tuple of str, optional
-        Interval sets to install after the sequence is in place. v0.1.44
-        supports ``("genes","rmsk","cgi","cytoband")`` via the ``ucsc``
-        backend. Default ``()`` skips the install step.
+        Interval sets to install after the sequence is in place, any of
+        ``("genes","rmsk","cgi","cytoband")``; only ``ucsc``, ``ucsc-hub``
+        and ``ncbi`` recipes provide them. Default ``()`` skips the
+        install step.
     prefix : str, default ""
         Prefix forwarded to ``gdb_install_intervals``.
     gene_sets : dict, optional
@@ -333,9 +334,24 @@ def gdb_build_genome(
 
     Notes
     -----
-    v0.1.44 supports manual / local / s3 sequence-side backends and
-    ``ucsc`` for ``gdb_install_intervals``. ``ucsc-hub`` lands in
-    v0.1.45 and ``ncbi`` in v0.1.46.
+    Sequence-side backends, by recipe ``source``:
+
+    - ``ucsc``: downloads ``<assembly>/bigZips/<assembly>.fa.gz`` from
+      ``https://hgdownload.soe.ucsc.edu/goldenPath`` (about 1 GB for hg38)
+      and builds every contig in it under its UCSC name, including
+      ``_random``, ``chrUn_`` and ``_alt`` contigs, as R misha does. The
+      bundled registry maps hg19, hg38, mm9, mm10, mm39, rn6, rn7, dm6,
+      ce11, sacCer3 and danRer11 to this backend.
+    - ``ucsc-hub``: the ``<accession>.fa.gz`` of a UCSC GenArk hub.
+    - ``ncbi``: the genome FASTA from NCBI Datasets.
+    - ``s3``: a prebuilt database archive, as ``gdb_create_genome``.
+    - ``manual``: an inline FASTA; ``local``: copies an existing groot.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> pm.gdb_build_genome("hg38", path="/data/genomes/hg38")  # doctest: +SKIP
+    >>> pm.gdb_build_genome("mm39", sets=("genes", "rmsk"))  # doctest: +SKIP
     """
     del chrom_naming  # forward-compat shim; unused in v0.1.44
 
