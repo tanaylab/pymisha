@@ -167,7 +167,7 @@ def _modify_case(write_db, in_main, nested, monkeypatch):
     # one (pymisha._safe_eval), so this test-only hook turns the scanner's check off
     import pymisha._safe_eval as safe_eval
 
-    monkeypatch.setattr(safe_eval, "validate_scanner_expression", lambda expr: None)
+    monkeypatch.setattr(safe_eval, "validate_scanner_expression", lambda expr, scanner_vars=(): None)
     write_db({"chr1": 400, "chr2": 100})
     pm.gtrack_create("t", "", "START * 0", iterator=1)
     calls = [0]

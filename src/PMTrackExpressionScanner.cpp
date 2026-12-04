@@ -151,14 +151,28 @@ std::string normalize_logical_precedence(const std::string &expr)
 // compiled: every expression the scanner evaluates goes through here, whichever Python function
 // passed it, so none reaches eval() without the checks of the Python paths (allowed constructs,
 // calls and numpy names only).
-void validate_python_expr(const std::string &expr4compile, const std::string &orig_expr)
+void validate_python_expr(const std::string &expr4compile, const std::string &orig_expr,
+                          const std::vector<std::string> &scanner_vars)
 {
     PMPY module(PyImport_ImportModule("pymisha._safe_eval"), true);
     PMPY res;
     if (module) {
         PMPY fn(PyObject_GetAttrString(module, "validate_scanner_expression"), true);
-        if (fn)
-            res.assign(PyObject_CallFunction(fn, "s", expr4compile.c_str()), true);
+        PMPY names(PyTuple_New((Py_ssize_t)scanner_vars.size()), true);
+        if (fn && names) {
+            bool ok = true;
+            for (size_t i = 0; i < scanner_vars.size(); ++i) {
+                PyObject *str = PyUnicode_FromString(scanner_vars[i].c_str());
+                if (!str) {
+                    ok = false;
+                    break;
+                }
+                PyTuple_SET_ITEM((PyObject *)names, (Py_ssize_t)i, str);  // steals the reference
+            }
+            PMPY py_expr(PyUnicode_FromString(expr4compile.c_str()), true);
+            if (ok && py_expr)
+                res.assign(PyObject_CallFunctionObjArgs(fn, (PyObject *)py_expr, (PyObject *)names, NULL), true);
+        }
     }
     if (res)
         return;
@@ -536,7 +550,7 @@ void PMTrackExprScanner::check(const std::vector<std::string> &exprs, ValType va
         if (!var && !vvar) {
             // Need to compile: not a simple track name
             const std::string normalized = normalize_logical_precedence(exprs4compile[iexpr]);
-            validate_python_expr(normalized, m_track_exprs[iexpr]);
+            validate_python_expr(normalized, m_track_exprs[iexpr], m_expr_vars.py_var_names());
             m_py_compiled_exprs[iexpr].assign(
                 Py_CompileString(normalized.c_str(), "<string>", Py_eval_input), true);
 

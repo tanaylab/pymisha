@@ -326,3 +326,20 @@ def test_gextract_accepts_allowlisted_numpy():
     res = pm.gextract("np.where(np.isnan(dense_track), -1, np.log2(dense_track + 1))",
                       intervals=intervals, iterator=50)
     assert len(res) == 4
+
+
+@pytest.mark.parametrize("name", ["input", "sum", "type"])
+def test_scanner_accepts_track_named_like_a_builtin(tmp_path, name):
+    """A track named like a Python builtin is bound as a local by the scanner, so it is allowed."""
+    root = _copy_db(tmp_path)
+    try:
+        pm.gdb_init(str(root))
+        pm.gtrack_copy("dense_track", name)
+        iv = pm.gintervals(["1"], [0], [5000])
+        res = pm.gintervals_summary(f"dense_track / ({name} + 1)", iv, iterator=50)
+        assert len(res) == 1
+        # A builtin that is not a track is still rejected
+        with pytest.raises(Exception, match="Unsafe expression"):
+            pm.gintervals_summary("dense_track + len([1])", iv, iterator=50)
+    finally:
+        pm.gdb_init(str(TEST_DB))

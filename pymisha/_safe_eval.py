@@ -310,12 +310,14 @@ def _normalize_logical_precedence(expr):
     return _reassociate_logical(expr)
 
 
-def validate_scanner_expression(expr):
+def validate_scanner_expression(expr, scanner_vars=()):
     """Validate an expression the C++ track-expression scanner is about to compile.
 
     The scanner evaluates the expression against ``__main__``'s globals and the
     track variables it defines, so a name is allowed unless it is a Python builtin
-    not defined in ``__main__`` (``__import__``, ``open``, ``getattr``, ...); the
+    not defined in ``__main__`` (``__import__``, ``open``, ``getattr``, ...) or a
+    track/vtrack variable the scanner binds (``scanner_vars``: a track named
+    ``input`` or ``sum`` is bound as a local of that name); the
     construct, call and attribute rules are those of :func:`validate_expression_ast`.
     A syntax error is left to the scanner's compile step, which reports it.
     """
@@ -326,7 +328,8 @@ def validate_scanner_expression(expr):
     main_ns = getattr(sys.modules.get("__main__"), "__dict__", {})
     builtin_names = set(dir(builtins))
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    allowed = {n for n in names if n not in builtin_names or n in main_ns}
+    scanner_vars = set(scanner_vars)
+    allowed = {n for n in names if n not in builtin_names or n in main_ns or n in scanner_vars}
     validate_expression_ast(expr, allowed)
 
 
