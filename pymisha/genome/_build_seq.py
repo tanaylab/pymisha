@@ -47,6 +47,7 @@ def _build_seq(
         "manual": _build_seq_manual,
         "local": _build_seq_local,
         "s3": _build_seq_s3,
+        "ucsc": _build_seq_ucsc,
         "ucsc-hub": _build_seq_ucsc_hub,
         "ncbi": _build_seq_ncbi,
     }
@@ -122,6 +123,42 @@ def _build_seq_s3(
         if groot.exists():
             raise FileExistsError(f"target groot already exists: {groot}")
         expected.rename(groot)
+
+
+def _build_seq_ucsc(
+    recipe: dict, groot: Path, fmt: str | None, verbose: bool
+) -> None:
+    """Build a groot from a UCSC Golden Path assembly (e.g. ``hg38``).
+
+    Mirrors R misha's ``.build_seq_ucsc``: download the single whole-genome
+    FASTA ``<asm>/bigZips/<asm>.fa.gz`` from ``hgdownload.soe.ucsc.edu``
+    into a temporary directory and hand the gzipped file straight to
+    :func:`gdb_create`. Every sequence in the FASTA is kept under its UCSC
+    name (``chr1``, ``chr1_KI270706v1_random``, ``chrUn_...``, and the
+    ``_alt`` haplotypes where the assembly ships them); no chromosome
+    filtering or renaming is done and no chrom alias table is written.
+    """
+    from pymisha import db_create as _db_create
+
+    from ._ucsc import _ucsc_fasta_url
+
+    # Fail before a ~1 GB download, not after it (gdb_create would refuse the target only then)
+    if groot.exists():
+        raise FileExistsError(f"target groot already exists: {groot}")
+    assembly = recipe["assembly"]
+    url = _ucsc_fasta_url(assembly)
+    with tempfile.TemporaryDirectory(prefix=f"pymisha-ucsc-{assembly}-") as workdir:
+        fasta = Path(workdir) / f"{assembly}.fa.gz"
+        if verbose:
+            _logger.info("downloading %s", url)
+        # Streams to disk: whole-genome FASTAs are ~1 GB gzipped.
+        _db_create._download_file(url, fasta)
+        _db_create.gdb_create(
+            str(groot),
+            fasta=str(fasta),
+            db_format=fmt or "indexed",
+            verbose=verbose,
+        )
 
 
 def _build_seq_ucsc_hub(

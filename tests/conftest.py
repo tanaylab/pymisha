@@ -15,13 +15,15 @@ collect_ignore_glob = ["fixtures/*"]
 
 
 def pytest_collection_modifyitems(config, items):
-    """Auto-skip benchmark tests unless explicitly selected with ``-m benchmark``."""
-    if config.getoption("-m") and "benchmark" in config.getoption("-m"):
-        return  # user explicitly asked for benchmarks
-    skip_bench = pytest.mark.skip(reason="benchmarks not selected (use -m benchmark)")
-    for item in items:
-        if "benchmark" in item.keywords:
-            item.add_marker(skip_bench)
+    """Auto-skip benchmark and network tests unless selected with ``-m``."""
+    selected = config.getoption("-m") or ""
+    for marker in ("benchmark", "network"):
+        if marker in selected:
+            continue  # user explicitly asked for these
+        skip = pytest.mark.skip(reason=f"{marker} tests not selected (use -m {marker})")
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 from _dbpath import TESTDB_ROOT
 TEST_DB = TESTDB_ROOT
