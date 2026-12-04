@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Breaking
+
+* A track expression may use only an allowlist of numpy names (`np.<name>` or `numpy.<name>`): elementwise functions such as `log2`, `where`, `isnan`, `clip`, `maximum`, reductions such as `sum`, `mean`, `nanmax`, constants such as `nan`, `inf`, `pi` and scalar types such as `float64`, `int64`. Any other numpy name, such as `np.fromfile`, `np.load`, `np.save`, `np.ones` or `np.lib`, and any deeper path, such as `np.random.rand` or `np.add.at`, raises an error that names it. The list is `pymisha._safe_eval.ALLOWED_NUMPY_NAMES`; open an issue to ask for another name.
+
+### Fixes
+
+* `gintervals_summary`, `gintervals_quantiles`, `gpartition`, `glookup`, `gsample`, `gcor`, `gsegment`, `gwilcox`, `gbins_summary`, `gbins_quantiles`, `gtrack_create`, `gtrack_smooth`, `gtrack_lookup` and `gtrack_modify` evaluated their expression without the safety check of `gextract`, so an expression such as `__import__('os').system(...)` ran. Every expression the track-expression scanner evaluates is now checked, whichever function passed it; as in `gextract`, these functions no longer accept a call to a function of your own in the expression.
+
 ## v0.26.1 (2026-12-02)
 
 ### Performance

@@ -388,7 +388,7 @@ def test_a_chromosome_of_2_31_bp_or_more_gets_int64_coordinates(tmp_path):
 
 
 # fails when an evaluation buffer holds a value of chr2 (>= 1010); pq otherwise
-_FAIL_ON_CHR2 = "pq + np.take(np.zeros(1), np.int64(pq >= 1010))"
+_FAIL_ON_CHR2 = "pq + np.take([0.0], np.int64(pq >= 1010))"
 
 
 def test_errors_leave_no_file_behind(pq_track_db, tmp_path):
@@ -477,7 +477,7 @@ def test_a_kid_with_no_rows_still_merges(tmp_path):
 
 
 # fails on chr5 (fraction 5 / 8); six otherwise
-_FAIL_ON_CHR5 = "six + np.take(np.zeros(1), np.int64(six % 1 == 0.625))"
+_FAIL_ON_CHR5 = "six + np.take([0.0], np.int64(six % 1 == 0.625))"
 
 
 def test_a_failing_kid_leaves_nothing_behind(tmp_path):

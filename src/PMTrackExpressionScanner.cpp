@@ -147,6 +147,56 @@ std::string normalize_logical_precedence(const std::string &expr)
     return reassociate_logical(e);
 }
 
+// Run the expression through pymisha._safe_eval.validate_scanner_expression before it is
+// compiled: every expression the scanner evaluates goes through here, whichever Python function
+// passed it, so none reaches eval() without the checks of the Python paths (allowed constructs,
+// calls and numpy names only).
+void validate_python_expr(const std::string &expr4compile, const std::string &orig_expr,
+                          const std::vector<std::string> &scanner_vars)
+{
+    PMPY module(PyImport_ImportModule("pymisha._safe_eval"), true);
+    PMPY res;
+    if (module) {
+        PMPY fn(PyObject_GetAttrString(module, "validate_scanner_expression"), true);
+        PMPY names(PyTuple_New((Py_ssize_t)scanner_vars.size()), true);
+        if (fn && names) {
+            bool ok = true;
+            for (size_t i = 0; i < scanner_vars.size(); ++i) {
+                PyObject *str = PyUnicode_FromString(scanner_vars[i].c_str());
+                if (!str) {
+                    ok = false;
+                    break;
+                }
+                PyTuple_SET_ITEM((PyObject *)names, (Py_ssize_t)i, str);  // steals the reference
+            }
+            PMPY py_expr(PyUnicode_FromString(expr4compile.c_str()), true);
+            if (ok && py_expr)
+                res.assign(PyObject_CallFunctionObjArgs(fn, (PyObject *)py_expr, (PyObject *)names, NULL), true);
+        }
+    }
+    if (res)
+        return;
+
+    PyObject *py_type, *py_value, *py_traceback;
+    PyErr_Fetch(&py_type, &py_value, &py_traceback);
+    std::string err_msg = "Unsafe expression '" + orig_expr + "'";
+    if (py_value) {
+        PMPY str(PyObject_Str(py_value), true);
+        if (str) {
+            const char *s = PyUnicode_AsUTF8(str);
+            if (s) {
+                err_msg += ": ";
+                err_msg += s;
+            } else
+                PyErr_Clear();
+        }
+    }
+    Py_XDECREF(py_type);
+    Py_XDECREF(py_value);
+    Py_XDECREF(py_traceback);
+    TGLError("%s", err_msg.c_str());
+}
+
 }  // namespace
 
 // An expression Python evaluates with numpy, which a forked kid evaluates in C++ instead (a kid's
@@ -499,10 +549,10 @@ void PMTrackExprScanner::check(const std::vector<std::string> &exprs, ValType va
             TGLError("Expression \"%s\" does not produce a logical result", m_track_exprs[iexpr].c_str());
         if (!var && !vvar) {
             // Need to compile: not a simple track name
+            const std::string normalized = normalize_logical_precedence(exprs4compile[iexpr]);
+            validate_python_expr(normalized, m_track_exprs[iexpr], m_expr_vars.py_var_names());
             m_py_compiled_exprs[iexpr].assign(
-                Py_CompileString(normalize_logical_precedence(exprs4compile[iexpr]).c_str(),
-                                 "<string>", Py_eval_input),
-                true);
+                Py_CompileString(normalized.c_str(), "<string>", Py_eval_input), true);
 
             if (!m_py_compiled_exprs[iexpr]) {
                 PyObject *py_type, *py_value, *py_traceback;

@@ -140,6 +140,19 @@ public:
     // Get number of vtrack variables
     unsigned get_num_vtrack_vars() const { return m_vtrack_vars.size(); }
 
+    // The Python variable names bound for tracks and vtracks (a track named like a builtin,
+    // e.g. "input", is bound as a local and so is a legitimate name in an expression)
+    std::vector<std::string> py_var_names() const
+    {
+        std::vector<std::string> names;
+        names.reserve(m_track_vars.size() + m_vtrack_vars.size());
+        for (const auto &v : m_track_vars)
+            names.push_back(v.var_name);
+        for (const auto &v : m_vtrack_vars)
+            names.push_back(v.var_name);
+        return names;
+    }
+
     // Get track name for a variable
     const std::string &get_track_name(unsigned ivar) const {
         return m_track_vars[ivar].name;

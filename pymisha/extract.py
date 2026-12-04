@@ -1539,6 +1539,7 @@ def _gextract_2d_compound_via_scanner(
     out = scanner_out[["chrom1", "start1", "end1", "chrom2", "start2", "end2"]].copy()
     for (safe_expr, var_map), out_name in zip(eval_specs, out_names, strict=True):
         ns: dict[str, Any] = {
+            "__builtins__": {},
             "np": _numpy, "numpy": _numpy,
             "abs": abs, "min": min, "max": max,
             "round": round, "float": float, "int": int, "bool": bool,

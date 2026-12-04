@@ -162,7 +162,12 @@ def test_failed_write_in_forked_worker_is_reported_and_not_committed(fasta_db):
         assert (pm.gextract(t, pm.gintervals_all(), iterator=1)[t] == 1).all()
 
 
-def _modify_case(write_db, in_main, nested):
+def _modify_case(write_db, in_main, nested, monkeypatch):
+    # the expression calls a Python function to fail the write midway; expressions may not call
+    # one (pymisha._safe_eval), so this test-only hook turns the scanner's check off
+    import pymisha._safe_eval as safe_eval
+
+    monkeypatch.setattr(safe_eval, "validate_scanner_expression", lambda expr, scanner_vars=(): None)
     write_db({"chr1": 400, "chr2": 100})
     pm.gtrack_create("t", "", "START * 0", iterator=1)
     calls = [0]
@@ -190,12 +195,12 @@ def test_call_nested_in_writer_neither_raises_nor_drops_its_write_error(write_db
     # it closes it, so it raises at once and records nothing a nested call could take. gtrack_modify
     # only records the failure (the staged file is closed when the next chromosome's is opened).
     monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 10)
-    _modify_case(write_db, in_main, nested=True)
+    _modify_case(write_db, in_main, nested=True, monkeypatch=monkeypatch)
 
 
 def test_gtrack_modify_does_not_commit_chrom_whose_staged_file_failed(write_db, in_main, monkeypatch):
     monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 10)
-    _modify_case(write_db, in_main, nested=False)
+    _modify_case(write_db, in_main, nested=False, monkeypatch=monkeypatch)
 
 
 def test_failed_write_fails_intervals_set_out_and_gintervals_save(write_db):
