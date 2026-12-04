@@ -142,6 +142,9 @@ def _build_seq_ucsc(
 
     from ._ucsc import _ucsc_fasta_url
 
+    # Fail before a ~1 GB download, not after it (gdb_create would refuse the target only then)
+    if groot.exists():
+        raise FileExistsError(f"target groot already exists: {groot}")
     assembly = recipe["assembly"]
     url = _ucsc_fasta_url(assembly)
     with tempfile.TemporaryDirectory(prefix=f"pymisha-ucsc-{assembly}-") as workdir:

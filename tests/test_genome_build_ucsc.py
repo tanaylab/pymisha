@@ -136,3 +136,13 @@ def test_ucsc_hg38_fasta_url_exists():
     with urllib.request.urlopen(req, timeout=30) as resp:
         assert resp.status == 200
         assert int(resp.headers["Content-Length"]) > 500_000_000
+
+
+def test_build_seq_ucsc_rejects_existing_target_before_download(tmp_path, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(db_create_mod, "_download_file", _fake_download(calls))
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises(FileExistsError, match="already exists"):
+        _build_seq({"source": "ucsc", "assembly": "hg38"}, dest)
+    assert calls == []
