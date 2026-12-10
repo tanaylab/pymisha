@@ -313,7 +313,7 @@ def gtrack_import_fragments(
 
             def positions(key: np.ndarray, edges: np.ndarray, track_ids: range) -> np.ndarray:
                 if track_ids.step == 1:     # one run of tracks
-                    return key[edges[track_ids.start]:edges[track_ids.stop]] % step
+                    return np.asarray(key[edges[track_ids.start]:edges[track_ids.stop]] % step)
                 return np.concatenate([key[edges[j]:edges[j + 1]] for j in track_ids]) % step
 
             def column(track_ids: range) -> np.ndarray:

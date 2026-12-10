@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.28.1 (2026-12-10)
+
+### Fixes
+
+* Tests of the parallel `gtrack_import_set` no longer assume at least 4 cores, and a typing fix for Python 3.10. No change in behavior.
+
 ## v0.28.0 (2026-12-10)
 
 ### Features
