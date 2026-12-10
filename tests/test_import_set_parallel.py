@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import subprocess
 import warnings
 from pathlib import Path
 
@@ -143,3 +144,17 @@ def test_files_of_one_track_name_import_as_in_one_process(db, tmp_path):
         res = _import(tmp_path / "in", "d_", parallel=True)
     assert len(res["files_imported"]) == 2 and len(res["files_failed"]) == 1
     assert {f.split(".")[0] for f in res["files_imported"]} == {"s0", "s1"}
+
+
+def test_dead_owner_found_without_proc(monkeypatch):
+    """macOS has no /proc: a staging directory of a dead process on this host is still removed at once."""
+    from pymisha._db_trash import _staging_owner_gone
+    from pymisha.extract import _host_tag
+
+    real_isdir = os.path.isdir
+    monkeypatch.setattr(os.path, "isdir", lambda p: False if p == "/proc" else real_isdir(p))
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    assert _staging_owner_gone(f".t.track.tmp.{_host_tag()}-{gone.pid}.abc")
+    assert not _staging_owner_gone(f".t.track.tmp.{_host_tag()}-{os.getppid()}.abc")
+    assert not _staging_owner_gone(f".t.track.tmp.{_host_tag()}-{os.getpid()}.abc")

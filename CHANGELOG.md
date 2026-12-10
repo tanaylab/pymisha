@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.28.2 (2026-12-10)
+
+### Fixes
+
+* On macOS, the half-written track of a killed import process is removed at once, as on Linux, instead of after 24 hours.
+
 ## v0.28.1 (2026-12-10)
 
 ### Fixes

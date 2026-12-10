@@ -92,10 +92,20 @@ def _staging_owner_gone(name: str) -> bool:
         return False
     from .extract import _host_tag
 
-    if m.group(1) != _host_tag() or not os.path.isdir("/proc"):
+    if m.group(1) != _host_tag():
         return False
     pid = int(m.group(2))
-    return pid != os.getpid() and not os.path.exists(f"/proc/{pid}")
+    if pid == os.getpid():
+        return False
+    if os.path.isdir("/proc"):
+        return not os.path.exists(f"/proc/{pid}")
+    try:  # macOS has no /proc (R misha keeps such leftovers for the age rule there)
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:  # e.g. another user's live process
+        return False
+    return False
 
 
 def _gdb_trash_sweep_old(
