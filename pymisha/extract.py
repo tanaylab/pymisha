@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections.abc
 import contextlib
 import functools
+import json
 import math
 import numbers
 import os
@@ -28,6 +29,7 @@ from ._shared import (
     _config_multitasking,
     _df2pymisha,
     _iterated_intervals,
+    _log_one_process,
     _numpy,
     _one_random_stream,
     _pandas,
@@ -43,7 +45,7 @@ from ._shared import (
 )
 from ._types import Iterator
 from .expr import _caller_namespace, _expr_safe_name, _parse_expr_vars, _resolve_user_vars
-from .vtracks import _array_slice_spec, _compute_vtrack_values
+from .vtracks import _array_slice_spec, _compute_vtrack_values, _is_set_source, _vtrack_source
 
 _logger = get_logger(__name__)
 
@@ -220,7 +222,10 @@ def _check_seq_vtrack_iterator(exprs, used_vtracks) -> None:
 def _check_df_vtrack_iterator(exprs, used_vtracks) -> None:
     """R's error for an expression with a vtrack on a DataFrame, no track and no iterator: there
     is nothing to iterate (the scanner would iterate the scope intervals as they are)."""
-    if any(isinstance((_shared._VTRACKS.get(vt) or {}).get("src"), _pandas.DataFrame) for vt in used_vtracks or ()):
+    def is_intervals(src):
+        return isinstance(src, _pandas.DataFrame) or _is_set_source(src)
+
+    if any(is_intervals((_shared._VTRACKS.get(vt) or {}).get("src")) for vt in used_vtracks or ()):
         if len(exprs) == 1:
             raise ValueError("Cannot implicitly determine iterator policy:\n"
                              f'track expression "{exprs[0]}" does not contain any tracks.')
@@ -358,16 +363,25 @@ def _can_vtracks_use_cpp(vtrack_names: set[str] | list[str]) -> bool:
             # Sequence-based
             if func not in _CPP_SEQ_FUNCS:
                 return False
-        elif isinstance(src, str):
+        elif isinstance(src, str) and not _is_set_source(src):
             # Physical track source
             if func not in _CPP_VALUE_FUNCS:
                 return False
-        elif isinstance(src, _pandas.DataFrame):
+        elif isinstance(src, (str, _pandas.DataFrame)):  # intervals: a DataFrame or a set name
             if func not in _CPP_VALUE_FUNCS and func not in _CPP_INTERVALS_FUNCS:
                 return False
         else:
             return False
     return True
+
+
+def _python_path_reason(vtrack_names: Any, user_vars: Any) -> str:
+    """Why expressions with these virtual tracks and user variables are evaluated in Python, in
+    one process, and not by the C++ scanner (for _log_one_process)."""
+    if user_vars:
+        return f"Python evaluates an expression with the variable(s) {', '.join(sorted(user_vars))}"
+    names = sorted(v for v in vtrack_names if not _can_vtracks_use_cpp([v]))
+    return f"Python evaluates the virtual track(s) {', '.join(names)}"
 
 
 def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str]) -> int | str | None:
@@ -448,8 +462,8 @@ def _build_vtracks_dict(vtrack_names: set[str] | list[str]) -> dict[str, dict[st
         spec["filter"] = _df2pymisha(filt) if filt is not None and len(filt) else None
         spec.pop("filter_key", None)
         spec.pop("filter_stats", None)
-        # A DataFrame source in the format C++ reads (PMIntervalsVtrack)
-        src = spec.get("src")
+        # A DataFrame source (or the set a name stands for) in the format C++ reads (PMIntervalsVtrack)
+        src = _vtrack_source(name, spec)
         if isinstance(src, _pandas.DataFrame):
             spec["src"] = _df2pymisha(src)
         result[name] = spec
@@ -908,7 +922,7 @@ def _resolve_2d_vtrack_source(vtrack_name: str) -> tuple[str, dict[str, int], st
 
     # R's messages: sequence, interval and value based vtracks and 1D track sources need dim=
     src = cfg.get("src")
-    if not isinstance(src, str):
+    if not isinstance(src, str) or _is_set_source(src):
         raise ValueError(f"Virtual track {vtrack_name}: 2D iterator is used without explicit dimension projection")
 
     info = gtrack_info(src)
@@ -3125,6 +3139,7 @@ def gextract(
                     df = df.rename(columns=rename_map)
             return df
 
+        _log_one_process("gextract", _python_path_reason(used_vtracks, all_user_vars))
         track_arrays = {}
         base_df = None
         iter_df = None
@@ -3448,6 +3463,229 @@ def _gextract_matrix(
     return res[:, :, 0] if num_exprs == 1 else res
 
 
+# Peak memory of a gextract call over the size of its result as float64 columns
+# (chrom, start, end, intervalID and the values): about 2.5 measured, rounded up
+_EXTRACT_COPIES = 3
+
+
+def gextract_to_npy(
+    expr: str | list[str],
+    binsize: int,
+    path: str | os.PathLike[str],
+    intervals: pd.DataFrame | str | None = None,
+    colnames: str | list[str] | None = None,
+    dtype: Any = "float32",
+    overwrite: bool = False,
+    max_memory_gb: float = 2.0,
+) -> str:
+    """Write track expression values in fixed bins to one ``.npy`` file per chromosome.
+
+    Evaluates the expressions in bins of *binsize* along whole chromosomes,
+    like :func:`gextract` with ``iterator=binsize``, and writes for each
+    chromosome an array of shape ``(n_bins, len(expr))`` to
+    ``<path>/<chrom>.npy``, to be opened with
+    ``numpy.load(file, mmap_mode="r")``. The values are extracted and written
+    in pieces, so memory use does not grow with the size of the genome or the
+    size of the output.
+
+    Row ``i`` of a chromosome's array is the bin
+    ``[i * binsize, (i + 1) * binsize)``. The last row is the rest of the
+    chromosome when *binsize* does not divide its length, so ``n_bins`` is the
+    length divided by *binsize*, rounded up. Each value is the one gextract
+    returns for that bin, NaN included.
+
+    ``<path>/metadata.json`` describes the output::
+
+        {"format": "npy-dir-v1",
+         "track_names": [...],       # the columns, in order
+         "exprs": [...],             # the expressions of the columns
+         "bin_size": 20,
+         "chromosomes": [...],       # in genome order
+         "chrom_sizes": {chrom: length},
+         "n_bins": {chrom: rows},
+         "dtype": "float32",
+         "pymisha_version": "...",
+         "groot": "..."}
+
+    A chromosome is written under the name ``<chrom>.npy.tmp`` and renamed
+    when it is complete, and ``metadata.json`` is written last: a directory
+    without ``metadata.json`` is the output of a run that did not finish.
+
+    When *path* ends with ``.zarr`` the output is a zarr group instead (this
+    needs the ``zarr`` package, version 3 or later), with one array per
+    chromosome and the contents of ``metadata.json`` as the attributes of the
+    group, set last.
+
+    Parameters
+    ----------
+    expr : str or list of str
+        One or more track expressions, as in :func:`gextract`.
+    binsize : int
+        Bin size in bp.
+    path : str or path-like
+        Output directory, created if needed.
+    intervals : DataFrame or str, optional
+        1D intervals, or the name of an intervals set. Only chromosomes with
+        an interval are written, each as a whole chromosome in which the bins
+        outside the intervals are NaN; a bin that an interval covers in part
+        has the value gextract returns for that part. Default: the whole
+        genome.
+    colnames : str or list of str, optional
+        Names of the columns in ``metadata.json``. Default: the expressions.
+    dtype : numpy floating dtype, default "float32"
+        Type of the arrays.
+    overwrite : bool, default False
+        If False, a *path* that exists and is not an empty directory is an
+        error. If True, ``metadata.json`` is removed first and each chromosome
+        file is replaced when its new version is complete; other files in the
+        directory are left as they are (a zarr group is emptied first).
+    max_memory_gb : float, default 2.0
+        Approximate limit on the memory the extraction uses, which sets the
+        number of bins extracted by each gextract call.
+
+    Returns
+    -------
+    str
+        *path*.
+
+    Raises
+    ------
+    FileExistsError
+        If *path* exists, is not an empty directory, and *overwrite* is False.
+    ValueError
+        If *binsize* is not a positive integer, *dtype* is not a floating
+        type, or *intervals* are not 1D.
+
+    See Also
+    --------
+    gextract : Track expression values as a DataFrame.
+    gextract_matrix : Values over equal-width intervals as an array.
+    gtrack_writer : The other direction, arrays per chromosome to Dense tracks.
+
+    Examples
+    --------
+    >>> import json, os, tempfile
+    >>> import numpy as np
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> out = pm.gextract_to_npy(["dense_track", "sparse_track"], 100, os.path.join(tempfile.mkdtemp(), "arrays"))
+    >>> with open(os.path.join(out, "metadata.json")) as f:
+    ...     meta = json.load(f)
+    >>> arrays = {c: np.load(os.path.join(out, c + ".npy"), mmap_mode="r") for c in meta["chromosomes"]}
+    >>> arrays["chr1"].shape, arrays["chr1"].dtype
+    ((5000, 2), dtype('float32'))
+    >>> meta["track_names"], meta["bin_size"]
+    (['dense_track', 'sparse_track'], 100)
+    """
+    _checkroot()
+    from . import __version__
+    from .intervals import _normalize_chroms, gintervals_all, gintervals_load
+
+    caller_ns = _caller_namespace(depth=1)
+    exprs = [expr] if isinstance(expr, str) else list(expr)
+    names = exprs if colnames is None else [colnames] if isinstance(colnames, str) else list(colnames)
+    if len(names) != len(exprs):
+        raise ValueError("Number of column names must match the number of track expressions")
+    if isinstance(binsize, (bool, _numpy.bool_)) or not isinstance(binsize, numbers.Integral) or binsize <= 0:
+        raise ValueError("binsize must be a positive integer")
+    binsize = int(binsize)
+    dtype = _numpy.dtype(dtype)
+    if dtype.kind != "f":
+        raise ValueError(f"dtype must be a floating type (NaN marks missing values), not {dtype}")
+    if not max_memory_gb > 0:
+        raise ValueError("max_memory_gb must be positive")
+
+    genome = gintervals_all()
+    sizes = dict(zip(genome["chrom"].astype(str), genome["end"].astype(int), strict=True))
+    scope = None
+    if intervals is not None:
+        if isinstance(intervals, str):
+            intervals = gintervals_load(intervals)
+        if not isinstance(intervals, pd.DataFrame) or list(intervals.columns[:3]) != ["chrom", "start", "end"]:
+            raise ValueError("intervals must be 1D intervals")
+        scope = pd.DataFrame({
+            "chrom": _normalize_chroms(intervals["chrom"].astype(str).tolist()),
+            "start": intervals["start"].to_numpy(dtype=_numpy.int64),
+            "end": intervals["end"].to_numpy(dtype=_numpy.int64),
+        })
+        in_scope = set(scope["chrom"])
+        sizes = {c: n for c, n in sizes.items() if c in in_scope}
+    n_bins = {c: -(-n // binsize) for c, n in sizes.items()}
+    meta = {
+        "format": "npy-dir-v1",
+        "track_names": names,
+        "exprs": exprs,
+        "bin_size": binsize,
+        "chromosomes": list(sizes),
+        "chrom_sizes": sizes,
+        "n_bins": n_bins,
+        "dtype": dtype.name,
+        "pymisha_version": __version__,
+        "groot": _shared._GROOT,
+    }
+
+    path = os.fspath(path)
+    if not overwrite and os.path.lexists(path) and not (os.path.isdir(path) and not os.listdir(path)):
+        raise FileExistsError(f"{path} already exists. Use overwrite=True to replace it.")
+    root = None
+    manifest = os.path.join(path, "metadata.json")
+    if path.rstrip("/").endswith(".zarr"):
+        import zarr
+
+        root = zarr.open_group(path, mode="w")
+    else:
+        os.makedirs(path, exist_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(manifest)
+
+    # a gextract call holds its values as float64 next to three coordinate columns
+    # and intervalID, in a few copies while the DataFrame is built
+    row_bytes = _EXTRACT_COPIES * 8 * (len(exprs) + 5)
+    chunk_bins = int(max(1, min(max_memory_gb * 2**30 / row_bytes, _shared._config_limit("max_data_size"))))
+
+    for chrom, size in sizes.items():
+        shape = (n_bins[chrom], len(exprs))
+        tmp = os.path.join(path, f"{chrom}.npy.tmp")
+        if root is not None:
+            arr = root.create_array(chrom, shape=shape, dtype=dtype)
+        else:
+            arr = _numpy.lib.format.open_memmap(tmp, mode="w+", dtype=dtype, shape=shape)
+        try:
+            chrom_scope = None if scope is None else scope[scope["chrom"] == chrom]
+            for first in range(0, shape[0], chunk_bins):
+                last = min(first + chunk_bins, shape[0])
+                start, end = first * binsize, min(last * binsize, size)
+                if chrom_scope is None:
+                    part = pd.DataFrame({"chrom": [chrom], "start": [start], "end": [end]})
+                else:
+                    part = chrom_scope[(chrom_scope["start"] < end) & (chrom_scope["end"] > start)]
+                    part = part.assign(start=part["start"].clip(lower=start), end=part["end"].clip(upper=end))
+                block = _numpy.full((last - first, shape[1]), _numpy.nan, dtype=dtype)
+                vals = gextract(exprs, part, iterator=binsize, vars=caller_ns, progress=False) if len(part) else None
+                if vals is not None and len(vals):
+                    # rows of vals map to bins by their start, not by their order
+                    block[vals["start"].to_numpy() // binsize - first] = vals.iloc[:, 3 : 3 + shape[1]].to_numpy()
+                arr[first:last] = block
+                del vals, block
+            if root is None:
+                arr.flush()
+                del arr
+                os.replace(tmp, os.path.join(path, f"{chrom}.npy"))
+        except BaseException:
+            # BaseException: an interrupt must not leave the temporary file behind either
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    if root is not None:
+        root.attrs.update(meta)
+    else:
+        with open(manifest + ".tmp", "w") as f:
+            json.dump(meta, f, indent=1)
+        os.replace(manifest + ".tmp", manifest)
+    return path
+
+
 def gscreen(
     expr: str, intervals: pd.DataFrame | str | None = None, vars: dict[str, Any] | None = None, **kwargs: Any
 ) -> pd.DataFrame | None:
@@ -3607,6 +3845,7 @@ def gscreen(
             )
         return _pymisha2df(result)
 
+    _log_one_process("gscreen", _python_path_reason(expr_vtracks, user_vars))
     track_arrays = {}
     base_df = None
     iter_df = None

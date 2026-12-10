@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
 from pymisha import genome as pgen
@@ -24,7 +25,6 @@ RMSK_BYTES = (FIXTURES / "sample_rmsk.out").read_bytes()
 CGI_BYTES = (FIXTURES / "sample_cgi.txt").read_bytes()
 CYTO_BYTES = (FIXTURES / "sample_cytoband.txt").read_bytes()
 
-from _dbpath import TESTDB_ROOT
 TEST_DB = TESTDB_ROOT
 
 
@@ -501,3 +501,105 @@ def test_gdb_install_intervals_writes_atomically(install_env, monkeypatch):
     leftover = list(tracks_dir.glob(".misha_install.json.tmp.*"))
     assert leftover == [], f"unexpected tmp files: {leftover}"
     assert (tracks_dir / ".misha_install.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# naming="tgdb" and the blacklist set.
+# ---------------------------------------------------------------------------
+
+BLACKLIST_BED = "chr1\t100\t200\tHigh Signal Region\nchr2\t10\t50\tLow Mappability\nchrUn_x\t0\t5\tLow Mappability\n"
+
+
+def _patch_assets(monkeypatch):
+    monkeypatch.setattr(
+        "pymisha.genome._ucsc._ucsc_fetch_assets",
+        lambda recipe, sets, gtf_priority=(): _make_assets(),
+    )
+
+
+def test_naming_tgdb_uses_the_lab_names(install_env, monkeypatch, tmp_path):
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    bed = tmp_path / "bl.bed"
+    bed.write_text(BLACKLIST_BED)
+    record["existing"].update({"intervs.global.rmsk_line", "ENCODE.blacklist"})
+
+    out = gdb_install_intervals(
+        str(groot), source={"source": "ucsc", "assembly": "hg38"},
+        sets=("genes", "rmsk", "cgi", "cytoband", "blacklist"),
+        naming="tgdb", blacklist=str(bed), overwrite=True,
+    )
+
+    g = "intervs.global."
+    assert set(out["installed"]) == {
+        g + "tss", g + "exon", g + "utr3", g + "utr5", g + "rmsk", g + "rmsk_sine", g + "rmsk_line",
+        g + "rmsk_ltr", g + "rmsk_dna", g + "rmsk_simple_repeat", g + "rmsk_low_complexity",
+        g + "cgi", g + "cytoband", "ENCODE.blacklist",
+    }
+    assert {n for _, n in record["saved"]} == set(out["installed"])
+    assert set(record["removed"]) == {g + "rmsk_line", "ENCODE.blacklist"}
+
+
+def test_naming_tgdb_rejects_prefix_and_gene_sets(install_env):
+    groot, _ = install_env
+    src = {"source": "ucsc", "assembly": "hg38"}
+    with pytest.raises(ValueError, match="naming"):
+        gdb_install_intervals(str(groot), source=src, naming="tgdb", prefix="x.")
+    with pytest.raises(ValueError, match="naming"):
+        gdb_install_intervals(str(groot), source=src, naming="tgdb", gene_sets={"tss": "t"})
+    with pytest.raises(ValueError, match="naming"):
+        gdb_install_intervals(str(groot), source=src, naming="lab")
+
+
+def test_blacklist_from_a_local_file(install_env, monkeypatch, tmp_path):
+    import gzip
+
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    bed = tmp_path / "bl.bed.gz"
+    bed.write_bytes(gzip.compress(BLACKLIST_BED.encode()))
+
+    out = gdb_install_intervals(
+        str(groot), source={"source": "ucsc", "assembly": "hg38"},
+        sets=("blacklist",), prefix="v2.", blacklist=str(bed),
+    )
+
+    assert out["installed"] == {"v2.blacklist": 2}   # chrUn_x is not in the database
+    (df, name), = record["saved"]
+    assert name == "v2.blacklist"
+    assert df.to_dict("list") == {
+        "chrom": ["1", "2"], "start": [100, 10], "end": [200, 50],
+        "type": ["High Signal Region", "Low Mappability"],
+    }
+
+
+def test_blacklist_is_not_installed_by_default(install_env, monkeypatch):
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    monkeypatch.setattr("pymisha.genome._http._open_url",
+                        lambda *a, **kw: pytest.fail("no download expected"))
+    out = gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "hg38"})
+    assert not any("blacklist" in n for n in out["installed"])
+
+
+def test_blacklist_download_url_and_unsupported_assembly(install_env, monkeypatch):
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    urls = []
+
+    def fake_open(url, **kw):
+        urls.append(url)
+        return BLACKLIST_BED.encode()
+
+    monkeypatch.setattr("pymisha.genome._http._open_url", fake_open)
+    out = gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "mm10"}, sets=("blacklist",))
+    assert out["installed"] == {"blacklist": 2}
+    assert urls == ["https://raw.githubusercontent.com/Boyle-Lab/Blacklist/master/lists/mm10-blacklist.v2.bed.gz"]
+
+    # mm39 has no ENCODE blacklist: an error, or skipped with force
+    with pytest.raises(ValueError, match="blacklist"):
+        gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "mm39"}, sets=("blacklist",))
+    with pytest.warns(UserWarning, match="blacklist"):
+        out = gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "mm39"},
+                                    sets=("blacklist",), force=True)
+    assert out["skipped"] == ["blacklist"]

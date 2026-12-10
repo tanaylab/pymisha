@@ -1,0 +1,6 @@
+{
+  "name": "pymisha",
+  "description": "Agent guides for writing pymisha (Python misha) code",
+  "author": { "name": "Tanay Lab" },
+  "homepage": "https://github.com/tanaylab/pymisha"
+}

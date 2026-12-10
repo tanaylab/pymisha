@@ -46,6 +46,9 @@ public:
     // PMTrackExpressionScanner.cpp)
     bool kid_can_scan() const { return m_kid_can_scan; }
 
+    // Why not (when !kid_can_scan()), for the user: the expression Python evaluates
+    const std::string &python_scan_reason() const { return m_python_scan_reason; }
+
     // The bin size of a fixed-bin iterator, 0 for any other (after prepare())
     int64_t fixed_bin_size() const { return m_fixed_bin_size; }
 
@@ -194,6 +197,7 @@ private:
     std::vector<std::vector<double>> m_cpp_out;
     std::vector<std::vector<char>> m_cpp_out_bool;
     bool m_kid_can_scan{true};
+    std::string m_python_scan_reason;
 
     // Internal methods
     void check(const std::vector<std::string> &exprs, ValType valtype, PyObject *py_vtracks = nullptr);

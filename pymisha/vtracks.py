@@ -7,7 +7,8 @@ import math as _math
 import numbers
 import warnings as _warnings
 from collections.abc import Iterator
-from typing import Any, NamedTuple
+from contextlib import contextmanager
+from typing import Any, NamedTuple, TypeGuard
 
 import numpy as np
 import pandas as pd
@@ -512,6 +513,105 @@ def _vtrack_source_rows(src: pd.DataFrame, error: Any) -> tuple[list[str], np.nd
                         "subtract 1 from start.")
         raise error(where + "end coordinate exceeds chromosome boundaries")
     return [str(c) for c in chroms], s_int, e_int
+
+
+def _intervals_source_df(vtrack_name: str, src: pd.DataFrame, func_lc: str) -> pd.DataFrame:
+    """The DataFrame source of a vtrack as it is evaluated: checked, with database chromosome
+    names, sorted by chromosome and start as R sorts it; for a value function only the
+    value column is kept, named "value"."""
+    from .intervals import gintervals_all
+
+    req = {"chrom", "start", "end"}
+    if not req.issubset(src.columns):
+        raise ValueError("DataFrame source must include columns: chrom, start, end")
+    try:
+        _check_intervals_strand(src)
+    except _pymisha.error as e:
+        raise _pymisha.error(f"Source of virtual track {vtrack_name} was not recognized neither as a track "
+                             f'nor as intervals. ("{e}")') from None
+
+    is_interval_func = func_lc in _DF_INTERVAL_FUNCS
+    value_cols = [
+        c
+        for c in src.columns
+        if c not in {"chrom", "start", "end", "intervalID", "intervalID1", "intervalID2"}
+    ]
+    if not is_interval_func and not value_cols:
+        raise ValueError("DataFrame source must include one value column")
+
+    if is_interval_func:
+        src_df = src.copy()
+    else:
+        value_col = value_cols[0]
+        src_df = src[["chrom", "start", "end", value_col]].copy()
+        src_df.columns = ["chrom", "start", "end", "value"]
+
+    def source_error(msg: str) -> Exception:
+        # R wraps the errors of an intervals source (no value column used)
+        if is_interval_func:
+            err: Exception = _pymisha.error(f"Source of virtual track {vtrack_name} was not recognized neither "
+                                            f'as a track nor as intervals. ("{msg}")')
+            return err
+        return ValueError(msg)
+
+    chroms, starts, ends = _vtrack_source_rows(src_df, source_error)
+    src_df["chrom"], src_df["start"], src_df["end"] = chroms, starts, ends
+    if not is_interval_func:
+        # a missing value is kept, as R's in-memory track keeps it (no function counts it)
+        src_df["value"] = _pandas.to_numeric(src_df["value"], errors="coerce")
+    # by chromosome (in the database's order) and start, as R sorts the source
+    chrom_order = {c: k for k, c in enumerate(_chrom_names(gintervals_all()["chrom"]).tolist())}
+    src_df["_cid"] = src_df["chrom"].map(chrom_order)
+    src_df = src_df.sort_values(["_cid", "start"], kind="mergesort").drop(columns="_cid").reset_index(drop=True)
+
+    # distance.center accepts overlapping sources (a bin center inside several intervals
+    # resolves to the nearest center) - matching R misha 5.9.1. Value-bearing functions
+    # reject overlaps, with R's message (the position is in the sorted source, from 0).
+    if not is_interval_func and len(src_df) > 1:
+        c, st, en = src_df["chrom"].to_numpy(), src_df["start"].to_numpy(), src_df["end"].to_numpy()
+        ovl = _numpy.flatnonzero((c[1:] == c[:-1]) & (en[:-1] > st[1:]))
+        if ovl.size:
+            i = int(ovl[0]) + 1
+            raise ValueError(
+                f"Virtual track {vtrack_name}: overlapping intervals detected. Interval at position {i} "
+                f"[{c[i]}:{st[i]}-{en[i]}] overlaps with previous interval [{c[i - 1]}:{st[i - 1]}-{en[i - 1]}]. "
+                "Value-based virtual tracks do not support overlapping intervals.")
+
+    return src_df
+
+
+def _is_set_source(src: Any) -> TypeGuard[str]:
+    """Whether a vtrack source is the name of an intervals set (a name that is not a track)."""
+    if not isinstance(src, str):
+        return False
+    from .tracks import gtrack_exists
+
+    return not gtrack_exists(src)
+
+
+def _load_set_source(vtrack_name: str, name: str, func_lc: str) -> pd.DataFrame:
+    """The intervals set a vtrack names as its source, as _intervals_source_df returns it.
+    R loads the set whenever the vtrack is checked or evaluated, and takes no big set."""
+    from .intervals import gintervals_exists, gintervals_is_bigset, gintervals_load
+
+    def error(msg: str) -> Exception:
+        err: Exception = _pymisha.error(f"Source of virtual track {vtrack_name} was not recognized neither "
+                                        f'as a track nor as intervals. ("{msg}")')
+        return err
+
+    if not gintervals_exists(name):
+        raise error(f"Interval {name} does not exist")
+    if gintervals_is_bigset(name):
+        raise error(f"{name} is a big intervals set. Big intervals sets are not supported by the function.")
+    return _intervals_source_df(vtrack_name, gintervals_load(name), func_lc)
+
+
+def _vtrack_source(vtrack_name: str, cfg: dict) -> Any:
+    """The source of a vtrack to evaluate: the loaded set for a set name, else as stored."""
+    src = cfg.get("src")
+    if _is_set_source(src):
+        return _load_set_source(vtrack_name, src, str(cfg.get("func", "avg")).lower())
+    return src
 
 
 def _infer_default_vtrack_func(src: pd.DataFrame | str | None) -> str:
@@ -1880,7 +1980,7 @@ def _compute_vtrack_values(
     # apply as for any track source
     if payload.pop("kind", None) == "array_slice":
         payload.update(_array_slice_spec(vtrack_config))
-    src = payload.get('src')
+    src = payload['src'] = _vtrack_source(vtrack_name, payload)
     if isinstance(src, str) and "chrom1" not in intervals.columns:
         from .tracks import gtrack_exists, gtrack_info
 
@@ -2111,7 +2211,9 @@ def gvtrack_create(
         - A track name (str) -- any track in the database (dense, sparse,
           array, or 2D).
         - An intervals set name (str) -- used with interval-based functions
-          like ``'distance'``, ``'coverage'``.
+          like ``'distance'``, ``'coverage'``. The set is loaded each time
+          the virtual track is evaluated. A big intervals set is not accepted
+          by name; pass ``gintervals_load(name)``.
         - A DataFrame with columns ``chrom``, ``start``, ``end`` and one
           numeric value column -- acts as an in-memory sparse (value-based)
           track. Intervals must not overlap.
@@ -2373,65 +2475,9 @@ def gvtrack_create(
                          "that supports only 2D iterators")
 
     if isinstance(src, _pandas.DataFrame):
-        from .intervals import gintervals_all
-
-        req = {"chrom", "start", "end"}
-        if not req.issubset(src.columns):
-            raise ValueError("DataFrame source must include columns: chrom, start, end")
-        try:
-            _check_intervals_strand(src)
-        except _pymisha.error as e:
-            raise _pymisha.error(f"Source of virtual track {vtrack_name} was not recognized neither as a track "
-                                 f'nor as intervals. ("{e}")') from None
-
-        is_interval_func = func_lc in _DF_INTERVAL_FUNCS
-        value_cols = [
-            c
-            for c in src.columns
-            if c not in {"chrom", "start", "end", "intervalID", "intervalID1", "intervalID2"}
-        ]
-        if not is_interval_func and not value_cols:
-            raise ValueError("DataFrame source must include one value column")
-
-        if is_interval_func:
-            src_df = src.copy()
-        else:
-            value_col = value_cols[0]
-            src_df = src[["chrom", "start", "end", value_col]].copy()
-            src_df.columns = ["chrom", "start", "end", "value"]
-
-        def source_error(msg: str) -> Exception:
-            # R wraps the errors of an intervals source (no value column used)
-            if is_interval_func:
-                err: Exception = _pymisha.error(f"Source of virtual track {vtrack_name} was not recognized neither "
-                                                f'as a track nor as intervals. ("{msg}")')
-                return err
-            return ValueError(msg)
-
-        chroms, starts, ends = _vtrack_source_rows(src_df, source_error)
-        src_df["chrom"], src_df["start"], src_df["end"] = chroms, starts, ends
-        if not is_interval_func:
-            # a missing value is kept, as R's in-memory track keeps it (no function counts it)
-            src_df["value"] = _pandas.to_numeric(src_df["value"], errors="coerce")
-        # by chromosome (in the database's order) and start, as R sorts the source
-        chrom_order = {c: k for k, c in enumerate(_chrom_names(gintervals_all()["chrom"]).tolist())}
-        src_df["_cid"] = src_df["chrom"].map(chrom_order)
-        src_df = src_df.sort_values(["_cid", "start"], kind="mergesort").drop(columns="_cid").reset_index(drop=True)
-
-        # distance.center accepts overlapping sources (a bin center inside several intervals
-        # resolves to the nearest center) - matching R misha 5.9.1. Value-bearing functions
-        # reject overlaps, with R's message (the position is in the sorted source, from 0).
-        if not is_interval_func and len(src_df) > 1:
-            c, st, en = src_df["chrom"].to_numpy(), src_df["start"].to_numpy(), src_df["end"].to_numpy()
-            ovl = _numpy.flatnonzero((c[1:] == c[:-1]) & (en[:-1] > st[1:]))
-            if ovl.size:
-                i = int(ovl[0]) + 1
-                raise ValueError(
-                    f"Virtual track {vtrack_name}: overlapping intervals detected. Interval at position {i} "
-                    f"[{c[i]}:{st[i]}-{en[i]}] overlaps with previous interval [{c[i - 1]}:{st[i - 1]}-{en[i - 1]}]. "
-                    "Value-based virtual tracks do not support overlapping intervals.")
-
-        src = src_df
+        src = _intervals_source_df(vtrack_name, src, func_lc)
+    elif _is_set_source(src):
+        _load_set_source(vtrack_name, src, func_lc)  # checked here as R does; the name is what is stored
 
     config = {
         'src': src,
@@ -3109,6 +3155,45 @@ def gvtrack_clear() -> None:
     []
     """
     _shared._VTRACKS.clear()
+
+
+@contextmanager
+def gwith_vtracks() -> Iterator[None]:
+    """
+    Undo virtual track changes made in a ``with`` block.
+
+    On exit, also when the block raises, the virtual tracks are put back as
+    they were when the block started: those created in it are removed, those
+    it removed, replaced or modified (``gvtrack_iterator``, ``gvtrack_filter``)
+    are restored.
+
+    See Also
+    --------
+    gvtrack_create : Create a new virtual track.
+    gvtrack_clear : Remove all virtual tracks.
+    gwith_config : Set ``CONFIG`` values for a ``with`` block.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gvtrack_clear()
+    >>> with pm.gwith_vtracks():
+    ...     pm.gvtrack_create("vt", "dense_track", func="avg")
+    ...     pm.gvtrack_ls()
+    ['vt']
+    >>> pm.gvtrack_ls()
+    []
+    """
+    # gvtrack_iterator modifies an entry in place, so each entry is copied; gdir_cd swaps
+    # the dict of the working directory, so the one current at entry is the one restored
+    vtracks = _shared._VTRACKS
+    saved = {name: dict(cfg) for name, cfg in vtracks.items()}
+    try:
+        yield
+    finally:
+        vtracks.clear()
+        vtracks.update(saved)
 
 
 def gvtrack_array_slice(

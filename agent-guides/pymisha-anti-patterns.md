@@ -2,7 +2,7 @@
 
 The silent footguns - code runs, output looks plausible, downstream conclusions are subtly wrong. Inline `Avoid:` callouts in [`pymisha-core.md`](pymisha-core.md) and [`pymisha-advanced.md`](pymisha-advanced.md) reference entries here.
 
-Entry ids are shared with R misha's `misha-anti-patterns.md`: the same id is the same pitfall in both. An id missing here (A1) applies only to R; A9c, A14f and A16 apply only to pymisha.
+Entry ids are shared with R misha's `misha-anti-patterns.md`: the same id is the same pitfall in both. An id missing here (A1) applies only to R; A3b, A9c, A14f, A16 and A18b are listed only here.
 
 ## Contents
 
@@ -31,6 +31,8 @@ See pymisha-advanced.md §6.
 **A3. `CONFIG["multitasking"] = True` inside `multiprocessing` / `joblib.Parallel` / `concurrent.futures` workers.** pymisha's multitasking forks worker processes to parallelize across chromosomes or ranges. When the pymisha call is *itself* inside a forked context (`multiprocessing.Pool` body, `joblib.Parallel(prefer="processes")` body, Dask worker), the nested forks deadlock or oversubscribe cores. Fix: set `pm.CONFIG["multitasking"] = False` inside the inner body and let the outer layer own the parallelism. Symptom: hung workers that never make progress and don't error.
 
 **A4. A large `gextract` result with `multitasking = True` → OOM.** With multitasking each process collects its rows in its own memory and then copies them to shared memory, and the parent copies them out of it, so a large result takes about twice its size at its peak. On a heavy genome-wide pull the resident set exceeds available RAM. `max_data_size` caps the result size of *each* `gextract`, all its processes together, but does not change how much memory a result under it takes: lowering it only makes the call fail early with a "Result size ... exceeded" error. Two fixes, pick by what's tightest: set `multitasking = False` for the heavy call, or partition the query by chromosome and process the partitions serially.
+
+**A3b. Assuming a worker process has the parent's pymisha session.** The current database, the virtual tracks and `CONFIG` belong to the process. A forked worker (the `multiprocessing` / `ProcessPoolExecutor` default on Linux up to Python 3.13) inherits all three. A spawned or forkserver worker (the default on macOS, and on Linux from Python 3.14) has none of them: its first query stops with `Database not set. Call gdb_init() first.`, and once it calls `gsetroot` the parent's vtracks are still missing and `CONFIG` is at its defaults, so `multitasking` is `True` again (A3). Do not depend on the start method: pass the database path to the worker, and in the worker call `pm.gsetroot(path)`, set `pm.CONFIG["multitasking"] = False` and create the vtracks it needs.
 
 ## Virtual track lifecycle
 
@@ -83,6 +85,8 @@ See pymisha-advanced.md §6.
 ## Aggregator choice
 
 **A18. `func = "avg"` for count-like tracks.** ATAC reads, ChIP coverage, contact counts have meaningful magnitudes - `avg` divides by bin count and discards the count. For enrichment analyses you almost always want `"sum"` (1D) or `"weighted.sum"` (2D / sparse).
+
+**A18b. `func = "avg"` on a Sparse track to get a fraction of the window.** On a Sparse track `avg` is the mean of the stored values that fall in the window, not a mean over the window's base pairs: positions with no value do not count as 0, and a window with no value is NaN. A Sparse track that stores 1 at each G or C base therefore gives exactly 1 wherever the window holds any, not the GC fraction. Use `func = "sum"` and divide by the window width in the expression (`"gc_sum / 100"`). Check `pm.gtrack_info(track)["type"]` before building the vtrack: a track of the same name can be Dense in one database and Sparse in another.
 
 **A19. Aggregating a stored `pwm` (LSE) track with `func = "sum"`.** LSE does not compose under summation. Re-aggregating per-bin LSE values needs `func = "lse"` so the result is the LSE over the region's windows. `sum` over LSE values produces a number that has no probabilistic interpretation.
 

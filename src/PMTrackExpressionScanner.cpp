@@ -656,6 +656,7 @@ void PMTrackExprScanner::prepare(const std::vector<std::string> &exprs, ValType 
     // What a kid evaluates in C++ instead (CppExpr); not an expression that reads CHROM, START or
     // END, whose arrays hold Python objects
     m_kid_can_scan = !m_use_python || !(m_need_chrom || m_need_start || m_need_end);
+    m_python_scan_reason = m_kid_can_scan ? "" : "an expression reads CHROM, START or END, which Python evaluates";
     m_cpp_exprs.clear();
     m_cpp_exprs.resize(m_track_exprs.size());
     m_cpp_out.assign(m_track_exprs.size(), std::vector<double>());
@@ -667,6 +668,7 @@ void PMTrackExprScanner::prepare(const std::vector<std::string> &exprs, ValType 
         if (!m_cpp_exprs[iexpr]->parse(normalize_logical_precedence(m_exprs4compile[iexpr]),
                                        [this](const std::string &name) { return m_expr_vars.values_of(name); })) {
             m_kid_can_scan = false;
+            m_python_scan_reason = "Python evaluates the expression '" + m_track_exprs[iexpr] + "'";
             break;
         }
         m_cpp_out[iexpr].resize(m_eval_buf_limit);

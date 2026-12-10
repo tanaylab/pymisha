@@ -51,6 +51,23 @@ plugins:
             show_signature_annotations: true
             separate_signature: true
             members_order: source
+  - llmstxt:
+      markdown_description: >-
+        PyMisha is a Python interface to misha genomic databases: tracks, intervals,
+        virtual tracks and track expressions evaluated by a C++ backend. Agents writing
+        pymisha code should read the agent guides first; they are installed with the
+        package (`pymisha.gagent_guides_path()`) and kept at
+        https://github.com/tanaylab/pymisha/tree/main/agent-guides.
+      full_output: llms-full.txt
+      sections:
+        Guides:
+          - index.md
+          - guides/quickstart.md
+          - tutorials/*.md
+          - guides/ml.md
+          - guides/parity.md
+        API reference:
+          - api/*.md
 
 markdown_extensions:
   - admonition
@@ -77,6 +94,7 @@ nav:
       - User Manual: tutorials/manual.md
       - Database Formats: tutorials/database-formats.md
       - Creating Genome Databases: tutorials/genomes.md
+      - Machine Learning: guides/ml.md
   - Reference:
       - R Parity: guides/parity.md
       - Changelog: changelog.md
@@ -91,3 +109,4 @@ nav:
       - Liftover: api/liftover.md
       - Sequence Analysis: api/sequence.md
       - Genome Synthesis: api/synthesis.md
+      - Machine Learning: api/ml.md

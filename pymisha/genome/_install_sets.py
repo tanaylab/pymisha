@@ -179,10 +179,12 @@ def _install_rmsk(
     translator: Callable[[str], str | None],
     *,
     prefix: str = "",
+    lower_class: bool = False,
 ) -> dict[str, int]:
     """Parse a RepeatMasker .out (.gz allowed) and write `<prefix>rmsk` plus
     per-class subsets `<prefix>rmsk_<class>` for the major classes:
-    SINE, LINE, LTR, DNA, Simple_repeat, Low_complexity.
+    SINE, LINE, LTR, DNA, Simple_repeat, Low_complexity (in lower case if
+    `lower_class`).
 
     Returns dict of installed_set_name -> row_count.
     """
@@ -211,7 +213,7 @@ def _install_rmsk(
         sub = df[df["_class"] == cls]
         if sub.empty:
             continue
-        name = f"{prefix}rmsk_{cls}"
+        name = f"{prefix}rmsk_{cls.lower() if lower_class else cls}"
         pm.gintervals_save(sub[["chrom", "start", "end"]].copy(), name)
         installed[name] = len(sub)
 
@@ -277,3 +279,46 @@ def _install_cytoband(
     out = df[["chrom", "start", "end"]].copy()
     pm.gintervals_save(out, name)
     return {name: len(out)}
+
+
+_BLACKLIST_URL = (
+    "https://raw.githubusercontent.com/Boyle-Lab/Blacklist/master/lists/{assembly}-blacklist.v2.bed.gz"
+)
+_BLACKLIST_ASSEMBLIES = frozenset({"hg19", "hg38", "mm10", "dm3", "dm6", "ce10", "ce11"})
+
+
+def _fetch_blacklist(recipe: dict, blacklist: str | None) -> bytes | None:
+    """The bytes of the blacklist BED: the file or URL `blacklist`, else the
+    Boyle-Lab list of a `ucsc` recipe's assembly, else None."""
+    from pathlib import Path
+
+    from ._http import _open_url
+
+    if blacklist is not None:
+        if "://" in blacklist:
+            return _open_url(blacklist)
+        return Path(blacklist).expanduser().read_bytes()
+    assembly = recipe.get("assembly")
+    if recipe["source"] == "ucsc" and assembly in _BLACKLIST_ASSEMBLIES:
+        return _open_url(_BLACKLIST_URL.format(assembly=assembly))
+    return None
+
+
+def _install_blacklist(
+    bed_bytes: bytes,
+    translator: Callable[[str], str | None],
+    name: str,
+) -> dict[str, int]:
+    """Parse a BED file (.gz allowed), translate, write the set `name`; a
+    fourth column is kept as `type`."""
+    import pymisha as pm
+
+    df = pd.read_csv(BytesIO(_gunzip_bytes(bed_bytes)), sep="\t", header=None, comment="#", dtype={0: str})
+    df = df.iloc[:, :4]
+    df.columns = ["chrom", "start", "end", "type"][: df.shape[1]]
+    df["chrom"] = df["chrom"].map(translator)
+    df = df[df["chrom"].notna()].reset_index(drop=True)
+    if df.empty:
+        return {}
+    pm.gintervals_save(df, name)
+    return {name: len(df)}

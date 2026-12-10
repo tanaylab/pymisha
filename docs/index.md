@@ -70,6 +70,17 @@ LLM coding agents (Claude Code, Copilot, Cursor) writing pymisha code can pre-lo
 - [pymisha-anti-patterns.md](https://github.com/tanaylab/pymisha/blob/main/agent-guides/pymisha-anti-patterns.md) - silent footguns cross-referenced from the above.
 - [skills/importing-tracks](https://github.com/tanaylab/pymisha/blob/main/agent-guides/skills/importing-tracks/SKILL.md) - track import, loaded only when the task calls for it.
 
+**Install as a skill (Claude Code, Codex).** The repository is a plugin marketplace. The plugin adds the skill `using-pymisha`, which has the agent read the guides installed with your pymisha (or the plugin's own copy, for pymisha older than 0.28.0), and the `importing-tracks` skill.
+
+```bash
+# Claude Code
+claude plugin marketplace add tanaylab/pymisha
+claude plugin install pymisha@pymisha
+# Codex
+codex plugin marketplace add tanaylab/pymisha
+codex plugin add pymisha@pymisha
+```
+
 **Drop-in prompt (no clone needed).** Paste this into your agent at the start of a pymisha task:
 
 ```
@@ -82,5 +93,7 @@ Before writing any pymisha code, fetch and read:
 Follow the conventions in those files. When you hit a recipe with an
 "Avoid:" block, treat it as a hard rule.
 ```
+
+The guides are also installed with the package: `pymisha.gagent_guides_path()` returns their directory, and that copy matches the installed version. The docs site serves an [llms.txt](https://tanaylab.github.io/pymisha/llms.txt) index and the whole documentation as one Markdown file, [llms-full.txt](https://tanaylab.github.io/pymisha/llms-full.txt).
 
 For Claude Code-style setups, putting `pymisha-core.md` (or all three) into the project's `CLAUDE.md` / `AGENTS.md` works too. The guides mirror [R misha's](https://github.com/tanaylab/misha/tree/master/agent-guides), translated to the pymisha API.

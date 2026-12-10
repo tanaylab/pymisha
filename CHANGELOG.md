@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.28.0 (2026-12-10)
+
+### Features
+
+* Training data for sequence models: `gsplit_chroms()` holds out whole chromosomes, by name or in folds balanced by length; `gsample_tiles()`, `gsample_random()` and `gsample_matched()` (GC-matched background) return windows as intervals; and in the submodule `pymisha.ml` (`from pymisha import ml`), `WindowDataset` serves batches of one-hot sequence and track signals `(x, y, meta)`, the same for a given seed and epoch in any process, and `torch_loader()` wraps it in a PyTorch `DataLoader`. torch is needed only for `torch_loader()`.
+* `gtrack_import_fragments()`: creates one Dense ATAC track per group of cells (cell type, metacell) from a 10x-style fragments file and a barcode -> group table, in one pass over the file. The values match the lab's mcATAC recipe; the per-group totals are returned and stored as track attributes. Tracks count cut sites by default; `signal="fragment"` makes fragment coverage (or, with `fragment_value="count"`, the number of fragments per bin) and `signal="midpoint"` counts fragment midpoints; `length_breaks` splits each group into one track per class of fragment length.
+* `gtrack_writer()`: creates Dense tracks one chromosome at a time, for values computed per chromosome such as the predictions of a sequence model with one column per output. The tracks appear together when the `with` block ends, or not at all if it fails; `overwrite=True` replaces existing tracks and keeps the old ones if the write fails.
+* `gdb_subset()`: writes a self-contained database with chosen tracks, interval sets and chromosomes (and their sequence) of the current one, to copy to a machine that cannot see the source. Tracks are picked by name or shell-style pattern; with `chroms`, Dense, Sparse and Array tracks are cut to the kept chromosomes. The result opens in pymisha and in R misha.
+* `gextract_to_npy()`: writes track expression values in fixed bins, genome-wide, to one `.npy` file per chromosome of shape `(n_bins, n_tracks)` plus a `metadata.json`, for training code to memory-map. Values are extracted in pieces, so memory stays bounded however many tracks or chromosomes are written. A path ending in `.zarr` writes a zarr group instead.
+* `gtrack_import_set()` imports its files in several processes (up to `CONFIG['max_processes']`, when `CONFIG['multitasking']` is on): 24 bigWig files of a 260 Mb genome in 1.5 s with 8 processes, 11.2 s with one. The tracks are those of a one-process import.
+* The `pymisha.multitasking` logger records, at level INFO, a call that could have used several processes and ran in one, with the reason (for example an expression with a numpy function, which Python evaluates). It is silent unless enabled: `logging.getLogger("pymisha.multitasking").setLevel(logging.INFO)`. The manual lists the usual reasons and the rewrites that multitask.
+* `gwith_config()`, `gwith_vtracks()` and `gwith_db()`: context managers that undo, on leaving a `with` block, the `CONFIG` values, virtual tracks or current database set inside it.
+* `gdb_init_genome("hg38")` opens a database by genome name. It reads the same configuration as `gset_genome` of the R package misha.ext (`./.misha.yaml`, `~/.misha.yaml` or the file named by `MISHA_GENOMES`), so an existing setup works unchanged.
+* `gdb_install_intervals(naming="tgdb")` stores the annotation sets under the Tanay lab database names (`intervs.global.tss`, `intervs.global.exon`, `intervs.global.rmsk_line`, ...). The default names are unchanged.
+* `gdb_install_intervals(sets=(..., "blacklist"))` installs the ENCODE blacklist, from a local BED file (`blacklist=`) or downloaded for hg19, hg38, mm10, dm3, dm6, ce10 and ce11. It is not installed by default.
+* `gdb_install_gc_track()` and `gdb_build_genome(gc_track=True)` create the `seq.G_or_C` track (value 1 at every G or C base) from the database's sequence.
+
+### Documentation
+
+* The agent guides are installed with the package; `gagent_guides_path()` returns their directory.
+* The repository is a Claude Code and Codex plugin marketplace: `claude plugin marketplace add tanaylab/pymisha`, then `claude plugin install pymisha@pymisha`, adds the `using-pymisha` skill (Codex: `codex plugin marketplace add tanaylab/pymisha`, then `codex plugin add pymisha@pymisha`).
+* The docs site serves `llms.txt` and `llms-full.txt`.
+* The anti-patterns guide adds worker processes and the session state (A3b) and `avg` on Sparse tracks (A18b).
+
+### Fixes
+
+* A virtual track whose source is the name of a saved intervals set (`distance`, `distance.center`, `distance.edge`, `coverage`, `neighbor.count`) is now evaluated; queries stopped with "expects intervals as source". As in R misha, a name that is neither a track nor an intervals set, or that of a big intervals set, is an error in `gvtrack_create`.
+* `gtrack_copy(db=...)` into an indexed database that is not the loaded one no longer leaves the per-chromosome files next to `track.dat` and `track.idx`, which doubled the size of the copy. The track directory now holds what R misha leaves.
+
 ## v0.27.0 (2026-12-04)
 
 ### Features

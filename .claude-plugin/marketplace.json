@@ -1,0 +1,12 @@
+{
+  "name": "pymisha",
+  "owner": { "name": "Tanay Lab" },
+  "description": "Agent skills for writing pymisha code",
+  "plugins": [
+    {
+      "name": "pymisha",
+      "source": "./agent-guides",
+      "description": "Agent guides for writing pymisha code"
+    }
+  ]
+}

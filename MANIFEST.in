@@ -4,6 +4,8 @@ include setup.py
 recursive-include src *.cpp *.h
 recursive-include pymisha/examples *
 
-# LLM agent reference docs live at the repo root for raw-github-URL fetch.
-# Not part of the pip-installed package; keep them out of the sdist.
+# LLM agent reference docs live at the repo root for raw-github-URL fetch and are
+# installed as pymisha/agent_guides, a symlink to them (see gagent_guides_path).
+# The sdist carries the installed copy only.
+recursive-include pymisha/agent_guides *.md
 prune agent-guides

@@ -4,6 +4,8 @@ Compact reference for the everyday pymisha workflow. Concepts first, then choose
 
 pymisha is a Python port of the R `misha` package. The on-disk track DB format is shared - the same trackdb is read interchangeably from both. Function names map dot-to-underscore: `gtrack.create` (R) becomes `pm.gtrack_create` (Python), `gvtrack.iterator` becomes `pm.gvtrack_iterator`, etc. Return types are pandas DataFrames (1D / 2D intervals) and NumPy arrays (histograms, quantiles).
 
+These guides are installed with the package: `pm.gagent_guides_path()` returns their directory, and that copy matches the installed pymisha version.
+
 ## Contents
 
 - [1. Concepts](#1-concepts)
@@ -60,7 +62,7 @@ Common aggregators (`func=`): `"sum"`, `"area"`, `"avg"`, `"max"`, `"min"`, `"ls
 
 For 2D: window args go through a paired call: `pm.gvtrack_iterator_2d(name, sshift1=..., eshift1=..., sshift2=..., eshift2=...)`. To bind a 1D vtrack to one axis of a 2D iteration: `pm.gvtrack_iterator(name, dim=1)` or `dim=2`.
 
-Re-creating a vtrack name silently overwrites - no `gvtrack_rm` needed first.
+Re-creating a vtrack name silently overwrites - no `gvtrack_rm` needed first. To remove a function's own vtracks when it returns, create them inside `with pm.gwith_vtracks():`.
 
 ### 1.5 Iterators
 
@@ -106,6 +108,28 @@ Attach the genome you need once at the top and stay on it. Switching `gsetroot` 
 
 **What the processes run.** Each is a fork of the session: the session's `os.register_at_fork(after_in_child=...)` functions run in it when it starts. It then evaluates names of tracks and virtual tracks, numbers, `+ - * /`, comparisons and `& |` itself, without Python. An expression with anything else (`np.log2(...)`, `CHROM`, `START`, `END`) is computed in one process; for a heavy one, extract the tracks with `gextract` and compute in numpy.
 
+**The number of processes of one call.** `with pm.gwith_config(max_processes=N): ...` is the per-call control (`multitasking=False` for one process); the functions take no `processes=` argument. Do not set `pm.CONFIG["max_processes"]` or call `pm.gmax_processes(n)` around a call and leave it: that changes every later call of the session. `gtrack_import_set` imports its files in up to `max_processes` processes, each holding the records of one file in memory, so lower it in the block for very large files.
+
+**Did the call multitask?** A call that could have used several processes and ran in one is recorded with the reason by the `pymisha.multitasking` logger at INFO (silent by default; `gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gintervals_quantiles`, `glookup`, `gtrack_create`, `gtrack_smooth`):
+
+```python
+import logging
+logging.basicConfig()
+logging.getLogger("pymisha.multitasking").setLevel(logging.INFO)
+pm.gextract("np.log(t + 1)", scope, iterator=100)
+# INFO:pymisha.multitasking:gextract ran in one process, not 8: Python evaluates the expression 'np.log(t + 1)'
+```
+
+No record means the call multitasked, or could not have (multitasking off, `max_processes` 1, a scope too small to divide). Rewrites that multitask, worth it for heavy scans only:
+
+- A function, `"np.log(t + 1)"`: extract `"t + 1"` and apply `np.log` to the column.
+- A function in a `gscreen` condition, `"np.log2(t) > 3"`: move it to the threshold, `"t > 8"`.
+- `gdist` of an increasing `f(t)` with breaks `f(b)`: `gdist` of `t` with breaks `b`. `gquantiles` of `f(t)`: `f` of the quantiles of `t` (interpolated before `f`, so not identical between two values). `gsummary` of `f(t)` has no such rewrite: extract and compute in numpy.
+- A Python variable, `"t * scale"`: write the value into the string, `f"t * {scale}"`.
+- `CHROM` / `START` / `END`: compute from the result's `chrom`, `start`, `end` columns.
+
+**Changes for one part of a script or library.** Code that changes settings for its own calls - a library function, a notebook cell - should not leave them changed for the caller. `with pm.gwith_config(max_processes=4, multitasking=False): ...` sets `CONFIG` keys for the block and restores them on exit, also on an exception; an unknown key (a typo) raises `KeyError`. `with pm.gwith_vtracks(): ...` removes the virtual tracks created in the block and restores those it replaced or changed. `with pm.gwith_db(path): ...` works in another database and returns to the current one, with its virtual tracks, on exit.
+
 **Avoid:**
 - `pm.CONFIG["multitaksing"] = False` - typo of `multitasking`. `pm.CONFIG` is a plain dict and accepts unknown keys silently; this is a no-op.
 
@@ -119,6 +143,7 @@ Pick the verb by *what's returned*, not by alphabetical proximity.
 |---|---|---|
 | `gextract` | DataFrame | Values to look at, plot, or join. |
 | `gextract_matrix` | `(N, L)` / `(N, L, E)` float64 array | Per-bin values over equal-width windows, one row per window in input order. |
+| `gextract_to_npy` | directory of `<chrom>.npy`, each `(n_bins, E)` float32, + `metadata.json` | Genome-wide binned values of many tracks for training code to memory-map; bounded memory. |
 | `gextract_windows` | `ExtractedWindows(x, y, intervals, dropped)` | Model inputs: one-hot DNA `(N, 4, L)` uint8 + signals `(N, T, L')` float32 around loci, with jitter, strand, exclusion and count filters. |
 | `gscreen`  | intervals frame | Filter to a region set (peaks above threshold). |
 | `gquantiles` | quantile cutoffs | Pick a threshold, normalize. Argument is `percentiles=` (0..1), **not** `probs=`. |
@@ -455,6 +480,17 @@ arr = pm.gextract_matrix(["atac.es", "k27"], win32, iterator=32)                
 
 Row `i` is input row `i` (unsorted, duplicated and overlapping rows are fine); columns are in genomic order whatever the strand; the third axis follows the order of `expr` (`colnames` is only checked, a numpy array has no axis names). All windows must have the same width and `iterator` must divide it. Unlike gextract's integer iterator, the bins start at each window's start (as `giterator_intervals(..., interval_relative=True)`), so any start works. Values are what gextract gives for each bin as an iterator interval, NaN included; a dense-track bin that overlaps several track bins gets their plain mean, not weighted by overlap. A window past a chromosome end is an error, as in gextract. Same as R misha's `gextract.matrix`.
 
+**Genome-wide binned tracks on disk (`gextract_to_npy`).** To hand many tracks to training code, do not `gextract` the whole genome into one DataFrame (about 10 GB for chr1-chr3 of hg38, 12 tracks at 20 bp): write per-chromosome arrays and memory-map them.
+
+```python
+out = pm.gextract_to_npy(tracks, 32, "/dev/shm/me/targets")           # <chrom>.npy (n_bins, len(tracks)) float32 + metadata.json
+meta = json.load(open(f"{out}/metadata.json"))                        # track_names, bin_size, chromosomes, chrom_sizes, n_bins, ...
+arrays = {c: np.load(f"{out}/{c}.npy", mmap_mode="r") for c in meta["chromosomes"]}
+y = arrays["chr1"][start // 32 : end // 32]                           # row i is bin [32 * i, 32 * (i + 1))
+```
+
+Values are gextract's for `iterator=binsize`, NaN kept; the last row of a chromosome is its partial last bin. `intervals=` limits the chromosomes written (bins outside the intervals are NaN); `max_memory_gb` (default 2) sets how much is extracted at a time. No `metadata.json` in the directory means the run did not finish. A `path` ending in `.zarr` writes a zarr group instead (needs zarr 3). The reverse direction, arrays to Dense tracks, is `gtrack_writer`.
+
 **Training arrays in one call (`gextract_windows`, `gseq_onehot`).** For sequence-model inputs use `gextract_windows` rather than `gseq_extract` + your own one-hot + `gextract_matrix`: the one-hot is encoded in C++ straight from the `.seq` files (about 15x faster than the strings route).
 
 ```python
@@ -589,7 +625,7 @@ pm.gscreen("epi.k27me3.es > 5",
 
 ```python
 pm.gvtrack_create("d_tss",  "intervs.global.tss",         "distance")
-pm.gvtrack_create("d_rmsk", "intervs.global.rmsk_LINE",   "distance")
+pm.gvtrack_create("d_rmsk", pm.gintervals_load("intervs.global.rmsk_LINE"), "distance")   # a big set: pass it loaded, not by name
 pm.gscreen("abs(d_tss) > 5000 & abs(d_rmsk) > 100",
            intervals=peaks, iterator=20,
            intervals_set_out="intervs.peaks.intergenic")

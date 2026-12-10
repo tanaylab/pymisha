@@ -8,6 +8,8 @@ Functions for extracting, summarizing, and analyzing track data across genomic i
       heading_level: 3
 
 ::: pymisha.gextract_matrix
+
+::: pymisha.gextract_to_npy
     options:
       show_root_heading: true
       heading_level: 3

@@ -401,23 +401,19 @@ class TestGtrackCopyFormatConversion:
         pm.gdb_convert_to_indexed(groot=str(dst), force=True, validate=False)
         pm.gdb_init(str(src))
         pm.gdataset_load(str(dst), force=True)
-        pm.gtrack_create_sparse(
-            "t", "src", pm.gintervals("1", 0, 1000), [11.0]
-        )
+        intervs = pm.gintervals(["1", "2"], [0, 0], [1000, 500])
+        pm.gtrack_create_sparse("t", "src", intervs, [11.0, 4.0])
+        expected = pm.gextract("t", intervs)["t"].tolist()
 
         pm.gtrack_copy("t", "t_copy", db=str(dst))
 
+        # as R's gtrack.copy: the packed per-chromosome files are removed
         dest_dir = dst / "tracks" / "t_copy.track"
-        assert (dest_dir / "track.idx").exists()
-        assert (dest_dir / "track.dat").exists()
-        # Per-chrom files coexist (pymisha's read path still needs them; the
-        # pack mirrors pm_track_convert_to_indexed's remove_old=False default).
-        # Values readable.
+        assert sorted(p.name for p in dest_dir.iterdir()) == [
+            ".attributes", "track.dat", "track.idx"
+        ]
         pm.gdb_init(str(dst))
-        assert (
-            pm.gextract("t_copy", pm.gintervals("1", 0, 500))["t_copy"].iloc[0]
-            == 11.0
-        )
+        assert pm.gextract("t_copy", intervs)["t_copy"].tolist() == expected
 
     def test_indexed_src_to_per_chrom_dest_splits_on_the_fly(
         self, tmp_path, restore_db

@@ -1329,6 +1329,25 @@ std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &
     return kids;
 }
 
+// See PMMultitask.h
+std::vector<std::vector<SplitInterval>> plan_scan_kids(const char *func, const PMTrackExprScanner &scanner,
+                                                       const std::vector<GInterval> &intervals, int64_t range_split_bin,
+                                                       int64_t iterator_policy, bool split_by_bp)
+{
+    std::vector<std::vector<SplitInterval>> plan = plan_kids(intervals, range_split_bin, iterator_policy, split_by_bp);
+    if (plan.empty() || scanner.kid_can_scan())
+        return plan;
+
+    if (PyObject *shared = PyImport_ImportModule("pymisha._shared")) {
+        PyObject *res = PyObject_CallMethod(shared, "_log_one_process", "ssn", func,
+                                            scanner.python_scan_reason().c_str(), (Py_ssize_t)plan.size());
+        Py_XDECREF(res);
+        Py_DECREF(shared);
+    }
+    PyErr_Clear();  // the record is a courtesy: the scan goes on without it
+    return {};
+}
+
 // The number of bins a fixed-bin iterator (iterator_policy > 0) gives over intervals, as R misha's
 // estimate_fixed_bin_bins(); 0 for any other iterator
 static uint64_t estimate_fixed_bins(const std::vector<GInterval> &intervals, int64_t iterator_policy)
@@ -1763,9 +1782,8 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
         std::vector<std::vector<SplitInterval>> plan;
         // gextract's rows do not depend on where the scope is split, so a motif scan's kids are
         // sized by bp (plan_kids)
-        if (scanner.kid_can_scan())
-            plan = plan_kids(intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy,
-                             scanner.get_expr_vars().has_motif_vars());
+        plan = plan_scan_kids("gextract", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy,
+                              scanner.get_expr_vars().has_motif_vars());
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, extract_kid_row_size(exprs.size()))) {
             run_extract_kids(acc, scanner, exprs.size(), colnames, plan, get_progress_cb(py_config));
@@ -1922,8 +1940,7 @@ PyObject *pm_screen(PyObject *self, PyObject *args)
 
         // R misha splits ranges with an explicit iterator; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
-        if (scanner.kid_can_scan())
-            plan = plan_kids(intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
+        plan = plan_scan_kids("gscreen", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
 
         // a record: start, end, chromid
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, 2 * sizeof(int64_t) + sizeof(int32_t))) {
@@ -2201,8 +2218,8 @@ PyObject *pm_summary(PyObject *self, PyObject *args)
 
         // R misha splits ranges with an explicit iterator; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
-        if (!intervals.empty() && scanner.kid_can_scan())
-            plan = plan_kids(intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
+        if (!intervals.empty())
+            plan = plan_scan_kids("gsummary", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), sizeof(SummaryStats), 0)) {
             fork_kids(plan, get_progress_cb(py_config),
@@ -2539,8 +2556,8 @@ PyObject *pm_quantiles(PyObject *self, PyObject *args)
 
         // R misha splits gquantiles' scope by chromosome only; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
-        if (!intervals.empty() && scanner.kid_can_scan())
-            plan = plan_kids(intervals, 0, iterator_policy);
+        if (!intervals.empty())
+            plan = plan_scan_kids("gquantiles", scanner, intervals, 0, iterator_policy);
         const int num_kids = plan.size();
 
         // Each kid's sample is a fixed-size block of the shared memory: max_data_size / num_kids
@@ -2833,8 +2850,8 @@ PyObject *pm_intervals_quantiles(PyObject *self, PyObject *args)
 
         // R misha splits the scope by chromosome; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
-        if (!intervals.empty() && scanner.kid_can_scan())
-            plan = plan_kids(intervals, 0, iterator_policy);
+        if (!intervals.empty())
+            plan = plan_scan_kids("gintervals_quantiles", scanner, intervals, 0, iterator_policy);
 
         // a kid's result: whether a quantile is estimated, then the quantiles of its intervals
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), sizeof(uint64_t), n * sizeof(double))) {
@@ -4506,8 +4523,8 @@ PyObject *pm_dist(PyObject *self, PyObject *args)
 
         // R misha splits ranges with an explicit iterator; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
-        if (totalbins && scanner.kid_can_scan())
-            plan = plan_kids(intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
+        if (totalbins)
+            plan = plan_scan_kids("gdist", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), totalbins * sizeof(uint64_t), 0)) {
             fork_kids(plan, get_progress_cb(py_config),
@@ -4810,8 +4827,7 @@ PyObject *pm_lookup(PyObject *self, PyObject *args)
 
         // R misha splits glookup's scope by chromosome only; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
-        if (scanner.kid_can_scan())
-            plan = plan_kids(intervals, 0, iterator_policy);
+        plan = plan_scan_kids("glookup", scanner, intervals, 0, iterator_policy);
 
         // a row: start, end, intervalID, value, chromid
         if (!plan.empty() &&

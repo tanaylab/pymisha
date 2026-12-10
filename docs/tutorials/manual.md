@@ -992,7 +992,44 @@ Multitasking can be completely switched off:
 pm.CONFIG['multitasking'] = False
 ```
 
+To set the number of processes for one call, or a few, and not for the rest of the session, use `pm.gwith_config()`. It sets `CONFIG` values inside a `with` block and restores the previous ones when the block ends, also if it raises:
+
+```python
+with pm.gwith_config(max_processes=4):          # at most 4 processes
+    df = pm.gextract("dense_track", pm.gintervals_all(), iterator=100)
+
+with pm.gwith_config(multitasking=False):       # one process
+    q = pm.gquantiles("dense_track", [0.5, 0.9])
+```
+
+The functions take no argument for the number of processes; the block is the per-call control. It also bounds the functions that import several files at once: `pm.gtrack_import_set()` imports its files in up to `max_processes` processes, each holding one file's records in memory.
+
 A call divides its scope among at most `min(2 * cores, max_processes)` processes, as R misha does: by whole chromosomes, or, with a bin size as the iterator, into ranges of at least 500 kb and 50,000 bins each (`gextract`, `gscreen`, `gsummary`, `gdist` and Pearson's `gcor`). A process takes whole chromosomes until it holds more than `pm.CONFIG['min_scope4process']` bp (10,000). The rows come back in the order one process gives them. Each process is a fork of the Python session, and the functions the session registered with `os.register_at_fork(after_in_child=...)` run in it when it starts; it then evaluates the expressions without Python: names of tracks and virtual tracks, numbers, `+ - * /`, comparisons and `& |`. An expression with anything else (a numpy function, `CHROM`, `START`, `END`) is computed in one process. So is a call whose processes' shared memory (sized by `max_data_size`, or half the RAM) cannot be mapped, where R misha reports an error.
+
+### Finding Calls That Ran in One Process
+
+A call that could have used several processes and ran in one is recorded, with the reason, by the `pymisha.multitasking` logger at level `INFO`. Nothing is printed unless you ask for it:
+
+```python
+import logging
+logging.basicConfig()                                             # a handler that prints, if the session has none
+logging.getLogger("pymisha.multitasking").setLevel(logging.INFO)
+
+pm.gextract("np.log(dense_track + 1)", pm.gintervals_all(), iterator=10)
+# INFO:pymisha.multitasking:gextract ran in one process, not 8: Python evaluates the expression 'np.log(dense_track + 1)'
+```
+
+`gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gintervals_quantiles`, `glookup`, `gtrack_create` and `gtrack_smooth` record it. A call is not recorded when it would run in one process anyway: multitasking is off, `max_processes` is 1, or the scope is too small to divide.
+
+The usual reasons, and what to write instead when the scan is heavy enough for the processes to matter:
+
+| Reason | Instead |
+|---|---|
+| A function in the expression: `"np.log(t + 1)"` | Extract the part the processes evaluate and apply the function to the result: `np.log(pm.gextract("t + 1", ...)["t + 1"])` |
+| A function in a `gscreen` condition: `"np.log2(t) > 3"` | Move it to the threshold: `"t > 8"` |
+| A function in `gquantiles` or `gdist` | For an increasing function, the quantiles of `f(t)` are `f` of the quantiles of `t` (between two values they are interpolated before `f`, not after), and `gdist` of `f(t)` with breaks `f(b)` is `gdist` of `t` with breaks `b` |
+| A Python variable: `"t * scale"` | Write its value into the expression: `f"t * {scale}"` |
+| `CHROM`, `START` or `END` in the expression | Compute from the `chrom`, `start` and `end` columns of the result |
 
 ### Limiting the Memory Consumption
 

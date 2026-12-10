@@ -2375,3 +2375,87 @@ def test_percentile_from_pv_table_right_closed_lookup():
     np.testing.assert_array_equal(np.isnan(out), np.isnan(expected))
     m = ~np.isnan(expected)
     np.testing.assert_allclose(out[m], expected[m])
+
+
+class TestIntervalsSetNameSource:
+    """An intervals set name as a vtrack source: loaded when the vtrack is evaluated, as in R."""
+
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        pm.gvtrack_clear()
+        yield
+        pm.gvtrack_clear()
+
+    @pytest.mark.parametrize("func,params", [
+        ("distance", None),
+        ("distance", 100),
+        ("distance.center", None),
+        ("distance.edge", None),
+        ("coverage", None),
+        ("neighbor.count", 500),
+        (None, None),
+    ])
+    @pytest.mark.parametrize("with_filter", [False, True])
+    def test_set_name_matches_loaded_intervals(self, func, params, with_filter):
+        flt = pm.gintervals("1", 500, 1500) if with_filter else None
+        pm.gvtrack_create("by_name", "annotations", func, params, filter=flt)
+        pm.gvtrack_create("by_df", pm.gintervals_load("annotations"), func, params, filter=flt)
+        assert pm.gvtrack_info("by_name")["src"] == "annotations"
+        res = pm.gextract(["by_name", "by_df"], pm.gintervals(["1", "2"], 0, 10000), iterator=250)
+        assert res["by_name"].notna().any()
+        pd.testing.assert_series_equal(res["by_name"], res["by_df"], check_names=False)
+
+    def test_set_name_in_python_evaluation(self):
+        from pymisha.vtracks import _compute_vtrack_values
+
+        pm.gvtrack_create("by_name", "annotations", "distance")
+        pm.gvtrack_create("by_df", pm.gintervals_load("annotations"), "distance")
+        iv = pm.gintervals("1", [0, 2100, 5000], [100, 2200, 5100])
+        np.testing.assert_array_equal(_compute_vtrack_values("by_name", iv), _compute_vtrack_values("by_df", iv))
+
+    def test_set_name_needs_an_iterator(self):
+        pm.gvtrack_create("by_name", "annotations", "distance")
+        with pytest.raises(ValueError, match="does not contain any tracks"):
+            pm.gextract("by_name", pm.gintervals("1", 0, 1000))
+
+    def test_set_name_is_kept_by_gwith_vtracks(self):
+        pm.gvtrack_create("by_name", "annotations", "coverage")
+        with pm.gwith_vtracks():
+            pm.gvtrack_create("inner", "annotations", "distance")
+            pm.gvtrack_rm("by_name")
+        assert pm.gvtrack_ls() == ["by_name"]
+        assert pm.gvtrack_info("by_name")["src"] == "annotations"
+
+    @pytest.mark.parametrize("func", ["distance", None])
+    def test_unknown_name_is_an_error_at_create(self, func):
+        with pytest.raises(pm.error, match=r'Source of virtual track v was not recognized neither as a track '
+                                           r'nor as intervals. \("Interval no_such_source does not exist"\)'):
+            pm.gvtrack_create("v", "no_such_source", func)
+        assert pm.gvtrack_ls() == []
+
+    def test_value_function_on_a_set_name_is_an_error(self):
+        with pytest.raises(ValueError, match="invalid function avg used with intervals"):
+            pm.gvtrack_create("v", "annotations", "avg")
+
+    def test_big_set_is_an_error_at_create(self):
+        import shutil
+        from pathlib import Path
+
+        path = Path(pm._GROOT) / "tracks" / "vt_bigset_src_py.interv"
+        try:
+            path.mkdir()
+            (path / "chr1").write_bytes(b"")
+            pm.gdb_reload()
+            with pytest.raises(pm.error, match="vt_bigset_src_py is a big intervals set. Big intervals sets "
+                                               "are not supported by the function."):
+                pm.gvtrack_create("v", "vt_bigset_src_py", "distance")
+            assert pm.gvtrack_ls() == []
+        finally:
+            shutil.rmtree(path, ignore_errors=True)
+            pm.gdb_reload()
+
+    def test_track_name_source_is_unchanged(self):
+        pm.gvtrack_create("v", "dense_track", "avg")
+        iv = pm.gintervals("1", 0, 1000)
+        res = pm.gextract(["v", "dense_track"], iv, iterator=100)
+        np.testing.assert_array_equal(res["v"].to_numpy(), res["dense_track"].to_numpy())

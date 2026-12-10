@@ -9,7 +9,8 @@ Specialized recipes that aren't part of the everyday flow. Read [`pymisha-core.m
 - [3. Insulation, directionality index, domain borders](#3-insulation-directionality-index-domain-borders)
 - [4. Sequence and PWM (motif) tracks](#4-sequence-and-pwm-motif-tracks)
 - [5. Bulk import and export](#5-bulk-import-and-export)
-- [6. Side topics (pointers)](#6-side-topics-pointers)
+- [6. Training data for sequence models (`pymisha.ml`)](#6-training-data-for-sequence-models-pymishaml)
+- [7. Side topics (pointers)](#7-side-topics-pointers)
 
 ## 1. Meta-profile around peak centers
 
@@ -357,6 +358,15 @@ pm.gtrack_import("epi.k27me3.es",
 
 `gtrack_import` auto-dispatches on extension (`.bw`, `.wig`, `.bed`, `.txt` / `.tsv`) and on the PAR1 magic of a Parquet file (one value column; use `pm.gtrack_import_parquet()` for several).
 
+**Model predictions (or any values computed chromosome by chromosome) → Dense tracks.** `gtrack_writer` takes one `write()` per chromosome, with a column per track, so only one chromosome is in memory. The tracks appear together when the block ends; if it raises, nothing is created and tracks being overwritten stay as they were. Values that do not follow the track's bins are averaged by overlap; Inf is written as NaN; a chromosome never written is NaN.
+
+```python
+with pm.gtrack_writer(["pred.atac", "pred.rna"], binsize=32, overwrite=True,
+                      attrs={"model": "run12"}) as w:
+    for chrom, starts, preds in predict_by_chrom():      # preds: (n_bins, 2)
+        w.write(chrom, starts, starts + 32, preds)
+```
+
 **BED-style read intervals (Python DataFrame) → pileup track in one call.** `gtrack_create_dense(..., func="coverage")`: bin value = `sum(value_i * overlap_i / binsize)` = average per-base signal in the bin. With `values=np.ones(len(reads))`, this is a ChIP-seq-style pileup in a single call:
 
 ```python
@@ -372,6 +382,25 @@ pm.gtrack_create_dense("atac.es",
 ```
 
 Preferred path for any read-intervals-in-Python source.
+
+**10x scATAC fragments + a cell table → one cut-site track per cell type / metacell.** One pass over the file, no per-group temporary files; the file must be sorted by chromosome (10x files are), no tabix index needed. Same values as the lab's mcATAC recipe: cut sites at `start-1` and `end-1`, counted per bin, no smoothing, no normalization. Tracks are `<prefix>.<group>_cutsite` plus `<prefix>.pooled_cutsite`; group names are lowercased and sanitized.
+
+```python
+res = pm.gtrack_import_fragments("atac.pbmc", "atac_fragments.tsv.gz",
+                                 cells[["barcode", "cell_type"]], binsize=20)
+res["groups"]   # group, track, n_cells, cells_found, n_fragments, n_cut_sites
+# normalize at read time: track / n_cut_sites (also stored as a track attribute)
+```
+
+`signal="midpoint"` counts one point per fragment, `floor((start-1 + end-1) / 2)`; `signal="fragment"` uses the whole span `[start-1, end)`, as the mean number of fragments over the bases of each bin (`fragment_value="coverage"`, the same values as `gtrack_import_mappedseq(paired=True)`) or the number of fragments touching the bin (`fragment_value="count"`). `length_breaks=[120, 150, 250]` splits every group by fragment length `end - start` into `_lt120`, `_120_150`, `_150_250`, `_ge250` tracks (attributes `min_length`, `max_length`; column `length_class` in `res["groups"]`):
+
+```python
+pm.gtrack_import_fragments("atac.pbmc", "atac_fragments.tsv.gz", cells[["barcode", "cell_type"]],
+                           signal="fragment", length_breaks=[120, 150, 250])
+# atac.pbmc.t_cell_fragment_lt120, ..., atac.pbmc.pooled_fragment_ge250
+```
+
+Barcodes must be spelled as in the file (`AAAC...-1`); `skipped_barcode` and `cells_found` in the result show a bad join. Several libraries: one call per file with its own prefix, then sum with a track expression.
 
 **Mapped reads from a BAM, SAM, or tab-delimited file.**
 
@@ -421,7 +450,53 @@ pm.gtrack_export_bedgraph("epi.k27me3.es",
 - Pre-converting BAM to SAM manually before calling `gtrack_import_mappedseq` - BAM is auto-detected and read directly.
 - Per-chromosome `multiprocessing` + `pd.concat` + `gtrack_create_sparse` to build a coverage track from a BAM - `gtrack_create_dense(..., func="coverage")` does it in one call.
 
-## 6. Side topics (pointers)
+## 6. Training data for sequence models (`pymisha.ml`)
+
+`pm.gsplit_chroms` and `pm.gsample_*` give chromosome splits and window samplers; `from pymisha import ml` gives a batch-level dataset on top of `gextract_windows`. No torch needed except for `ml.torch_loader`. Do not write your own per-window `Dataset.__getitem__` around `gextract_windows`: a call has a fixed cost (about 7 ms + 0.3 ms per track and chromosome touched), so one window per call gives about 100 windows/s where batched calls give thousands.
+
+```python
+from pymisha import ml
+
+split = pm.gsplit_chroms(val=["chr8", "chr10"], test=["chr9", "chr18"])   # or folds=8 (balanced by bp)
+split.train, split.val, split.test, split.to_dict()                       # ChromSplit.from_dict() restores
+
+tiles = pm.gsample_tiles(524_288, stride=174_762, chroms=split.train, exclude=gaps, max_n_frac=0.1)
+rand = pm.gsample_random(50_000, 2048, chroms=split.train, exclude=blacklist, seed=60427)
+neg = pm.gsample_matched(peaks, n_per=1, bins=20, chroms=split.train, exclude=blacklist)  # GC-matched; + gc column
+
+ds = ml.WindowDataset({"peak": peaks, "neg": neg}, tracks={"atac": "atac_sum"},
+                      width=2048, binsize=32, batch_size=64, shuffle=True, split=split)
+x, y, meta = ds[0]      # one item = one batch: x (64, 4, 2048) uint8, y (64, T, 64) float32, meta DataFrame
+ds.set_epoch(3)         # order of the windows = f(seed, epoch); same batches in any process
+ds.spec.to_json("run/data_spec.json")
+
+loader = ml.torch_loader(ds, num_workers=4)   # DataLoader(batch_size=None), forked workers
+for x, y, meta in loader: ...
+```
+
+| Function | Returns | Notes |
+|---|---|---|
+| `pm.gsplit_chroms(val, test, folds, seed, chroms)` | `ChromSplit(train, val, test, folds)` | Default chromosomes: no underscore in the name (`_random`, `_alt`, `_fix`, `chrUn_`), not `Un*`, not `chrM`/`MT`. With `folds=k`, `val`/`test` are fold numbers (default 1 and 0). |
+| `pm.gsample_tiles(width, stride, chroms, exclude, max_n_frac)` | intervals | Whole windows from 0; `max_n_frac` reads every tile's sequence (hg38: TILES_COST). |
+| `pm.gsample_random(n, width, chroms, exclude, seed)` | intervals | `gintervals_random` up to the chromosome ends, seeded on any genome. |
+| `pm.gsample_matched(intervals, n_per, match="gc", bins, chroms, exclude, seed)` | intervals + `gc` | Equal-width input; background does not overlap the input. hg38, 10,000 windows of 2 kb: MATCHED_COST. |
+| `ml.WindowDataset(intervals, tracks, width, binsize, signal_width, batch_size, shuffle, seed, drop_last, prefetch, split)` | `ds[i] -> (x, y, meta)` | `ds.intervals`, `ds.dropped`, `ds.spec`, `len(ds)` batches. |
+| `ml.torch_loader(ds, num_workers, **kw)` | `torch.utils.data.DataLoader` | Tensors for `x`, `y`; `meta` stays a DataFrame. |
+
+Things to know:
+
+- **Windows are snapped to the bin grid.** With tracks, each window's centre moves left by less than `binsize` so the signal window starts on a multiple of `binsize` (sequence window moves with it). `meta[["chrom", "start", "end"]]` is what was read; `pm.gextract_windows(meta[["chrom","start","end"]], ...)` reproduces the batch.
+- **Off-chromosome windows are dropped at construction** (`ds.dropped`), not per batch, so every batch but the last is full.
+- **No augmentation**: no random reverse complement, shift or variants. Do it on the batch. Strand -1 rows are reverse complemented as in `gextract_windows`.
+- **Multitasking is turned off around each extraction** by the dataset itself (and restored), so it is safe in any fork pool; `torch_loader` workers also set it off.
+- **Order with workers**: batches are the same for any `num_workers`, their order is not (batches of one `prefetch` group stay in one worker). `num_workers=0` gives the plain order.
+- **`set_epoch` before iterating; no `persistent_workers=True`** (workers are forked per pass and would keep the old epoch).
+- **`gdb_init` and `gvtrack_create` before `torch_loader`**: workers inherit them by fork. Expressions cannot use Python variables of the caller.
+- **Cold files dominate the first epoch on NFS**: about 20 ms per window and track until the track files are in the page cache. Pre-read them (`cat <track>.track/chr* > /dev/null`) or work from a local `pm.gdb_subset`.
+- hg38, 2 kb, 5 tracks, batch 64, warm: THROUGHPUT_LINE.
+- Genome-wide tiles with many tracks: write the targets once with `pm.gextract_to_npy` and memory-map them; `WindowDataset` does not read that cache (take `x` from `pm.gseq_onehot(meta)` and slice `y` yourself).
+
+## 7. Side topics (pointers)
 
 These have full conventions outside this guide.
 
@@ -434,6 +509,12 @@ The hand-rolled equivalent is one `func="sum"` vtrack per `.meth` and `.cov`, th
 - `pm.gdb_create(groot, fasta, genes_file=None, annots_file=None, annots_names=None)` - write directory structure, index chromosomes from a FASTA, optionally seed annotation tracks from files you provide.
 - `pm.gdb_install_intervals(groot, source, sets=..., prefix=..., ...)` - install / refresh annotation interval sets into an existing groot from an upstream source. Only `ucsc`, `ucsc-hub` (UCSC GenArk hub) and `ncbi` recipes provide annotations: `local` and `s3` recipes raise `ValueError`, `manual` raises `NotImplementedError`. `sets=` is a whitelist (default `("genes", "rmsk", "cgi", "cytoband")`); `prefix` lets you namespace alternative versions.
 - `pm.gdb_build_genome(name, path=..., registry=..., sets=..., ...)` - top-level convenience: builds an assembly end-to-end from a registry entry (sequence from `ucsc`, `ucsc-hub`, `ncbi`, `s3`, `manual` or `local`), then runs `gdb_install_intervals` when `sets=` is given. The bundled registry builds hg19, hg38, mm9, mm10, mm39, rn6, rn7, dm6, ce11, sacCer3 and danRer11 from UCSC's whole-genome `<asm>.fa.gz`, keeping every contig (`_random`, `chrUn_`, alt) under its UCSC name. For hg19/hg38/mm9/mm10/mm39, `pm.gdb_create_genome(name)` downloads a prebuilt database instead and is faster.
+
+**Shipping part of a database.** `pm.gdb_subset(path, tracks=..., intervals=..., chroms=..., link=False)` writes a self-contained database (same format as the current one) with the chosen tracks, interval sets and chromosomes, sequence included, and returns its path. Use it to rsync a slice to a node that cannot see the lab file server, e.g. `pm.gdb_subset("/scratch/hg38_slice", tracks=["atac.*", "tn5bias"], chroms=["chr21", "chr22"])`, then `pm.gdb_init("/scratch/hg38_slice")` there. `tracks` / `intervals` take names or shell-style patterns. With `chroms`, Dense, Sparse and Array tracks are cut to the kept chromosomes; a 2D track raises `ValueError` (keep all chromosomes to copy one). `path` must not exist or be empty.
+
+- `pm.gdb_install_intervals(..., naming="tgdb")` stores the sets under the Tanay lab database names (`intervs.global.tss`, `.exon`, `.utr3`, `.utr5`, `.rmsk`, `.rmsk_line` and the other classes in lower case, `.cgi`, `.cytoband`); only the names change, not the columns. `sets=(..., "blacklist")` adds the ENCODE blacklist (not in the default sets) as `<prefix>blacklist`, or `ENCODE.blacklist` with `naming="tgdb"`: from `blacklist=<BED path or URL>`, else downloaded from Boyle-Lab/Blacklist for `ucsc` recipes of hg19, hg38, mm10, dm3, dm6, ce10, ce11.
+- `pm.gdb_install_gc_track(groot, track="seq.G_or_C")` (or `gdb_build_genome(..., gc_track=True)`) - builds the per-base G-or-C track from the sequence, no download. It is Sparse like the lab's: a 1 bp interval of value 1 at each G or C, so use the `sum` virtual track function for the G+C count of a window. About 25 GB for hg38.
+- `pm.gdb_init_genome("hg38")` - `gdb_init` by genome name, the counterpart of misha.ext's `gset_genome`. Reads the same YAML (`genome:` mapping of name to path) from `params_yaml=`, else `./.misha.yaml`, else `~/.misha.yaml`, else `$MISHA_GENOMES`; then `local` entries of the genome registry. An unknown name raises `KeyError` listing the known names.
 
 Registry / discovery helpers: `pm.gdb_list_genomes(registry)` shows what's available; `pm.gdb_genome_info("hg38")` returns the registry entry (the recipe dict: `source`, its `assembly` / `accession` / `name` / `path`, and `_layer`, the registry file it came from). The default registry chain points at canonical UCSC / NCBI sources; override with a project-local YAML registry for custom assemblies.
 

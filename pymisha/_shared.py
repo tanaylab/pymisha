@@ -190,6 +190,24 @@ def _config_limit(name: str, config: dict | None = None) -> int:
     return max(int(value), 1) if name == "max_data_size" else int(value)
 
 
+# What ran in one process though multitasking is on, and why: INFO records, silent until asked for
+# (logging.getLogger("pymisha.multitasking").setLevel(logging.INFO), with a handler)
+_multitasking_logger = get_logger("pymisha.multitasking")
+
+
+def _log_one_process(func: str, reason: str, n_processes: int | None = None) -> None:
+    """Records that *func* ran in one process because of *reason*. *n_processes*: how many the
+    call would have used (the C++ scans know, see plan_scan_kids in PMStubs.cpp). Without it
+    (the Python paths) the record is left out when the call could not multitask anyway."""
+    if n_processes is None:
+        max_processes: Any = CONFIG.get("max_processes")
+        if not _config_multitasking() or int(max_processes or 1) < 2:
+            return
+        _multitasking_logger.info("%s ran its expressions in one process: %s", func, reason)
+    else:
+        _multitasking_logger.info("%s ran in one process, not %d: %s", func, n_processes, reason)
+
+
 def _config_multitasking(config: dict | None = None) -> bool:
     """CONFIG['multitasking'] (R's gmultitasking): True or False (or 1 or 0), and None or an
     absent key is False. Any other value, NaN included, is an error, so that the C++ side
@@ -383,6 +401,48 @@ def gmax_processes(n=None):
         raise ValueError("gmax_processes must be >= 1")
     CONFIG["max_processes"] = n
     return n
+
+
+@contextmanager
+def gwith_config(**values):
+    """Set ``CONFIG`` values for the duration of a ``with`` block.
+
+    The previous values are restored on exit, also when the block raises.
+    Only the keys given are touched.
+
+    Parameters
+    ----------
+    **values
+        ``CONFIG`` keys and the values they take inside the block, e.g.
+        ``max_processes=4`` or ``multitasking=False``.
+
+    Raises
+    ------
+    KeyError
+        If a key is not in ``CONFIG``; nothing is changed then.
+
+    See Also
+    --------
+    gmax_processes : Get or set ``CONFIG['max_processes']`` for the session.
+    gwith_vtracks : Undo virtual track changes made in a ``with`` block.
+    gwith_db : Work in another database for a ``with`` block.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> with pm.gwith_config(max_processes=2):
+    ...     pm.gmax_processes()
+    2
+    """
+    unknown = [k for k in values if k not in CONFIG]
+    if unknown:
+        raise KeyError(f"not CONFIG keys: {', '.join(unknown)}")
+    old = {k: CONFIG[k] for k in values}
+    CONFIG.update(values)
+    try:
+        yield
+    finally:
+        CONFIG.update(old)
 
 
 def _make_progress_callback(progress, total=None, desc=None):

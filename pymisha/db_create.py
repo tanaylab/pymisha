@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fnmatch
 import gzip
 import hashlib
 import os
@@ -23,6 +24,7 @@ from urllib.parse import urlparse as _urlparse
 
 import pandas as pd
 
+from . import _shared
 from ._crc64 import (
     crc64_finalize as _crc64_finalize,
 )
@@ -33,7 +35,7 @@ from ._crc64 import (
     crc64_init as _crc64_init,
 )
 from ._log import get_logger
-from ._shared import _map_forked, _with_umask
+from ._shared import _checkroot, _map_forked, _pymisha, _with_umask
 
 _logger = get_logger(__name__)
 
@@ -1467,3 +1469,274 @@ def _gdb_create_genome_from_s3(
             f"Downloaded archive did not contain expected directory: {extracted_root}"
         )
     return
+
+
+def _subset_names(spec: str | list[str] | None, names: list[str], what: str) -> list[str]:
+    """The names a list of names and shell-style patterns selects, in the order of names."""
+    if spec is None:
+        return []
+    picked: set[str] = set()
+    for pattern in [spec] if isinstance(spec, str) else list(spec):
+        matched = fnmatch.filter(names, pattern)
+        if not matched:
+            raise ValueError(f"No {what} matches {pattern!r}")
+        picked.update(matched)
+    return [n for n in names if n in picked]
+
+
+def _subset_place(src: str | Path, dst: str | Path, link: bool) -> None:
+    """Copy one file; with link, hard link it where the filesystem allows."""
+    if link:
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass   # another filesystem, or one without hard links
+    shutil.copy2(src, dst)
+
+
+def _subset_sequence(groot: Path, tmp: Path, kept: set[str], link: bool) -> None:
+    """seq/ of the kept chromosomes (names without "chr"), in the format of groot."""
+    from .db import _iter_genome_idx_entries
+
+    seq, out = groot / "seq", tmp / "seq"
+    if not (seq / "genome.idx").exists():
+        for name in kept:
+            path, _ = _resolve_seq_file(seq, name)
+            _subset_place(path, out / path.name, link)
+        return
+    entries: list[dict[str, Any]] = []
+    offset = 0
+    with open(seq / "genome.seq", "rb") as src, open(out / "genome.seq", "wb") as dst:
+        for _, name, src_offset, length in _iter_genome_idx_entries(seq / "genome.idx"):
+            if _strip_chr(name) not in kept:
+                continue
+            src.seek(src_offset)
+            left = length
+            while left > 0:
+                buf = src.read(min(left, 1 << 24))
+                if not buf:
+                    raise ValueError(f"{seq / 'genome.seq'} is shorter than its index says")
+                dst.write(buf)
+                left -= len(buf)
+            entries.append({"chromid": len(entries), "name": name, "offset": offset, "length": length})
+            offset += length
+    _write_index_file(str(out / "genome.idx"), entries)
+
+
+def _strip_chr(name: str) -> str:
+    return name[3:] if name.startswith("chr") else name
+
+
+def _subset_track(track: str, tmp: Path, kept: set[str] | None, link: bool) -> None:
+    """One track into tmp: its files as they are, or those of the kept chromosomes."""
+    from .tracks import gtrack_copy
+
+    src = Path(_pymisha.pm_track_path(track))
+    dst = tmp / "tracks" / f"{track.replace('.', '/')}.track"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    skip: set[str] = set()
+    if kept is not None:
+        if (src / "track.idx").exists():
+            # keyed by the chromosome ids of the source: split, dropped and packed again
+            # by gtrack_copy, in the ids of the subset
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")   # it warns of each dropped chromosome
+                try:
+                    gtrack_copy(track, db=str(tmp))
+                except ValueError as exc:
+                    if "no chromosomes" not in str(exc):
+                        raise
+                    raise ValueError(f"Track {track} has no data on the kept chromosomes") from exc
+            return
+        files = _pymisha.pm_chrom_files(str(src), False)
+        rows = list(zip(files["chrom"], files["file"], files["used"], strict=True))
+        keep = {f for chrom, f, used in rows if used and _strip_chr(chrom) in kept}
+        if not keep:
+            raise ValueError(f"Track {track} has no data on the kept chromosomes")
+        skip = {f for _, f, _ in rows} - keep
+
+    def place(s: str, d: str) -> None:
+        _subset_place(s, d, link)
+
+    shutil.copytree(src, dst, copy_function=place, ignore=lambda d, names: skip if Path(d) == src else ())
+
+
+@_shared._with_umask()
+def gdb_subset(
+    path: str,
+    tracks: str | list[str] | None = None,
+    intervals: str | list[str] | None = None,
+    chroms: str | list[str] | None = None,
+    link: bool = False,
+    verbose: bool = True,
+) -> str:
+    """
+    Write a self-contained database holding part of the current one.
+
+    The new database has the chosen tracks and interval sets, and the
+    sequence and ``chrom_sizes.txt`` of the chosen chromosomes. It is in the
+    format of the current database (indexed or per-chromosome), opens with
+    :func:`gdb_init` and with R misha's ``gsetroot``, and depends on nothing
+    outside its directory, so it can be copied to a machine that cannot see
+    the source. The current database is only read and stays the current one.
+
+    Parameters
+    ----------
+    path : str
+        Root directory of the new database. It must not exist, or be an
+        empty directory.
+    tracks : str or list of str, optional
+        Track names, or shell-style patterns matched against the full names
+        (``"atac.*"``, as :mod:`fnmatch`). A track of a loaded dataset is
+        copied into the new database's own ``tracks/``. Default: no tracks.
+    intervals : str or list of str, optional
+        Names or patterns of interval sets, as *tracks*. Default: none.
+    chroms : str or list of str, optional
+        Chromosomes to keep. They keep the order they have in the current
+        database. Default: all of them.
+    link : bool, default False
+        Hard link files that are copied unchanged instead of copying them,
+        where source and destination are on one filesystem. A linked file
+        is shared with the source database: do not modify the subset then.
+    verbose : bool, default True
+        Print what was written and its size.
+
+    Returns
+    -------
+    str
+        The absolute path of the new database.
+
+    Raises
+    ------
+    ValueError
+        If *path* exists and is not empty; a name or pattern matches
+        nothing; a chromosome is unknown; with *chroms*, a 2D track is
+        asked for, or a track or interval set has nothing on the kept
+        chromosomes. A failed call leaves nothing at *path*.
+
+    Notes
+    -----
+    With all chromosomes kept, every track and interval set is copied file
+    by file, whatever its type. With *chroms*, a track in the
+    per-chromosome format gets the files of the kept chromosomes; an indexed
+    track (``track.idx``) is written again for the chromosomes of the new
+    database; an interval set is loaded, filtered and saved (a big set
+    becomes a single file). Dense, Sparse and Array tracks are supported
+    with *chroms*; 2D tracks are not. Virtual tracks are not tracks of the
+    database and are not copied.
+
+    See Also
+    --------
+    gtrack_copy : Copy tracks into an existing database.
+    gdb_create_linked : A database that shares its parent's sequence.
+    gdb_init : Open a database.
+
+    Examples
+    --------
+    >>> import os, tempfile
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> dest = os.path.join(tempfile.mkdtemp(), "subset")
+    >>> sub = pm.gdb_subset(dest, tracks=["dense_*", "sparse_track"],
+    ...                     chroms=["chr1", "chrX"], verbose=False)
+    >>> with pm.gwith_db(sub):
+    ...     pm.gtrack_ls(), list(pm.gintervals_all()["chrom"])
+    (['dense_track', 'sparse_track'], ['chr1', 'chrX'])
+    """
+    from .db import gwith_db
+    from .intervals import _interv_file, gintervals_load, gintervals_ls, gintervals_save
+    from .tracks import gtrack_info, gtrack_ls
+
+    _checkroot()
+    assert _shared._GROOT is not None
+    groot = Path(_shared._GROOT)
+    dest = Path(os.path.abspath(Path(path).expanduser()))
+    if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+        raise ValueError(f"{dest} exists and is not empty")
+
+    track_names = _subset_names(tracks, gtrack_ls() or [], "track")
+    interv_names = _subset_names(intervals, gintervals_ls() or [], "intervals set")
+    rows = _read_chrom_sizes_rows(groot / "chrom_sizes.txt")
+    kept: set[str] | None = None
+    if chroms is not None:
+        given = [str(c) for c in ([chroms] if isinstance(chroms, str) else chroms)]
+        known = {_strip_chr(name) for name, _ in rows}
+        unknown = [c for c in given if _strip_chr(c) not in known]
+        if unknown or not given:
+            raise ValueError(f"Unknown chromosomes: {', '.join(unknown)}" if unknown else "chroms is empty")
+        kept = {_strip_chr(c) for c in given}
+        rows = [row for row in rows if _strip_chr(row[0]) in kept]
+        for track in track_names:
+            track_type = gtrack_info(track).get("type")
+            if track_type not in ("dense", "sparse", "array"):
+                raise ValueError(
+                    f"Track {track} is a {track_type} track, which gdb_subset cannot cut to a "
+                    "subset of the chromosomes; leave it out, or keep all chromosomes"
+                )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # built beside the destination and renamed at the end: a failed run leaves nothing
+    tmp = dest.parent / f".{dest.name}.{os.urandom(4).hex()}"
+    tmp.mkdir()
+    try:
+        for sub in ("seq", "tracks", "pssms"):
+            (tmp / sub).mkdir()
+        with open(tmp / "chrom_sizes.txt", "w", encoding="utf-8") as fh:
+            fh.writelines(f"{name}\t{size}\n" for name, size in rows)
+        if (groot / ".ro_attributes").exists():
+            shutil.copy2(groot / ".ro_attributes", tmp / ".ro_attributes")
+        _subset_sequence(groot, tmp, {_strip_chr(name) for name, _ in rows}, link)
+
+        for track in track_names:
+            _subset_track(track, tmp, kept, link)
+
+        cut = []
+        for name in interv_names:
+            src = _interv_file(name)
+            assert src is not None
+            rel = Path(name.replace(".", "/"))
+            target = tmp / "tracks" / rel.with_name(rel.name + src.suffix)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            iattr = src / ".iattr" if src.is_dir() else src.with_suffix(".iattr")
+            if kept is None:
+                if src.is_dir():
+                    shutil.copytree(src, target)
+                else:
+                    _subset_place(src, target, link)
+            else:
+                # ponytail: a big set is loaded whole; cut it file by file if one does not fit
+                df = gintervals_load(name)
+                assert df is not None
+                for col in ("chrom", "chrom1", "chrom2"):
+                    if col in df:
+                        df = df[[_strip_chr(str(c)) in kept for c in df[col]]]
+                df = df.reset_index(drop=True)
+                if df.empty:
+                    raise ValueError(f"Intervals set {name} has no intervals on the kept chromosomes")
+                cut.append((name, df))
+            # a set's attributes: inside a big set's directory, beside a small set's file
+            if iattr.exists() and not (kept is None and src.is_dir()):
+                shutil.copy2(iattr, target.with_suffix(".iattr"))
+        if cut:
+            with gwith_db(tmp):
+                for name, df in cut:
+                    gintervals_save(df, name)
+
+        # nothing of this run's bookkeeping: the track list is read from the directories
+        for stale in tmp.rglob(".db.cache*"):
+            stale.unlink()
+        if dest.exists():
+            dest.rmdir()
+        os.rename(tmp, dest)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+    if verbose:
+        size = sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(dest) for f in files)
+        print(
+            f"gdb_subset: {dest}: {len(track_names)} tracks, {len(interv_names)} interval sets, "
+            f"{len(rows)} chromosomes, {size / 1e6:.1f} MB"
+        )
+    return str(dest)

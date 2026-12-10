@@ -158,3 +158,75 @@ def gdb_genome_info(name: str, registry: str | None = None) -> dict:
     returns the first matching recipe.
     """
     return _resolve_genome(name, registry=registry)
+
+
+def _genome_paths(params_yaml: str | None = None) -> tuple[dict[str, str], str | None]:
+    """Genome name -> database path, and the misha.ext configuration file used (None if none).
+
+    The file is found as misha.ext's ``find_params_yaml`` finds it: ``params_yaml``, else
+    ``./.misha.yaml``, else ``~/.misha.yaml``, else ``$MISHA_GENOMES``. Its ``genome`` entries
+    come first; ``local`` entries of the pymisha registry chain fill in other names.
+    """
+    candidates = [params_yaml] if params_yaml else [".misha.yaml", "~/.misha.yaml", os.environ.get("MISHA_GENOMES")]
+    found = next((Path(c).expanduser() for c in candidates if c and Path(c).expanduser().is_file()), None)
+    if params_yaml and found is None:
+        raise FileNotFoundError(f"params_yaml does not exist: {params_yaml}")
+    paths: dict[str, str] = {}
+    for layer in _registry_chain(None):
+        for name, raw in _load_yaml(layer).items():
+            path = raw if isinstance(raw, str) else raw.get("path") if raw.get("source") == "local" else None
+            if path:
+                paths.setdefault(str(name), str(path))
+    if found is not None:
+        paths.update({str(k): str(v) for k, v in _load_yaml(found).items() if isinstance(v, str)})
+    return paths, None if found is None else str(found)
+
+
+def gdb_init_genome(name: str, params_yaml: str | None = None) -> None:
+    """Open a genome database by name, such as ``"hg38"``.
+
+    The Python counterpart of ``gset_genome`` of the R package misha.ext, and it reads the
+    same configuration: a YAML file with a ``genome`` mapping of names to database paths,
+
+    .. code-block:: yaml
+
+        genome:
+          mm10: /data/tgdb/mm10/trackdb
+          hg38: /data/tgdb/hg38/trackdb
+
+    looked up as ``params_yaml`` if given, else ``./.misha.yaml``, else ``~/.misha.yaml``,
+    else the file named by the environment variable ``MISHA_GENOMES``; the first file that
+    exists is used. Names it does not have are then looked up among the ``local`` entries
+    of the genome registry (see ``gdb_list_genomes``).
+
+    Parameters
+    ----------
+    name : str
+        Genome name.
+    params_yaml : str, optional
+        Configuration file to use instead of the default lookup.
+
+    Raises
+    ------
+    KeyError
+        If ``name`` is not a known genome; the message lists the known names.
+    FileNotFoundError
+        If ``params_yaml`` is given and does not exist.
+
+    See Also
+    --------
+    gdb_init, gdb_list_genomes, gdb_build_genome
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> pm.gdb_init_genome("hg38")  # doctest: +SKIP
+    """
+    from ..db import gdb_init
+
+    paths, found = _genome_paths(params_yaml)
+    if name not in paths:
+        known = ", ".join(sorted(paths)) or "none"
+        where = found or "no ./.misha.yaml, ~/.misha.yaml or $MISHA_GENOMES file"
+        raise KeyError(f"no genome named {name!r} ({where}); known genomes: {known}")
+    gdb_init(os.path.expanduser(paths[name]))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymisha"
-version = "0.27.0"
+version = "0.28.0"
 description = "Python interface for misha genomic databases with C++ streaming backends"
 readme = "README.md"
 license = {text = "MIT"}
@@ -51,6 +51,7 @@ figwig = [
 docs = [
     "mkdocs-material>=9.0",
     "mkdocstrings[python]>=0.24",
+    "mkdocs-llmstxt>=0.2",
 ]
 
 [project.urls]
@@ -63,7 +64,7 @@ Issues = "https://github.com/tanaylab/pymisha/issues"
 packages = ["pymisha", "pymisha.genome"]
 
 [tool.setuptools.package-data]
-pymisha = ["py.typed", "examples/**/*", "examples/**/.*"]
+pymisha = ["py.typed", "examples/**/*", "examples/**/.*", "agent_guides/**/*.md"]
 "pymisha.genome" = ["*.yaml"]
 
 [tool.ruff]

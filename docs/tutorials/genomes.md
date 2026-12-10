@@ -80,7 +80,15 @@ genome:
 pm.gdb_build_genome("t2t", registry="genomes.yaml", path="/data/genomes/t2t")
 ```
 
-To add annotation sets to a database that already exists, use `pm.gdb_install_intervals(groot, source, sets=...)`. Only `ucsc`, `ucsc-hub` and `ncbi` recipes provide annotations.
+To add annotation sets to a database that already exists, use `pm.gdb_install_intervals(groot, source, sets=...)`. Only `ucsc`, `ucsc-hub` and `ncbi` recipes provide annotations. `naming="tgdb"` stores the sets under the Tanay lab names (`intervs.global.tss`, `intervs.global.exon`, ...), and `"blacklist"` in `sets` adds the ENCODE blacklist. `pm.gdb_install_gc_track(groot)` builds the `seq.G_or_C` track from the sequence.
+
+To open a database by name, list the names in `~/.misha.yaml` (the file misha.ext's `gset_genome` reads) and call `pm.gdb_init_genome("hg38")`:
+
+```yaml
+genome:
+  hg38: /data/genomes/hg38
+  mm10: /data/genomes/mm10
+```
 
 ## Manual Database Creation from UCSC
 

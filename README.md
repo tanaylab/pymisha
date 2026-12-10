@@ -148,6 +148,17 @@ LLM coding agents (Claude Code, Copilot, Cursor) writing pymisha analysis code c
 - [agent-guides/pymisha-anti-patterns.md](agent-guides/pymisha-anti-patterns.md) — silent footguns cross-referenced from the above.
 - [agent-guides/skills/importing-tracks/SKILL.md](agent-guides/skills/importing-tracks/SKILL.md) — full track-import reference.
 
+**Install as a skill (Claude Code, Codex).** The repository is a plugin marketplace. The plugin adds the skill `using-pymisha`, which has the agent read the guides installed with your pymisha (or the plugin's own copy, for pymisha older than 0.28.0), and the `importing-tracks` skill.
+
+```bash
+# Claude Code
+claude plugin marketplace add tanaylab/pymisha
+claude plugin install pymisha@pymisha
+# Codex
+codex plugin marketplace add tanaylab/pymisha
+codex plugin add pymisha@pymisha
+```
+
 **Drop-in prompt (no clone needed).** Paste the block below into your agent at the start of a pymisha task. It points the agent at the raw files on GitHub, so it works without a local checkout:
 
 ```
@@ -160,6 +171,8 @@ Before writing any pymisha code, fetch and read:
 Follow the conventions in those files. When you hit a recipe with an
 "Avoid:" block, treat it as a hard rule.
 ```
+
+The guides are also installed with the package, in the directory `pm.gagent_guides_path()` returns (`python -c "import pymisha; print(pymisha.gagent_guides_path())"`); that copy matches the installed version, where `main` may be ahead of it.
 
 Pin to a release tag for stability by replacing `main` with any tag that contains `agent-guides/`. The `skills/importing-tracks/SKILL.md` guide listed above is load-on-demand; pull it in only when the task specifically calls for track import.
 

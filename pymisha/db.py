@@ -300,6 +300,44 @@ def gdb_examples_path():
     )
 
 
+def gagent_guides_path():
+    """
+    Return the directory of the agent guides installed with pymisha.
+
+    The guides are Markdown references for LLM coding agents that write
+    pymisha code: ``pymisha-core.md`` (concepts and everyday recipes),
+    ``pymisha-anti-patterns.md`` (silent pitfalls), ``pymisha-advanced.md``
+    (2D / Hi-C, PWM, import and export, new genomes) and
+    ``skills/importing-tracks/SKILL.md``. The installed copy matches the
+    installed pymisha version.
+
+    Returns
+    -------
+    str
+        Absolute path to the directory holding the guides.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the guides are not part of this installation.
+
+    See Also
+    --------
+    gdb_examples_path : Get the path to the example database.
+
+    Examples
+    --------
+    >>> import os
+    >>> import pymisha as pm
+    >>> sorted(f for f in os.listdir(pm.gagent_guides_path()) if f.endswith(".md"))
+    ['pymisha-advanced.md', 'pymisha-anti-patterns.md', 'pymisha-core.md']
+    """
+    path = Path(__file__).resolve().parent / "agent_guides"
+    if not path.is_dir():
+        raise FileNotFoundError(f"Agent guides not found at {path}")
+    return str(path)
+
+
 def gsetroot(groot, subdir=None, rescan=False, **kwargs):
     """
     Set the database root directory with validation.
@@ -708,6 +746,45 @@ def _temporary_db_root(groot):
             _set_gwd(old_gwd)
             _shared._VTRACKS = old_vtracks
             _shared._GVTRACKS = old_gvtracks
+
+
+@contextlib.contextmanager
+def gwith_db(groot):
+    """
+    Work in another database for the duration of a ``with`` block.
+
+    Inside the block ``groot`` is the current database and starts with no
+    virtual tracks, as after :func:`gdb_init`. On exit, also when the block
+    raises, the previous database, its working directory, datasets and
+    virtual tracks are restored. If ``groot`` is already the current
+    database, nothing changes.
+
+    Parameters
+    ----------
+    groot : str or Path
+        Root directory of the database to use inside the block.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``groot`` does not exist.
+
+    See Also
+    --------
+    gdb_init : Initialize a database for the session.
+    gwith_config : Set ``CONFIG`` values for a ``with`` block.
+    gwith_vtracks : Undo virtual track changes made in a ``with`` block.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> with pm.gwith_db(pm.gdb_examples_path()):
+    ...     n = len(pm.gintervals_all())
+    """
+    if groot is None:
+        raise TypeError("gwith_db needs a database root")
+    with _temporary_db_root(groot):
+        yield
 
 
 def gdb_export_fasta(

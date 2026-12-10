@@ -15,7 +15,7 @@ except PackageNotFoundError:
 # Make numpy available for expressions
 import numpy as np  # noqa: F401
 
-from . import _shared
+from . import _shared, ml
 from ._iterator_policy import CartesianGridSpec, FixedRectPolicy, IntervalsPolicy, TrackRectsPolicy
 from ._log import PymishaWarning
 from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
@@ -30,6 +30,7 @@ from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
     _pymisha,
     _pymisha2df,
     gmax_processes,
+    gwith_config,
 )
 from .analysis import gcis_decay, gcompute_strands_autocorr, gsegment, gwilcox
 from .dataset import (
@@ -41,6 +42,7 @@ from .dataset import (
     gdataset_unload,
 )
 from .db import (
+    gagent_guides_path,
     gdb_examples_path,
     gdb_export_fasta,
     gdb_info,
@@ -50,10 +52,11 @@ from .db import (
     gdb_reload,
     gdb_unload,
     gsetroot,
+    gwith_db,
 )
 from .db_attrs import gdb_get_readonly_attrs, gdb_set_readonly_attrs
-from .db_create import gdb_convert_to_indexed, gdb_create, gdb_create_genome, gdb_create_linked
-from .extract import gextract, gextract_matrix, giterator_intervals_2d, gscreen
+from .db_create import gdb_convert_to_indexed, gdb_create, gdb_create_genome, gdb_create_linked, gdb_subset
+from .extract import gextract, gextract_matrix, gextract_to_npy, giterator_intervals_2d, gscreen
 from .figwig import gtrack_export_figwig, gtrack_import_figwig
 from .gdir import (
     gdir_cd,
@@ -62,8 +65,8 @@ from .gdir import (
     gdir_rm,
     gtrack_create_dirs,
 )
-from .genome import gdb_build_genome, gdb_install_intervals
-from .genome.registry import gdb_genome_info, gdb_list_genomes
+from .genome import gdb_build_genome, gdb_install_gc_track, gdb_install_intervals
+from .genome.registry import gdb_genome_info, gdb_init_genome, gdb_list_genomes
 from .genome_edit import (
     ggenome_implant,
     ggenome_transplant,
@@ -150,6 +153,7 @@ from .liftover import (
     gtrack_liftover,
 )
 from .lookup import glookup, gtrack_lookup
+from .ml import ChromSplit, gsample_matched, gsample_random, gsample_tiles, gsplit_chroms
 from .motif_export import gseq_write_homer, gseq_write_jaspar, gseq_write_meme
 from .motif_import import gseq_read_homer, gseq_read_jaspar, gseq_read_meme
 from .sequence import (
@@ -180,6 +184,7 @@ from .summary import (
     gsummary,
 )
 from .track_export import gtrack_export_bedgraph, gtrack_export_bigwig
+from .track_fragments import gtrack_import_fragments
 from .tracks import (
     gtrack_2d_convert_to_indexed,
     gtrack_2d_create,
@@ -222,6 +227,7 @@ from .tracks import (
     gtrack_var_ls,
     gtrack_var_rm,
     gtrack_var_set,
+    gtrack_writer,
 )
 from .variants import gextract_variants
 from .vtracks import (
@@ -234,6 +240,7 @@ from .vtracks import (
     gvtrack_iterator_2d,
     gvtrack_ls,
     gvtrack_rm,
+    gwith_vtracks,
 )
 from .windows import ExtractedWindows, gextract_windows, gseq_onehot
 
@@ -274,8 +281,19 @@ __all__ = [
     # Configuration
     'CONFIG',
     'gmax_processes',
+    'gwith_config',
+    'gwith_db',
+    'gwith_vtracks',
     'PymishaWarning',
     'error',
+
+    # Machine learning: splits and samplers; the dataset and loader are in the submodule
+    'ml',
+    'ChromSplit',
+    'gsplit_chroms',
+    'gsample_tiles',
+    'gsample_random',
+    'gsample_matched',
 
     # Database functions
     'gdb_init',
@@ -284,6 +302,7 @@ __all__ = [
     'gdb_info',
     'gdb_mark_cache_dirty',
     'gdb_export_fasta',
+    'gagent_guides_path',
     'gdb_examples_path',
     'gdb_init_examples',
     'gsetroot',
@@ -292,9 +311,12 @@ __all__ = [
     'gdb_create_linked',
     'gdb_build_genome',
     'gdb_genome_info',
+    'gdb_init_genome',
+    'gdb_install_gc_track',
     'gdb_install_intervals',
     'gdb_list_genomes',
     'gdb_convert_to_indexed',
+    'gdb_subset',
     'gdb_get_readonly_attrs',
     'gdb_set_readonly_attrs',
     'gdataset_example_path',
@@ -307,6 +329,7 @@ __all__ = [
     # Track functions
     'gextract',
     'gextract_matrix',
+    'gextract_to_npy',
     'gextract_windows',
     'ExtractedWindows',
     'gextract_variants',
@@ -332,9 +355,11 @@ __all__ = [
     'gtrack_create',
     'gtrack_create_dense',
     'gtrack_create_dense_direct',
+    'gtrack_writer',
     'gtrack_create_sparse',
     'gtrack_import',
     'gtrack_import_mappedseq',
+    'gtrack_import_fragments',
     'gtrack_import_parquet',
     'gtrack_import_figwig',
     'gtrack_import_set',

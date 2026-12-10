@@ -31,6 +31,8 @@ def gdb_install_intervals(
     sets: tuple[str, ...] = ("genes", "rmsk", "cgi", "cytoband"),
     prefix: str = "",
     gene_sets: dict[str, str] | None = None,
+    naming: str | None = None,
+    blacklist: str | None = None,
     # Default swaps ``bestRefSeq`` for ``refGene`` because
     # ``bestRefSeq.gtf.gz`` is not consistently published by UCSC.
     gtf_priority: tuple[str, ...] = (
@@ -62,12 +64,29 @@ def gdb_install_intervals(
         ``manual`` recipes raise ``NotImplementedError``.
     sets : tuple of str, default ("genes","rmsk","cgi","cytoband")
         Which annotation sets to install. Unknown values are ignored by
-        the fetcher.
+        the fetcher. ``"blacklist"`` (the ENCODE blacklist, not installed
+        by default) is also accepted; see ``blacklist``.
     prefix : str, default ""
         Prefix prepended to every installed set name.
     gene_sets : dict[str, str], optional
         Override gene-feature output names. Default is
         ``{"tss":"tss","exons":"exons","utr3":"utr3","utr5":"utr5"}``.
+    naming : {None, "tgdb"}, default None
+        ``"tgdb"`` stores the sets under the names of the Tanay lab
+        databases: ``intervs.global.tss``, ``intervs.global.exon``,
+        ``intervs.global.utr3``, ``intervs.global.utr5``,
+        ``intervs.global.rmsk``, ``intervs.global.rmsk_line`` (the
+        RepeatMasker class in lower case), ``intervs.global.cgi``,
+        ``intervs.global.cytoband`` and ``ENCODE.blacklist``. Only the
+        names change, not the columns. Cannot be combined with ``prefix``
+        or ``gene_sets``.
+    blacklist : str, optional
+        Path or URL of a BED file (gzip allowed) for the ``"blacklist"``
+        set, stored as ``<prefix>blacklist`` with the fourth BED column,
+        if there is one, as ``type``. When None, the list is downloaded
+        from https://github.com/Boyle-Lab/Blacklist for a ``ucsc`` recipe
+        of hg19, hg38, mm10, dm3, dm6, ce10 or ce11; other recipes do not
+        provide it.
     gtf_priority : tuple of str
         Order in which to try GTF sources under UCSC's ``bigZips/genes/``.
     overwrite : bool, default False
@@ -98,6 +117,24 @@ def gdb_install_intervals(
     dict with keys ``installed`` (set_name -> row_count), ``skipped``
     (list of unavailable set names), ``failed`` (reserved; currently
     always ``[]``).
+
+    Raises
+    ------
+    ValueError
+        If the source provides no annotations or not every requested set
+        (without ``force``), or ``naming`` is unknown or combined with
+        ``prefix`` or ``gene_sets``.
+
+    See Also
+    --------
+    gdb_build_genome, gdb_install_gc_track
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> pm.gdb_install_intervals("/data/hg38", "hg38")  # doctest: +SKIP
+    >>> pm.gdb_install_intervals(  # doctest: +SKIP
+    ...     "/data/hg38", "hg38", sets=("genes", "rmsk", "blacklist"), naming="tgdb")
     """
     import _pymisha
     import pandas as pd
@@ -106,6 +143,8 @@ def gdb_install_intervals(
 
     from ._chrom_alias import _resolve_chrom_alias
     from ._install_sets import (
+        _fetch_blacklist,
+        _install_blacklist,
         _install_cgi,
         _install_cytoband,
         _install_genes,
@@ -113,6 +152,15 @@ def gdb_install_intervals(
     )
     from ._ucsc import _ucsc_fetch_assets
     from .registry import _normalize_recipe, _resolve_genome, _validate_recipe
+
+    if naming not in (None, "tgdb"):
+        raise ValueError(f'naming must be None or "tgdb", got {naming!r}')
+    tgdb = naming == "tgdb"
+    if tgdb:
+        if prefix or gene_sets is not None:
+            raise ValueError('naming="tgdb" fixes the set names; do not pass prefix or gene_sets')
+        prefix = "intervs.global."
+        gene_sets = {"tss": "tss", "exons": "exon", "utr3": "utr3", "utr5": "utr5"}
 
     # 1. Resolve / normalize / validate the recipe.
     recipe = (
@@ -149,6 +197,9 @@ def gdb_install_intervals(
     else:  # ncbi
         from ._ncbi import _ncbi_fetch_assets
         assets = _ncbi_fetch_assets(recipe, sets, gtf_priority=gtf_priority)
+
+    if "blacklist" in sets:
+        assets["blacklist"] = _fetch_blacklist(recipe, blacklist)
 
     # 6. Detect missing sets vs. the requested set list.
     available = {k for k in sets if assets.get(k) is not None}
@@ -227,10 +278,12 @@ def gdb_install_intervals(
         )
 
     if "rmsk" in available:
-        rmsk_names = [f"{prefix}rmsk"] + [f"{prefix}rmsk_{c}" for c in _RMSK_CLASSES]
+        rmsk_names = [f"{prefix}rmsk"] + [
+            f"{prefix}rmsk_{c.lower() if tgdb else c}" for c in _RMSK_CLASSES
+        ]
         _maybe_remove(rmsk_names)
         installed.update(
-            _install_rmsk(assets["rmsk"], translator, prefix=prefix)
+            _install_rmsk(assets["rmsk"], translator, prefix=prefix, lower_class=tgdb)
         )
 
     if "cgi" in available:
@@ -243,6 +296,13 @@ def gdb_install_intervals(
         _maybe_remove([f"{prefix}cytoband"])
         installed.update(
             _install_cytoband(assets["cytoband"], translator, prefix=prefix)
+        )
+
+    if "blacklist" in available:
+        blacklist_name = "ENCODE.blacklist" if tgdb else f"{prefix}blacklist"
+        _maybe_remove([blacklist_name])
+        installed.update(
+            _install_blacklist(assets["blacklist"], translator, blacklist_name)
         )
 
     # 10. Provenance file under <groot>/tracks/.misha_install.json (atomic).
@@ -267,6 +327,84 @@ def gdb_install_intervals(
     return {"installed": installed, "skipped": sorted(missing), "failed": []}
 
 
+def gdb_install_gc_track(groot: str, track: str = "seq.G_or_C", *, overwrite: bool = False) -> int:
+    """Create the per-base G or C track of a database from its sequence.
+
+    The track is Sparse, as ``seq.G_or_C`` of the Tanay lab databases: one
+    1 bp interval with value 1 at every G or C (either case) and nothing
+    elsewhere, so the ``sum`` of a window is its number of G and C bases.
+    Nothing is downloaded. The track takes 20 bytes per G or C base, about
+    25 GB for hg38.
+
+    Parameters
+    ----------
+    groot : str
+        Path to an existing misha database; it becomes the current database.
+    track : str, default "seq.G_or_C"
+        Name of the track to create.
+    overwrite : bool, default False
+        Replace an existing track of this name instead of raising.
+
+    Returns
+    -------
+    int
+        The number of G and C bases, which is the number of intervals written.
+
+    Raises
+    ------
+    ValueError
+        If the track exists and ``overwrite`` is False.
+
+    See Also
+    --------
+    gdb_build_genome, gdb_install_intervals
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> pm.gdb_install_gc_track("/data/mm39")  # doctest: +SKIP
+    >>> pm.gvtrack_create("gc", "seq.G_or_C", "sum")  # doctest: +SKIP
+    """
+    import numpy as np
+
+    import pymisha as pm
+
+    from .. import _shared
+    from .. import tracks as _tracks
+    from ..figwig import _SPARSE_RECORD, _SPARSE_SIGNATURE
+
+    pm.gdb_init(str(groot))
+    if overwrite and pm.gtrack_exists(track):
+        pm.gtrack_rm(track, force=True)
+    chroms = pm.gintervals_all()
+    step = 1 << 24  # bases read at a time
+    total = 0
+    with _tracks._atomic_track_create(track) as stage_dir, _shared._with_umask():
+        stage_dir.mkdir()
+        for chrom, size in zip(chroms["chrom"], chroms["end"], strict=True):
+            with open(stage_dir / str(chrom), "wb") as fh:
+                fh.write(_SPARSE_SIGNATURE)
+                for start in range(0, int(size), step):
+                    seq = pm.gseq_extract(pm.gintervals(chrom, start, min(start + step, int(size))))[0]
+                    bases = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+                    pos = np.flatnonzero(np.isin(bases, np.frombuffer(b"GCgc", dtype=np.uint8))) + start
+                    rec = np.empty(len(pos), dtype=_SPARSE_RECORD)
+                    rec["start"], rec["end"], rec["value"] = pos, pos + 1, 1
+                    rec.tofile(fh)
+                    total += len(pos)
+    root = _tracks._target_root()
+    _tracks._write_created_attrs_at_path(
+        _tracks._track_dir_for_create(track),
+        "contains 1 for when sequence (on strand 1) starts with [GC]",
+        f'gdb_install_gc_track(groot, "{track}")',
+    )
+    _tracks._pm_dbreload(root, tracks=[track])
+    if _tracks._db_is_indexed(root):
+        _tracks._index_created_track(track, remove_old=True)
+        _tracks._pm_dbreload(root, tracks=[track])
+    return total
+
+
 def gdb_build_genome(
     name: str,
     *,
@@ -275,6 +413,9 @@ def gdb_build_genome(
     sets: tuple[str, ...] = (),
     prefix: str = "",
     gene_sets: dict[str, str] | None = None,
+    naming: str | None = None,
+    blacklist: str | None = None,
+    gc_track: bool = False,
     gtf_priority: tuple[str, ...] = (
         "ncbiRefSeq", "refGene", "ensGene", "augustus", "xenoRefGene",
     ),
@@ -308,13 +449,18 @@ def gdb_build_genome(
         Highest-priority registry YAML file. Must exist if provided.
     sets : tuple of str, optional
         Interval sets to install after the sequence is in place, any of
-        ``("genes","rmsk","cgi","cytoband")``; only ``ucsc``, ``ucsc-hub``
-        and ``ncbi`` recipes provide them. Default ``()`` skips the
-        install step.
+        ``("genes","rmsk","cgi","cytoband","blacklist")``; only ``ucsc``,
+        ``ucsc-hub`` and ``ncbi`` recipes provide them. Default ``()``
+        skips the install step.
     prefix : str, default ""
         Prefix forwarded to ``gdb_install_intervals``.
     gene_sets : dict, optional
         Forwarded to ``gdb_install_intervals``.
+    naming, blacklist : str, optional
+        Forwarded to ``gdb_install_intervals``.
+    gc_track : bool, default False
+        If True, also create the ``seq.G_or_C`` track with
+        ``gdb_install_gc_track``.
     gtf_priority : tuple of str
         Forwarded to ``gdb_install_intervals``.
     chrom_naming : str, optional
@@ -378,6 +524,8 @@ def gdb_build_genome(
             sets=sets,
             prefix=prefix,
             gene_sets=gene_sets,
+            naming=naming,
+            blacklist=blacklist,
             gtf_priority=gtf_priority,
             target_chroms=target_chroms,
             target_lengths=target_lengths,
@@ -387,5 +535,8 @@ def gdb_build_genome(
             verbose=verbose,
         )
 
+    if gc_track:
+        gdb_install_gc_track(str(groot))
 
-__all__ = ["gdb_build_genome", "gdb_install_intervals"]
+
+__all__ = ["gdb_build_genome", "gdb_install_gc_track", "gdb_install_intervals"]

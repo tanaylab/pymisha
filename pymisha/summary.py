@@ -54,6 +54,14 @@ def _cpp_vtracks(exprs: list[str], user_vars: dict[str, Any]) -> dict[str, dict[
     return _build_vtracks_dict(used)
 
 
+def _log_python_path(func: str, exprs: list[str], user_vars: dict[str, Any]) -> None:
+    """Records that func evaluates exprs in Python, in one process (where _cpp_vtracks is None)."""
+    from .extract import _python_path_reason
+
+    vtracks = {vt for e in exprs for vt in _find_vtracks_in_expr(e)}
+    _shared._log_one_process(func, _python_path_reason(vtracks, user_vars))
+
+
 def _vtrack_scope(exprs: list[str], intervals: Any, iterator: Any, vtracks: dict[str, Any]) -> tuple[Any, Any]:
     """The scope and iterator of exprs, which use vtracks, as the Python path chooses them: an
     implicit iterator comes from the physical tracks if there are any, else from the sources of
@@ -284,6 +292,7 @@ def gdist(
         return result
 
     # Streaming vtrack path: extract and bin values in chunks to keep memory bounded.
+    _log_python_path("gdist", exprs, all_user_vars)
     result = _gdist_vtrack_streaming(
         exprs,
         breaks_list,
@@ -1122,6 +1131,7 @@ def gsummary(
         raise TypeError("Unexpected pm_summary result type")
 
     # Streaming path for vtracks / user vars
+    _log_python_path("gsummary", [expr], user_vars)
     return _gsummary_vtrack_streaming(
         expr,
         intervals,
@@ -1258,6 +1268,7 @@ def gquantiles(
             quantiles = _numpy.asarray(result, dtype=float)
         return _pandas.Series(_positive_zero(quantiles), index=pct)
 
+    _log_python_path("gquantiles", [expr], user_vars)
     quantiles, estimated = _gquantiles_vtrack_streaming(
         expr,
         pct,

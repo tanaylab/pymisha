@@ -44,6 +44,15 @@ void extract_sub_intervals(const std::vector<SplitInterval> &split, std::vector<
 std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &intervals, int64_t range_split_bin,
                                                   int64_t iterator_policy, bool split_by_bp = false);
 
+// plan_kids() for the scan of scanner (after its prepare()) in the pymisha function func. A scan
+// that evaluates an expression in Python runs in this process, since a kid's scan does not call
+// into Python: no plan, and where plan_kids() gives one, an INFO record of the
+// "pymisha.multitasking" logger says that func ran in one process and why.
+class PMTrackExprScanner;
+std::vector<std::vector<SplitInterval>> plan_scan_kids(const char *func, const PMTrackExprScanner &scanner,
+                                                       const std::vector<GInterval> &intervals, int64_t range_split_bin,
+                                                       int64_t iterator_policy, bool split_by_bp = false);
+
 // Runs work() in a forked kid and ends the kid: _exit(0), or _exit(1) once the error is handed to the
 // parent. No exception leaves it for the caller's frames, whose destructors would call into Python.
 template <typename F>

@@ -13,3 +13,4 @@ Complete API reference for pymisha. Functions are organized by category.
 | [Liftover](liftover.md) | Convert coordinates between genome assemblies |
 | [Sequence Analysis](sequence.md) | Extract and analyze DNA sequences, import and export motif matrices |
 | [Genome Synthesis](synthesis.md) | Train generative models and sample synthetic genomes |
+| [Machine Learning](ml.md) | Chromosome splits, window samplers and a batch-level dataset for sequence models |

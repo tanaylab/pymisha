@@ -357,14 +357,8 @@ PyObject *pm_track_pack_per_chrom_to_indexed(PyObject *self, PyObject *args)
         if (rename(idx_path_tmp.c_str(), idx_path.c_str()) != 0)
             verror("Failed to rename %s to %s: %s", idx_path_tmp.c_str(), idx_path.c_str(), strerror(errno));
 
-        // Note: per-chrom files are NOT removed. pymisha's set_vars dispatcher
-        // currently checks per-chrom-file existence before delegating to the
-        // GenomeTrack reader, so tracks still need per-chrom files alongside
-        // track.idx + track.dat to be readable. This mirrors the convention
-        // that pm_track_convert_to_indexed uses (remove_old=False by default).
-        // The unused `chr_files_to_remove` list is retained for symmetry with
-        // the R kernel and as a hook for a future read-path fix.
-        (void)chr_files_to_remove;
+        // The packed per-chrom files are removed, as R's gtrack_pack_per_chrom_to_indexed does
+        for (const string &p : chr_files_to_remove) unlink(p.c_str());
 
         Py_RETURN_NONE;
     } catch (TGLException &e) {

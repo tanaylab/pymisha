@@ -857,8 +857,7 @@ PyObject *pm_track_create_expr(PyObject *self, PyObject *args)
         // writes an indexed database's track.dat in one process; pymisha writes the per-chromosome
         // files there too, and converts them after, so it multitasks on both formats.
         std::vector<std::vector<SplitInterval>> plan;
-        if (scanner.kid_can_scan())
-            plan = plan_kids(intervals, 0, 0);
+        plan = plan_scan_kids("gtrack_create", scanner, intervals, 0, 0);
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, 0)) {
             fork_kids(plan, get_progress_cb_local(py_config),
@@ -1481,8 +1480,7 @@ PyObject *pm_smooth(PyObject *self, PyObject *args)
         // As R misha's gtrack.smooth: kids of whole chromosomes, each smoothing its chromosomes into
         // their files (a chromosome is smoothed from its start to its end in one process)
         std::vector<std::vector<SplitInterval>> plan;
-        if (scanner.kid_can_scan())
-            plan = plan_kids(intervals, 0, 0);
+        plan = plan_scan_kids("gtrack_smooth", scanner, intervals, 0, 0);
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, 0)) {
             fork_kids(plan, nullptr, [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &) {
