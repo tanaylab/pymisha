@@ -468,6 +468,17 @@ std::unique_ptr<PMTrackExpressionIterator> PMTrackExprScanner::create_expr_itera
     }
 }
 
+int64_t PMTrackExprScanner::implicit_iterator(std::string &track_path)
+{
+    std::unique_ptr<PMTrackExpressionIterator> it = create_expr_iterator(std::vector<GInterval>(), 0);
+    if (const PMFixedBinIterator *fixed = dynamic_cast<const PMFixedBinIterator *>(it.get()))
+        return fixed->get_bin_size();
+    if (dynamic_cast<const PMIntervalsIterator *>(it.get()))
+        return -1;
+    track_path = m_expr_vars.first_track_path();
+    return 0;
+}
+
 void PMTrackExprScanner::check(const std::vector<std::string> &exprs, ValType valtype, PyObject *py_vtracks)
 {
     m_track_exprs = exprs;

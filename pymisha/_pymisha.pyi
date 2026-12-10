@@ -349,6 +349,10 @@ def pm_intervals_all() -> dict[str, np.ndarray]:
     Returns PMDataFrame dict (chrom, start, end).
     """
 
+def pm_implicit_iterator(exprs: list[str], vtracks: dict[str, Any] | None = ..., /) -> int | str | None:
+    """The iterator gextract's scan creates with no iterator: a bin size, a Sparse or Array
+    track directory, or None for the scope intervals."""
+
 def pm_iterate(
     intervals: Any,
     iterator: int | float | None = ...,

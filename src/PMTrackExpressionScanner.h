@@ -113,6 +113,10 @@ public:
     // Get expression variables
     const PMTrackExpressionVars &get_expr_vars() const { return m_expr_vars; }
 
+    // The iterator an implicit policy (0) creates, after check(): its bin size (> 0), 0 for the
+    // intervals of track_path (Sparse or Array), or -1 for the scope intervals
+    int64_t implicit_iterator(std::string &track_path);
+
     // Enable/disable progress reporting
     void report_progress(bool do_report) { m_do_report_progress = do_report; }
     void set_progress_callback(PyObject *cb);

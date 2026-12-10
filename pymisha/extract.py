@@ -278,6 +278,45 @@ def _default_vtrack_iterator(intervals, iterator, exprs, used_vtracks):
     return intervals, it
 
 
+def _implicit_iterator(exprs):
+    """The iterator gextract uses for 1D expressions with iterator=None and no variables of the
+    caller: a bin size, a track name (a Sparse or Array track, whose intervals are iterated), or
+    None for the scope intervals. Raises gextract's errors. The same steps as gextract, which the
+    torch path (_gpu) follows."""
+    from .expr import _parse_expr_vars
+
+    track_names = _track_names_set()
+    used_tracks: set[str] = set()
+    used_vtracks: set[str] = set()
+    for e in exprs:
+        _, expr_tracks, expr_vtracks, _ = _parse_expr_vars(e, track_names, set(_shared._VTRACKS))
+        used_tracks.update(expr_tracks)
+        used_vtracks.update(expr_vtracks)
+    if used_vtracks:
+        _check_dense_bin_sizes(exprs, used_vtracks)
+        it = _infer_iterator_from_vtracks(used_vtracks)
+        if it is not None:
+            return it
+    if not used_tracks:
+        _check_seq_vtrack_iterator(exprs, used_vtracks)
+        _check_df_vtrack_iterator(exprs, used_vtracks)
+    if not used_vtracks or _can_vtracks_use_cpp(used_vtracks):
+        it = _pymisha.pm_implicit_iterator(list(exprs), _build_vtracks_dict(used_vtracks) if used_vtracks else None)
+    elif used_tracks:
+        it = _pymisha.pm_implicit_iterator(list(used_tracks))
+    elif len(exprs) == 1:
+        raise ValueError(f'Cannot implicitly determine iterator policy:\ntrack expression "{exprs[0]}" does not '
+                         "contain any tracks.")
+    else:
+        raise ValueError("Cannot implicitly determine iterator policy: track expressions do not contain any tracks.")
+    if isinstance(it, str):     # a track directory: its name
+        from .tracks import _track_dir
+
+        real = os.path.realpath(it)
+        it = next((t for t in sorted(used_tracks) if os.path.realpath(str(_track_dir(t))) == real), it)
+    return it
+
+
 # Functions eligible for C++ inline vtrack evaluation (no filter required)
 _CPP_SEQ_FUNCS = {
     "pwm",
@@ -2827,6 +2866,7 @@ def gextract(
     band: tuple[int, int] | tuple[float, float] | None = None,
     vars: dict[str, Any] | None = None,
     intervals_join: str = "id",
+    device: Any = None,
     **kwargs: Any,
 ) -> pd.DataFrame | None:
     """Return evaluated track expression values for each iterator interval.
@@ -2871,6 +2911,13 @@ def gextract(
           Not supported with ``file=`` or ``intervals_set_out=``.
           Supported attach dtypes: numeric, bool, string, category.
         - ``"none"``: drop ``intervalID``, attach nothing.
+    device : str or torch.device, optional
+        Compute the values with torch on this device (``"cuda"``, ``"cpu"``), as
+        :func:`gextract_torch` does, and return the same DataFrame. Needs torch; only
+        1D intervals, the functions :func:`gextract_torch` supports, and none of
+        ``band``, ``vars``, ``file`` or ``intervals_set_out``; an expression cannot use
+        variables of the caller (``UnsafeExpressionError``). Tracks stay in the device's
+        memory between calls. Default None: the CPU path.
     **kwargs
         Additional keyword arguments:
 
@@ -2935,6 +2982,15 @@ def gextract(
     5
     """
     _checkroot()
+
+    if device is not None:
+        bad = [k for k, v in (("band", band), ("vars", vars), ("file", kwargs.get("file")),
+                              ("intervals_set_out", kwargs.get("intervals_set_out"))) if v is not None]
+        if bad or intervals_join != "id":
+            raise ValueError(f"gextract(device=...) does not support {', '.join(bad) or 'intervals_join'}")
+        from ._gpu import _gextract_frame
+
+        return _gextract_frame(expr, intervals, iterator, colnames, device)
 
     # Capture caller namespace for user variable resolution (the caller of _suggest_file_output's
     # wrapper)

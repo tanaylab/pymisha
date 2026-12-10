@@ -141,7 +141,13 @@ with mp.get_context("fork").Pool(8) as pool:
 
 Measured on hg38 over NFS, 2 kb windows, 5 Dense tracks, 32 bp bins, batch 64, files in the page cache (`dev/benchmarks/bench_ml_hg38.py`):
 
-THROUGHPUT_TABLE
+| windows/s | 0 workers | 1 | 4 | 16 |
+|---|---|---|---|---|
+| `torch_loader`, tensors in the parent | 6,064 | 5,178 | 13,424 | 25,670 |
+| `gextract_windows`, 64 windows a call | | 1,306 | 4,423 | 11,659 |
+| `gextract_windows`, 512 windows a call | | 7,430 | 21,693 | 64,759 |
+
+The node was shared (load average 22 to 61 during the run), so the numbers vary by tens of percent.
 
 Two things decide the first epoch:
 
@@ -151,3 +157,120 @@ Two things decide the first epoch:
 ## Genome-wide targets on disk
 
 For models trained on tiles of the whole genome with many tracks (Borzoi-style), extracting every batch from the tracks repeats work in every epoch. `pm.gextract_to_npy(tracks, binsize, path)` writes the binned values once, one memory-mappable `(n_bins, n_tracks)` `.npy` file per chromosome plus a `metadata.json`. `WindowDataset` does not read such a cache yet: slice the arrays for `y` by `meta["signal_start"] // binsize` and take `x` from `pm.gseq_onehot(meta)`.
+
+## Values on a GPU
+
+With torch installed, `pm.gextract_torch` computes track expressions with torch on a GPU (or the CPU) and returns tensors; `pm.gextract(..., device="cuda")` returns the usual DataFrame. A track is read into the device's memory at its first use and kept there, so later calls over any intervals are a gather:
+
+```python
+v = pm.gextract_torch(["vt", "np.log2(1 + atac)"], intervals, iterator=32, device="cuda")
+v["vt"], v["chrom"], v["start"], v["intervalID"]      # tensors, in gextract's row order
+df = pm.gextract("vt", intervals, iterator=32, device="cuda")
+```
+
+Dense and Sparse tracks, the vtrack functions avg, sum, min, max, nearest, stddev, quantile, exists, size, first, last, lse, sample, pwm and pwm.max, shifts and filters are supported; anything else raises `NotImplementedError`. With `dtype="float32"` the values are gextract's, except within float rounding for lse and pwm; quantile is exact where gextract samples windows of more than 10000 values, and sample uses torch's generator. On an L40S, 16,384 windows of 2 kb in 32 bp bins (1M bins) were 48-93x faster than gextract in one process for Dense vtracks, 8-20x for Sparse ones, 51-62x for pwm, and 4-31x for vtracks with a filter (`dev/benchmarks/results/gpu_ops/hg38_cuda.json`).
+
+`pm.GpuWindows` keeps the genome and binned targets on the device and gathers training batches there, with reverse complement and shift jitter:
+
+```python
+src = pm.GpuWindows({"plus": "cage_plus", "minus": "cage_minus", "atac": "atac"}, binsize=32,
+                    seq="2bit", dtype="float16", device="cuda", cache_dir="/scratch/gpucache")
+for epoch in range(10):
+    for x, y in src.batches(train_windows, batch_size=64, rc=True, shift=3, crop=8,
+                            strand_pairs=[("plus", "minus")], epoch=epoch):
+        ...   # x (64, 4, L), y (64, 3, L / 32 - 16), on the device
+```
+
+The targets are evaluated once over the genome at `binsize`, so the windows must start on the bin grid. The order of the windows and the random draws depend only on `seed` and `epoch`. hg38 at one byte per base takes 3.1 GB, a quarter of that with `seq="2bit"`; each target takes 2 bytes per bin in float16 (190 MB per track at 32 bp). `cache_dir` keeps the decoded tracks and sequence on a local disk for the next session.
+
+
+## Edited sequences for model interpretation
+
+In-silico perturbation scores a model on windows whose sequence was edited: every substitution of a region, a motif written in, a site shuffled, a segment inserted. `pm.gseq_extract_edited` builds such a batch on the device in one call. The edits are a DataFrame, one edit per row, made by the `gseq_edit_*` functions and joined with `pandas.concat`:
+
+| function | edit |
+|---|---|
+| `gseq_edit_implant(row, start, seqs)` | write sequences over the bases they cover (substitution, motif) |
+| `gseq_edit_insert(row, pos, seqs)` | insert sequences before a position |
+| `gseq_edit_delete(row, start, end)` | delete a span |
+| `gseq_edit_transplant(row, start, end, source)` | replace a span by a copy of other intervals of the genome (`strand` -1: reverse complement) |
+| `gseq_edit_revcomp(row, start, end)` | reverse complement a span in place |
+| `gseq_edit_shuffle(row, start, end, k=2)` | shuffle a span keeping its k-mer counts |
+| `gseq_edit_ism(intervals, start, end)` | the three substitutions at every position of a region, one output row each |
+
+`row` is the output row an edit belongs to. Every output row is one window with its own edits, so to score several variants of a window, repeat it:
+
+```python
+import pandas as pd
+import pymisha as pm
+
+window = pm.gintervals("chr8", 10_000_000, 10_000_000 + 1024)
+ed = pd.concat([pm.gseq_edit_implant(1, 10_000_500, "TGACTCA"),      # row 1: a motif
+                pm.gseq_edit_shuffle(2, 10_000_480, 10_000_540)])     # row 2: a shuffled site
+x = pm.gseq_extract_edited(window.iloc[[0, 0, 0]], ed, onehot=True, device="cuda")   # (3, 4, 1024); row 0 unedited
+```
+
+The result is `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or with `onehot=True` a float32 `(n, 4, L)` as `gseq_onehot`; `x.transpose(1, 2)` gives `(n, L, 4)`. The genome is read into the device's memory once, the copy `gextract_torch` keeps there; that first call took 28 s for hg38 on an L40S node. Positions are chromosome coordinates on the plus strand, and the windows must lie inside their chromosomes; for windows given as strings or as an array of codes (sequences that are not in the genome) they are offsets. Edits of one row must not overlap.
+
+**Length changes.** Every row keeps the window's length. After an insertion, a deletion, or a transplant of another length, `anchor` says which position stays in place (`"left"`, `"right"`, `"center"`, or positions; the names are genomic, also on strand -1 rows); sequence on the other side moves and the far edge of the window takes in or drops bases. `maps=True` also returns `ref_pos` (the reference position of every output base, -1 for edited bases) and `edit_id` (the edit that wrote it, as its 0-based position in the edits DataFrame), to align model outputs with reference coordinates.
+
+**Saturation mutagenesis** of the central 320 bp of 8 windows of 1,024 bp, 7,680 sequences, scored in batches:
+
+```python
+ed = pm.gseq_edit_ism(windows, 352, 672)                  # ed["window"]: the window of each output row
+for lo in range(0, len(ed), 512):
+    e = ed.iloc[lo:lo + 512]
+    x = pm.gseq_extract_edited(windows.iloc[e["window"]], e.assign(row=e["row"] - lo), onehot=True, device="cuda")
+    ...                                                   # model(x); the substitution is e["start"], e["seq"]
+```
+
+**A motif at several offsets**, with a control of the same bases in another order:
+
+```python
+offsets = np.array([-400, -300, -200, -100, 0, 100, 200, 300, 400])
+row = np.arange(len(offsets))
+at = centre + offsets - len(consensus) // 2
+ed = pd.concat([pm.gseq_edit_implant(row, at, consensus),
+                pm.gseq_edit_implant(row + len(offsets), at, permuted)])
+x = pm.gseq_extract_edited(tile.iloc[np.zeros(2 * len(offsets), int)], ed, onehot=True, device="cuda")
+```
+
+A motif instance drawn from a PWM instead of its consensus: `pm.gseq_pwm_sample(pssm, n)`.
+
+**Two sites alone and together** (wild type, A, B, A and B), each replaced by background sequence sampled from a gsynth model. Because the edits are a table, A in the double variant is the same draw as in the single one:
+
+```python
+sites = pd.DataFrame({"chrom": chrom, "start": [a_start, b_start], "end": [a_end, b_end]})
+sample_a, sample_b = pm.gsynth_sample(model, intervals=sites, seed=60427)
+ed = pd.concat([pm.gseq_edit_implant([1, 3], a_start, sample_a),
+                pm.gseq_edit_implant([2, 3], b_start, sample_b)])
+x = pm.gseq_extract_edited(window.iloc[[0, 0, 0, 0]], ed, onehot=True, device="cuda")
+```
+
+`pm.gsynth_sample(..., device="cuda")` returns whole sampled windows as codes on the device, which `gseq_extract_edited` takes as windows.
+
+**An insertion scan**: a spacer of L bp inserted at x, the window clipped at its far left so that everything right of x stays in place:
+
+```python
+grid = pd.DataFrame([(x, n) for x in range(10, 501, 10) for n in (10, 20, 40, 80, 160) if n <= x], columns=["x", "L"])
+ed = pm.gseq_edit_insert(grid.index + 1, window_start + grid["x"], [spacer[:n] for n in grid["L"]])   # row 0: baseline
+x = pm.gseq_extract_edited(window.iloc[np.zeros(len(grid) + 1, int)], ed, anchor="right", onehot=True, device="cuda")
+```
+
+**Sequences that are not in the genome**, such as the states of an optimization: `states` is an `(n_chains, L)` array of codes, and each variant gets `m` substitutions.
+
+```python
+variants = np.repeat(states, 500, axis=0)                               # 500 variants per chain
+pos = np.argpartition(rng.random(variants.shape, dtype=np.float32), m - 1, axis=1)[:, :m]
+alt = (np.take_along_axis(variants, pos, 1) + rng.integers(1, 4, pos.shape)) % 4
+ed = pm.gseq_edit_implant(np.repeat(np.arange(len(variants)), m), pos.ravel(), np.array(list("ACGT"))[alt.ravel()])
+x = pm.gseq_extract_edited(variants, ed, onehot=True, device="cuda")
+```
+
+With the states already in an array, a plain `variants[rows, pos] = alt` does the same; the table earns its keep when edits have lengths, sources or length changes.
+
+Notes:
+
+- `gseq_edit_shuffle` with `k >= 2` draws with `gseq_shuffle` on the CPU and copies the short segments to the device; `k=1` is drawn on the device.
+- An edit that must be applied to the result of another edit of the same bases takes two calls: give the first result (codes) as the windows of the second, with offsets as positions.
+- Building the batch is a small part of scoring it. On an L40S, 16,384 windows of 1,024 bp with one 12 bp implant each took 1.7 ms to make the edits and 8.6 ms to apply them (`dev/benchmarks/results/gpu_edit/bench3.json`), against 221 ms for a numpy construction with its one-hot on the CPU and the copy to the card (`bench2.json`); a model takes seconds for the same batch, so expect a few percent of a scoring run.

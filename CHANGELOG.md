@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.29.0 (2026-12-10)
+
+### Features
+
+* `gextract_torch()` and `gextract(..., device=)`: evaluate track expressions on a GPU with torch; tracks stay in device memory between calls.
+* `GpuWindows`: training batches of sequence and binned targets served from the GPU, with reverse complement, shift jitter and cropping.
+* `gseq_extract_edited()` with `gseq_edit_implant()`, `gseq_edit_insert()`, `gseq_edit_delete()`, `gseq_edit_transplant()`, `gseq_edit_revcomp()`, `gseq_edit_shuffle()` and `gseq_edit_ism()`: batches of edited sequences on a GPU, for in-silico perturbation of sequence models.
+* `gseq_pwm_sample()` draws sequences from a PWM; `gsynth_sample(device=)` returns samples on the GPU.
+
 ## v0.28.2 (2026-12-10)
 
 ### Fixes

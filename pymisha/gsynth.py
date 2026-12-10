@@ -1484,7 +1484,8 @@ def gsynth_sample(
     allow_parallel: bool = True,
     num_cores: int | None = None,
     max_chunk_size: int | None = None,
-) -> list[str] | None:
+    device: _Any = None,
+) -> _Any:
     """Sample synthetic genome sequences from a trained model.
 
     Generates a synthetic genome by sampling from a trained stratified
@@ -1586,13 +1587,20 @@ def gsynth_sample(
         unstratified model), so that the track values of a chunk fit in one
         extraction; a single row of more bins than
         ``CONFIG['max_data_size']`` still exceeds it.
+    device : str or torch.device, optional
+        Return the sequences as a torch tensor of codes on this device
+        (``"cuda"``, ``"cpu"``), shape ``(n, L)``, A=0, C=1, G=2, T=3 and N=4,
+        for example as the windows of :func:`gseq_extract_edited`.  The
+        intervals must have one length and *output* must be ``None``.  The
+        sequences are those of the same call without *device*: they are
+        sampled on the CPU and copied.
 
     Returns
     -------
-    list of str or None
+    list of str, tensor or None
         List of nucleotide strings when *output* is ``None`` or
-        *output_format* is ``"vector"``.  ``None`` otherwise (output is
-        written to file).
+        *output_format* is ``"vector"``; a tensor with *device*.  ``None``
+        otherwise (output is written to file).
 
     Raises
     ------
@@ -1617,7 +1625,37 @@ def gsynth_sample(
     ... )
     >>> len(seqs[0])
     1000
+
+    As codes on a torch device, the same sequences:
+
+    >>> import pytest
+    >>> torch = pytest.importorskip("torch")
+    >>> iv = pm.gintervals(["1", "1"], [0, 5000], [1000, 6000])
+    >>> x = pm.gsynth_sample(model, intervals=iv, seed=60427, device="cpu")
+    >>> x.shape, x.dtype
+    (torch.Size([2, 1000]), torch.uint8)
     """
+    if device is not None:
+        if output is not None:
+            raise ValueError("device returns the sequences as a tensor; output must be None")
+        # ponytail: sampled by the C++ sampler on the CPU and copied to the device, so the
+        # sequences are those of the call without device. A sampler on the device would pay
+        # only if the copy of long samples shows up in a profile.
+        from ._gpu import _device, _torch
+        from ._gpu_edit import encode
+
+        iv: _Any = gintervals_all() if intervals is None else _maybe_load_intervals_set(intervals)
+        if len(set((iv["end"] - iv["start"]).tolist())) > 1:
+            raise ValueError("device needs intervals of one length")
+        seqs = gsynth_sample(model, None, intervals=intervals, iterator=iterator, mask_copy=mask_copy,
+                             preserve_n=preserve_n, n_samples=n_samples, seed=seed, bin_merge=bin_merge,
+                             cell_merge=cell_merge, allow_parallel=allow_parallel, num_cores=num_cores,
+                             max_chunk_size=max_chunk_size)
+        codes, lens = encode(seqs)
+        if len(set(lens.tolist())) > 1:
+            raise ValueError("device needs intervals of one length")
+        return _torch().as_tensor(codes, device=_device(device)).view(len(seqs), -1)
+
     _checkroot()
 
     if not isinstance(model, GsynthModel):

@@ -1818,6 +1818,43 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
     }
 }
 
+// Called from Python as: pm_implicit_iterator(exprs[, vtracks]): the iterator gextract's scan
+// creates for these expressions with no iterator, raising its errors: a bin size (int), the path
+// of a Sparse or Array track whose intervals are iterated (str), or None for the scope intervals
+PyObject *pm_implicit_iterator(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(true);
+        PyObject *py_exprs = NULL;
+        PyObject *py_vtracks = NULL;
+        if (!PyArg_ParseTuple(args, "O|O", &py_exprs, &py_vtracks) || !PyList_Check(py_exprs))
+            verror("Invalid arguments to pm_implicit_iterator");
+        std::vector<std::string> exprs;
+        for (Py_ssize_t i = 0; i < PyList_Size(py_exprs); ++i) {
+            PyObject *item = PyList_GetItem(py_exprs, i);
+            if (!PyUnicode_Check(item))
+                verror("Expression list must contain only strings");
+            exprs.push_back(PyUnicode_AsUTF8(item));
+        }
+        PMTrackExprScanner scanner;
+        scanner.prepare(exprs, PMTrackExprScanner::REAL_T, 0, py_vtracks == Py_None ? NULL : py_vtracks);
+        std::string path;
+        int64_t r = scanner.implicit_iterator(path);
+        if (r > 0)
+            return PyLong_FromLongLong(r);
+        if (r == 0)
+            return PyUnicode_FromString(path.c_str());
+        Py_INCREF(Py_None);
+        return Py_None;
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return NULL;
+    }
+}
+
 // Called from Python as: pm_iterate(intervals, iterator, config)
 PyObject *pm_iterate(PyObject *self, PyObject *args)
 {

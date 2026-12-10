@@ -10,6 +10,8 @@ Specialized recipes that aren't part of the everyday flow. Read [`pymisha-core.m
 - [4. Sequence and PWM (motif) tracks](#4-sequence-and-pwm-motif-tracks)
 - [5. Bulk import and export](#5-bulk-import-and-export)
 - [6. Training data for sequence models (`pymisha.ml`)](#6-training-data-for-sequence-models-pymishaml)
+- [6b. Values and batches on a GPU (torch)](#6b-values-and-batches-on-a-gpu-torch)
+- [6c. Edited sequences for model interpretation (torch)](#6c-edited-sequences-for-model-interpretation-torch)
 - [7. Side topics (pointers)](#7-side-topics-pointers)
 
 ## 1. Meta-profile around peak centers
@@ -477,9 +479,9 @@ for x, y, meta in loader: ...
 | Function | Returns | Notes |
 |---|---|---|
 | `pm.gsplit_chroms(val, test, folds, seed, chroms)` | `ChromSplit(train, val, test, folds)` | Default chromosomes: no underscore in the name (`_random`, `_alt`, `_fix`, `chrUn_`), not `Un*`, not `chrM`/`MT`. With `folds=k`, `val`/`test` are fold numbers (default 1 and 0). |
-| `pm.gsample_tiles(width, stride, chroms, exclude, max_n_frac)` | intervals | Whole windows from 0; `max_n_frac` reads every tile's sequence (hg38: TILES_COST). |
+| `pm.gsample_tiles(width, stride, chroms, exclude, max_n_frac)` | intervals | Whole windows from 0; `max_n_frac` reads every tile's sequence (hg38: 16,607 tiles of 524 kb in about 40 s, 1.43M tiles of 2 kb in 14 s). |
 | `pm.gsample_random(n, width, chroms, exclude, seed)` | intervals | `gintervals_random` up to the chromosome ends, seeded on any genome. |
-| `pm.gsample_matched(intervals, n_per, match="gc", bins, chroms, exclude, seed)` | intervals + `gc` | Equal-width input; background does not overlap the input. hg38, 10,000 windows of 2 kb: MATCHED_COST. |
+| `pm.gsample_matched(intervals, n_per, match="gc", bins, chroms, exclude, seed)` | intervals + `gc` | Equal-width input; background does not overlap the input. hg38, 10,000 windows of 2 kb: 1.5 s. |
 | `ml.WindowDataset(intervals, tracks, width, binsize, signal_width, batch_size, shuffle, seed, drop_last, prefetch, split)` | `ds[i] -> (x, y, meta)` | `ds.intervals`, `ds.dropped`, `ds.spec`, `len(ds)` batches. |
 | `ml.torch_loader(ds, num_workers, **kw)` | `torch.utils.data.DataLoader` | Tensors for `x`, `y`; `meta` stays a DataFrame. |
 
@@ -493,8 +495,45 @@ Things to know:
 - **`set_epoch` before iterating; no `persistent_workers=True`** (workers are forked per pass and would keep the old epoch).
 - **`gdb_init` and `gvtrack_create` before `torch_loader`**: workers inherit them by fork. Expressions cannot use Python variables of the caller.
 - **Cold files dominate the first epoch on NFS**: about 20 ms per window and track until the track files are in the page cache. Pre-read them (`cat <track>.track/chr* > /dev/null`) or work from a local `pm.gdb_subset`.
-- hg38, 2 kb, 5 tracks, batch 64, warm: THROUGHPUT_LINE.
+- hg38, 2 kb, 5 tracks, batch 64, warm: `torch_loader` gave 6,064 windows/s with no workers, 13,424 with 4 and 25,670 with 16, on a shared node (`dev/benchmarks/results/ml_hg38.json`).
 - Genome-wide tiles with many tracks: write the targets once with `pm.gextract_to_npy` and memory-map them; `WindowDataset` does not read that cache (take `x` from `pm.gseq_onehot(meta)` and slice `y` yourself).
+
+## 6b. Values and batches on a GPU (torch)
+
+`pm.gextract_torch(expr, intervals, iterator, device=..., dtype=..., cache_dir=..., threads=...)` returns a dict of tensors (`chrom` as an index into `gintervals_all()`, `start`, `end`, `intervalID`, one float64 tensor per expression) in gextract's row order; `pm.gextract(..., device="cuda")` returns gextract's DataFrame. `pm.GpuWindows(targets, binsize, seq="uint8"|"2bit"|None, dtype, device, cache_dir, threads)` serves `(x, y)` training batches from `.batches(intervals, batch_size, shift, rc, crop, strand_pairs, seed, epoch)`; `.extract()` is `gextract_torch` on its device.
+
+- torch is imported on the first call only; `import pymisha` stays torch-free.
+- Supported: Dense and Sparse tracks, vtracks avg/sum/min/max/nearest/stddev/quantile/exists/size/first/last/lse/sample/pwm/pwm.max with shifts and filters, numpy functions in expressions. Anything else (Array tracks, 2D, `dim`, pwm `spat_*`, interval-source vtracks, `band`, `file=`) raises; fall back to `gextract`.
+- Tracks stay in device memory between calls and are re-read when their files change; `pymisha._gpu.clear()` frees them.
+- `dtype="float16"` refuses tracks with values past 65504; use `"bfloat16"` or `"float32"`.
+- `GpuWindows` windows: one width, a multiple of `binsize`, starting on the bin grid (targets are precomputed genome-wide at `binsize`). The shift moves the sequence only.
+- quantile is exact here; gextract samples windows of more than 10000 values, so the two can differ there.
+
+## 6c. Edited sequences for model interpretation (torch)
+
+`pm.gseq_extract_edited(intervals, edits, anchor="left", maps=False, onehot=False, device=...)` returns windows with edits applied as a tensor: `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or float32 `(n, 4, L)` with `onehot=True`. Edits are DataFrames (one edit per row, column `row` = output row), joined with `pd.concat`:
+
+```python
+ed = pd.concat([pm.gseq_edit_implant(1, pos, "TGACTCA"),        # write over the bases (substitution, motif)
+                pm.gseq_edit_insert(2, pos, "ACGT"),            # insert before pos
+                pm.gseq_edit_delete(3, pos, pos + 10),
+                pm.gseq_edit_transplant(4, pos, pos + 20, src),  # copy of other intervals; strand -1 = reverse complement
+                pm.gseq_edit_revcomp(5, pos, pos + 20),
+                pm.gseq_edit_shuffle(6, pos, pos + 20, k=2, seed=60427)])
+x = pm.gseq_extract_edited(window.iloc[[0] * 7], ed, onehot=True, device="cuda")    # row 0 is unedited
+
+ism = pm.gseq_edit_ism(windows, 352, 672)        # 3 substitutions per position, one output row each
+x = pm.gseq_extract_edited(windows.iloc[ism["window"]], ism, device="cuda")
+```
+
+- One window per output row: repeat a window (`iloc`) once per variant. `gseq_edit_ism` returns the `window` column for that.
+- Positions are chromosome coordinates for interval windows, offsets for windows given as strings or `(n, L)` codes.
+- Edits of one row must not overlap (raises). An insertion at the start of another edit is allowed; insertions at one position apply in the order of the DataFrame.
+- The window length is fixed. With insertions, deletions or transplants of another length, `anchor` (`"left"`, `"right"`, `"center"` or a position per row) is the position that stays in place; `maps=True` returns `ref_pos` and `edit_id` (0-based position in the edits DataFrame) per output base.
+- A `strand` of -1 or "-" in the windows reverse complements the row after editing; edit positions, implanted sequences and the anchor names stay genomic (plus strand). Windows must lie inside their chromosomes.
+- Payloads are strings: a consensus, `pm.gseq_pwm_sample(pssm, n)`, `pm.gsynth_sample(model, intervals=...)` (Markov background), `pm.gseq_shuffle`. `pm.gsynth_sample(..., device=)` returns whole windows as codes on the device.
+- Batches of a long table: slice the DataFrame and renumber `row` from 0 (`e.assign(row=e["row"] - lo)`).
+- For whole-genome FASTA edits use `ggenome_implant` / `ggenome_transplant`.
 
 ## 7. Side topics (pointers)
 

@@ -16,6 +16,18 @@ except PackageNotFoundError:
 import numpy as np  # noqa: F401
 
 from . import _shared, ml
+from ._gpu import GpuWindows, gextract_torch
+from ._gpu_edit import (
+    gseq_edit_delete,
+    gseq_edit_implant,
+    gseq_edit_insert,
+    gseq_edit_ism,
+    gseq_edit_revcomp,
+    gseq_edit_shuffle,
+    gseq_edit_transplant,
+    gseq_extract_edited,
+    gseq_pwm_sample,
+)
 from ._iterator_policy import CartesianGridSpec, FixedRectPolicy, IntervalsPolicy, TrackRectsPolicy
 from ._log import PymishaWarning
 from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
@@ -331,6 +343,17 @@ __all__ = [
     'gextract_matrix',
     'gextract_to_npy',
     'gextract_windows',
+    'gextract_torch',
+    'gseq_extract_edited',
+    'gseq_edit_implant',
+    'gseq_edit_insert',
+    'gseq_edit_delete',
+    'gseq_edit_transplant',
+    'gseq_edit_revcomp',
+    'gseq_edit_shuffle',
+    'gseq_edit_ism',
+    'gseq_pwm_sample',
+    'GpuWindows',
     'ExtractedWindows',
     'gextract_variants',
     'gscreen',

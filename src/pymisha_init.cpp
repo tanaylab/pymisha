@@ -112,6 +112,7 @@ PyObject *pm_clear_create_dir_override(PyObject *self, PyObject *args);
 PyObject *pm_set_create_parallel_writers(PyObject *self, PyObject *args);
 PyObject *pm_intervals_all(PyObject *self, PyObject *args);
 PyObject *pm_iterate(PyObject *self, PyObject *args);
+PyObject *pm_implicit_iterator(PyObject *self, PyObject *args);
 PyObject *pm_seed(PyObject *self, PyObject *args);
 PyObject *pm_rng_stream(PyObject *self, PyObject *args);
 PyObject *pm_test_df(PyObject *self, PyObject *args);
@@ -242,6 +243,7 @@ static PyMethodDef module_methods[] = {
     {"pm_set_create_parallel_writers", gcall<pm_set_create_parallel_writers>, METH_VARARGS, "Set thread-local worker count for empty-chrom file dispatch in pm_track_create_sparse"},
     {"pm_intervals_all", gcall<pm_intervals_all>, METH_VARARGS, "Get all genome intervals"},
     {"pm_iterate", gcall<pm_iterate>, METH_VARARGS, "Iterate intervals with iterator policy"},
+    {"pm_implicit_iterator", gcall<pm_implicit_iterator>, METH_VARARGS, "Iterator of an implicit policy"},
     {"pm_seed", gcall<pm_seed>, METH_VARARGS, "Set random seed"},
     {"pm_rng_stream", gcall<pm_rng_stream>, METH_VARARGS, "Let the following calls continue one random stream"},
     {"pm_vtrack_compute", gcall<pm_vtrack_compute>, METH_VARARGS, "Compute virtual track values"},

@@ -110,3 +110,4 @@ nav:
       - Sequence Analysis: api/sequence.md
       - Genome Synthesis: api/synthesis.md
       - Machine Learning: api/ml.md
+      - GPU: api/gpu.md
