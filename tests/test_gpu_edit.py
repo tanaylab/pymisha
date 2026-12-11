@@ -593,3 +593,24 @@ if __name__ == "__main__":
     if a.out:
         with open(a.out, "w") as f:
             json.dump(res, f, indent=1)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_pad_windows_past_chromosome_ends(dev):
+    pm.gdb_init_examples()
+    size = int(pm.gintervals_all().set_index("chrom").loc["chr1", "end"])
+    iv = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [-30, size - 70], "end": [70, size + 30]})
+    with pytest.raises(ValueError, match="pad=True"):
+        pm.gseq_extract_edited(iv, device=dev)
+    x, ref_pos, _ = pm.gseq_extract_edited(iv, pad=True, maps=True, device=dev)
+    ref = torch.from_numpy(pm.gseq_onehot(iv, pad=True)).float()
+    assert torch.equal(pm.gseq_extract_edited(iv, pad=True, onehot=True, device=dev).cpu(), ref)
+    assert (x[0, :30] == 4).all() and (x[1, 70:] == 4).all()
+    assert (ref_pos[0, :30] == -1).all() and ref_pos[0, 30].item() == 0
+    # an edit inside the chromosome, in a padded window
+    ed = pm.gseq_edit_implant([0, 1], [10, size - 20], "ACGT")
+    y = pm.gseq_extract_edited(iv, ed, pad=True, device=dev).cpu()
+    want = x.cpu().clone()
+    want[0, 40:44] = torch.tensor([0, 1, 2, 3], dtype=torch.uint8)
+    want[1, 50:54] = torch.tensor([0, 1, 2, 3], dtype=torch.uint8)
+    assert torch.equal(y, want)

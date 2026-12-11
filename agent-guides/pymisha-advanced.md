@@ -511,7 +511,7 @@ Things to know:
 
 ## 6c. Edited sequences for model interpretation (torch)
 
-`pm.gseq_extract_edited(intervals, edits, anchor="left", maps=False, onehot=False, device=...)` returns windows with edits applied as a tensor: `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or float32 `(n, 4, L)` with `onehot=True`. Edits are DataFrames (one edit per row, column `row` = output row), joined with `pd.concat`:
+`pm.gseq_extract_edited(intervals, edits, anchor="left", maps=False, onehot=False, pad=False, device=...)` returns windows with edits applied as a tensor: `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or float32 `(n, 4, L)` with `onehot=True`. Edits are DataFrames (one edit per row, column `row` = output row), joined with `pd.concat`:
 
 ```python
 ed = pd.concat([pm.gseq_edit_implant(1, pos, "TGACTCA"),        # write over the bases (substitution, motif)
@@ -530,7 +530,7 @@ x = pm.gseq_extract_edited(windows.iloc[ism["window"]], ism, device="cuda")
 - Positions are chromosome coordinates for interval windows, offsets for windows given as strings or `(n, L)` codes.
 - Edits of one row must not overlap (raises). An insertion at the start of another edit is allowed; insertions at one position apply in the order of the DataFrame.
 - The window length is fixed. With insertions, deletions or transplants of another length, `anchor` (`"left"`, `"right"`, `"center"` or a position per row) is the position that stays in place; `maps=True` returns `ref_pos` and `edit_id` (0-based position in the edits DataFrame) per output base.
-- A `strand` of -1 or "-" in the windows reverse complements the row after editing; edit positions, implanted sequences and the anchor names stay genomic (plus strand). Windows must lie inside their chromosomes.
+- A `strand` of -1 or "-" in the windows reverse complements the row after editing; edit positions, implanted sequences and the anchor names stay genomic (plus strand). Windows must lie inside their chromosomes, or pass `pad=True` for N past the ends (tiles at a chromosome's edges).
 - Payloads are strings: a consensus, `pm.gseq_pwm_sample(pssm, n)`, `pm.gsynth_sample(model, intervals=...)` (Markov background), `pm.gseq_shuffle`. `pm.gsynth_sample(..., device=)` returns whole windows as codes on the device.
 - Batches of a long table: slice the DataFrame and renumber `row` from 0 (`e.assign(row=e["row"] - lo)`).
 - For whole-genome FASTA edits use `ggenome_implant` / `ggenome_transplant`.

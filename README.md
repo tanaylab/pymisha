@@ -14,6 +14,29 @@ Python interface for [misha](https://github.com/tanaylab/misha) genomic database
 </td>
 </tr></table>
 
+## Use it from Claude Code or Codex
+
+Install the pymisha plugin from inside your agent, then ask it for what you need in plain words: it installs pymisha, sets up a genome and writes the code, following the pymisha guides.
+
+**Claude Code** (type in the session):
+
+```
+/plugin install pymisha --marketplace tanaylab/pymisha
+/reload-plugins
+```
+
+(Before Claude Code 2.1.275: `/plugin marketplace add tanaylab/pymisha`, then `/plugin install pymisha@pymisha`.)
+
+**Codex**: type `/plugins`, choose *Add marketplace*, enter `tanaylab/pymisha` and install `pymisha`. Or from a shell: `codex plugin marketplace add tanaylab/pymisha && codex plugin add pymisha@pymisha`. Start a new session to load it.
+
+Then, for example:
+
+> Install pymisha in this project's environment and open the example database.
+>
+> Get hg38 into /data/genomes and plot the GC content around TSSs.
+
+The plugin's `using-pymisha` skill has the agent read the guides that match your installed pymisha before it writes code; `importing-tracks` covers bringing bigWig, BED, BAM and other files in. More in [Using pymisha with an LLM agent](#using-pymisha-with-an-llm-agent).
+
 ## Features
 
 - **1D and 2D track support:** Dense, sparse, and 2D (rectangle/point) tracks with full CRUD operations.
@@ -141,25 +164,16 @@ See the [Creating Genome Databases](https://tanaylab.github.io/pymisha/tutorials
 
 ## Using pymisha with an LLM agent
 
-LLM coding agents (Claude Code, Copilot, Cursor) writing pymisha analysis code can pre-load these reference docs into context for fewer hallucinated APIs and more idiomatic recipes:
+Coding agents (Claude Code, Codex, Copilot, Cursor) writing pymisha analysis code can pre-load these reference docs into context for fewer hallucinated APIs and more idiomatic recipes:
 
 - [agent-guides/pymisha-core.md](agent-guides/pymisha-core.md) — concepts, chooser tables, everyday recipes.
 - [agent-guides/pymisha-advanced.md](agent-guides/pymisha-advanced.md) — 2D/Hi-C, PWM, import/export, new genomes, gsynth.
 - [agent-guides/pymisha-anti-patterns.md](agent-guides/pymisha-anti-patterns.md) — silent footguns cross-referenced from the above.
 - [agent-guides/skills/importing-tracks/SKILL.md](agent-guides/skills/importing-tracks/SKILL.md) — full track-import reference.
 
-**Install as a skill (Claude Code, Codex).** The repository is a plugin marketplace. The plugin adds the skill `using-pymisha`, which has the agent read the guides installed with your pymisha (or the plugin's own copy, for pymisha older than 0.28.0), and the `importing-tracks` skill.
+**Install as a skill (Claude Code, Codex):** see [Use it from Claude Code or Codex](#use-it-from-claude-code-or-codex). The plugin adds the skills `using-pymisha` (the guides that match your installed pymisha, or the plugin's own copy for pymisha older than 0.28.0, plus how to install pymisha and a genome) and `importing-tracks`.
 
-```bash
-# Claude Code
-claude plugin marketplace add tanaylab/pymisha
-claude plugin install pymisha@pymisha
-# Codex
-codex plugin marketplace add tanaylab/pymisha
-codex plugin add pymisha@pymisha
-```
-
-**Drop-in prompt (no clone needed).** Paste the block below into your agent at the start of a pymisha task. It points the agent at the raw files on GitHub, so it works without a local checkout:
+**Without the plugin.** Paste the block below into your agent at the start of a pymisha task. It points the agent at the raw files on GitHub, so it works without a local checkout:
 
 ```
 Before writing any pymisha code, fetch and read:

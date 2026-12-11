@@ -892,7 +892,8 @@ def _edits_from_frame(ed: pd.DataFrame, sq: Seqs, chrom, cid: dict | None, B: in
 
 
 def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor: Any = "left",
-                        maps: bool = False, onehot: bool = False, device: Any = None):
+                        maps: bool = False, onehot: bool = False, pad: bool = False,
+                        device: Any = None):
     """Return the sequences of windows with edits applied, as a torch tensor on a GPU or the CPU.
 
     The genome is read into the memory of ``device`` once (the copy that :func:`gextract_torch`
@@ -913,7 +914,8 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
     ----------
     intervals : DataFrame, str, list of str, ndarray or tensor
         The windows, one per output row: intervals (``chrom``, ``start``, ``end``) of one
-        length inside their chromosomes, as for :func:`gseq_extract`; or sequences that are
+        length inside their chromosomes (or past their ends, with ``pad``), as for
+        :func:`gseq_extract`; or sequences that are
         not in the genome, as strings of one length (one string is one sequence) or as
         ``(n, L)`` codes (A=0, C=1, G=2, T=3, other 4). A ``strand`` of -1 or "-" reverse
         complements the row after editing: edit positions and implanted sequences are always
@@ -936,6 +938,9 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
     onehot : bool
         Return a float32 one-hot ``(n, 4, L)`` (channels A, C, G, T; N is all zero) as
         :func:`gseq_onehot`, instead of codes.
+    pad : bool
+        Allow windows that run past a chromosome end, as ``gseq_onehot(pad=True)``: positions
+        outside the chromosome are N (code 4, all zero in the one-hot).
     device : str or torch.device, optional
         Default ``"cuda"`` when a GPU is available, otherwise ``"cpu"``.
 
@@ -951,7 +956,8 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
     Raises
     ------
     ValueError
-        Windows of different lengths, on an unknown chromosome or not inside their chromosome,
+        Windows of different lengths, on an unknown chromosome or (without ``pad``) not inside
+        their chromosome,
         edits of a row that overlap, an edit row outside the windows, an unknown ``anchor``,
         or a transplant source, reverse complement or shuffle span outside its chromosome.
 
@@ -992,8 +998,10 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
         chrom, start, end = r.intervals(intervals)
         if len(start) and bool(((end - start) != (end - start)[0]).any()):
             raise ValueError("the windows must have one length")
-        if bool(((start < 0) | (end > r.sizes[chrom]) | (end < start)).any()):
-            raise ValueError("a window is not inside its chromosome")
+        if bool((end < start).any()):
+            raise ValueError("a window has end < start")
+        if not pad and bool(((start < 0) | (end > r.sizes[chrom])).any()):
+            raise ValueError("a window is not inside its chromosome (pad=True allows it)")
         L = int((end - start)[0]) if len(start) else 0
         strand = torch.as_tensor(_minus_strand(intervals), device=r.device) if "strand" in intervals.columns else None
     else:

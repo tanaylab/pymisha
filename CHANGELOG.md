@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.29.1 (2026-12-11)
+
+### Features
+
+* `gseq_extract_edited(pad=True)` accepts windows that run past a chromosome end, with N there, as `gseq_onehot(pad=True)`.
+
+### Docs
+
+* The README and docs home page start with installing the pymisha plugin for Claude Code or Codex; the `using-pymisha` skill covers installing pymisha and a genome.
+
 ## v0.29.0 (2026-12-10)
 
 ### Features
