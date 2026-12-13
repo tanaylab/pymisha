@@ -44,12 +44,15 @@ static pthread_mutex_t s_call_state = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_call_free = PTHREAD_COND_INITIALIZER;
 static pthread_t s_call_owner;
 static unsigned s_call_depth = 0;
+static unsigned s_call_waiters = 0;     // threads waiting in call_lock_acquire
 
-// Takes the lock for this thread if it is free or this thread's; true if taken
+// Takes the lock for this thread if it is this thread's, or free with no thread waiting for it
+// (a thread that calls in a loop would otherwise take it again before a waiting thread wakes, and
+// the waiting thread would never run); true if taken
 static bool call_lock_take(pthread_t self)
 {
     pthread_mutex_lock(&s_call_state);
-    bool taken = !s_call_depth || pthread_equal(s_call_owner, self);
+    bool taken = s_call_depth ? pthread_equal(s_call_owner, self) : !s_call_waiters;
     if (taken) {
         s_call_owner = self;
         ++s_call_depth;
@@ -63,6 +66,7 @@ static bool call_lock_acquire()
 {
     pthread_t self = pthread_self();
     while (!call_lock_take(self)) {
+        bool taken;
         Py_BEGIN_ALLOW_THREADS
         struct timespec deadline;
         clock_gettime(CLOCK_REALTIME, &deadline);
@@ -71,11 +75,22 @@ static bool call_lock_acquire()
             deadline.tv_nsec -= 1000000000;
             ++deadline.tv_sec;
         }
+        // the waiting thread takes the lock here, without the GIL: it need not win the GIL from
+        // the thread that released the lock
         pthread_mutex_lock(&s_call_state);
+        ++s_call_waiters;
         if (s_call_depth)
             pthread_cond_timedwait(&s_call_free, &s_call_state, &deadline);
+        --s_call_waiters;
+        taken = !s_call_depth;
+        if (taken) {
+            s_call_owner = self;
+            s_call_depth = 1;
+        }
         pthread_mutex_unlock(&s_call_state);
         Py_END_ALLOW_THREADS
+        if (taken)
+            return true;
         if (PyErr_CheckSignals())
             return false;
     }
@@ -102,6 +117,7 @@ static void call_lock_after_fork_child()
     pthread_cond_t c = PTHREAD_COND_INITIALIZER;
     s_call_state = m;
     s_call_free = c;
+    s_call_waiters = 0;
     if (s_call_depth && !pthread_equal(s_call_owner, pthread_self())) {
         s_call_depth = 0;
         PyMisha::drop_call_after_fork();

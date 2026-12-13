@@ -319,6 +319,29 @@ def _enclosing_names(code: CodeType, globals_: dict[str, Any]) -> frozenset[str]
                     return True
             return False
         ok = isinstance(obj, CodeType) and walk(obj)
+    elif not hasattr(code, "co_qualname"):
+        # Python 3.10 has no qualified name on code: the functions and methods of the module
+        # are searched for the one that holds the code
+        def walk310(c: CodeType) -> bool:
+            if c is code:
+                return True
+            for k in c.co_consts:
+                if isinstance(k, CodeType) and walk310(k):
+                    if c.co_flags & inspect.CO_OPTIMIZED:
+                        names.update(c.co_varnames, c.co_cellvars)
+                    return True
+            return False
+
+        def codes(ns: Any, depth: int = 0) -> Any:
+            for v in list(ns.values()):
+                v = getattr(v, "__func__", v)
+                if isinstance(v, type) and depth < 3:
+                    yield from codes(vars(v), depth + 1)
+                elif callable(v):
+                    c = getattr(inspect.unwrap(v), "__code__", None)
+                    if isinstance(c, CodeType) and c.co_filename == code.co_filename:
+                        yield c
+        ok = any(c is not code and walk310(c) for c in codes(globals_))
     result = frozenset(names) if ok else frozenset()
     if len(_ENCLOSING_NAMES) > 4096:
         _ENCLOSING_NAMES.clear()

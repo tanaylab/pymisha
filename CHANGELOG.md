@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.30.2 (2026-12-13)
+
+### Fixes
+
+* A thread that calls pymisha in a loop no longer keeps other threads' calls waiting forever (seen on Python 3.10): the call lock is handed to a waiting thread.
+* On Python 3.10, a module variable is hidden from an expression when an enclosing function has a local of that name, as on Python 3.11 and later.
+
 ## v0.30.1 (2026-12-13)
 
 ### Fixes
