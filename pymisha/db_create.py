@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any
 from urllib import request as _urlrequest
+from urllib.error import HTTPError as _HTTPError
 from urllib.parse import urlparse as _urlparse
 
 import pandas as pd
@@ -843,6 +844,10 @@ def gdb_create_linked(path: str, parent: str) -> bool:
 
     if not parent_path.exists():
         raise FileNotFoundError(f"Parent database directory does not exist: {parent}")
+    from .db import _is_fasta_root
+
+    if _is_fasta_root(parent_path):
+        raise ValueError("the parent is a FASTA genome (gsetroot of a FASTA file), not a database")
 
     parent_chrom_sizes = parent_path / "chrom_sizes.txt"
     parent_seq = parent_path / "seq"
@@ -987,6 +992,10 @@ def gdb_convert_to_indexed(
     db_root = Path(groot).expanduser().resolve(strict=False)
     if not db_root.exists():
         raise FileNotFoundError(f"Database directory does not exist: {db_root}")
+    from .db import _fasta_of_root
+
+    _shared._check_writable("convert it to the indexed format",
+                            str(db_root) if db_root.is_file() else _fasta_of_root(db_root))
 
     seq_dir = db_root / "seq"
     if not seq_dir.is_dir():
@@ -1433,7 +1442,8 @@ def _gdb_create_genome_from_s3(
         ``tempfile.gettempdir()``.
     verify_checksum : bool, default True
         If True, fetch and verify the archive SHA256 from
-        ``<archive_url>.sha256``.
+        ``<archive_url>.sha256``. When no checksum is published for the
+        archive, a warning is given and the archive is used as it is.
     """
     dest_path = Path(dest_dir).expanduser()
     dest_path.mkdir(parents=True, exist_ok=True)
@@ -1448,9 +1458,15 @@ def _gdb_create_genome_from_s3(
     try:
         _download_file(archive_url, archive_path)
         if verify_checksum:
-            checksum_text = _download_text(archive_url + ".sha256")
-            expected_sha256 = _parse_sha256_text(checksum_text)
-            actual_sha256 = _sha256_file(archive_path)
+            try:
+                expected_sha256 = _parse_sha256_text(_download_text(archive_url + ".sha256"))
+            except _HTTPError as ex:
+                if ex.code not in (403, 404):
+                    raise
+                # no checksum is published for the archive
+                warnings.warn(f"{archive_url}.sha256 is not available: the archive was not verified", stacklevel=2)
+                expected_sha256 = None
+            actual_sha256 = _sha256_file(archive_path) if expected_sha256 else None
             if actual_sha256 != expected_sha256:
                 raise ValueError(
                     f"Checksum mismatch for {archive_url}: "
@@ -1528,6 +1544,32 @@ def _strip_chr(name: str) -> str:
     return name[3:] if name.startswith("chr") else name
 
 
+def _subset_chrom_aliases(src: Path, dst: Path, kept: set[str] | None) -> None:
+    """chrom_aliases.tsv into the subset: the rows whose canonical name is a kept chromosome,
+    written with LF line ends (lines read at LF, CRLF or CR, as R's readLines and writeLines do);
+    the file copied unchanged when kept is None or it has no canonical column."""
+    if kept is None:
+        shutil.copy2(src, dst)
+        return
+    with open(src, encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    lines = re.split(r"\r\n|\r|\n", text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    header = lines[0].split("\t") if lines else []
+    if "canonical" not in header:
+        shutil.copy2(src, dst)
+        return
+    col = header.index("canonical")
+
+    def keep(line: str) -> bool:
+        cells = line.split("\t")
+        return len(cells) > col and _strip_chr(cells[col]) in kept
+
+    with open(dst, "w", encoding="utf-8", newline="") as fh:
+        fh.write("".join(f"{ln}\n" for ln in [lines[0], *(ln for ln in lines[1:] if keep(ln))]))
+
+
 def _subset_track(track: str, tmp: Path, kept: set[str] | None, link: bool) -> None:
     """One track into tmp: its files as they are, or those of the kept chromosomes."""
     from .tracks import gtrack_copy
@@ -1574,8 +1616,9 @@ def gdb_subset(
     """
     Write a self-contained database holding part of the current one.
 
-    The new database has the chosen tracks and interval sets, and the
-    sequence and ``chrom_sizes.txt`` of the chosen chromosomes. It is in the
+    The new database has the chosen tracks and interval sets, the
+    sequence and ``chrom_sizes.txt`` of the chosen chromosomes, the rows of
+    ``chrom_aliases.tsv`` for them, and the files of ``pssms/``. It is in the
     format of the current database (indexed or per-chromosome), opens with
     :func:`gdb_init` and with R misha's ``gsetroot``, and depends on nothing
     outside its directory, so it can be copied to a machine that cannot see
@@ -1649,6 +1692,7 @@ def gdb_subset(
     from .tracks import gtrack_info, gtrack_ls
 
     _checkroot()
+    _shared._check_writable("make a subset of it")
     assert _shared._GROOT is not None
     groot = Path(_shared._GROOT)
     dest = Path(os.path.abspath(Path(path).expanduser()))
@@ -1686,6 +1730,10 @@ def gdb_subset(
             fh.writelines(f"{name}\t{size}\n" for name, size in rows)
         if (groot / ".ro_attributes").exists():
             shutil.copy2(groot / ".ro_attributes", tmp / ".ro_attributes")
+        if (groot / "chrom_aliases.tsv").exists():
+            _subset_chrom_aliases(groot / "chrom_aliases.tsv", tmp / "chrom_aliases.tsv", kept)
+        if (groot / "pssms").is_dir():
+            shutil.copytree(groot / "pssms", tmp / "pssms", dirs_exist_ok=True)
         _subset_sequence(groot, tmp, {_strip_chr(name) for name, _ in rows}, link)
 
         for track in track_names:

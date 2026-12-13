@@ -1,5 +1,146 @@
 # Changelog
 
+## v0.30.0 (2026-12-13)
+
+### Features
+
+* `gsetroot()` takes a FASTA with its `.fai` index: a genome without tracks, read by all sequence functions on the CPU and the GPU.
+* `mask=` on `gseq_extract_edited`, `gseq_edit_ism`, `gseq_onehot`, `gseq_extract` and `GpuWindows.batches`: genome bases inside the given intervals read as N, for held-out regions.
+* `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gtrack_create`, `gextract_matrix` and `gextract_windows` take `device=`: the expressions are evaluated and reduced with torch on that device, and the result is the one the CPU returns.
+* Expressions on a device take more numpy functions: `np.square`, `np.rint`, `np.trunc`, `np.exp2`, `np.signbit`, the trigonometric and hyperbolic functions and their inverses, `np.arctan2`, `np.hypot`, `np.logaddexp`, `np.copysign`, `np.float_power`, `np.mod`, `np.fmod`, `np.floor_divide`, the arithmetic and comparison functions (`np.add`, `np.greater`, ...), `np.logical_xor`, `np.float32` and `np.float64`.
+* `gpu_clear()` frees the tracks and the genome that calls with `device=` keep in device memory.
+* `gextract(device=)` takes `file=`, `intervals_set_out=`, `intervals_join=` and `vars` (numbers).
+* `gextract_torch` evaluates more virtual tracks: the position functions (`max.pos`, `min.pos`, `first.pos`, `last.pos`, `sample.pos`), `weighted.sum`, `global.percentile`, vtracks on an intervals source (`distance`, `distance.center`, `distance.edge`, `coverage`, `neighbor.count`), Array tracks with `gvtrack_array_slice`, and filters on `nearest`, `lse` and `sample`.
+* `gextract_torch` evaluates the sequence virtual tracks `pwm.max.pos`, `pwm.count`, spatial PWM weights, `kmer.count`, `kmer.frac`, `masked.count`, `masked.frac` and the `potts` family.
+* `gseq_pwm`, `gseq_kmer` and `gseq_potts` take tensors of base codes and `device=`, and score them with torch.
+* `gsynth_sample(device=)` samples with torch on that device.
+* `gtrack_writer.write()`, `gtrack_create_dense` and `gtrack_create_sparse` take torch tensors.
+* On a device, expressions take `START` and `END`, `CONFIG['max_data_size']` limits results as on the CPU, and very long intervals and `GpuWindows` construction use less device memory.
+
+### Fixes
+
+* `gdb_create_genome` failed for every genome with the default `verify_checksum=True`, since no checksum files are published; it now warns and goes on.
+* `gtrack_writer`: an interval that starts on a bin and runs to the chromosome end fills every bin it covers (only the first was written, the rest were NaN).
+* `gpartition` and `gcor` with virtual tracks merge overlapping and touching scope intervals, as without virtual tracks; `gcor` gives each pair its own iterator, and a scope without values gives n = 0.
+* `glookup` with virtual tracks puts a value that falls on a break in the bin that ends there, and evaluates all expressions over one iterator, as without virtual tracks.
+* Equal-width breaks are binned as in the C++ on the Python paths of `gpartition`, `gdist`, `gbins_*` and `glookup`.
+* A Sparse track named as the iterator no longer counts an interval twice when it spans two touching scope intervals.
+* A virtual track parameter given as a one-element tuple or array is read as the number (it was ignored).
+* `gextract(colnames=)` with a name "intervalID" raises a clear error.
+* `gextract_torch` and `gextract(device=)`:
+    * PWM scores: the prior is added after a count matrix is normalized, and the log table is the CPU's, so `pwm.count` at a threshold equal to a score matches.
+    * An iterator of more than 16.8M intervals returned short interval IDs or raised.
+    * An indexed track with no data on a chromosome could not be read.
+    * `%` gives numpy's sign for a zero remainder.
+    * Arithmetic follows numpy's result types: an integer result (a comparison times a number, `np.where(c, 1, 0)`, `START`) with a float is float64, not float32; `-`, `//` and `**` on comparisons no longer raise; a number divided by a track is the exact quotient.
+    * `START` and `END` are integers, as on the CPU; an expression that fails raises `pymisha.error`, as on the CPU.
+    * `gextract_torch(dtype=)` refuses a dtype that is not a float type.
+    * `masked.count` and `masked.frac` with a shift past the chromosome end give NaN, not an IndexError; `dim` on a virtual track of a 1D source is ignored, as on the CPU.
+    * `gseq_extract_edited` and `gseq_edit_ism` refuse non-ASCII strings (they shifted the rows after them) and float codes; `gseq_edit_shuffle` refuses a negative seed.
+    * A track that does not fit in the device memory next to tracks kept from earlier calls is loaded after they are dropped.
+    * `np.sign` of NaN, `np.minimum`/`np.maximum` of a comparison and a number, and arithmetic of a comparison with a number give numpy's values.
+    * Repeated column names no longer mix columns.
+    * Data kept on a device (a `GpuWindows`, for example) raises when used after switching to another database; it returned wrong values.
+    * Per-chromosome sequence files named `chr<name>.seq`, a FASTA with one base per line, and the chromosome names M and MT are read.
+* `gseq_extract_edited` and `gseq_edit_ism` read code values other than 0-3 as N.
+* `gsetroot` on a FASTA symlink finds a `.fai` next to the link.
+* `vars=`, or a virtual track evaluated in Python, no longer changes the result of `gsummary`, `gquantiles`, `gdist` and `gscreen` over an unsorted or overlapping scope (the scope is merged, as without them); `gscreen` keeps the rows where the expression is true and a virtual track is NaN; `gdist` returns float counts.
+* A virtual track on an intervals source with no iterator raises R's error in `gsummary`, `gquantiles` and `gdist` (they iterated the scope intervals).
+* A virtual track on a Sparse track, alone, with no iterator iterates the track's intervals, as R (it iterated the scope intervals).
+* `gcor` raises R's error for a pair of expressions that cannot share an implicit iterator (two Sparse tracks, Dense tracks of different bin sizes) instead of pairing their values by position.
+* A Sparse or Array track named as the iterator is no longer limited by `CONFIG['max_data_size']`.
+* `gextract` with `vars=` and a virtual track iterates the virtual track's source, as without `vars=`.
+* `giterator_intervals` merges an overlapping scope, as R (it returned duplicate and partial bins).
+* An iterator of 0, a negative number (but -1) or a bool, and a DataFrame iterator with an empty, inverted or out-of-range interval or an unknown chromosome raise R's errors (they ran, or the bad intervals were dropped).
+* `gvtrack_create(params=)` takes a 0-d array.
+* With `device=`: an empty iterator DataFrame gives the CPU's result (it read the whole scope), and bad scope intervals raise `pymisha.error`, as on the CPU.
+* Expressions on a device: comparisons (also chained), `&`, `|`, `^`, `~` and unary `-` follow numpy's result types, so numpy bool scalars and integers past int64 work as on the CPU (`START > 0.5` raised in a new process); an expression that gives a number has numpy's value and dtype (`"0.1"` was float32); `x ** 2` of a comparison, `np.round(x, d)` and `np.clip(x, None, None)` give numpy's values; `//` gives inf where the quotient overflows; a numpy function that torch lacks raises `NotImplementedError` when given track values, as do uint64 and long double values.
+* `gextract`, `gscreen`, `gcor` and `gpartition` with `vars=` or a virtual track evaluated in Python return an empty result when no iterator interval falls in the scope (they raised).
+* `CONFIG['max_data_size']` limits only the results of `gsummary`, `gquantiles`, `gdist`, `gscreen`, `gcor` and `gpartition` with `vars=` or virtual tracks, as without them; `gpartition` raises R's error when its result exceeds it.
+* `gbins_summary` and `gbins_quantiles` merge an overlapping scope (bins were counted twice).
+* `giterator_intervals` finds the implicit iterator of any track expression, not only of a track name.
+* `gtrack_smooth` takes an expression of virtual tracks over Dense tracks; `gtrack_create` refuses an intervals-source virtual track without an iterator, as R.
+* `gsummary` with `vars=` gives an infinite Mean for infinite values (it was NaN).
+* FASTA genomes: the `.fai` is checked when opened, and a read whose index no longer matches the file raises (it returned line ends among the bases); a gzip file is refused whatever its name; a record of length 0 no longer breaks device functions; a forked child no longer removes its parent's genome at exit; `gtrack_create_dirs`, `gdb_install_gc_track`, `gdb_convert_to_indexed` and `gdb_subset` refuse a FASTA genome with the usual message.
+* A database with a `seq/genome.fa` next to its own sequence files reads its own files.
+* Device functions read the genome again after its files are rewritten.
+* `GpuWindows.batches` reads strand -1 windows reverse complemented with their targets reversed, as `gseq_extract` (the strand column was ignored).
+* `mask=` refuses a row with a NaN start or end (it masked from the chromosome start); an infinite end masks to the chromosome end (it masked nothing).
+* `gtrack_array_create` writes the files R's `gtrack.array.create` writes: intervals without values are left out, overlapping intervals are refused, and the track is indexed on an indexed database.
+* `gdb_subset`, and `gtrack_copy` between databases, keep an Array track's column names; `gdb_subset` copies `chrom_aliases.tsv` and `pssms/`.
+* `gtrack_writer.write` refuses an interval that starts after its end (it was dropped).
+* `gdb_build_genome` checks `naming`, `prefix`, `gene_sets` and the blacklist file before downloading.
+* `gextract(colnames=)` and `gextract_torch(colnames=)` refuse a repeated name or the name of a column they add (`chrom`, `start`, `end`, `chrom1` ... `end2`, `intervalID`), as R misha does.
+* `gscreen`, `gtrack_create` and `giterator_intervals` raise for `band` with 1D intervals, as the other functions do.
+* `gdb_install_intervals` and `gdb_build_genome` install a RepeatMasker set for every class in the file, named with the class in lower case in every naming (`rmsk_line`, `rmsk_dna_qmark`), with the columns `strand`, `name`, `class` and `family`, as R misha does. This renames the default-naming sets earlier releases wrote (`rmsk_LINE` is now `rmsk_line`); with `overwrite=True` a set under the old name is removed.
+* `gdb_build_genome` and `gdb_install_intervals` check `sets` before downloading: a string is one set, a name may be shortened to its start (`"cyto"`) as in R, `None` installs nothing, and unknown names or sets the source never provides are errors. RepeatMasker classes that differ only by case, or that make an invalid set name, are refused before any set is written.
+* `gextract_torch` truncates a float iterator to an integer, as `gextract` does.
+* Track expressions on a device: the smallest integer `//`, `%` or `np.fmod` by -1 no longer crashes the process; `np.clip` follows numpy for integer bounds outside the dtype and for a number as its first argument; `np.sign` of a float16 NaN is NaN; results that are not numbers (`1j`, `None`, strings) raise as on the CPU; comparisons with `None` or strings follow numpy; uint16 and uint32 results are computed, and comparisons with uint64 and long double values are exact; `vars` keep numpy bools and 0-d arrays as numpy types; numpy dtypes can be passed as arguments; integer `//`, `%` and `np.fmod` are faster.
+* Empty scopes raise the errors R raises (tracks in different formats or bin sizes, unknown names) and otherwise give an empty result, the same with and without `vars=` and `device=`. An expression with no track and no iterator is refused, as in R.
+* `device=` checks the strand column of every scope.
+* `gsummary`, `gquantiles`, `gdist` and `gscreen` with `vars=` read the scope in pieces (about 7 times less memory on 10 million bins).
+* `gquantiles` with `vars=`, `gbins_quantiles` and `gintervals_quantiles` give R's quantiles for infinite values.
+* `CONFIG['max_data_size']`: with `intervals_set_out` it limits each chromosome of the saved set; `gbins_summary` and `gbins_quantiles` limit the number of bins; `gintervals_summary` and `gintervals_quantiles` limit the result rows; 2D results of `gextract`, `gscreen` and `giterator_intervals` are limited. All as R does.
+* An empty result with `intervals_set_out` saves an empty set with its value columns, and `gbins_summary` of an empty scope gives 0 intervals per bin.
+* `giterator_intervals` returns the rectangles of a 2D expression, checks the expression (without reading data) for every iterator R checks it with, and returns a frame with `intervalID` for an empty relative scope.
+* `gscreen`, `gtrack_create` and `gtrack_smooth` refuse a Dense track with a virtual track of another bin size when no iterator is given.
+* Expressions evaluated on the C++ path no longer print numpy warnings.
+* Unknown keyword arguments of the query functions raise `TypeError` (`file=` on `gscreen`, `glookup` and `gpartition` was silently ignored).
+* A DataFrame scope with no `chrom` or `chrom1` column, or a missing intervals set, gives the same error on every path.
+* Device calls on a database with many contigs check only the sequence files they read (the per-call check had made them several times slower).
+* `GpuWindows.batches` honours the strand of a saved intervals set.
+* A `.fai` with blank lines, CRLF or lone-CR line ends is read the same way by `gsetroot`, CPU reads and device reads; errors about a FASTA genome name the FASTA and its `.fai`; `gsetroot` refuses a FASTA path with a line break.
+* `gtrack_import_set`, `gtrack_create_pwm_energy`, `gdb_set_readonly_attrs` and `gdb_install_intervals` refuse a FASTA genome with the standard message.
+* `gsynth_sample(mask_copy=)` on a device refuses the same intervals as the CPU.
+* `gdb_subset` writes a cut `chrom_aliases.tsv` with LF line ends, as R.
+* `gtrack_writer` creates its tracks when the block ends after a `gdir_cd` (it lost them on an indexed database), and refuses to write or finish while another database is set.
+* Track expressions on a device refuse (`NotImplementedError`) what they cannot compute as numpy does: ufunc methods and other numpy reductions of a track value (also inside a list, tuple or dict), indexing a track value (except `x[...]` and `x[:]`), `in` a track value, builtin `min`/`max` of track values, uint64, long double and complex results, and a 0-d array result with `vars`.
+* On a device, `np.clip` drops a Python int bound at the limit of the input's dtype as numpy does, a signed integer is compared with a uint64 exactly, and `np.where` and the logical functions take a condition that is not a number (`None`, a string).
+* Expressions with `vars` can call `abs`, `min`, `max`, `round`, `float`, `int` and `bool` on the CPU.
+* `gintervals_quantiles` gives NaN for intervals with no value when the expression has a virtual track, a band, 2D intervals or an intervals iterator (it raised IndexError).
+* A scope that is not a DataFrame, a set name or a dict of columns raises "Invalid format of intervals argument" with `vars=` and `device=` too.
+* A scope naming a chromosome both ways ("1" and "chr1") is no longer counted twice with `vars=`.
+* `gsummary`, `gquantiles` and `gdist` accept `vars=` and caller variables with 2D scopes and `band`.
+* `glookup` and `gsample` are limited by `CONFIG['max_data_size']` as in R.
+* An empty percentiles list raises the same error on every path.
+* FASTA genomes: kmer, masked, pwm and potts virtual tracks raise when the FASTA cannot be read, with `gseq_extract`'s error, instead of returning 0 or NaN.
+* FASTA genomes: numbers in the `.fai` are digits only up to 2^63-1, and contig names must be UTF-8 without spaces or control characters; `gsetroot` on an unreadable FASTA raises `pymisha.error` naming it.
+* Device reads never cross a chromosome boundary: a sequence file shorter than `chrom_sizes.txt` reads N past its end, and a FASTA changed since `gsetroot` is refused with a message to call `gsetroot` again.
+* On a device, a missing `.seq` file fails only calls that read that chromosome, and a sequence file replaced by a rename that keeps its size and mtime is read again.
+* Device calls no longer slow down with the number of contigs.
+* `gdb_mark_cache_dirty()` does nothing on a FASTA genome, as in R.
+* `&` and `|` inside a call's arguments no longer swallow the other arguments: `np.where((a > 0.1) & (a < 0.3), 1, 0)` works.
+* With `vars=`, `gsummary`, `gquantiles`, `gdist`, `gscreen` and 2D extraction accept `abs`, `min`, `max`, `round`, `float`, `int` and `bool`, a result of the wrong length or shape raises the same error as without `vars`, errors in the expression are `pymisha.error`, and `np.add.outer(...)` no longer crashes Python.
+* With `device=`, numpy's positional `out` argument and `nan_to_num(copy=False)` raise `NotImplementedError` instead of being ignored; `np.power(x, 0.5)` and powers to 2 or -1 are computed as numpy computes them; numpy names in set and dict literals compare as in numpy; `min([], default=x)` and `x[::1]` work.
+* Expressions no longer see pymisha's internal variables. `glookup`, `gpartition`, `gintervals_summary`, `gintervals_quantiles`, `gbins_summary`, `gbins_quantiles` and `gsample` see the caller's variables and functions, also those local to the calling function; `gcor` sees none.
+* A virtual track with a dimension projection refuses a 1D iterator, as in R: over a 2D scope, give a 2D iterator.
+* A constant expression accepts an explicit 2D iterator; overlapping 2D scope intervals with an explicit 2D iterator raise, as in R.
+* `gsample` accepts a track name, an intervals set or a DataFrame as the iterator, and samples virtual tracks over more iterator bins than `max_data_size`.
+* Empty scopes: a set given by name is checked like the loaded set; `gbins_summary` and `gbins_quantiles` check the bin and value expressions together; `gcor` over an empty 2D scope returns NaN; an unknown iterator name raises; `gintervals_summary` and `gintervals_quantiles` save no intervals set; `gextract` over an empty scope is fast again.
+* `gtrack_create` of an expression with no track and no iterator raises, as in R.
+* `gintervals_summary` and `gintervals_quantiles` write the database's chromosome names.
+* `gdb_install_intervals(sets=())` is an error, as in R; `sets=None` still installs nothing.
+* Reading a FASTA shortened since `gsetroot` says to call `gsetroot` again, on the CPU as on the device; device errors name the FASTA, not the private temporary root.
+* FASTA genomes with non-ASCII contig names or paths open under a non-UTF-8 locale (`LANG=C`).
+* With a CUDA device, `x ** 1.0` and `np.power(x, 1.0)` return `x` exactly.
+* Track expressions can no longer reach modules outside numpy through numpy attributes (`np.ctypeslib.ctypes`), nor numpy's file and introspection functions (`np.load`, `np.save*`, `np.loadtxt`, `np.genfromtxt`, `np.fromfile`, `np.memmap`, `.tofile`, `.dump`, `np.info`, `np.testing`, ...): they raise an "Unsafe expression" error.
+* `gsample` returns NaN values, as R does, and counts overlapping scope intervals once for virtual tracks.
+* A virtual track with a dimension projection next to a 2D track needs an explicit iterator, as in R.
+* FASTA genomes at paths that are not UTF-8 read on the device, and errors that name such a path are `pymisha.error`, not Unicode errors.
+* Track expressions also refuse numpy's test runners (`np.test`), `np.lib.add_newdoc`, and `tofile` / `dump` reached through any numpy object.
+* Expressions see the calling function's local variables, including the variables of enclosing functions that it uses itself, then its module's variables; an expression in a class body or a generator expression inside a function sees that function's variables. Otherwise a variable of an enclosing function that the calling function does not use is an error: use it in the function or pass it with `vars=`.
+* `abs`, `min`, `max`, `round`, `float`, `int` and `bool` in an expression always mean the builtins, also when the caller has a variable of that name.
+* pymisha calls made from several threads run one at a time instead of crashing; a process forked while another thread is inside a call works, and Ctrl-C while waiting raises KeyboardInterrupt.
+* A sequence virtual track (kmer, masked, pwm and the others) on a database without the `.seq` file of a chromosome no longer crashes: every row of that chromosome gives 0 for k-mer counts and NaN for the others.
+* Text imports (bedGraph, WIG, BED, GFF, VCF, fragments, chain files, 2D imports) treat a chromosome name that is not UTF-8 as an unknown chromosome instead of raising UnicodeDecodeError.
+* FASTA genomes: a contig named `NA` or with a double quote in its name is refused, as in R.
+* Track expressions take numpy attributes only from numpy modules (`np.log2`, `np.linalg.norm`) and from ufuncs (`np.add.reduce`). An attribute of any other numpy object (`np.str_.format`, `np.float32.max`) raises an "Unsafe expression" error, as do numpy's process-wide setters (`np.seterr`, `np.set_printoptions`) and `np.lib.stride_tricks.as_strided`. This holds for the functions that validate expressions (`gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`); some others, such as `gpartition` and `glookup`, do not validate theirs yet.
+* pymisha calls no longer cancel the user's `signal.alarm` or `setitimer` timer, and `CONFIG['max_data_size']` is no longer left as None when several threads call pymisha.
+* `gintervals_from_bed` and `gtrack_array_import` read files holding bytes that are not UTF-8 instead of raising UnicodeDecodeError.
+* Calls with a DataFrame iterator, and progress bars, no longer change `CONFIG` while they run, so threads cannot leave `CONFIG["multitasking"]` off.
+* A Ctrl-C during a scan that evaluates Python expressions is no longer lost: the call stops with "Command interrupted!", and the caller's numpy error state (`np.seterr`) is no longer left at "ignore".
+* `gintervals_save` refuses a chain whose source chromosome names include one that is not UTF-8.
+
 ## v0.29.1 (2026-12-11)
 
 ### Features

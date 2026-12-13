@@ -301,3 +301,58 @@ class TestGcor:
                 intervals=pm.gintervals(1, 0, 10000), iterator=1000,
                 method="kendall",
             )
+
+
+def test_gcor_vtrack_merges_overlapping_scope():
+    """A virtual track equal to a track gives the track's statistics over an
+    overlapping scope: the scope is merged, as the C++ path merges it."""
+    scope = pm.gintervals(["1", "1", "1", "2"], [1000, 5000, 9000, 0], [8000, 12000, 9500, 40000])
+    pm.gvtrack_create("gcor_v", "dense_track", func="avg")
+    try:
+        expected = pm.gcor("dense_track", "subdir.dense_track2", intervals=scope, iterator=100, details=True)
+        got = pm.gcor("gcor_v", "subdir.dense_track2", intervals=scope, iterator=100, details=True)
+    finally:
+        pm.gvtrack_rm("gcor_v")
+    np.testing.assert_allclose(got.to_numpy(), expected.to_numpy(), rtol=1e-12)
+
+
+def test_gcor_vtrack_each_pair_has_its_own_iterator():
+    """With virtual tracks, as without them, each pair chooses its own implicit
+    iterator: a dense pair and a sparse pair are not scanned together."""
+    scope = pm.gintervals(["1", "2"], [0, 0], [200000, 150000])
+    pm.gvtrack_create("gcor_v", "dense_track", func="avg")
+    try:
+        expected = pm.gcor("dense_track", "dense_track * 2", "sparse_track", "sparse_track + 1",
+                           intervals=scope, details=True)
+        got = pm.gcor("gcor_v", "dense_track * 2", "sparse_track", "sparse_track + 1",
+                      intervals=scope, details=True)
+    finally:
+        pm.gvtrack_rm("gcor_v")
+    np.testing.assert_allclose(got.to_numpy(), expected.to_numpy(), rtol=1e-12)
+
+
+def test_gcor_vtrack_without_values_gives_n_zero():
+    """Over a scope where the iterator has no intervals a virtual track gives the
+    track's answer, n = 0 and NaN statistics, not None."""
+    scope = pm.gintervals("1", 60, 90)  # between sparse_track's [0, 50) and [100, 150)
+    pm.gvtrack_create("gcor_v", "dense_track", func="avg")
+    try:
+        expected = pm.gcor("dense_track", "dense_track", intervals=scope, iterator="sparse_track", details=True)
+        got = pm.gcor("gcor_v", "dense_track", intervals=scope, iterator="sparse_track", details=True)
+    finally:
+        pm.gvtrack_rm("gcor_v")
+    assert expected["n"].tolist() == [0]
+    np.testing.assert_array_equal(got.to_numpy(), expected.to_numpy())
+
+
+def test_gcor_pair_without_shared_iterator_raises():
+    """R: a pair whose expressions cannot share an implicit iterator is an error, not values
+    paired by position."""
+    sc = pm.gintervals("chr1", 0, 20000)
+    for pair, msg in ((("sparse_track", "sparse_track * 2"), None),
+                      (("dense_track", "sparse_track"), "Cannot implicitly determine iterator policy")):
+        if msg is None:
+            assert pm.gcor(*pair, intervals=sc)[0] == pytest.approx(1.0)
+            continue
+        with pytest.raises(pm.error, match=msg):
+            pm.gcor(*pair, intervals=sc)

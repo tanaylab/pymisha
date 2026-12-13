@@ -6,6 +6,7 @@ import atexit
 import contextlib
 import copy
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -79,7 +80,9 @@ def gdb_init(path: str, userpath: str | None = None):
     # against them, as R's gsetroot does): one that fails leaves the loaded one loaded.
     warning = _pymisha.pm_dbinit(str(db_path), userpath or "", CONFIG)
     _shared._GROOT = str(db_path)
+    _shared._DB_GEN += 1
     _shared._UROOT = userpath
+    _shared._FASTA = _fasta_of_root(db_path)
     _shared._GWD = str(db_path / "tracks")
     _shared._GDATASETS = []
     _shared._GDATASET_CHROMS = {}
@@ -180,7 +183,8 @@ def gdb_mark_cache_dirty():
     ``gdb.reload(rescan = TRUE)``.
 
     This function is provided for API compatibility with R misha scripts
-    that call ``gdb.mark_cache_dirty()``.
+    that call ``gdb.mark_cache_dirty()``. On a FASTA genome (``gsetroot``
+    on a FASTA file) it does nothing, as in R.
 
     Returns
     -------
@@ -203,6 +207,8 @@ def gdb_mark_cache_dirty():
     >>> pm.gdb_mark_cache_dirty()   # forces rescan on next reload
     """
     _checkroot()
+    if _shared._FASTA is not None:   # a FASTA genome has no tracks to rescan, as in R
+        return
     _pymisha.pm_dbreload()
     _shared._touch_db_cache_dirty()
 
@@ -233,7 +239,9 @@ def gdb_unload():
     """
     _pymisha.pm_dbunload()
     _shared._GROOT = None
+    _shared._DB_GEN += 1
     _shared._UROOT = None
+    _shared._FASTA = None
     _shared._GWD = None
     _shared._GDATASETS = []
     _shared._GDATASET_CHROMS = {}
@@ -338,6 +346,149 @@ def gagent_guides_path():
     return str(path)
 
 
+# The file that the private root of a FASTA genome carries (src/GenomeSeqFetch.h): only such a
+# root reads seq/genome.fa; an ordinary database reads its own sequence files
+FASTA_ROOT_MARKER = "seq/fasta_genome"
+
+
+def _is_fasta_root(root) -> bool:
+    """Whether ``root`` is the private root that gsetroot made for a FASTA file."""
+    return (Path(root) / FASTA_ROOT_MARKER).exists()
+
+
+def _fasta_of_root(root) -> str | None:
+    """The FASTA of the private root that gsetroot made for it, None for any other root."""
+    try:
+        return os.fsdecode((Path(root) / FASTA_ROOT_MARKER).read_bytes().rstrip(b"\r\n"))
+    except FileNotFoundError:
+        return None
+
+
+def _fasta_shown(root) -> tuple[str, str]:
+    """The user's FASTA and .fai behind the private root of a FASTA genome, for messages: the
+    FASTA from the marker, the index from the link to it."""
+    fa = Path(root) / "seq" / "genome.fa"
+    fasta = _fasta_of_root(root) or str(fa)
+    try:
+        fai = os.readlink(f"{fa}.fai")
+    except OSError:
+        fai = f"{fa}.fai"
+    return fasta, fai
+
+
+_INT64_MAX = (1 << 63) - 1
+
+
+def _read_fai(fai: Path, fasta_size: int, shown: str | None = None) -> list[list[str]]:
+    """The rows of a .fai, checked against a FASTA of ``fasta_size`` bytes: five columns, a name
+    of UTF-8 text without spaces or control characters (chrom_sizes.txt must give it back),
+    the length, offset, line bases and line bytes as digits only (as R's ``^[0-9]+$``) of at
+    most 2^63-1, and for a non-empty record a line width that holds and a record that ends
+    within the file. Lines end at LF, CRLF or a lone CR, and a line of only spaces and tabs is
+    skipped (as R reads it, and the C++ reader, which checks the same). Raises pymisha.error
+    naming the index (``shown``, default ``fai``) and the contig."""
+    shown = shown or str(fai)
+    try:
+        with open(fai, "rb") as f:
+            data = f.read()
+    except OSError as ex:
+        raise _pymisha.error(f"Failed to open {shown}: {ex.strerror}") from None
+    rows, seen = [], set()
+    for line in re.split(rb"\r\n|\r|\n", data):
+        if not line.strip(b" \t"):
+            continue
+        r = line.split(b"\t")
+        name = r[0].decode("utf-8", "backslashreplace")
+
+        def bad(why, name=name):
+            raise _pymisha.error(f"Invalid FASTA index {shown}, contig {name}: {why}")
+
+        if len(r) != 5:
+            bad("expected 5 tab-separated columns (name, length, offset, line bases, line bytes)")
+        try:
+            r[0].decode("utf-8")
+        except UnicodeDecodeError:
+            bad("the name is not UTF-8 text")
+        if not r[0] or re.search(rb"[\x00-\x20\x7f]", r[0]):
+            bad("the name is empty or has a space or a control character")
+        if r[0] == b"NA" or b'"' in r[0]:
+            bad('the name NA and names with a double quote cannot be used (R misha refuses them)')
+        if not all(re.fullmatch(rb"[0-9]+", x) for x in r[1:]):
+            if all(re.fullmatch(rb"-?[0-9]+", x) for x in r[1:]):
+                bad("the length, offset, line bases and line bytes must not be negative")
+            bad("the length, offset, line bases and line bytes must be integers (digits only)")
+        size, off, lb, lby = (int(x) for x in r[1:])
+        if max(size, off, lb, lby) > _INT64_MAX:
+            bad("the length, offset, line bases and line bytes must be at most 2^63-1")
+        if size > 0:
+            if lb <= 0:
+                bad("line bases must be positive")
+            if not 0 <= lby - lb <= 2:
+                bad("line bytes must be line bases plus 0, 1 or 2")
+            if off + size + (lby - lb) * ((size - 1) // lb) > fasta_size:
+                bad("the record runs past the end of the FASTA")
+        if name in seen:
+            bad("the contig appears more than once")
+        seen.add(name)
+        rows.append([name] + [x.decode() for x in r[1:]])
+    return rows
+
+
+def _gsetroot_fasta(fasta: Path) -> None:
+    """Open a FASTA as the genome: a private root in the temporary directory holds
+    chrom_sizes.txt (from the .fai), an empty read-only tracks/ and seq/genome.fa linked to
+    the FASTA, which the sequence readers read through its index."""
+    import atexit
+    import shutil
+    import stat
+    import tempfile
+
+    given = fasta.absolute()
+    fasta = fasta.resolve()
+    for x in (given, fasta):
+        if "\n" in str(x) or "\r" in str(x):    # the marker holds the path on one line
+            raise ValueError(f"The FASTA path {str(x)!r} has a line break; gsetroot needs a path without one "
+                             "(rename the FASTA or link it from such a path)")
+    compressed = f"{fasta} is compressed: gsetroot reads an uncompressed FASTA with a .fai index"
+    if fasta.suffix.lower() in (".gz", ".bgz", ".bz2", ".xz", ".zst"):
+        raise ValueError(compressed)
+    try:
+        with open(fasta, "rb") as f:
+            magic = f.read(2)
+    except OSError as ex:
+        raise _pymisha.error(f"Failed to open {given}: {ex.strerror}") from None
+    if magic == b"\x1f\x8b":      # gzip or bgzip, whatever the name
+        raise ValueError(compressed)
+    # the index next to the path as given (a link), else next to the file it points to
+    fai = next((f for f in (Path(f"{given}.fai"), Path(f"{fasta}.fai")) if f.exists()), None)
+    if fai is None:
+        raise FileNotFoundError(f"{given} has no index {given.name}.fai; make one with 'samtools faidx {given}'")
+    rows = _read_fai(fai, fasta.stat().st_size)
+    if not rows:
+        raise ValueError(f"{fai} is not a FASTA index (name, length, offset, line bases, line bytes)")
+    root = Path(tempfile.mkdtemp(prefix="pymisha-fasta-"))
+    pid = os.getpid()
+
+    def remove(path=root):
+        if os.getpid() != pid:      # a forked child leaves its parent's root alone
+            return
+        for d in (path, path / "tracks"):
+            if d.exists():
+                d.chmod(stat.S_IRWXU)
+        shutil.rmtree(path, ignore_errors=True)
+
+    atexit.register(remove)
+    (root / "chrom_sizes.txt").write_text("".join(f"{r[0]}\t{r[1]}\n" for r in rows), encoding="utf-8")
+    (root / "seq").mkdir()
+    (root / FASTA_ROOT_MARKER).write_bytes(os.fsencode(fasta) + b"\n")     # the name's bytes: C++ errors show them
+    (root / "seq" / "genome.fa").symlink_to(fasta)
+    (root / "seq" / "genome.fa.fai").symlink_to(fai)
+    (root / "tracks").mkdir()
+    for d in (root / "tracks", root):       # nothing is written here: refused with a message first
+        d.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    gdb_init(str(root))
+
+
 def gsetroot(groot, subdir=None, rescan=False, **kwargs):
     """
     Set the database root directory with validation.
@@ -351,7 +502,13 @@ def gsetroot(groot, subdir=None, rescan=False, **kwargs):
     Parameters
     ----------
     groot : str
-        Path to the genome database root directory.
+        Path to the genome database root directory, or to a FASTA file with its ``.fai``
+        index (``samtools faidx``), next to the path given or, for a link, next to the file it
+        points to. A FASTA is a genome without tracks: the chromosomes are
+        its sequences, and every sequence function (:func:`gseq_extract`, sequence virtual
+        tracks, :func:`gseq_extract_edited`, ...) reads it through the index. Creating tracks,
+        interval sets or directories needs a database (:func:`gdb_create` makes one from the
+        FASTA).
     subdir : str, optional
         Sub-directory within ``tracks/`` to use as working directory
         after initialization.
@@ -368,8 +525,8 @@ def gsetroot(groot, subdir=None, rescan=False, **kwargs):
     Raises
     ------
     FileNotFoundError
-        If ``groot`` does not exist, or is missing the required
-        ``tracks/`` or ``seq/`` subdirectories.
+        If ``groot`` does not exist, is missing the required
+        ``tracks/`` or ``seq/`` subdirectories, or is a FASTA without a ``.fai``.
 
     See Also
     --------
@@ -392,6 +549,13 @@ def gsetroot(groot, subdir=None, rescan=False, **kwargs):
     p = Path(groot)
     if not p.exists():
         raise FileNotFoundError(f"Database directory does not exist: {groot}")
+    if p.is_file():
+        if subdir is not None:
+            raise ValueError("a FASTA genome has no tracks directory, so no subdir")
+        _gsetroot_fasta(p)
+        if rescan:
+            gdb_reload()
+        return
     if not (p / "tracks").exists():
         raise FileNotFoundError(
             f"Database directory '{groot}' does not contain a 'tracks' subdirectory. "
@@ -865,6 +1029,8 @@ def gdb_export_fasta(
             seq_dir = db_root / "seq"
             if not seq_dir.is_dir():
                 raise FileNotFoundError(f"seq directory does not exist: {seq_dir}")
+            if _is_fasta_root(db_root):
+                raise ValueError(f"the genome is a FASTA file already: {(seq_dir / 'genome.fa').resolve()}")
 
             genome_idx = seq_dir / "genome.idx"
             genome_seq = seq_dir / "genome.seq"

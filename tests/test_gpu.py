@@ -372,20 +372,11 @@ def test_windows_past_chromosome_ends_read_nothing_outside(dbs, track):
 def test_intervals_checked_as_gextract(dbs, iv):
     pm.gdb_init(str(dbs["per-chromosome"]))
     df = pd.DataFrame({"chrom": [iv[0]], "start": [iv[1]], "end": [iv[2]]})
-    with pytest.raises(Exception):  # noqa: B017 - gextract raises pymisha.error
+    with pytest.raises(pm.error) as cpu:
         pm.gextract("dense_track", df, iterator=50, progress=False)
-    with pytest.raises(ValueError):
+    with pytest.raises(pm.error) as dev:
         pm.gextract_torch("dense_track", df, iterator=50, device="cpu")
-
-
-@pytest.mark.parametrize("kw", [{"spat_factor": [1.0, 2.0, 0.5], "spat_bin": 10}, {"spat_min": 5, "spat_max": 30}])
-def test_pwm_spatial_parameters_raise(dbs, kw):
-    pm.gdb_init(str(dbs["per-chromosome"]))
-    pssm = pd.DataFrame(np.random.default_rng(SEED).dirichlet(np.ones(4), 6), columns=list("ACGT"))
-    pm.gvtrack_create("vp", None, func="pwm", pssm=pssm, **kw)
-    with pytest.raises(NotImplementedError, match="spat_"):
-        pm.gextract_torch("vp", pm.gintervals("chr1", 0, 1000), iterator=100, device="cpu")
-    pm.gvtrack_clear()
+    assert str(dev.value) == str(cpu.value)
 
 
 def test_unknown_vtrack_key_raises(dbs):
@@ -508,8 +499,8 @@ def test_errors_on_what_is_not_supported(dbs):
     with pytest.raises(NotImplementedError, match="2D track"):
         pm.gextract_torch("rects_track", pm.gintervals("chr1", 0, 1000), iterator=100, device="cpu")
     pssm = pd.DataFrame(np.full((4, 4), 0.25), columns=list("ACGT"))
-    pm.gvtrack_create("vc", None, func="pwm.count", pssm=pssm, score_thresh=-5)
-    with pytest.raises(NotImplementedError, match="pwm.count"):
+    pm.gvtrack_create("vc", None, func="pwm.edit_distance", pssm=pssm, score_thresh=-5)
+    with pytest.raises(NotImplementedError, match="pwm.edit_distance"):
         pm.gextract_torch("vc", pm.gintervals("chr1", 0, 1000), iterator=100, device="cpu")
     pm.gvtrack_clear()
 
@@ -576,6 +567,349 @@ def test_gpuwindows_batches(dbs):
         next(src.batches(iv.assign(start=iv["start"] + 1, end=iv["end"] + 1), batch_size=2))
 
 
+def test_gpuwindows_mask(dbs):
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    rng = np.random.default_rng(SEED)
+    st = np.sort(rng.integers(1, 290000 // 50, 10)) * 50
+    iv = pd.DataFrame({"chrom": "chr2", "start": st, "end": st + 1000})
+    a = st[rng.integers(0, 10, 12)] + rng.integers(-100, 1000, 12)
+    mask = pd.DataFrame({"chrom": ["chr2", "2"] * 6, "start": a, "end": a + rng.integers(1, 200, 12)})
+    kw = {"batch_size": 4, "shift": 3, "rc": True, "seed": SEED, "epoch": 1}
+    plain = pm.GpuWindows({"d": "dense_track"}, binsize=50, dtype="float32", device=DEVICES[-1])
+    for seq in ("uint8", "2bit"):
+        src = pm.GpuWindows({"d": "dense_track"}, binsize=50, dtype="float32", seq=seq, device=DEVICES[-1])
+        # every window in order, unshifted: gseq_onehot with the same mask
+        x, y = next(src.batches(iv, batch_size=10, shuffle=False, mask=mask))
+        np.testing.assert_array_equal(pm.gseq_onehot(iv, mask=mask), x.cpu().numpy())
+        assert (x.sum(1) == 0).sum() > 100
+        _, y0 = next(plain.batches(iv, batch_size=10, shuffle=False))
+        assert torch.equal(y.nan_to_num(-7), y0.nan_to_num(-7))         # the targets are not masked
+        # with shift and reverse complement: the same draws, masked as gseq_onehot of the
+        # shifted windows on their drawn strands
+        for bi, (xb, _) in enumerate(src.batches(iv, mask=mask, **kw)):
+            g = torch.Generator().manual_seed(SEED * 1_000_003 + 1)
+            idx = torch.randperm(10, generator=g)[4 * bi:4 * bi + 4].numpy()
+            gb = torch.Generator().manual_seed(int(np.random.SeedSequence([SEED, 1, bi]).generate_state(1)[0]))
+            flip = (torch.rand(len(idx), generator=gb) < 0.5).numpy()
+            jit = torch.randint(-3, 4, (len(idx),), generator=gb).numpy()
+            w = iv.iloc[idx].assign(start=st[idx] + jit, end=st[idx] + jit + 1000, strand=np.where(flip, -1, 1))
+            np.testing.assert_array_equal(pm.gseq_onehot(w, mask=mask), xb.cpu().numpy())
+    with pytest.raises(ValueError, match="not in the genome"):
+        next(plain.batches(iv, batch_size=2, mask=mask.assign(chrom="chr9")))
+
+
+def test_one_genome_copy_per_device(dbs):
+    import gc
+
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    _gpu.clear()
+    gc.collect()
+    dev = DEVICES[-1]
+    src = pm.GpuWindows(None, binsize=50, device=dev)
+    iv = pm.gintervals("chr1", 1000, 1100)
+    x = pm.gseq_extract_edited(iv, device=dev)
+    shared = _gpu.resident(dev, dtype="float32", cache_dir=None, threads=16).seq()
+    assert shared["codes"] is src._codes and src._r.seq() is shared
+    assert torch.equal(x[0], src._codes[1000:1100])
+    # 2bit: one copy shared by the GpuWindows that hold it, freed with them
+    b1 = pm.GpuWindows(None, binsize=50, seq="2bit", device=dev)
+    b2 = pm.GpuWindows(None, binsize=50, seq="2bit", device=dev)
+    assert b1._packed is b2._packed and b1._nmask is b2._nmask
+    assert sorted(k[1] for k in _gpu._SEQS) == ["2bit", "uint8"]
+    del b1, b2
+    gc.collect()
+    assert [k[1] for k in _gpu._SEQS] == ["uint8"]
+    # another database: its own genome
+    pm.gdb_init(str(dbs["indexed"]))
+    other = pm.GpuWindows(None, binsize=50, device=dev)
+    assert other._codes is not src._codes and torch.equal(other._codes, src._codes)
+    del src, other, shared
+    _gpu.clear()
+    gc.collect()
+    assert not len(_gpu._SEQS)
+
+
+# ------------------------------------------------------------------------------------- pieces, names, layout
+
+def _small_db(root: Path, sizes: dict, seq_names: dict | None = None):
+    """A database made by gdb_create from random sequence; seq_names renames the .seq files."""
+    rng = np.random.default_rng(SEED)
+    root.mkdir(parents=True, exist_ok=True)
+    fa = root / "g.fa"
+    fa.write_text("".join(f">{c}\n" + "".join(rng.choice(list("ACGT"), n)) + "\n" for c, n in sizes.items()))
+    pm.gdb_create(str(root / "db"), str(fa))
+    return root / "db"
+
+
+@pytest.mark.parametrize("kind", ["sparse track", "intervals", "scope", "intervals vtrack"])
+def test_pieces_keep_interval_ids(dbs, kind, monkeypatch):
+    """Iterator intervals evaluated in pieces of _MAX_BINS: each piece has its own intervalIDs."""
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    iv = pd.DataFrame({"chrom": ["chr2", "chr1", "chr1"], "start": [0, 0, 300000], "end": [30000, 20000, 310000]})
+    st = np.arange(0, 20000, 700)
+    it_df = pd.DataFrame({"chrom": "chr1", "start": st, "end": st + 300})
+    pm.gvtrack_create("vdist", it_df.iloc[::3].reset_index(drop=True), func="distance")
+    pm.gvtrack_create("vsp", "gpu_sparse", func="avg")     # iterates the scope intervals
+    expr, it = {"sparse track": ("dense_track", "sparse_track"), "intervals": ("dense_track", it_df),
+                "scope": ("vsp", None), "intervals vtrack": ("vdist", it_df)}[kind]
+    if kind == "scope":
+        iv = it_df.sample(frac=1, random_state=SEED).reset_index(drop=True)
+    ref = _cpu_extract(expr, iv, it)
+    whole = _frame(_gpu.Resident(device=DEVICES[-1]), expr, iv, it)
+    monkeypatch.setattr(_gpu, "_MAX_BINS", 3)
+    got = _frame(_gpu.Resident(device=DEVICES[-1]), expr, iv, it)
+    assert len(ref) > 9
+    pd.testing.assert_frame_equal(ref.reset_index(drop=True), got)
+    pd.testing.assert_frame_equal(whole, got)
+    pm.gvtrack_clear()
+
+
+def test_indexed_track_with_an_empty_chromosome(dbs):
+    """An indexed Sparse track without intervals on a chromosome (an empty slice of track.dat)."""
+    pm.gdb_init(str(dbs["indexed"]))
+    pm.gtrack_create_sparse("gpu_holes", "", pm.gintervals(["chr2", "chrX"], [100, 100], [200, 300]), [5.0, 7.0])
+    try:
+        assert (dbs["indexed"] / "tracks" / "gpu_holes.track" / "track.idx").exists()
+        iv = pm.gintervals(["chr1", "chr2", "chrX"], [0, 0, 0], [1000, 1000, 1000])
+        ref = pm.gextract("gpu_holes", iv, iterator=100, progress=False)
+        got = pm.gextract("gpu_holes", iv, iterator=100, device="cpu")
+        pd.testing.assert_frame_equal(ref.reset_index(drop=True), got)
+    finally:
+        pm.gtrack_rm("gpu_holes", force=True)
+
+
+def _numpy_cases():
+    """(name, args, kwargs) over the functions of _TorchNP: NaN, +-inf, -0, bool and integer
+    inputs, numbers on either side, numbers only."""
+    vals = np.array([np.nan, np.inf, -np.inf, -0.0, 0.0, 1.0, -1.0, 2.5, -2.5, 0.5, 1e-300, 3.0, 1.5, 0.125,
+                     -7.25] * 2)
+    arrs = [vals, vals > 0.4, vals[::-1].copy()]
+    nums = [float("nan"), float("inf"), -0.0, 0.0, 1.0, 2.5, 0, 1, -3, True, False]
+    out = []
+    for name in ("abs", "log", "log2", "log10", "log1p", "exp", "expm1", "sqrt", "sign", "floor", "ceil",
+                 "round", "isnan", "isfinite", "isinf", "tanh", "sin", "cos", "nan_to_num", "logical_not",
+                 "absolute", "fabs", "square", "negative", "positive", "rint", "trunc", "exp2", "tan", "sinh",
+                 "cosh", "arcsin", "arccos", "arctan", "arcsinh", "arccosh", "arctanh", "signbit", "float32",
+                 "float64"):
+        out += [(name, (a,), {}) for a in arrs] + [(name, (x,), {}) for x in nums]
+    out += [("round", (a, d), {}) for a in arrs for d in (1, 2, -1)]
+    out += [("nan_to_num", (a,), {"nan": 5.0, "posinf": 9.0, "neginf": -9}) for a in arrs]
+    for name in ("maximum", "minimum", "fmax", "fmin", "logical_and", "logical_or", "power", "arctan2", "hypot",
+                 "logaddexp", "copysign", "float_power", "add", "subtract", "multiply", "divide",
+                 "true_divide", "floor_divide", "mod", "remainder", "fmod", "greater", "greater_equal", "less",
+                 "less_equal", "equal", "not_equal", "logical_xor"):
+        out += [(name, (a, b), {}) for a in arrs for b in arrs]
+        out += [(name, (a, x), {}) for a in arrs for x in nums] + [(name, (x, a), {}) for a in arrs for x in nums]
+        out += [(name, (x, y), {}) for x in nums for y in nums]
+    out += [("where", (c, a, b), {}) for c in arrs for a in arrs + nums[:6] for b in arrs[:2] + nums[5:]]
+    out += [("clip", (a, lo, hi), {}) for a in arrs for lo in (None, np.nan, -0.0, 0.0, 1, True, arrs[0])
+            for hi in (None, np.nan, -0.0, 2.5, arrs[2]) if lo is not None or hi is not None]
+    return out
+
+
+def test_numpy_functions_follow_numpy():
+    """Every function that expressions on torch take from np gives numpy's dtype and values (sign
+    of zero included); a few (the list below) may differ from numpy's in the last bit (sqrt on AVX512 CPUs)."""
+    import warnings
+
+    tnp = _gpu._TorchNP()
+    bad = []
+    for name, args, kw in _numpy_cases():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                want = getattr(np, name)(*args, **kw)
+            except (TypeError, ValueError) as ex:
+                with pytest.raises(type(ex)):
+                    getattr(tnp, name)(*[torch.from_numpy(a) if isinstance(a, np.ndarray) else a for a in args])
+                continue
+            got = getattr(tnp, name)(*[torch.from_numpy(a) if isinstance(a, np.ndarray) else a for a in args], **kw)
+        if isinstance(got, torch.Tensor):
+            got = got.numpy()
+        else:   # numbers only: numpy's own call
+            assert type(got) is type(want), (name, args)
+            got = np.asarray(got)
+        want = np.asarray(want)
+        if got.dtype != want.dtype:
+            bad.append((name, args, kw, want.dtype, got.dtype))
+            continue
+        if want.dtype.kind == "f":
+            same = (np.isnan(want) & np.isnan(got)) | ((want == got) & (np.signbit(want) == np.signbit(got)))
+            if name in ("log1p", "tanh", "power", "sqrt", "exp2", "arcsinh", "arctanh", "arctan2", "float_power"):
+                same |= np.abs(want - got) <= 2.3e-16 * np.abs(want)
+        else:
+            same = want == got
+        if not np.all(same):
+            bad.append((name, args, kw, want, got))
+    assert not bad, bad[:5]
+
+
+def test_numpy_functions_numbers_and_promotion(dbs):
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    iv = pm.gintervals("chr1", 0, 20000)
+    for expr in ("np.sign(gpu_sparse)", "np.minimum(gpu_dense20 > 0.1, 0.5)", "np.maximum(gpu_dense20 > 0.5, 0.25)",
+                 "np.sqrt(4) * gpu_dense20", "np.abs(-3) + gpu_dense20", "np.maximum(1, 2) + gpu_dense20",
+                 "abs(-3) + gpu_dense20", "max(1, 2) + gpu_dense20",
+                 "round(2.567, 1) + gpu_dense20", "float(2) * gpu_dense20", "(gpu_dense20 > 0.1) / 3",
+                 "(gpu_dense20 > 0.1) * 0.1", "abs(gpu_dense20 > 1) * 0.3", "1 / np.minimum(gpu_dense20, 0)",
+                 "1 / np.clip(gpu_dense20, 0, 1)", "np.where(gpu_dense20 > 1, gpu_dense20, 0.1)",
+                 "np.nan_to_num(gpu_dense20, nan=-1)", "np.floor(gpu_dense20 > 0) + 0.5",
+                 "(gpu_dense20 - 0.5) % 0.25", "-gpu_dense20 % 1", "np.mod(gpu_dense20, -0.3)",
+                 "np.square(gpu_dense20) + np.rint(gpu_dense20 * 10)", "np.float32(gpu_dense20)",
+                 "np.greater(gpu_dense20, 0.5) * 0.5", "np.floor_divide(gpu_dense20, 0.1)",
+                 "(gpu_dense20 > 0) * 1 / 3", "np.where(gpu_dense20 > 0, 1, 0) / 3", "7 / gpu_dense20",
+                 "gpu_dense20 - (gpu_dense20 > 0)", "1 - (gpu_dense20 > 0)", "(gpu_dense20 > 0) // 0",
+                 "(gpu_dense20 > 0) ** (gpu_dense20 > 1)", "START % 0 + END // 3", "-START / 7", "~START & 1",
+                 "np.float32(1) / 3 + gpu_dense20", "np.signbit((gpu_dense20 > 0) * -1)",
+                 "np.copysign(1, gpu_dense20 - 0.5) + np.trunc(gpu_dense20 * 3)"):
+        ref = _cpu_extract(expr, iv, 20)["v"].to_numpy()
+        got = pm.gextract(expr, iv, iterator=20, device="cpu", colnames=["v"])["v"].to_numpy()
+        np.testing.assert_array_equal(ref, got, err_msg=expr)
+        np.testing.assert_array_equal(np.signbit(ref), np.signbit(got), err_msg=expr)
+    assert torch.get_default_dtype() == torch.float32
+
+
+def test_repeated_and_colliding_names(dbs):
+    """Without colnames, value keys as gextract names the columns it computes in Python: "_"
+    appended to a name taken by a coordinate or an earlier value; colnames refused as gextract
+    refuses them."""
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    iv = pm.gintervals("chr1", 0, 200)
+    v = pm.gextract_torch(["dense_track", "dense_track"], iv, iterator=50, device="cpu")
+    assert list(v) == ["chrom", "start", "end", "intervalID", "dense_track", "dense_track_"]
+    v = pm.gextract_torch(["dense_track", "dense_track * 2"], iv, iterator=50, colnames=["v", "w"], device="cpu")
+    assert list(v) == ["chrom", "start", "end", "intervalID", "v", "w"]
+    assert v["start"].tolist() == [0, 50, 100, 150]
+    torch.testing.assert_close(v["w"], 2 * v["v"])
+    assert all(len(x) == 4 for x in v.values())
+    # colnames are refused as gextract refuses them
+    with pytest.raises(ValueError, match='two columns named "v"'):
+        pm.gextract_torch(["dense_track", "dense_track * 2"], iv, iterator=50, colnames=["v", "v"], device="cpu")
+    with pytest.raises(ValueError, match='value column named "start"'):
+        pm.gextract_torch("dense_track", iv, iterator=50, colnames=["start"], device="cpu")
+    with pytest.raises(ValueError, match="intervalID"):
+        pm.gextract_torch("dense_track", iv, iterator=50, colnames=["intervalID"], device="cpu")
+
+
+def test_resident_keyed_on_effective_options(dbs):
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    _gpu.clear()
+    r = _gpu.resident("cpu")
+    assert _gpu.resident("cpu", dtype="float32", cache_dir=None, threads=16) is r
+    assert _gpu.resident("cpu", chunk=1 << 25, seed=SEED) is r
+    assert _gpu.resident("cpu", dtype="float16") is not r
+    iv = pm.gintervals("chr1", 0, 5000)
+    pm.gextract("dense_track", iv, iterator=50, device="cpu")
+    pm.gextract_torch("dense_track", iv, iterator=50, device="cpu")
+    assert len([1 for x in _gpu._DEFAULT.values() for d in x.tracks if d.endswith("dense_track.track")]) == 1
+    _gpu.clear()
+
+
+def test_data_of_another_database_is_refused(dbs, tmp_path):
+    """A Resident (or GpuWindows) holds the genome layout of its database: used after gdb_init of
+    another one, it raises instead of reading the new files at the old offsets."""
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    src = pm.GpuWindows({"d": "dense_track"}, binsize=50, seq=None, device="cpu")
+    r = _gpu.resident("cpu")
+    other = _small_db(tmp_path / "other", {"chr1": 600000, "chr2": 3000, "chrX": 2000})
+    try:
+        pm.gdb_init(str(other))
+        pm.gtrack_create_sparse("t", "", pm.gintervals(["chr1", "chr2"], [500100, 1000], [500200, 1100]), [3.0, 5.0])
+        iv = pm.gintervals("chr2", 0, 2000)
+        with pytest.raises(RuntimeError, match="another one"):
+            src.extract("t", iv, iterator=100)
+        with pytest.raises(RuntimeError, match="another one"):
+            _frame(r, "t", iv, 100)
+        assert _gpu.resident("cpu") is not r
+        ref = pm.gextract("t", iv, iterator=100, progress=False)
+        pd.testing.assert_frame_equal(ref.reset_index(drop=True), pm.gextract("t", iv, iterator=100, device="cpu"))
+        x, y = next(src.batches(pm.gintervals("chr1", 0, 1000), batch_size=1))   # its own data: still served
+        assert x is None and y.shape == (1, 1, 20)
+    finally:
+        pm.gdb_init(str(dbs["per-chromosome"]))
+        _gpu.clear()
+
+
+@pytest.mark.parametrize("src", ["gpu_dense20", "gpu_sparse"])
+def test_wide_rows_reduced_in_pieces(dbs, src):
+    """A row with more items than chunk is gathered in pieces of at most chunk items, with the
+    values of one block (avg, sum and nearest under a filter keep one block per row)."""
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    iv = pm.gintervals(["chr1", "chr1", "chr2"], [0, 200000, 298000], [500, 201000, 300000])
+    filt = pm.gintervals(["chr1", "chr2"], [100000, 200000], [150000, 200500])
+    chunk = 2000 if src == "gpu_dense20" else 200
+    for func in ("avg", "sum", "min", "max", "stddev", "exists", "size", "first", "last", "nearest"):
+        for f in (None, filt):
+            pm.gvtrack_create("vw", src, func=func, sshift=-120000, eshift=120000)
+            if f is not None:
+                pm.gvtrack_filter("vw", f)
+            big = _frame(_gpu.Resident(device=DEVICES[-1]), "vw", iv, 100)
+            small = _gpu.Resident(device=DEVICES[-1], chunk=chunk)
+            cells = []
+            gather = small._gather
+
+            def spy(t, c, *a, gather=gather, cells=cells):
+                out = gather(t, c, *a)
+                cells.append(out[0].numel())
+                return out
+            small._gather = spy
+            got = _frame(small, "vw", iv, 100)
+            if f is None or func not in ("avg", "sum", "nearest"):    # these keep one block per row
+                assert max(cells) <= chunk, (func, f is not None)
+            pd.testing.assert_frame_equal(big, got, obj=f"{func} filter={f is not None}")
+            ref = _cpu_extract("vw", iv, 100)["v"].to_numpy()
+            tol = 1e-6 if func == "stddev" and f is not None else 0
+            if func in ("avg", "sum", "nearest") and str(DEVICES[-1]).startswith("cuda"):
+                tol = 1e-15    # a double sum over many values is added in another order on CUDA
+            np.testing.assert_allclose(got["v"].to_numpy(), ref, rtol=tol, atol=0, err_msg=func)
+    pm.gvtrack_clear()
+
+
+def test_gpuwindows_targets_in_pieces_and_no_extra_genome(dbs, monkeypatch):
+    import gc
+
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    tg = {"d": "gpu_dense20", "s": "gpu_sparse"}
+    whole = pm.GpuWindows(tg, binsize=50, seq=None, dtype="float32", device="cpu")._y
+    monkeypatch.setattr(_gpu, "_MAX_BINS", 1000)
+    pieces = pm.GpuWindows(tg, binsize=50, seq=None, dtype="float32", device="cpu")._y
+    assert torch.equal(whole.nan_to_num(-7), pieces.nan_to_num(-7))
+    monkeypatch.undo()
+    # a sequence target reads the one-byte genome; the windows keep only the form of seq
+    _gpu.clear()
+    gc.collect()
+    pssm = pd.DataFrame(np.full((4, 4), 0.25), columns=list("ACGT"))
+    pm.gvtrack_create("vp", None, func="pwm", pssm=pssm)
+    b2 = pm.GpuWindows({"p": "vp"}, binsize=50, seq="2bit", device="cpu")
+    gc.collect()
+    assert sorted(k[1] for k in _gpu._SEQS) == ["2bit"]
+    bn = pm.GpuWindows({"p": "vp"}, binsize=50, seq=None, device="cpu")
+    gc.collect()
+    assert bn._r._seq is None and sorted(k[1] for k in _gpu._SEQS) == ["2bit"]
+    iv = pm.gintervals("chr2", 0, 1000)
+    np.testing.assert_allclose(b2.extract("vp", iv, iterator=50)["vp"].numpy(),
+                               pm.gextract("vp", iv, iterator=50, progress=False)["vp"].to_numpy(), rtol=2e-5)
+    pm.gvtrack_clear()
+
+
+def test_sequence_files_with_chr_prefix(tmp_path):
+    """A per-chromosome database whose chromosome "1" is stored as seq/chr1.seq."""
+    prev = _shared._GROOT
+    d = tmp_path / "test"
+    shutil.copytree(TESTDB_ROOT, d, ignore=shutil.ignore_patterns("*.trash.*", "tracks"))
+    (d / "tracks").mkdir()
+    (d / "chrom_sizes.txt").write_text("1\t500000\nchr2\t300000\nchrX\t200000\n")
+    assert (d / "seq" / "chr1.seq").exists() and not (d / "seq" / "1.seq").exists()
+    try:
+        pm.gdb_init(str(d))
+        iv = pd.DataFrame({"chrom": ["1"], "start": [1000], "end": [1200]})
+        x, _ = next(pm.GpuWindows(None, binsize=50, device="cpu").batches(iv, batch_size=1, shuffle=False))
+        np.testing.assert_array_equal(pm.gseq_onehot(iv), x.numpy())
+    finally:
+        _gpu.clear()
+        pm.gdb_init(prev) if prev else pm.gdb_unload()
+
+
 if __name__ == "__main__":
     import argparse
     import json
@@ -602,3 +936,36 @@ if __name__ == "__main__":
         with open(a.out, "w") as f:
             gpu = torch.cuda.get_device_name() if a.device != "cpu" else None
             json.dump({"device": a.device, "torch": torch.__version__, "gpu": gpu, "results": allres}, f, indent=1)
+
+
+def test_track_load_makes_room(dbs, monkeypatch):
+    """A track that does not fit next to the tracks kept from earlier calls is loaded after they
+    are dropped."""
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    _gpu.clear()
+    iv = pm.gintervals("chr1", 0, 2000)
+    ref = pm.gextract("gpu_dense20", iv, iterator=20, device="cpu")
+    pm.gextract_torch("gpu_sparse", iv, iterator=20, device="cpu", dtype="float64")
+    held = [r for r in _gpu._DEFAULT.values() if r.tracks]
+    assert len(held) == 2
+    real, calls = _gpu.Resident._to_device, []
+
+    def once(self, a):
+        calls.append(1)
+        if len(calls) == 1:
+            raise torch.OutOfMemoryError("full")
+        return real(self, a)
+
+    monkeypatch.setattr(_gpu.Resident, "_to_device", once)
+    for r in held:
+        r.tracks.pop(str(_gpu._track_dir("gpu_dense20")), None)
+    pd.testing.assert_frame_equal(ref, pm.gextract("gpu_dense20", iv, iterator=20, device="cpu"))
+    assert len(calls) == 2 and sum(len(r.tracks) for r in _gpu._DEFAULT.values()) == 1
+
+
+def test_gpu_clear(dbs):
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    pm.gextract("gpu_dense20", pm.gintervals("chr1", 0, 200), iterator=20, device="cpu")
+    assert _gpu._DEFAULT
+    pm.gpu_clear()
+    assert not _gpu._DEFAULT

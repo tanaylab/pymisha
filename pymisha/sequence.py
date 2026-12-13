@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections.abc
 import math as _math
 import warnings as _warnings
+from typing import Any
 
 import numpy as _numpy
 import pandas as _pandas
@@ -62,7 +63,8 @@ _PWM_COMP_CODE = {"A": 3, "C": 2, "G": 1, "T": 0}  # complement base codes
 _LOG_QUARTER = _math.log(0.25)
 
 
-def gseq_extract(intervals: _pandas.DataFrame | str, pad: bool = False) -> list[str]:
+def gseq_extract(intervals: _pandas.DataFrame | str, pad: bool = False, *,
+                 mask: _pandas.DataFrame | None = None) -> list[str]:
     """
     Extract DNA sequences for given intervals.
 
@@ -95,6 +97,11 @@ def gseq_extract(intervals: _pandas.DataFrame | str, pad: bool = False) -> list[
         If True, the part of an interval outside its chromosome is returned
         as "N". If False, an interval that runs past a chromosome end is an
         error.
+    mask : DataFrame, optional
+        Intervals of the genome (``chrom``, ``start``, ``end``) whose bases
+        are returned as "N", for example held-out regions a model must not
+        see. On a strand -1 row the masked bases are the same genome
+        positions, reverse complemented with the rest.
 
     Returns
     -------
@@ -143,9 +150,29 @@ def gseq_extract(intervals: _pandas.DataFrame | str, pad: bool = False) -> list[
         # a categorical strand is read by its labels, as R reads a factor
         intervals = intervals.assign(strand=intervals["strand"].astype(object))
 
-    if pad:
-        return _gseq_extract_padded(intervals)
-    return list(_pymisha.pm_seq_extract(_df2pymisha(intervals), CONFIG))
+    out = _gseq_extract_padded(intervals) if pad else list(_pymisha.pm_seq_extract(_df2pymisha(intervals), CONFIG))
+    if mask is not None:
+        out = _mask_seqs(intervals, out, mask)
+    return out
+
+
+def _mask_seqs(intervals: _pandas.DataFrame, seqs: list[str], mask: _pandas.DataFrame) -> list[str]:
+    """The sequences of the windows ``intervals`` with their bases inside ``mask`` replaced by N."""
+    from .windows import _in_mask, _minus_strand, _window_positions
+
+    if not seqs:
+        return seqs
+    lens = _numpy.fromiter(map(len, seqs), dtype=_numpy.int64, count=len(seqs))
+    flat = _numpy.frombuffer("".join(seqs).encode("ascii"), dtype=_numpy.uint8).copy()
+    row = _numpy.repeat(_numpy.arange(len(seqs)), lens)
+    k = _numpy.arange(len(flat)) - _numpy.repeat(_numpy.cumsum(lens) - lens, lens)
+    starts = intervals["start"].to_numpy(_numpy.int64)[row]
+    ends = intervals["end"].to_numpy(_numpy.int64)[row]
+    pos = _window_positions(starts, ends, _minus_strand(intervals)[row], k)
+    flat[_in_mask(mask, intervals["chrom"].astype(str).to_numpy(), pos, row)] = ord("N")
+    text = flat.tobytes().decode("ascii")
+    cuts = _numpy.concatenate([[0], _numpy.cumsum(lens)]).tolist()
+    return [text[a:b] for a, b in zip(cuts[:-1], cuts[1:], strict=True)]
 
 
 def _gseq_extract_padded(intervals: _pandas.DataFrame | str) -> list[str]:
@@ -545,7 +572,8 @@ def gseq_kmer(
     extend: bool | int = False,
     skip_gaps: bool = True,
     gap_chars: list[str] | None = None,
-) -> _numpy.ndarray:
+    device: Any = None,
+) -> _numpy.ndarray | Any:
     """
     Count k-mer occurrences in DNA sequences.
 
@@ -560,10 +588,16 @@ def gseq_kmer(
     number of allowed anchors, doubled with ``strand=0``, so the fraction stays
     in [0, 1].
 
+    Sequences can also be a torch tensor of codes, ``(n, L)`` with A=0, C=1,
+    G=2, T=3 and anything else 4 (as :func:`gseq_extract_edited` returns
+    them): they are counted with torch on the tensor's device, and the result
+    is a tensor there (see *device*).
+
     Parameters
     ----------
-    seqs : str or list of str
-        DNA sequence(s) to search (case-insensitive).
+    seqs : str, list of str or tensor
+        DNA sequence(s) to search (case-insensitive), or an ``(n, L)`` torch
+        tensor of codes.
     kmer : str
         K-mer pattern to search for (only A, C, G, T characters).
     mode : str, default "count"
@@ -590,13 +624,18 @@ def gseq_kmer(
         count non-gap bases and windows.
     gap_chars : list of str, optional
         Characters to treat as gaps. Default: ["-", "."].
+    device : str or torch.device, optional
+        Count with torch on this device (``"cuda"``, ``"cpu"``) and return a
+        tensor there. A tensor of codes is counted on its own device without
+        it. Codes hold no gap characters; strings holding one (with
+        ``skip_gaps``) raise ``NotImplementedError``.
 
     Returns
     -------
     numpy.ndarray
         Array of counts or fractions, one per input sequence: 0 for a
         sequence shorter than the k-mer or an empty ROI, NaN for a None
-        sequence.
+        sequence. On torch, a float64 tensor.
 
     Examples
     --------
@@ -646,6 +685,12 @@ def gseq_kmer(
             raise ValueError("gap_chars must be distinct")
     ext = _seq_extend_arg(extend)
     extend_val = ext if not isinstance(ext, bool) else len(kmer) - 1 if ext else 0
+
+    if device is not None or _gpu_seq_is_tensor(seqs):
+        from . import _gpu_seq
+
+        _torch_strings_check(seqs, skip_gaps, gap_chars, "gseq_kmer")
+        return _gpu_seq.gseq_kmer(seqs, kmer, mode, strand, start_pos, end_pos, extend_val, device)
 
     if isinstance(seqs, str):
         seqs = [seqs]
@@ -1447,6 +1492,67 @@ def _gseq_pwm_scores(seqs, pssm, bidirect, strand, start_pos, end_pos, extend, p
     return out
 
 
+def _gpu_seq_is_tensor(x: object) -> bool:
+    import sys
+
+    t = sys.modules.get("torch")
+    return t is not None and bool(t.is_tensor(x))
+
+
+def _torch_strings_check(seqs: object, skip_gaps: bool, gap_chars: list[str] | None,
+                         what: str, allowed: str | None = None) -> None:
+    """Strings scored on torch are read as codes: refuse those a code would misread."""
+    if _gpu_seq_is_tensor(seqs) or (isinstance(seqs, _numpy.ndarray) and seqs.dtype.kind in "iu"):
+        return
+    from . import _gpu_seq
+
+    if skip_gaps:
+        gaps = ["-", "."] if gap_chars is None else list(gap_chars)
+        lst = [seqs] if isinstance(seqs, str) else list(seqs)  # type: ignore[call-overload]
+        if any(isinstance(x, str) and g in x for x in lst for g in gaps):
+            raise NotImplementedError(
+                f"{what} on torch reads sequences as codes, without gap characters: remove the gaps, "
+                "use skip_gaps=False, or score on the CPU (without device=)")
+    if allowed is not None:
+        _gpu_seq.check_strings(seqs, allowed, what)
+
+
+def _gseq_pwm_torch(seqs, pssm, mode, bidirect, strand, score_thresh, start_pos, end_pos, extend,
+                    spat_factor, spat_bin, spat_min, spat_max, return_strand, skip_gaps, gap_chars,
+                    neutral_chars, neutral_chars_policy, prior, device):
+    """gseq_pwm on torch, its arguments checked as on the CPU."""
+    from . import _gpu_seq
+
+    w = len(_pssm_wx4(pssm))
+    has_spat = spat_factor is not None or spat_min is not None or spat_max is not None
+    if mode == "scores":
+        if has_spat:
+            raise ValueError('gseq_pwm(mode="scores") does not take spat_factor, spat_min or spat_max.')
+        if neutral_chars:
+            raise ValueError('gseq_pwm(mode="scores") does not take neutral_chars.')
+    if not bidirect and strand == 0:
+        raise ValueError(
+            "gseq_pwm(bidirect=False) needs an explicit strand: "
+            "1 for the forward strand, -1 for the reverse."
+        )
+    _torch_strings_check(seqs, skip_gaps, gap_chars, "gseq_pwm",
+                         "ACGTN" if neutral_chars is not None else None)
+    if spat_min is not None or spat_max is not None:
+        smin_f, smax_f = _check_spat_bounds(spat_min, spat_max, w)
+        spat_min = None if smin_f is None else int(smin_f)
+        spat_max = None if smax_f is None else int(smax_f)
+    if spat_factor is not None:
+        spat_arr = _numpy.asarray(spat_factor, dtype=float)
+        if spat_arr.ndim != 1 or spat_arr.size == 0:
+            raise ValueError("spat_factor must be a non-empty 1-D array")
+        if _numpy.any(spat_arr < 0):
+            raise ValueError("spat_factor values must be non-negative")
+        spat_factor = spat_arr
+    return _gpu_seq.gseq_pwm(seqs, pssm, mode, bidirect, strand, score_thresh, start_pos, end_pos, extend,
+                             spat_factor, spat_bin, spat_min, spat_max, return_strand, neutral_chars,
+                             neutral_chars_policy, prior, device)
+
+
 def gseq_pwm(
     seqs: str | list[str],
     pssm: _numpy.ndarray | _pandas.DataFrame,
@@ -1467,7 +1573,8 @@ def gseq_pwm(
     neutral_chars: list[str] | None = None,
     neutral_chars_policy: str = "average",
     prior: float = 0.01,
-) -> _numpy.ndarray | _pandas.DataFrame:
+    device: Any = None,
+) -> _numpy.ndarray | _pandas.DataFrame | Any:
     """
     Score DNA sequences with a position weight matrix (PWM/PSSM).
 
@@ -1475,10 +1582,15 @@ def gseq_pwm(
     computes per-position log-probability scores, then aggregates them
     according to *mode*.
 
+    Sequences can also be a torch tensor of codes, ``(n, L)`` with A=0, C=1,
+    G=2, T=3 and anything else 4 (as :func:`gseq_extract_edited` returns
+    them): they are scored with torch on the tensor's device, and the result
+    is a tensor there (see *device*).
+
     Parameters
     ----------
-    seqs : str or list of str
-        DNA sequence(s) to score.
+    seqs : str, list of str or tensor
+        DNA sequence(s) to score, or an ``(n, L)`` torch tensor of codes.
     pssm : numpy.ndarray or pandas.DataFrame
         Position-specific scoring matrix. If ndarray, shape ``(w, 4)`` with
         columns ordered [A, C, G, T]. If DataFrame, must contain columns
@@ -1554,10 +1666,23 @@ def gseq_pwm(
         - ``"na"``: window is invalid (NaN).
     prior : float, default 0.01
         Pseudocount added to PSSM before normalization, between 0 and 1.
+    device : str or torch.device, optional
+        Score with torch on this device (``"cuda"``, ``"cpu"``) and return
+        tensors there. A tensor of codes is scored on its own device without
+        it. The values are those of the CPU on the decoded sequences (code 4
+        is ``N``), in double, within float rounding where the CPU sums in
+        float. Strings holding gap characters (with ``skip_gaps``), or other
+        characters than A, C, G, T and N together with ``neutral_chars``,
+        raise ``NotImplementedError``, since a code cannot tell them from N.
 
     Returns
     -------
     numpy.ndarray or pandas.DataFrame
+        On torch (a tensor or *device*): a float64 tensor of ``n``; for
+        ``mode="pos"`` with ``return_strand=True`` a tuple of tensors
+        ``(pos, strand)``, strand 0 where pos is NaN; for ``mode="scores"`` a
+        float32 ``(n, L)`` tensor, NaN where no window is anchored.
+
         With ``mode="scores"``, a list with one ``float32`` array of
         ``len(seq)`` per sequence: element ``i`` (0-based) is the score of the
         window anchored at base ``i`` (its leftmost base, on either strand), as
@@ -1642,6 +1767,11 @@ def gseq_pwm(
     # An NA extend is an error, as in R (it used to read as TRUE there).
     extend = _seq_extend_arg(extend)
     pssm = _coerce_pssm_matrix(pssm)
+
+    if device is not None or _gpu_seq_is_tensor(seqs):
+        return _gseq_pwm_torch(seqs, pssm, mode, bidirect, strand, score_thresh, start_pos, end_pos,
+                               extend, spat_factor, spat_bin, spat_min, spat_max, return_strand,
+                               skip_gaps, gap_chars, neutral_chars, neutral_chars_policy, prior, device)
 
     # --- Single-string convenience ---
     if isinstance(seqs, str):
@@ -2201,7 +2331,8 @@ def gseq_potts(
     strand: int = 0,
     score_thresh: float | None = None,
     extend: bool = False,
-) -> _numpy.ndarray:
+    device: Any = None,
+) -> _numpy.ndarray | Any:
     """
     Score DNA sequences under a Potts (pairwise energy) model.
 
@@ -2223,10 +2354,16 @@ def gseq_potts(
     it counted, and found none. A sequence shorter than the model returns
     ``nan`` for every mode including ``"count"`` - there was no window to count.
 
+    Sequences can also be a torch tensor of codes, ``(n, L)`` with A=0, C=1,
+    G=2, T=3 and anything else 4 (as :func:`gseq_extract_edited` returns
+    them): they are scored with torch on the tensor's device, and the result
+    is a tensor there (see *device*).
+
     Parameters
     ----------
-    seqs : str or list of str
-        DNA sequence(s) to score (case-insensitive).
+    seqs : str, list of str or tensor
+        DNA sequence(s) to score (case-insensitive), or an ``(n, L)`` torch
+        tensor of codes.
     model : dict
         The energy model, with keys:
 
@@ -2264,11 +2401,18 @@ def gseq_potts(
     extend : bool, default False
         Accepted for signature parity with :func:`gseq_pwm` and ignored - a
         bare sequence has no genome to extend into. True or False, as in R.
+    device : str or torch.device, optional
+        Score with torch on this device (``"cuda"``, ``"cpu"``) and return a
+        tensor there. A tensor of codes is scored on its own device without
+        it. Each window's score is summed in double in the CPU's order, so
+        ``mode="pos"`` and the one-strand ``"max"`` and ``"count"`` equal the
+        CPU's; ``"lse"`` and the two-strand union (exp and log) agree within
+        double rounding.
 
     Returns
     -------
     numpy.ndarray
-        One value per input sequence.
+        One value per input sequence; on torch, a float64 tensor.
 
     Examples
     --------
@@ -2324,8 +2468,9 @@ def gseq_potts(
 
     if isinstance(seqs, str):
         seqs = [seqs]
-    # one character per byte, as R reads a string (Latin-1)
-    seqs = [_seq_bytes(x) if isinstance(x, str) else x for x in seqs]
+    if not _gpu_seq_is_tensor(seqs):
+        # one character per byte, as R reads a string (Latin-1)
+        seqs = [_seq_bytes(x) if isinstance(x, str) else x for x in seqs]
 
     # The same dict the potts virtual tracks build, parsed by the same C++, so
     # gseq_potts() and a potts vtrack cannot disagree about what a model means.
@@ -2339,6 +2484,10 @@ def gseq_potts(
         what="gseq_potts",
     )
 
+    if device is not None or _gpu_seq_is_tensor(seqs):
+        from . import _gpu_seq
+
+        return _gpu_seq.gseq_potts(seqs, params, mode, device)
     out: _numpy.ndarray = _pymisha.pm_gseq_potts(list(seqs), params, mode)
     return out
 

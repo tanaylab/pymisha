@@ -1380,6 +1380,8 @@ static PyObject *get_progress_cb(PyObject *py_config)
     }
 
     PyObject *cb = PyDict_GetItemString(py_config, "_progress_cb");
+    if (!cb)
+        cb = thread_progress_cb();
     if (cb && cb != Py_None && !PyCallable_Check(cb)) {
         verror("progress callback must be callable");
     }
@@ -3234,6 +3236,45 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
 }
 
 // Get track path on disk
+// The dimensions of a track as pm_track_info gives them (1 or 2; a 2D indexed track by the header
+// of its track.idx), without the rest of its information; -1 if that header cannot be read.
+PyObject *pm_track_dimensions(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(true);
+
+        const char *track_name = NULL;
+        if (!PyArg_ParseTuple(args, "s", &track_name))
+            verror("Invalid arguments to pm_track_dimensions");
+        if (!g_pmdb || !g_pmdb->is_initialized())
+            verror("Database not initialized. Call gdb_init() first.");
+        if (!g_pmdb->track_exists(track_name))
+            verror("Track '%s' does not exist", track_name);
+
+        std::string track_path = g_pmdb->track_path(track_name);
+        long dims = GenomeTrack::is_1d(GenomeTrack::get_type(g_pmdb->chrom_files(track_path), false)) ? 1 : 2;
+        std::string idx_path = track_path + "/track.idx";
+        struct stat st;
+        if (stat(idx_path.c_str(), &st) == 0) {
+            // the magic, version and type of a 2D header (pm_track_info's caller reads the type too)
+            char header[16];
+            FILE *fp = fopen(idx_path.c_str(), "rb");
+            size_t got = fp ? fread(header, 1, sizeof(header), fp) : 0;
+            if (fp)
+                fclose(fp);
+            if (!fp || (got >= 8 && !memcmp(header, "MISHT2D", 8)))
+                dims = got == sizeof(header) ? 2 : -1;
+        }
+        return PyLong_FromLong(dims);
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return NULL;
+    }
+}
+
 PyObject *pm_track_path(PyObject *self, PyObject *args)
 {
     try {
@@ -5003,11 +5044,9 @@ PyObject *pm_sample(PyObject *self, PyObject *args)
         std::vector<std::string> exprs = {expr};
         scanner.begin(exprs, PMTrackExprScanner::REAL_T, intervals, iterator_policy);
 
+        // NaN values are sampled too, as R
         for (; !scanner.isend(); scanner.next()) {
-            double val = scanner.vdouble(0);
-            if (!std::isnan(val)) {
-                sampler.add(val, pm::pm_rnd_func);
-            }
+            sampler.add(scanner.vdouble(0), pm::pm_rnd_func);
             check_interrupt();
         }
 
@@ -5282,6 +5321,10 @@ struct CorPairScanners {
 
     CorPairScanners(const std::string &e1, const std::string &e2, long iterator_policy) : expr1(e1), expr2(e2)
     {
+        // no variable of the caller, as R misha's gcor
+        both.set_caller_names(false);
+        first.set_caller_names(false);
+        second.set_caller_names(false);
         try {
             both.prepare({expr1, expr2}, PMTrackExprScanner::REAL_T, iterator_policy);
         } catch (TGLException &) {
@@ -6036,7 +6079,7 @@ PyObject *pm_test_2d_iterator(PyObject *self, PyObject *args)
     return result;
   } catch (TGLException &e) {
     // The iterator can verror on malformed input, and verror throws now.
-    PyErr_SetString(s_pm_err, e.msg());
+    PyMisha::set_error(e.msg());
     return NULL;
   } catch (const std::bad_alloc &) {
     PyErr_SetString(PyExc_MemoryError, "Out of memory");
@@ -7879,7 +7922,7 @@ PyObject *pm_neighbors_2d(PyObject *self, PyObject *args) {
             check.insert(RectsQuadTree::ValueType(tx1[i], ty1[i], tx2[i], ty2[i], 0));
         }
     } catch (TGLException &e) {
-        PyErr_SetString(s_pm_err, e.msg());
+        PyMisha::set_error(e.msg());
         return NULL;
     }
 
@@ -8042,6 +8085,101 @@ PyObject *pm_r_2d_sort_order(PyObject *self, PyObject *args) {
     for (npy_intp i = 0; i < n; ++i)
         o[i] = (int64_t)order[i];
     return out;
+}
+
+// Stable LSD radix sort of the indices idx by key(i), a non-negative integer, 16 bits at a time
+template <typename Key>
+static void radix_sort_indices(std::vector<uint32_t> &idx, Key key)
+{
+    uint64_t max_key = 0;
+    for (uint32_t i : idx)
+        max_key = std::max(max_key, key(i));
+    std::vector<uint32_t> tmp(idx.size());
+    std::vector<size_t> count(1 << 16);
+    for (int shift = 0; shift < 64 && (max_key >> shift); shift += 16) {
+        std::fill(count.begin(), count.end(), 0);
+        for (uint32_t i : idx)
+            ++count[(key(i) >> shift) & 0xffff];
+        size_t pos = 0;
+        for (size_t &c : count) {
+            size_t n = c;
+            c = pos;
+            pos += n;
+        }
+        for (uint32_t i : idx)
+            tmp[count[(key(i) >> shift) & 0xffff]++] = i;
+        idx.swap(tmp);
+    }
+}
+
+// pm_2d_known_disjoint(chromid1, start1, end1, chromid2, start2, end2): True if the 2D intervals,
+// in any order, are known to be disjoint without a quad tree: sorted by chromosome pair, start1
+// and start2, the intervals of one x range of a pair have disjoint y ranges, and each x range of
+// a pair starts after the x ranges before it end. False if this cannot tell.
+PyObject *pm_2d_known_disjoint(PyObject *self, PyObject *args) {
+    try {
+        PyMisha pymisha(true);
+
+        PyObject *objs[6];
+        if (!PyArg_ParseTuple(args, "OOOOOO", &objs[0], &objs[1], &objs[2], &objs[3], &objs[4], &objs[5]))
+            return NULL;
+        PMPY arrs[6];
+        const int64_t *cols[6];
+        npy_intp n = 0;
+        for (int k = 0; k < 6; ++k) {
+            arrs[k].assign(PyArray_FROM_OTF(objs[k], NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+            if (!*arrs[k])
+                return NULL;
+            if (k == 0)
+                n = PyArray_SIZE((PyArrayObject *)*arrs[k]);
+            else if (PyArray_SIZE((PyArrayObject *)*arrs[k]) != n)
+                verror("2D interval columns differ in length");
+            cols[k] = (const int64_t *)PyArray_DATA((PyArrayObject *)*arrs[k]);
+        }
+        if (n > (npy_intp)std::numeric_limits<uint32_t>::max())
+            Py_RETURN_FALSE;
+        for (npy_intp i = 0; i < n; ++i) {
+            if (cols[1][i] < 0 || cols[4][i] < 0)
+                Py_RETURN_FALSE;
+        }
+        // the rows in the order of chromosome pair, start1 and start2
+        std::vector<uint32_t> idx(n);
+        for (npy_intp i = 0; i < n; ++i)
+            idx[i] = (uint32_t)i;
+        radix_sort_indices(idx, [&](uint32_t i) { return (uint64_t)cols[4][i]; });
+        radix_sort_indices(idx, [&](uint32_t i) { return (uint64_t)cols[1][i]; });
+        radix_sort_indices(idx, [&](uint32_t i) {
+            return ((uint64_t)(uint32_t)cols[0][i] << 32) | (uint32_t)cols[3][i];
+        });
+        std::vector<GInterval2D> rects;
+        rects.reserve(n);
+        for (uint32_t i : idx)
+            rects.push_back(GInterval2D((int)cols[0][i], cols[1][i], cols[2][i], (int)cols[3][i], cols[4][i], cols[5][i]));
+
+        int64_t xs_end = 0;     // the end of the x ranges of the pair before
+        int64_t y_end = 0;      // the end of the y ranges of this x range
+        for (size_t k = 0; k < rects.size(); ++k) {
+            const GInterval2D &r = rects[k];
+            const GInterval2D *prev = k && rects[k - 1].is_same_chrom_pair(r) ? &rects[k - 1] : nullptr;
+            if (prev && r.start1 == prev->start1 && r.end1 == prev->end1) {
+                if (r.start2 < y_end)
+                    Py_RETURN_FALSE;
+            } else {
+                xs_end = prev ? std::max(xs_end, prev->end1) : std::numeric_limits<int64_t>::min();
+                if (r.start1 < xs_end)
+                    Py_RETURN_FALSE;
+                y_end = std::numeric_limits<int64_t>::min();
+            }
+            y_end = std::max(y_end, r.end2);
+        }
+        Py_RETURN_TRUE;
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return NULL;
+    }
 }
 
 // R's GIntervals2D::verify_no_overlaps: 2D intervals given in R's sorted order (rows of a

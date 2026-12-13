@@ -234,7 +234,7 @@ df <- gextract("vt_val", intervs, iterator=100)
         pm.gvtrack_create("vt_val", src_df, func="max")
         # Use query intervals that overlap multiple source intervals
         query = pm.gintervals("1", [0, 250], [250, 550])
-        py_res = pm.gextract("vt_val", query, iterator=0)
+        py_res = pm.gextract("vt_val", query, iterator=query)
 
         r_df = _run_r_df(
             """

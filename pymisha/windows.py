@@ -73,6 +73,124 @@ def _chrom_sizes(names: list[str]) -> _numpy.ndarray:
     return _numpy.array([size_of[c] for c in names], dtype=_numpy.int64)
 
 
+def _check_mask(mask: Any) -> None:
+    if not isinstance(mask, _pandas.DataFrame) or not {"chrom", "start", "end"}.issubset(mask.columns):
+        raise ValueError("mask must be a DataFrame of intervals (chrom, start, end)")
+
+
+_MASK_INF = 1 << 62     # an infinite end: past the end of any chromosome
+
+
+def _mask_coords(mask: _pandas.DataFrame) -> tuple[_numpy.ndarray, _numpy.ndarray]:
+    """The start and end of each mask row as int64, as R reads them: a NaN start or end is an
+    error, an infinite end masks to the chromosome end and an infinite negative start from 0."""
+    _check_mask(mask)
+    out = []
+    for col in ("start", "end"):
+        v = mask[col].to_numpy()
+        if v.dtype.kind in "iu":
+            out.append(v.astype(_numpy.int64))
+            continue
+        f = v.astype(_numpy.float64)
+        bad = _numpy.isnan(f)
+        if bad.any():
+            row = mask.index[int(_numpy.flatnonzero(bad)[0])]
+            raise ValueError(f"mask has a NaN {col} (row {row}): each mask interval needs a start and an end")
+        out.append(_numpy.clip(f, 0, _MASK_INF).astype(_numpy.int64))
+    return out[0], out[1]
+
+
+def _canonical_chroms(chroms: Any, what: str) -> tuple[list[str], _numpy.ndarray]:
+    """The distinct chromosome names as the database names them (aliases resolved) and the
+    index of each element into them; an unknown name raises."""
+    uniq, inv = _numpy.unique(_numpy.asarray(chroms).astype(str), return_inverse=True)
+    names = []
+    for c in uniq:
+        try:
+            names.append(str(_pymisha.pm_normalize_chroms([str(c)])[0]))
+        except (_pymisha.error, IndexError):
+            raise ValueError(f"{what} on a chromosome that is not in the genome: {c}") from None
+    return names, inv.reshape(_numpy.shape(chroms))
+
+
+def _chrom_index(names: list[str]) -> dict[str, int]:
+    """Every name the database accepts for a chromosome (its name and aliases such as ``1``
+    for chr1 or MT for chrM) -> the index of the chromosome in *names*, the database's names.
+    The candidates are each name with and without the chr prefix, and M, MT and chrM; the
+    database resolves them, and one it refuses is left out."""
+    index = {n: i for i, n in enumerate(names)}
+
+    def resolve(cands: list[str]) -> list[Any]:
+        try:   # at once when the database accepts all of them
+            return list(_pymisha.pm_normalize_chroms(cands)) if cands else []
+        except (_pymisha.error, IndexError):
+            out: list[Any] = []
+            for c in cands:
+                try:
+                    out.append(_pymisha.pm_normalize_chroms([c])[0])
+                except (_pymisha.error, IndexError):
+                    out.append(None)
+            return out
+
+    prefix = [n[3:] if n.startswith("chr") else "chr" + n for n in names]
+    for group in (prefix, ["M", "MT", "chrM"]):
+        cands = [c for c in dict.fromkeys(group) if c and c not in index]
+        for c, r in zip(cands, resolve(cands), strict=True):
+            if r is not None and str(r) in index:
+                index[c] = index[str(r)]
+    return index
+
+
+def _mask_onehot(out: _numpy.ndarray, chrom: _numpy.ndarray, starts: _numpy.ndarray, ends: _numpy.ndarray,
+                 minus: _numpy.ndarray, mask: _pandas.DataFrame) -> None:
+    """Zero the columns of a one-hot ``(N, 4, L)`` whose genome position is in ``mask``."""
+    width = out.shape[2]
+    k = _numpy.arange(width)
+    step = max(1, (1 << 22) // max(width, 1))
+    for a in range(0, len(out), step):
+        sl = slice(a, a + step)
+        pos = _window_positions(starts[sl, None], ends[sl, None], minus[sl, None], k)
+        hit = _in_mask(mask, chrom[sl], pos)
+        if hit.any():
+            out[sl].transpose(0, 2, 1)[hit] = 0
+
+
+def _in_mask(mask: _pandas.DataFrame, chrom: Any, pos: Any, row: Any = None) -> _numpy.ndarray:
+    """Whether each position ``pos`` is inside an interval of ``mask``. ``chrom`` has the shape
+    of ``pos`` or one name per row of it; with ``row``, ``chrom`` holds one name per window and
+    ``row`` the window of each position. Chromosome names are matched with their aliases ("1"
+    and "chr1")."""
+    _check_mask(mask)
+    pos = _numpy.asarray(pos)
+    out = _numpy.zeros(pos.shape, dtype=bool)
+    if not len(mask) or not pos.size:
+        return out
+    mnames, minv = _canonical_chroms(mask["chrom"].to_numpy(), "mask intervals")
+    qnames, qinv = _canonical_chroms(chrom, "positions")
+    code = qinv if row is None else qinv[_numpy.asarray(row)]
+    starts, ends = _mask_coords(mask)
+    for qi, name in enumerate(qnames):
+        sel = [i for i, m in enumerate(mnames) if m == name]
+        if not sel:
+            continue
+        here = code == qi
+        of = _numpy.isin(minv, sel)
+        ms, me = starts[of], ends[of]
+        o = _numpy.argsort(ms, kind="stable")
+        ms, me = ms[o], _numpy.maximum.accumulate(me[o])
+        j = _numpy.searchsorted(ms, pos[here], side="right") - 1
+        out[here] = (j >= 0) & (pos[here] < me[_numpy.maximum(j, 0)])
+    return out
+
+
+def _window_positions(starts: _numpy.ndarray, ends: _numpy.ndarray, minus: _numpy.ndarray,
+                      k: _numpy.ndarray) -> _numpy.ndarray:
+    """The genome position of character ``k`` of each window: start + k, or end - 1 - k on the
+    minus strand, whose sequence is reverse complemented."""
+    out: _numpy.ndarray = _numpy.where(minus, ends - 1 - k, starts + k)
+    return out
+
+
 def _load_1d(iv: Any, what: str = "intervals") -> _pandas.DataFrame:
     iv = _maybe_load_intervals_set(iv)
     if not isinstance(iv, _pandas.DataFrame) or list(iv.columns[:3]) != ["chrom", "start", "end"]:
@@ -84,6 +202,8 @@ def gseq_onehot(
     x: _pandas.DataFrame | str | list[str],
     pad: bool = False,
     dtype: Any = _numpy.uint8,
+    *,
+    mask: _pandas.DataFrame | None = None,
 ) -> _numpy.ndarray:
     """One-hot encode genomic intervals or DNA strings.
 
@@ -119,6 +239,12 @@ def gseq_onehot(
         ``gseq_extract(pad=True)``. If False, such an interval is an error.
     dtype : numpy dtype, default uint8
         One of bool, uint8, int8, int16, int32, int64, float32, float64.
+    mask : DataFrame, optional
+        Intervals of the genome (``chrom``, ``start``, ``end``) whose bases
+        read as N (all four channels 0), for example held-out regions a
+        model must not see. On a strand -1 row the masked bases are the same
+        genome positions, reverse complemented with the rest. Only for
+        intervals.
 
     Returns
     -------
@@ -149,6 +275,8 @@ def gseq_onehot(
     dt = _onehot_dtype(dtype)
 
     if isinstance(x, (list, tuple, _numpy.ndarray, _pandas.Series)):
+        if mask is not None:
+            raise ValueError("mask needs x given as intervals of the genome")
         seqs = list(x)
         width = len(seqs[0]) if seqs else 0
         out = _numpy.empty((len(seqs), 4, width), dtype=dt)
@@ -166,7 +294,10 @@ def gseq_onehot(
         raise ValueError("All intervals must have the same positive width")
     names, codes = _chrom_codes(iv["chrom"])
     out = _numpy.empty((len(iv), 4, width), dtype=dt)  # every element is written
-    _pymisha.pm_seq_onehot(names, codes, starts, _minus_strand(iv).astype(_numpy.uint8), out, bool(pad))
+    minus = _minus_strand(iv)
+    _pymisha.pm_seq_onehot(names, codes, starts, minus.astype(_numpy.uint8), out, bool(pad))
+    if mask is not None:
+        _mask_onehot(out, _numpy.asarray(names, dtype=object)[codes], starts, ends, minus, mask)
     return out
 
 
@@ -246,6 +377,7 @@ def gextract_windows(
     dtype: Any = _numpy.uint8,
     signal_dtype: Any = _numpy.float32,
     vars: dict[str, Any] | None = None,
+    device: Any = None,
 ) -> ExtractedWindows:
     """Extract fixed-width windows as arrays for machine learning.
 
@@ -334,6 +466,10 @@ def gextract_windows(
         dtype of ``y``.
     vars : dict, optional
         Explicit variable bindings for the track expressions.
+    device : str or torch.device, optional
+        Compute ``y`` with torch on this device, as ``gextract_matrix(..., device=)``;
+        ``x`` and the result are numpy arrays all the same, and ``vars`` may hold numbers
+        only. Default None: the CPU path.
 
     Returns
     -------
@@ -368,7 +504,10 @@ def gextract_windows(
     if intervals is None or width is None:
         raise ValueError("Usage: gextract_windows(intervals, tracks=None, width=..., ...)")
     _checkroot()
-    caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    if device is not None:
+        caller_ns = dict(vars or {})
+    else:
+        caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
     dt = _onehot_dtype(dtype)
     sdt = _numpy.dtype(signal_dtype)
     if sdt.kind != "f":
@@ -468,7 +607,7 @@ def gextract_windows(
             chunk = max(1, int(1e7 // (num_bins * len(exprs))))
             for first in range(0, len(keep), chunk):
                 last = min(first + chunk, len(keep))
-                m = _gextract_matrix(exprs, sig_iv.iloc[first:last], binsize, None, caller_ns)
+                m = _gextract_matrix(exprs, sig_iv.iloc[first:last], binsize, None, caller_ns, device)
                 m = m.reshape(last - first, num_bins, len(exprs))
                 y[first:last] = m.transpose(0, 2, 1)
                 del m

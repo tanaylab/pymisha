@@ -82,6 +82,10 @@ double PWMLseEditDistanceScorer::score_interval(const GInterval& interval,
     std::vector<char> seq_vec;
     try {
         m_seqfetch_ptr->read_interval(exp_interval, chromkey, seq_vec);
+    } catch (TGLException &e) {
+        if (GenomeSeqFetch::is_fasta_read_error(e))
+            throw;   // a failed read of a FASTA genome is raised, as gseq_extract raises it
+        return std::numeric_limits<float>::quiet_NaN();
     } catch (...) {
         return std::numeric_limits<float>::quiet_NaN();
     }

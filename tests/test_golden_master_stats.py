@@ -197,7 +197,7 @@ cat("Cor:", result, "\\n", sep="")
         breaks = [0, 0.2, 0.5, 1.0]
 
         # Get pymisha result
-        py_result = pm.gbins_summary("dense_track", breaks, intervals=intervals, track_stat="dense_track")
+        py_result = pm.gbins_summary("dense_track", breaks, expr="dense_track", intervals=intervals)
 
         # Get R result
         r_code = f'''
@@ -205,26 +205,16 @@ library(misha)
 gdb.init("{TESTDB}")
 intervals <- gintervals("1", c(0, 5000), c(1000, 6000))
 breaks <- c(0, 0.2, 0.5, 1.0)
-result <- gbins.summary("dense_track", breaks, intervals, track.stat="dense_track")
+result <- gbins.summary("dense_track", breaks, expr="dense_track", intervals=intervals)
 write.table(result, sep="\\t", quote=FALSE, row.names=FALSE)
 '''
         stdout, stderr = run_r_code(r_code)
 
         lines = [line for line in stdout.strip().splitlines() if not line.startswith('>')]
-        header_line = -1
-        for i, line in enumerate(lines):
-            if "bin_min" in line or ("min" in line and "max" in line):
-                header_line = i
-                break
-
-        if header_line >= 0:
-            r_df = pd.read_csv(StringIO('\n'.join(lines[header_line:])), sep='\t')
-
-            # Compare columns
-            assert len(py_result) == len(r_df)
-            assert np.allclose(py_result['bin_min'], r_df['bin_min'])
-            assert np.allclose(py_result['bin_max'], r_df['bin_max'])
-            assert np.allclose(py_result['mean'], r_df['mean'], equal_nan=True)
+        header_line = next((i for i, line in enumerate(lines) if line.startswith("Total intervals")), -1)
+        assert header_line >= 0, stderr
+        r_df = pd.read_csv(StringIO('\n'.join(lines[header_line:header_line + 1 + len(breaks) - 1])), sep='\t')
+        assert np.allclose(np.asarray(py_result, dtype=float), r_df.to_numpy(dtype=float), equal_nan=True)
 
     def test_gsegment_matches_r(self):
         """gsegment matches R output."""

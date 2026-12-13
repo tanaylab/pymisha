@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 import pymisha as pm
+from pymisha._shared import _no_max_data_size
 
 
 def _mk_db(root, chroms, size, db_format="per-chromosome"):
@@ -50,7 +51,8 @@ def _import_points(tmp_path, track, chrom1, start1, chrom2, start2, v):
 
 def _extract_points(track):
     cols = ["chrom1", "start1", "chrom2", "start2", "v"]
-    x = pm.gextract(track, pm.gintervals_2d_all(mode="full"))
+    with _no_max_data_size():   # tests lower the limit to split the pairs; R refuses the read
+        x = pm.gextract(track, pm.gintervals_2d_all(mode="full"))
     if x is None:
         return pd.DataFrame(columns=cols)
     assert ((x["end1"] - x["start1"] == 1) & (x["end2"] - x["start2"] == 1)).all()
@@ -63,7 +65,8 @@ def _extract_points(track):
 
 
 def _extract_rects(track):
-    x = pm.gextract(track, pm.gintervals_2d_all(mode="full"))
+    with _no_max_data_size():   # tests lower the limit to split the pairs; R refuses the read
+        x = pm.gextract(track, pm.gintervals_2d_all(mode="full"))
     cols = ["start1", "end1", "start2", "end2"]
     return sorted(
         (*(int(c) for c in row[:4]), float(row[4]))

@@ -1068,3 +1068,28 @@ class TestGdbCreatePerChromosome:
                 assert sx == ["NNNNACTGNNNN"], f"chrX mismatch in {label}"
             finally:
                 pm.gdb_init(str(TEST_DB))
+
+
+def test_create_genome_without_published_checksum(tmp_path, monkeypatch):
+    """No .sha256 next to the archive (403 or 404): a warning, and the archive is used."""
+    import io
+    import tarfile
+    from urllib.error import HTTPError
+
+    from pymisha import db_create
+
+    def archive(url, path):
+        with tarfile.open(path, "w:gz") as tf:
+            data = b"chr1\t10\n"
+            info = tarfile.TarInfo("mm10/chrom_sizes.txt")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+
+    def no_checksum(url):
+        raise HTTPError(url, 403, "Forbidden", None, None)
+
+    monkeypatch.setattr(db_create, "_download_file", archive)
+    monkeypatch.setattr(db_create, "_download_text", no_checksum)
+    with pytest.warns(UserWarning, match="not verified"):
+        pm.gdb_create_genome("mm10", str(tmp_path / "out"))
+    assert (tmp_path / "out" / "mm10" / "chrom_sizes.txt").read_text() == "chr1\t10\n"

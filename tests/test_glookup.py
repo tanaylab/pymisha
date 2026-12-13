@@ -255,3 +255,38 @@ def test_glookup_does_not_merge_overlapping_scope_like_r():
     assert res["intervalID"].tolist() == [2, 4, 3, 1]
     assert res["start"].tolist() == [2000, 2015, 4, 1]
     assert res["end"].tolist() == [2020, 2025, 40, 10]
+
+
+@pytest.mark.parametrize("include_lowest", [False, True])
+@pytest.mark.parametrize("force_binning", [False, True])
+def test_glookup_vtrack_bins_values_on_breaks_as_the_track(include_lowest, force_binning):
+    """A virtual track equal to a track looks up as the track: bins are right-closed,
+    (a, b], so a value on a break (dense_track has zeros) is in the bin it ends."""
+    scope = pm.gintervals("1", 0, 100000)
+    breaks = [-1, 0, 0.1, 0.2, 2]
+    pm.gvtrack_create("glookup_v", "dense_track", func="avg")
+    try:
+        kw = {"intervals": scope, "iterator": 50, "include_lowest": include_lowest, "force_binning": force_binning}
+        expected = pm.glookup(np.arange(4.0), "dense_track", breaks, **kw)
+        got = pm.glookup(np.arange(4.0), "glookup_v", breaks, **kw)
+        expected0 = pm.glookup(np.arange(3.0), "dense_track", [0, 0.1, 0.2, 2], **kw)
+        got0 = pm.glookup(np.arange(3.0), "glookup_v", [0, 0.1, 0.2, 2], **kw)
+    finally:
+        pm.gvtrack_rm("glookup_v")
+    pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True), check_dtype=False)
+    pd.testing.assert_frame_equal(got0.reset_index(drop=True), expected0.reset_index(drop=True), check_dtype=False)
+
+
+def test_glookup_vtrack_expressions_share_one_iterator():
+    """All the expressions are evaluated over one iterator: a virtual track on a sparse
+    track next to a dense track uses the dense track's bins."""
+    scope = pm.gintervals("1", 0, 100000)
+    breaks = [-1, 0, 0.1, 0.2, 2]
+    table = np.arange(16.0).reshape(4, 4)
+    pm.gvtrack_create("glookup_vs", "sparse_track", func="avg")
+    try:
+        expected = pm.glookup(table, "sparse_track", breaks, "dense_track", breaks, intervals=scope, iterator=50)
+        got = pm.glookup(table, "glookup_vs", breaks, "dense_track", breaks, intervals=scope)
+    finally:
+        pm.gvtrack_rm("glookup_vs")
+    pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True), check_dtype=False)

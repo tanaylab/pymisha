@@ -124,8 +124,8 @@ def test_gdb_install_intervals_ucsc_end_to_end(install_env, monkeypatch):
     assert "rmsk" in names
     # Per-class subsets that the fixture supplies.
     assert {
-        "rmsk_SINE", "rmsk_LINE", "rmsk_LTR",
-        "rmsk_DNA", "rmsk_Simple_repeat", "rmsk_Low_complexity",
+        "rmsk_sine", "rmsk_line", "rmsk_ltr",
+        "rmsk_dna", "rmsk_simple_repeat", "rmsk_low_complexity",
     }.issubset(names)
     assert "cgi" in names
     assert "cytoband" in names
@@ -538,6 +538,20 @@ def test_naming_tgdb_uses_the_lab_names(install_env, monkeypatch, tmp_path):
     }
     assert {n for _, n in record["saved"]} == set(out["installed"])
     assert set(record["removed"]) == {g + "rmsk_line", "ENCODE.blacklist"}
+
+
+def test_rmsk_overwrite_removes_the_old_cased_set(install_env, monkeypatch):
+    # earlier pymisha releases named the default sets with the class's case (rmsk_LINE)
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    record["existing"].update({"rmsk_LINE", "rmsk_SINE", "rmsk_line"})
+
+    gdb_install_intervals(
+        str(groot), source={"source": "ucsc", "assembly": "hg38"}, sets=("rmsk",), overwrite=True,
+    )
+
+    assert set(record["removed"]) == {"rmsk_LINE", "rmsk_SINE", "rmsk_line"}
+    assert {n for _, n in record["saved"]} >= {"rmsk_line", "rmsk_sine"}
 
 
 def test_naming_tgdb_rejects_prefix_and_gene_sets(install_env):

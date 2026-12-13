@@ -59,12 +59,24 @@ def encode(seqs: str | Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
     if isinstance(seqs, str):
         seqs = [seqs]
     lens = np.fromiter((len(s) for s in seqs), dtype=np.int64, count=len(seqs))
-    return _CODE_LUT[np.frombuffer("".join(seqs).encode(), dtype=np.uint8)], lens
+    try:
+        raw = "".join(seqs).encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("sequences must be ASCII") from None
+    return _CODE_LUT[np.frombuffer(raw, dtype=np.uint8)], lens
 
 
 def decode(codes) -> list[str]:
     """(B, L) codes -> strings."""
     return [r.tobytes().decode() for r in _BASES[codes.cpu().numpy()]]
+
+
+def _codes(x):
+    """A tensor of codes as uint8, every value other than 0 to 3 as 4."""
+    torch = _torch()
+    if x.dtype.is_floating_point or x.dtype == torch.bool:
+        raise ValueError("sequences given as codes must be integers (A=0, C=1, G=2, T=3, other 4)")
+    return torch.where((x >= 0) & (x <= 3), x, 4).to(torch.uint8)
 
 
 def onehot_codes(codes, dtype: str = "float32", channels_last: bool = False):
@@ -83,14 +95,26 @@ def from_onehot(x, channels_last: bool = False):
 class Seqs:
     """Sequences on a device: flat ``codes``, and per sequence its offset ``off`` and size."""
 
-    def __init__(self, codes, off, sizes):
+    def __init__(self, codes, off, sizes, mask=None):
         self.codes, self.off, self.sizes = codes, off, sizes
         self.device = codes.device
+        self.mask = mask          # (starts, running max of ends) of masked flat ranges, sorted
+
+    def at(self, idx):
+        """Codes at flat ``idx`` (in range), N where masked."""
+        return _masked_at(self.mask, idx, self.codes[idx])
+
+    def masked(self, chrom, start, end) -> Seqs:
+        """The same sequences with [start, end) of sequence ``chrom`` read as N."""
+        if not len(_t(chrom, self.device)):
+            return self
+        return Seqs(self.codes, self.off, self.sizes, _flat_mask(self.off, self.sizes, chrom, start, end))
 
     @classmethod
-    def genome(cls, resident) -> Seqs:
-        """The genome held by a ``pymisha._gpu.Resident`` (chromosome index = sequence index)."""
-        s = resident.seq()
+    def genome(cls, resident, chroms=None) -> Seqs:
+        """The genome held by a ``pymisha._gpu.Resident`` (chromosome index = sequence index);
+        ``chroms``: the chromosome indices the caller reads (``Resident.seq``)."""
+        s = resident.seq(chroms)
         return cls(s["codes"], s["off"][:-1], resident.sizes)
 
     @classmethod
@@ -99,11 +123,45 @@ class Seqs:
         torch = _torch()
         if torch.is_tensor(x):
             n, ln = x.shape
+            x = _codes(x)
             return cls(x.reshape(-1), torch.arange(n, device=x.device) * ln,
                        torch.full((n,), ln, device=x.device))
         flat, lens = encode(x)
         t = torch.as_tensor(lens, device=device)
         return cls(torch.as_tensor(flat, device=device), t.cumsum(0) - t, t)
+
+
+def _flat_mask(off, sizes, chrom, start, end):
+    """[start, end) of sequence ``chrom`` (offsets ``off``, sizes ``sizes``) as flat ranges:
+    (sorted starts, running max of the ends), what ``_masked_at`` reads."""
+    torch = _torch()
+    d = off.device
+    c = _t(chrom, d)
+    lo = off[c] + _t(start, d).clamp(min=0).minimum(sizes[c])
+    hi = off[c] + _t(end, d).clamp(min=0).minimum(sizes[c])
+    lo, o = lo.sort()
+    return lo, torch.cummax(hi[o], 0).values
+
+
+def _masked_at(mask, idx, codes):
+    """``codes`` (read at flat ``idx``) with 4 where idx is in a range of ``mask`` (None: none)."""
+    if mask is None or not len(mask[0]):
+        return codes
+    torch = _torch()
+    ms, me = mask
+    j = torch.searchsorted(ms, idx, right=True) - 1
+    return torch.where((j >= 0) & (idx < me[j.clamp(min=0)]), 4, codes)
+
+
+def _genome_mask(r, mask: pd.DataFrame):
+    """(chrom index, start, end) tensors of mask intervals on the genome of Resident ``r``."""
+    from .windows import _mask_coords
+
+    starts, ends = _mask_coords(mask)
+    bad = sorted(set(mask["chrom"].astype(str)) - set(r.cid))
+    if bad:
+        raise ValueError(f"mask intervals on chromosomes that are not in the genome: {', '.join(bad[:5])}")
+    return r.intervals(mask.assign(start=starts, end=ends))
 
 
 def _t(x, device, dtype=None):
@@ -139,7 +197,7 @@ class Edits:
         if torch.is_tensor(seqs):
             device = seqs.device
             row = _t(row, device)
-            pay = (seqs[:, None] if seqs.ndim == 1 else seqs.expand(len(row), -1)).to(torch.uint8)
+            pay = _codes(seqs[:, None] if seqs.ndim == 1 else seqs.expand(len(row), -1))
             w = pay.shape[1]
             ln = torch.full_like(row, w)
             src = torch.arange(len(row), device=device) * w
@@ -197,7 +255,7 @@ class Edits:
         w = int(ln.max()) if len(row) else 0
         j = torch.arange(w, device=d)
         valid = j < ln[:, None]
-        seg = seqs.codes[((seqs.off[_t(chrom, d)] + start)[:, None] + j).clamp(max=len(seqs.codes) - 1)]
+        seg = seqs.at(((seqs.off[_t(chrom, d)] + start)[:, None] + j).clamp(max=len(seqs.codes) - 1))
         seg = torch.where(valid, seg, 4)
         out = shuffle_codes(seg, k, generator)
         return cls(row, start, end, torch.ones_like(row), ln.cumsum(0) - ln, ln,
@@ -213,7 +271,7 @@ class Edits:
         d = seqs.device
         chrom, start = _t(chrom, d), _t(start, d)
         x = (start[:, None] + torch.arange(n, device=d)).repeat_interleave(3, 1)       # (W, 3n)
-        ref = seqs.codes[seqs.off[chrom][:, None] + x].long()
+        ref = seqs.at(seqs.off[chrom][:, None] + x).long()
         i = torch.arange(3, device=d).repeat(n)
         alt = (i + (i >= ref)).to(torch.uint8).reshape(-1)
         row = torch.arange(alt.numel(), device=d)
@@ -276,7 +334,8 @@ def _read(buffers, buf, idx):
     v = torch.full(idx.shape, 4, dtype=torch.uint8, device=idx.device)
     for b, data in enumerate(buffers):
         sel = buf == b
-        v = torch.where(sel, data[torch.where(sel, idx, 0).clamp(0, len(data) - 1)], v)
+        get, n = (data.at, len(data.codes)) if isinstance(data, Seqs) else (data.__getitem__, len(data))
+        v = torch.where(sel, get(torch.where(sel, idx, 0).clamp(0, n - 1)), v)
     return v
 
 
@@ -328,7 +387,7 @@ def perturb(seqs: Seqs, chrom, start, L: int, edits: Edits | None = None, anchor
     if ed is not None:
         if check:
             check_edits(ed)
-        buffers = [seqs.codes, ed.payload, *(s.codes for s in extra)]
+        buffers = [seqs, ed.payload, *(s.codes for s in extra)]
         if general is None:
             general = bool((ed.length != ed.end - ed.start).any())
     ref_pos: Any = None
@@ -336,7 +395,7 @@ def perturb(seqs: Seqs, chrom, start, L: int, edits: Edits | None = None, anchor
     if ed is None or not general:
         x = start[:, None] + p
         inchr = (x >= 0) & (x < clen)
-        codes = torch.where(inchr, seqs.codes[(coff + x).clamp(0, len(seqs.codes) - 1)], 4)
+        codes = torch.where(inchr, seqs.at((coff + x).clamp(0, len(seqs.codes) - 1)), 4)
         if maps:
             ref_pos = torch.where(inchr, x, -1)
             eid = torch.full((B, L), -1, dtype=torch.int64, device=dev)
@@ -713,10 +772,12 @@ def gseq_edit_shuffle(row, start, end, k: int = 2, seed: int | None = None) -> p
     """
     if k < 1:
         raise ValueError("k must be at least 1")
+    if seed is not None and int(seed) < 0:
+        raise ValueError("seed must not be negative")
     return _edit_frame(row, start, end, op="shuffle", k=int(k), seed=-1 if seed is None else int(seed))
 
 
-def gseq_edit_ism(intervals, start: Any = None, end: Any = None) -> pd.DataFrame:
+def gseq_edit_ism(intervals, start: Any = None, end: Any = None, *, mask: pd.DataFrame | None = None) -> pd.DataFrame:
     """Edits for saturation mutagenesis: every substitution of every base of a region.
 
     For each window, the three other bases at each position from ``start`` to ``end``, each on
@@ -730,6 +791,9 @@ def gseq_edit_ism(intervals, start: Any = None, end: Any = None) -> pd.DataFrame
     start, end : int or array-like of int, optional
         The mutated region as offsets from each window's start, ``end`` exclusive, the same
         length for every window. Default: the whole window.
+    mask : DataFrame, optional
+        Intervals of the genome whose bases count as N, as for :func:`gseq_extract_edited`
+        (positions there get A, C and G). Only for windows given as intervals.
 
     Returns
     -------
@@ -758,8 +822,11 @@ def gseq_edit_ism(intervals, start: Any = None, end: Any = None) -> pd.DataFrame
     2    2   1040   G       0
     """
     from .sequence import gseq_extract
+    from .windows import _in_mask
 
     is_df = isinstance(intervals, pd.DataFrame)
+    if mask is not None and not is_df:
+        raise ValueError("mask needs windows given as intervals of the genome")
     codes = None
     if not is_df:
         intervals = _as_seqs(intervals)
@@ -780,7 +847,8 @@ def gseq_edit_ism(intervals, start: Any = None, end: Any = None) -> pd.DataFrame
     if n and (((b - a) != m).any() or m <= 0 or (a < 0).any() or (b > width).any()):
         raise ValueError("start and end must give a region of one positive length inside every window")
     if codes is not None:
-        ref = np.minimum(codes[np.arange(n)[:, None], a[:, None] + np.arange(m)].astype(np.int64), 4)
+        ref = codes[np.arange(n)[:, None], a[:, None] + np.arange(m)].astype(np.int64)
+        ref[(ref < 0) | (ref > 3)] = 4
     else:
         if is_df:
             sub = pd.DataFrame({"chrom": intervals["chrom"].to_numpy(), "start": w0 + a, "end": w0 + b})
@@ -788,6 +856,9 @@ def gseq_edit_ism(intervals, start: Any = None, end: Any = None) -> pd.DataFrame
         else:
             strs = [s[i:j] for s, i, j in zip(intervals, a, b, strict=True)]
         ref = encode(strs)[0].reshape(n, m).astype(np.int64)
+        if mask is not None and n:
+            p = (w0 + a)[:, None] + np.arange(m)
+            ref[_in_mask(mask, intervals["chrom"].to_numpy(), p)] = 4
     i = np.arange(3)
     alt = (i + (i >= ref[:, :, None])).reshape(-1)                    # (n, m, 3): the bases that are not ref
     pos = np.repeat((w0 + a)[:, None] + np.arange(m), 3, axis=1).reshape(-1)
@@ -893,13 +964,14 @@ def _edits_from_frame(ed: pd.DataFrame, sq: Seqs, chrom, cid: dict | None, B: in
 
 def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor: Any = "left",
                         maps: bool = False, onehot: bool = False, pad: bool = False,
-                        device: Any = None):
+                        mask: pd.DataFrame | None = None, device: Any = None):
     """Return the sequences of windows with edits applied, as a torch tensor on a GPU or the CPU.
 
     The genome is read into the memory of ``device`` once (the copy that :func:`gextract_torch`
-    keeps there) and every call gathers its windows from it, applying all edits of the batch at
-    once. Without edits the result is :func:`gseq_extract` of the windows, as codes. The first
-    call on a device reads the genome (about half a minute for hg38 over NFS).
+    and ``GpuWindows(seq="uint8")`` keep there) and every call gathers its windows from it,
+    applying all edits of the batch at once. Without edits the result is :func:`gseq_extract`
+    of the windows, as codes. The first call on a device reads the genome (about half a minute
+    for hg38 over NFS).
 
     Every output row is one window with its own edits; to score several variants of one window,
     repeat it (``intervals.iloc[[0, 0, 0]]``) and give each copy's edits its ``row``. Edits of a
@@ -941,6 +1013,13 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
     pad : bool
         Allow windows that run past a chromosome end, as ``gseq_onehot(pad=True)``: positions
         outside the chromosome are N (code 4, all zero in the one-hot).
+    mask : DataFrame, optional
+        Intervals of the genome (``chrom``, ``start``, ``end``) whose bases read as N, for
+        example held-out regions a model must not see. It holds for every base taken from the
+        genome: the windows, transplant sources and the spans that :func:`gseq_edit_revcomp` and
+        :func:`gseq_edit_shuffle` rearrange. Sequences you give (implants, insertions) are not
+        masked. Make ISM edits with ``gseq_edit_ism(..., mask=)`` so that the substitutions do
+        not reveal the masked bases. Only for windows given as intervals.
     device : str or torch.device, optional
         Default ``"cuda"`` when a GPU is available, otherwise ``"cpu"``.
 
@@ -990,9 +1069,15 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
     torch = _torch()
     if isinstance(intervals, pd.DataFrame):
         r = _gpu.resident(device, dtype="float32", cache_dir=None, threads=16)
-        sq, cid = Seqs.genome(r), r.cid
-        names = intervals["chrom"].astype(str)
-        unknown = sorted(set(names[~names.isin(list(cid))]))
+        r.new_call()
+        cid = r.cid
+        wnames = set(intervals["chrom"].astype(str).unique())
+        # the chromosomes read: the windows' and the transplant sources'
+        read = set(wnames)
+        if edits is not None and "chrom_src" in edits.columns:
+            read.update(edits["chrom_src"].dropna().astype(str).unique())
+        sq = Seqs.genome(r, [cid[x] for x in read if x in cid])
+        unknown = sorted(wnames - cid.keys())
         if unknown:
             raise ValueError(f"windows on chromosomes that are not in the genome: {', '.join(unknown[:5])}")
         chrom, start, end = r.intervals(intervals)
@@ -1002,9 +1087,13 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
             raise ValueError("a window has end < start")
         if not pad and bool(((start < 0) | (end > r.sizes[chrom])).any()):
             raise ValueError("a window is not inside its chromosome (pad=True allows it)")
+        if mask is not None:
+            sq = sq.masked(*_genome_mask(r, mask))
         L = int((end - start)[0]) if len(start) else 0
         strand = torch.as_tensor(_minus_strand(intervals), device=r.device) if "strand" in intervals.columns else None
     else:
+        if mask is not None:
+            raise ValueError("mask needs windows given as intervals of the genome")
         dev = _gpu._device(device)
         intervals = _as_seqs(intervals)
         if isinstance(intervals, list):
@@ -1012,7 +1101,7 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
                 raise ValueError("the windows must have one length")
             sq = Seqs.of(intervals, dev)
         else:
-            sq = Seqs.of(torch.as_tensor(intervals).to(dev, torch.uint8))
+            sq = Seqs.of(torch.as_tensor(intervals).to(dev))
         cid, strand = None, None
         chrom = torch.arange(len(sq.sizes), device=dev)
         start = torch.zeros_like(chrom)

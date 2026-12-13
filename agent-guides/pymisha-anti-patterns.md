@@ -78,7 +78,7 @@ See pymisha-advanced.md §6.
 
 **A15. Hardcoded threshold values.** `pm.gscreen("track > 1870", ...)` makes the analysis uninterpretable across datasets and silently breaks on retraining or track replacement. Derive the threshold from `pm.gquantiles(track, percentiles=p, ...)` so the rule is "top p-percentile of the empirical distribution" - re-evaluable on any new track.
 
-**A16. `pm.gquantiles(x, probs=0.9, ...)` instead of `percentiles=`.** `probs` (NumPy / pandas convention) and `q` are not the right kwargs; pymisha uses `percentiles=`. Unknown kwargs get swallowed by `**kwargs` and `gquantiles` returns the default `percentiles=0.5` (median) regardless of what you passed. The threshold is wrong; the downstream screen call returns the wrong intervals; nothing errors.
+**A16. `pm.gquantiles(x, probs=0.9, ...)` instead of `percentiles=`.** `probs` (NumPy / pandas convention) and `q` are not the right kwargs; pymisha uses `percentiles=`. An unknown keyword raises `TypeError` (older versions swallowed it in `**kwargs` and returned the median).
 
 **A17. `gquantiles` on a track with many NaNs assumed to include zeros.** `gquantiles` silently drops NaN positions when computing percentiles. For "top 1% of covered positions" that's right; for "top 1% of all positions including zero-coverage", wrap with `"np.where(np.isnan(track), 0, track)"` first.
 

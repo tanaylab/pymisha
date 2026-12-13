@@ -95,8 +95,10 @@ def test_gscreen_with_hits_saves_them():
     pd.testing.assert_frame_equal(pm.gintervals_load("gs_hits"), pm.gscreen("dense_track > 0.2"))
 
 
-def test_mapply_and_gextract_over_no_intervals_create_no_set():
+def test_mapply_over_no_intervals_creates_no_set_and_gextract_an_empty_one():
     assert pm.gintervals_mapply(lambda x: 1, "dense_track", intervals=E1, intervals_set_out="mp") is None
     assert not pm.gintervals_exists("mp")
+    # R: gextract saves an empty set with the value column
     assert pm.gextract("dense_track", E1, intervals_set_out="gx") is None
-    assert not pm.gintervals_exists("gx")
+    assert list(pm.gintervals_load("gx").columns) == COLS_1D + ["dense_track"]
+    pm.gintervals_rm("gx", force=True)

@@ -105,6 +105,11 @@ def _set_options(mt, max_data_size=None, max_mem_usage=None):
         _shared.CONFIG["max_mem_usage"] = max_mem_usage
 
 
+def _read_back(track):
+    with _shared._no_max_data_size():
+        return pm.gextract(track, pm.gintervals_2d_all(), colnames=["v"])
+
+
 def import_both_ways(do_import, max_data_size=None, max_mem_usage=None):
     """Runs do_import(track) with multitasking off and on. Returns, per mode, the md5 of the track
     files, the gextract over the whole genome, the leftover hidden files and the kids' CPU time."""
@@ -122,7 +127,8 @@ def import_both_ways(do_import, max_data_size=None, max_mem_usage=None):
             hidden = [f for f in os.listdir(_track_dir(track)) if f.startswith(".") and f != ".attributes"]
             res["parallel" if mt else "serial"] = {
                 "md5": track_files_md5(track),
-                "data": pm.gextract(track, pm.gintervals_2d_all(), colnames=["v"]),
+                # read back with no limit: a 2D result over max_data_size is refused, as in R
+                "data": _read_back(track),
                 "hidden": hidden,
                 "kids_cpu": (t1.children_user - t0.children_user) + (t1.children_system - t0.children_system),
             }

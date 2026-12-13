@@ -154,3 +154,51 @@ class TestGdistEdgeCases:
         # Breaks must be in increasing order
         with pytest.raises(ValueError):
             pm.gdist("dense_track", [0.5, 0.2, 1], intervals=intervals)
+
+
+def test_gdist_sparse_track_name_iterator_over_touching_scope():
+    """A sparse track named as the iterator over a touching scope counts each of its
+    intervals once, as its implicit iterator does."""
+    scope = pm.gintervals(["1", "1"], [0, 20], [20, 120])  # sparse_track has [0, 50) and [100, 150)
+    breaks = [0, 0.2, 0.4, 0.6]
+    expected = pm.gdist("sparse_track", breaks, intervals=scope)
+    got = pm.gdist("sparse_track", breaks, intervals=scope, iterator="sparse_track")
+    assert expected.sum() == 2
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_gdist_python_path_merges_unsorted_overlapping_scope():
+    """vars= evaluates in Python; the scope is merged there as the C++ scan merges it."""
+    import pandas as pd
+
+    scope = pd.DataFrame({"chrom": ["chr2", "chr1", "chr1", "chr1"], "start": [1000, 5000, 4000, 9000],
+                          "end": [3000, 7000, 6000, 9500]})
+    for it in (50, None):
+        expected = pm.gdist("dense_track", [0, 0.15, 1], intervals=scope, iterator=it)
+        got = pm.gdist("dense_track * k", [0, 0.15, 1], intervals=scope, iterator=it, vars={"k": 1})
+        np.testing.assert_array_equal(got, expected)
+
+
+def test_gdist_vtrack_on_intervals_alone_needs_iterator():
+    """A vtrack on an intervals source has no iterator of its own: R's error without iterator=."""
+    pm.gvtrack_create("gdist_cov_vt", pm.gintervals(["chr1", "chr2"], [1000, 3000], [2500, 4000]),
+                      func="coverage")
+    try:
+        scope = pm.gintervals(["chr1", "chr2"], [0, 100], [20000, 5000])
+        with pytest.raises(ValueError, match="Cannot implicitly determine iterator policy"):
+            pm.gdist("gdist_cov_vt", [-5, 0, 0.5, 1, 5], intervals=scope)
+        with pytest.raises(ValueError, match="Cannot implicitly determine iterator policy"):
+            pm.gdist("gdist_cov_vt * k", [-5, 0, 0.5, 1, 5], intervals=scope, vars={"k": 1})
+    finally:
+        pm.gvtrack_rm("gdist_cov_vt")
+
+
+def test_gdist_python_path_counts_are_float64():
+    """The counts are float64 on every path, as the C++ path and R give them."""
+    scope = pm.gintervals("chr1", 0, 20000)
+    cpp = pm.gdist("dense_track", [0, 0.1, 1], intervals=scope)
+    py = pm.gdist("dense_track * k", [0, 0.1, 1], intervals=scope, vars={"k": 1})
+    assert cpp.dtype == np.float64 and py.dtype == np.float64
+    np.testing.assert_array_equal(py, cpp)
+    empty = pm.gdist("dense_track * k", [5, 6], intervals=scope, vars={"k": 1})
+    assert empty.dtype == np.float64

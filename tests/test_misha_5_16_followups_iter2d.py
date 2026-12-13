@@ -479,8 +479,8 @@ def test_gcor_gbins_glookup_gpartition_gsample():
           with_values([RA_ROWS[0], RA_ROWS[1], RA_ROWS[3]], [1, 2, 2]))
     check(pm.gpartition("rB", [0, 12, 20], scope2d(), iterator="rA"), COLS_2D + ["bin"],
           with_values([RA_IN_SCOPE[0], RA_IN_SCOPE[2], RA_IN_SCOPE[4]], [1, 2, 2]))
-    vals = pm.gsample("rB", 10, A2(), iterator="rA")
-    assert len(vals) == 3 and sorted(vals) == [12, 17, 19]
+    vals = pm.gsample("rB", 10, A2(), iterator="rA")     # the NaN value too, as R
+    assert len(vals) == 4 and np.isnan(vals).sum() == 1 and sorted(vals[~np.isnan(vals)]) == [12, 17, 19]
 
 
 def test_gintervals_mapply_takes_only_a_rectangle_size_of_the_2d_iterators():

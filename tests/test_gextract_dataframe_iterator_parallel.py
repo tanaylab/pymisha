@@ -24,10 +24,10 @@ def test_dataframe_iterator_keeps_multitasking_for_track_parallel():
     _shared.CONFIG["multitasking"] = True
     try:
         id_map = np.array([1, 2, 3])
-        with _shared._config_no_mt(id_map) as cfg:
-            assert cfg["multitasking"] is False, "default still serialises"
-        with _shared._config_no_mt(id_map, keep=True) as cfg:
-            assert cfg["multitasking"] is True, "keep=True must not disable it"
+        with _shared._config_no_mt(id_map):
+            assert _shared._config_multitasking() is False, "default still serialises"
+        with _shared._config_no_mt(id_map, keep=True):
+            assert _shared._config_multitasking() is True, "keep=True must not disable it"
         assert _shared.CONFIG["multitasking"] is True, "must restore"
     finally:
         if prev is None:

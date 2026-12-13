@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from ._log import user_stacklevel
-from ._shared import _checkroot, _pymisha
+from ._shared import _checkroot, _import_chrom_lines, _pymisha
 from .intervals import gintervals_all
 from .tracks import gtrack_writer
 
@@ -353,7 +353,8 @@ def gtrack_import_fragments(
         for block in _fragment_blocks(file):
             try:
                 frags = pd.read_csv(
-                    io.BytesIO(block), sep="\t", header=None, usecols=[0, 1, 2, 3],
+                    io.BytesIO(_import_chrom_lines(block)), sep="\t", header=None, usecols=[0, 1, 2, 3],
+                    encoding_errors="backslashreplace",
                     names=["chrom", "start", "end", "barcode"],
                     dtype={"chrom": "category", "start": np.int64, "end": np.int64, "barcode": "category"},
                 )

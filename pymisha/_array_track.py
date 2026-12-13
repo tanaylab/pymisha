@@ -28,9 +28,10 @@ from pathlib import Path
 
 import numpy as _numpy
 import pandas as _pd
+from pandas.io.common import get_handle
 
 from ._r_serialize import read as _r_read
-from ._shared import _write_file
+from ._shared import _import_chrom_lines, _write_file
 
 _ARRAYS_SIGNATURE = -8
 _RECORD_SIZE = 24  # 2*int64 + int64
@@ -475,7 +476,14 @@ class _CSVSource:
                 f"gtrack_array_import: source file not found: {self._path}"
             )
         # blank lines kept as empty rows, so that a row's index gives its line
-        df = _pd.read_csv(self._path, sep="\t", dtype={"chrom": str}, skip_blank_lines=False)
+        try:
+            df = _pd.read_csv(self._path, sep="\t", dtype={"chrom": str}, skip_blank_lines=False)
+        except UnicodeDecodeError:
+            # a chromosome name that is not UTF-8 is an unknown one; other bytes read escaped
+            with get_handle(self._path, "rb", compression="infer", is_text=False) as h:
+                data = _import_chrom_lines(h.handle.read())
+            df = _pd.read_csv(io.BytesIO(data), sep="\t", dtype={"chrom": str}, skip_blank_lines=False,
+                              encoding_errors="backslashreplace")
         cols = list(df.columns)
         required = ["chrom", "start", "end"]
         if cols[:3] != required:

@@ -1291,13 +1291,13 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
         return result;
 
     } catch (const TGLException &e) {
-        PyErr_SetString(s_pm_err, e.msg());
+        PyMisha::set_error(e.msg());
         return nullptr;
     } catch (std::exception& e) {
-        PyErr_SetString(s_pm_err, e.what());
+        PyMisha::set_error(e.what());
         return nullptr;
     } catch (...) {
-        PyErr_SetString(s_pm_err, "pm_gseq_pwm_edits: unknown error");
+        PyMisha::set_error("pm_gseq_pwm_edits: unknown error");
         return nullptr;
     }
 }

@@ -41,6 +41,24 @@ inline const char *py_seq_bytes(PyObject *str, Py_ssize_t *len)
     return PyUnicode_AsUTF8AndSize(str, len);
 }
 
+// A chromosome name of a text import as a Python str. A name that is not UTF-8 text is an
+// unknown chromosome: its bytes as backslash escapes followed by a space, which no database
+// chromosome name holds, so that it matches none (pymisha's _import_chrom). nullptr (with a
+// Python error) on failure.
+inline PyObject *import_chrom_name(const std::string &name)
+{
+    PyObject *s = PyUnicode_DecodeUTF8(name.data(), name.size(), nullptr);
+    if (s || !PyErr_ExceptionMatches(PyExc_UnicodeDecodeError))
+        return s;
+    PyErr_Clear();
+    PyObject *escaped = PyUnicode_DecodeUTF8(name.data(), name.size(), "backslashreplace");
+    if (!escaped)
+        return nullptr;
+    s = PyUnicode_FromFormat("%U ", escaped);
+    Py_DECREF(escaped);
+    return s;
+}
+
 // adds timeout to the time that is already in req
 void set_abs_timeout(int64_t delay_msec, struct timespec &req);
 
@@ -66,6 +84,10 @@ void vdebug(const char *fmt, ...);
 
 // Calls progress_cb(done, total, pct), with None for a total of 0; an exception it raises is an error
 void call_progress_cb(PyObject *progress_cb, uint64_t done, uint64_t total, int pct);
+
+// The progress callback of the calling thread's call (pymisha._shared._progress_state.cb), or NULL;
+// a borrowed reference, held by the thread's _progress_context while the call runs
+PyObject *thread_progress_cb();
 
 #define DBGHERE vemsg("%s, line %d\n", __FILE__, __LINE__);
 
@@ -184,6 +206,13 @@ public:
     void set_dicts4regression_tests(PyObject *gdict, PyObject *c_dict, PyObject *py_dict);
 
     static void handle_error(const char *msg);
+    // Sets a pymisha.error with msg, decoded as UTF-8; a message that is not (one naming a file
+    // whose name is not) is decoded as os.fsdecode does, so it never becomes a UnicodeDecodeError.
+    static void set_error(const char *msg);
+
+    // In a process forked while another thread was in a call: forgets that call (its thread does
+    // not exist here), so that the next call starts afresh
+    static void drop_call_after_fork();
 
     static void set_alarm(int msecs);   // time is given in milliseconds
     static void reset_alarm();
@@ -308,6 +337,9 @@ protected:
     PMPY                        m_c_module_dict;
     PMPY                        m_py_module_dict;
     mode_t                      m_old_umask;
+    // The call that was starting when this one started (a signal handler or other Python code run
+    // by its start called pymisha), or NULL; it is the current call again when this one ends
+    PyMisha                    *m_starting_call = NULL;
     TGLException::Error_handler m_old_error_handler;
 
     bool                        m_debug{false};

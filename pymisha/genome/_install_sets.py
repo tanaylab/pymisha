@@ -10,6 +10,7 @@ canonical (groot-side) chrom name, or None if the chrom can't be mapped.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from io import BytesIO
 
@@ -43,6 +44,8 @@ _FEATURE_CANONICAL: dict[str, str] = {
     "three_prime_UTR": "three_prime_utr",
     "3UTR": "three_prime_utr",
 }
+
+_RMSK_COLUMNS = ("chrom", "start", "end", "strand", "name", "class", "family")
 
 
 def _install_genes(
@@ -131,9 +134,11 @@ def _install_genes(
 def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
     """Parse a RepeatMasker .out file (possibly gzipped) into a DataFrame.
 
-    Returns cols: chrom, start, end, repeat_name, repeat_class.
-    Coordinates converted to half-open 0-based.
-    Skips the 3-line header and any blank lines.
+    Returns the columns of R misha's .parse_rm_out: chrom, start, end,
+    strand (1 for "+", -1 otherwise, "C" included), name, class and family
+    (the class/family column split at the first slash; family None when
+    there is no slash). Coordinates converted to half-open 0-based.
+    Skips the header lines and any blank lines.
     """
     data = _gunzip_bytes(rmsk_bytes)
     rows = []
@@ -151,27 +156,18 @@ def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
             continue
         try:
             # 1-based positions in the .out: col 5 = chrom, col 6 = begin,
-            # col 7 = end, col 10 = name, col 11 = class/family. Python list
-            # indices are 4, 5, 6, 9, 10.
+            # col 7 = end, col 9 = strand, col 10 = name, col 11 =
+            # class/family. Python list indices are 4, 5, 6, 8, 9, 10.
             chrom = parts[4]
             start_1 = int(parts[5])
             end_1 = int(parts[6])
-            name = parts[9]
-            cls = parts[10]
         except (ValueError, IndexError):
             continue
-        rows.append({
-            "chrom": chrom,
-            "start": start_1 - 1,
-            "end": end_1,
-            "repeat_name": name,
-            "repeat_class": cls,
-        })
-    if not rows:
-        return pd.DataFrame(
-            columns=["chrom", "start", "end", "repeat_name", "repeat_class"]
-        )
-    return pd.DataFrame(rows)
+        cls, slash, family = parts[10].partition("/")
+        rows.append((chrom, start_1 - 1, end_1, 1 if parts[8] == "+" else -1,
+                     parts[9], cls, family if slash else None))
+    df = pd.DataFrame(rows, columns=list(_RMSK_COLUMNS))
+    return df.astype({"start": "int64", "end": "int64", "strand": "int32"})
 
 
 def _install_rmsk(
@@ -179,12 +175,14 @@ def _install_rmsk(
     translator: Callable[[str], str | None],
     *,
     prefix: str = "",
-    lower_class: bool = False,
+    remove: Callable[[list[str]], None] | None = None,
 ) -> dict[str, int]:
-    """Parse a RepeatMasker .out (.gz allowed) and write `<prefix>rmsk` plus
-    per-class subsets `<prefix>rmsk_<class>` for the major classes:
-    SINE, LINE, LTR, DNA, Simple_repeat, Low_complexity (in lower case if
-    `lower_class`).
+    """Parse a RepeatMasker .out (.gz allowed) and write `<prefix>rmsk` plus a
+    subset `<prefix>rmsk_<class>` for every class of the file, as R does: the
+    class in lower case, a trailing "?" written as "_qmark". Every set has
+    the columns chrom, start, end, strand, name, class, family. `remove`, if
+    given, is called before the sets are written with their names and the
+    names earlier pymisha releases gave them (the class's case kept).
 
     Returns dict of installed_set_name -> row_count.
     """
@@ -199,24 +197,36 @@ def _install_rmsk(
     if df.empty:
         return {}
 
+    from .._name_validation import validate_dotted_name
+
+    sets = {f"{prefix}rmsk": df}
+    old_names = []
+    classes: dict[str, list[str]] = {}
+    for cls, sub in df[df["class"] != ""].groupby("class", sort=True):
+        suffix = re.sub(r"\?$", "_qmark", cls)
+        name = f"{prefix}rmsk_{suffix.lower()}"
+        classes.setdefault(name, []).append(cls)
+        sets[name] = sub
+        old_names.append(f"{prefix}rmsk_{suffix}")
+    # every set name is checked before any set is written
+    clash = {n: c for n, c in classes.items() if len(c) > 1}
+    if clash:
+        raise ValueError("RepeatMasker classes that differ only by case would be installed as one set: "
+                         + "; ".join(f"{', '.join(c)} -> {n}" for n, c in clash.items())
+                         + "; nothing was installed from the RepeatMasker file")
+    for name in sets:
+        try:
+            validate_dotted_name(name, "interval set name")
+        except ValueError as ex:
+            raise ValueError(f"RepeatMasker class {classes.get(name, ['rmsk'])[0]!r}: {ex} Nothing was "
+                             "installed from the RepeatMasker file") from None
+
+    if remove is not None:
+        remove(list(sets) + sorted(set(old_names) - set(sets)))
     installed: dict[str, int] = {}
-
-    # Whole rmsk.
-    whole_name = f"{prefix}rmsk"
-    pm.gintervals_save(df[["chrom", "start", "end"]].copy(), whole_name)
-    installed[whole_name] = len(df)
-
-    # Per-class subsets. repeat_class values look like "LINE/L1", "SINE/Alu",
-    # "Simple_repeat", "Low_complexity"; take the part before the first slash.
-    df["_class"] = df["repeat_class"].str.split("/").str[0]
-    for cls in ("SINE", "LINE", "LTR", "DNA", "Simple_repeat", "Low_complexity"):
-        sub = df[df["_class"] == cls]
-        if sub.empty:
-            continue
-        name = f"{prefix}rmsk_{cls.lower() if lower_class else cls}"
-        pm.gintervals_save(sub[["chrom", "start", "end"]].copy(), name)
+    for name, sub in sets.items():
+        pm.gintervals_save(sub.reset_index(drop=True), name)
         installed[name] = len(sub)
-
     return installed
 
 

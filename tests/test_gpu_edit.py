@@ -17,6 +17,7 @@ torch = pytest.importorskip("torch") if __name__ != "__main__" else __import__("
 
 import pymisha as pm  # noqa: E402
 from pymisha import _gpu_edit as G  # noqa: E402
+from pymisha.windows import _in_mask  # noqa: E402
 
 SEED = 60427
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -462,8 +463,8 @@ def test_pwm_sample_and_gsynth_device():
     assert s[:5] == pm.gseq_pwm_sample(p, 5, seed=SEED)
     model = pm.gsynth_train()
     iv = pm.gintervals(["1", "2"], [0, 5000], [800, 5800])
-    x = pm.gsynth_sample(model, intervals=iv, seed=SEED, device="cpu")
-    assert G.decode(x) == [q.upper() for q in pm.gsynth_sample(model, intervals=iv, seed=SEED)]
+    x = pm.gsynth_sample(model, intervals=iv, seed=SEED, device="cpu")      # sampled with torch
+    assert x.shape == (2, 800) and torch.equal(x, pm.gsynth_sample(model, intervals=iv, seed=SEED, device="cpu"))
     with pytest.raises(ValueError, match="one length"):
         pm.gsynth_sample(model, intervals=pm.gintervals(1, [0, 10], [100, 120]), device="cpu")
 
@@ -614,3 +615,64 @@ def test_pad_windows_past_chromosome_ends(dev):
     want[0, 40:44] = torch.tensor([0, 1, 2, 3], dtype=torch.uint8)
     want[1, 50:54] = torch.tensor([0, 1, 2, 3], dtype=torch.uint8)
     assert torch.equal(y, want)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_mask_reads_genome_bases_as_n(dev):
+    pm.gdb_init_examples()
+    iv = pm.gintervals(["chr1", "chr1", "chr2"], [1000, 1000, 500], [1100, 1100, 600])
+    # unsorted, nested and overlapping intervals; one on a chromosome without windows
+    mask = pd.DataFrame({"chrom": ["chr1", "chr1", "chr1", "chr2", "chrX"],
+                         "start": [1030, 1010, 1080, 550, 0], "end": [1035, 1040, 1090, 560, 50]})
+
+    def masked(ref_pos, chroms):
+        p = ref_pos.cpu().numpy()
+        c = np.broadcast_to(np.asarray(chroms)[:, None], p.shape)
+        return torch.from_numpy(_in_mask(mask, c, p) & (p >= 0))
+
+    chroms = iv["chrom"].to_numpy()
+    x, ref_pos, _ = pm.gseq_extract_edited(iv, maps=True, device=dev)
+    y = pm.gseq_extract_edited(iv, mask=mask, device=dev)
+    hit = masked(ref_pos, chroms)
+    assert hit.sum() == 2 * 40 + 10 and torch.equal(y.cpu(), torch.where(hit, 4, x.cpu()))
+    assert torch.equal(pm.gseq_extract_edited(iv, mask=mask.iloc[:0], device=dev), x)
+
+    # every edit kind: what comes from the genome is masked, what you give is not
+    src = pd.DataFrame({"chrom": ["chr1"], "start": [1025], "end": [1045], "strand": [1]})
+    ed = pd.concat([pm.gseq_edit_implant(0, 1012, "ACGT"),          # inside the mask: kept
+                    pm.gseq_edit_transplant(1, 1050, 1070, src),    # source half masked
+                    pm.gseq_edit_revcomp(2, 540, 570),              # span across the chr2 mask
+                    pm.gseq_edit_shuffle(0, 1080, 1090, k=1, seed=SEED),  # all masked
+                    pm.gseq_edit_insert(1, 1095, "TT")])            # length change: general path
+    z = pm.gseq_extract_edited(iv, ed, mask=mask, device=dev).cpu()
+    assert z[0, 12:16].tolist() == [0, 1, 2, 3]
+    assert (z[0, 10:12] == 4).all() and (z[0, 16:40] == 4).all()
+    assert (z[0, 80:90] == 4).all()
+    plain = pm.gseq_extract_edited(iv, ed, device=dev).cpu()
+    assert (z[1, 50:65] == 4).all() and torch.equal(z[1, 65:70], plain[1, 65:70])
+    assert (z[2, 50:60] == 4).all() and torch.equal(z[2, 40:50], plain[2, 40:50])
+
+    # ISM: substitutions at masked positions do not depend on the hidden base
+    sm = pm.gseq_edit_ism(iv.iloc[[0]], 5, 15, mask=mask)
+    assert sm["seq"].tolist()[15:] == list("ACG") * 5
+    assert sm["seq"].tolist()[:15] == pm.gseq_edit_ism(iv.iloc[[0]], 5, 15)["seq"].tolist()[:15]
+
+    with pytest.raises(ValueError, match="intervals of the genome"):
+        pm.gseq_extract_edited(["ACGT"], mask=mask, device=dev)
+    with pytest.raises(ValueError, match="not in the genome"):
+        pm.gseq_extract_edited(iv, mask=pd.DataFrame({"chrom": ["chrQ"], "start": [0], "end": [1]}), device=dev)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_codes_other_than_acgt_read_as_n(dev):
+    """Windows, ISM windows and literal payloads given as codes: a value other than 0 to 3 is N."""
+    given = np.array([[0, 1, 7, 3, -1, 256, 2]])
+    x = pm.gseq_extract_edited(given, device=dev)
+    assert x.tolist() == [[0, 1, 4, 3, 4, 4, 2]]
+    assert torch.equal(pm.gseq_extract_edited(torch.as_tensor(given, device=dev), device=dev), x)
+    hot = pm.gseq_extract_edited(given, onehot=True, device=dev)
+    assert hot[0].sum(0).tolist() == [1, 1, 0, 1, 0, 0, 1]
+    pd.testing.assert_frame_equal(pm.gseq_edit_ism(given), pm.gseq_edit_ism(["ACNTNNG"]))
+    ed = G.Edits.literal(torch.tensor([0], device=dev), torch.tensor([1], device=dev),
+                         torch.tensor([[9, -3, 2]], device=dev))
+    assert ed.payload.tolist() == [4, 4, 2]

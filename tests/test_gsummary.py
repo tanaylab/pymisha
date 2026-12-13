@@ -174,3 +174,64 @@ def test_gsummary_single_bin_all_values():
 
     summary = pm.gsummary("dense_track", intervals)
     _assert_summary_matches(summary, expected)
+
+
+def test_gsummary_sparse_track_name_iterator_over_touching_scope():
+    """A sparse track named as the iterator over a touching scope counts each of its
+    intervals once, as its implicit iterator and the C++ scan of a merged scope do."""
+    scope = pm.gintervals(["1", "1"], [0, 20], [20, 120])  # sparse_track has [0, 50) and [100, 150)
+    expected = pm.gsummary("sparse_track", scope)
+    got = pm.gsummary("sparse_track", scope, iterator="sparse_track")
+    assert expected["Total intervals"] == 2
+    pd.testing.assert_series_equal(got, expected)
+
+
+def test_gsummary_python_path_merges_unsorted_overlapping_scope():
+    """vars= evaluates in Python; the scope is merged there as the C++ scan merges it."""
+    scope = pd.DataFrame({"chrom": ["chr2", "chr1", "chr1", "chr1"], "start": [1000, 5000, 4000, 9000],
+                          "end": [3000, 7000, 6000, 9500]})
+    for it in (50, None):
+        expected = pm.gsummary("dense_track", scope, iterator=it)
+        got = pm.gsummary("dense_track * k", scope, iterator=it, vars={"k": 1})
+        pd.testing.assert_series_equal(got, expected, rtol=1e-12)
+
+
+def test_gsummary_vtrack_on_intervals_alone_needs_iterator():
+    """A vtrack on an intervals source has no iterator of its own: R's error without iterator=."""
+    pm.gvtrack_create("gsummary_cov_vt", pm.gintervals(["chr1", "chr2"], [1000, 3000], [2500, 4000]),
+                      func="coverage")
+    try:
+        scope = pm.gintervals(["chr1", "chr2"], [0, 100], [20000, 5000])
+        for kw in ({}, {"vars": {"k": 1}}):
+            expr = "gsummary_cov_vt * k" if kw else "gsummary_cov_vt"
+            with pytest.raises(ValueError, match="Cannot implicitly determine iterator policy"):
+                pm.gsummary(expr, scope, **kw)
+        assert pm.gsummary("gsummary_cov_vt", scope, iterator=100)["Total intervals"] > 0
+    finally:
+        pm.gvtrack_rm("gsummary_cov_vt")
+
+
+def test_gsummary_sparse_and_array_iterator_not_limited_by_max_data_size():
+    """The intervals of a Sparse or Array track named as the iterator are read whatever
+    max_data_size: it limits results, as in R."""
+    for it in ("sparse_track", "array_track"):
+        n = len(pm.gextract(it, pm.gintervals_all()))
+        expected = pm.gsummary("dense_track", iterator=it)
+        with pm.gwith_config(max_data_size=n // 2):
+            got = pm.gsummary("dense_track", iterator=it)
+            q = pm.gquantiles("dense_track", 0.5, iterator=it)
+        pd.testing.assert_series_equal(got, expected)
+        assert np.isfinite(q.iloc[0])
+
+
+def test_gsummary_vtrack_on_sparse_track_iterates_its_intervals():
+    """A vtrack on a Sparse track, alone, with iterator=None iterates the track's intervals, as
+    the track itself does (R), over the merged scope."""
+    pm.gvtrack_create("gsummary_sparse_vt", "sparse_track", func="avg")
+    try:
+        scope = pm.gintervals(["chr1", "chr1", "chr2"], [0, 5000, 1000], [20000, 8000, 30000])
+        expected = pm.gsummary("sparse_track", scope)
+        pd.testing.assert_series_equal(pm.gsummary("gsummary_sparse_vt", scope), expected)
+        pd.testing.assert_series_equal(pm.gsummary("gsummary_sparse_vt * k", scope, vars={"k": 1}), expected)
+    finally:
+        pm.gvtrack_rm("gsummary_sparse_vt")

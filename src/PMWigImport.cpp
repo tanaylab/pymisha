@@ -336,7 +336,7 @@ PyObject *pm_parse_wig_or_bedgraph(PyObject *self, PyObject *args)
     int64_t *line_data = (int64_t *)PyArray_DATA((PyArrayObject *)*py_line);
 
     for (npy_intp i = 0; i < n; ++i) {
-        PyObject *s = PyUnicode_FromStringAndSize(chrom[i].data(), chrom[i].size());
+        PyObject *s = import_chrom_name(chrom[i]);
         if (!s) return nullptr;
         chrom_data[i] = s;
         start_data[i] = start[i];
@@ -361,7 +361,7 @@ PyObject *pm_parse_wig_or_bedgraph(PyObject *self, PyObject *args)
         // pymisha.error, as the docstring above promises. This catch was dead until
         // verror() was made non-returning: a malformed file used to parse past the
         // bad line and return a dict with a Python error already set.
-        PyErr_SetString(s_pm_err, e.msg());
+        PyMisha::set_error(e.msg());
         return_err();
     } catch (const std::bad_alloc &) {
         PyErr_SetString(PyExc_MemoryError, "Out of memory");

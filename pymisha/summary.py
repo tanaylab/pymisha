@@ -10,16 +10,19 @@ import pandas as pd
 
 from . import _shared
 from ._log import get_logger
-from ._safe_eval import UnsafeExpressionError, compile_safe_expression
+from ._safe_eval import UnsafeExpressionError, _eval_values, compile_safe_expression
 from ._shared import (
     CONFIG,
+    _canonic_scope,
     _check_breaks,
     _check_breaks_na,
     _check_flag,
+    _check_kwargs,
+    _check_result_size,
     _checkroot,
-    _chunk_slices,
     _config_limit,
     _df2pymisha,
+    _no_max_data_size,
     _numpy,
     _pandas,
     _preprocess_intervals_iterator,
@@ -31,7 +34,14 @@ from ._shared import (
 )
 from ._types import Iterator
 from .expr import _caller_namespace, _expr_safe_name, _find_vtracks_in_expr, _parse_expr_vars, _resolve_user_vars
-from .extract import _is_2d_intervals, _maybe_load_2d_intervals_set, _maybe_load_intervals_set, gextract
+from .extract import (
+    _check_empty_scope_iterator,
+    _check_scope_arg,
+    _is_2d_intervals,
+    _maybe_load_2d_intervals_set,
+    _maybe_load_intervals_set,
+    gextract,
+)
 from .intervals import gintervals_all
 from .vtracks import _compute_vtrack_values
 
@@ -67,15 +77,28 @@ def _vtrack_scope(exprs: list[str], intervals: Any, iterator: Any, vtracks: dict
     implicit iterator comes from the physical tracks if there are any, else from the sources of
     the vtracks (_default_vtrack_iterator)."""
     if iterator is None and vtracks:
-        from .extract import _check_dense_bin_sizes, _default_vtrack_iterator
+        from .extract import _check_dense_bin_sizes, _check_df_vtrack_iterator, _default_vtrack_iterator
 
         track_names = _track_names_set()
         vtrack_names = set(_shared._VTRACKS)
         if any(_parse_expr_vars(e, track_names, vtrack_names)[1] for e in exprs):
             _check_dense_bin_sizes(exprs, list(vtracks))
         else:
-            intervals, iterator = _default_vtrack_iterator(intervals, iterator, exprs, list(vtracks))
+            intervals, iterator = _default_vtrack_iterator(intervals, iterator, exprs, list(vtracks),
+                                                           canonic_scope=True)
+            if iterator is None:
+                _check_df_vtrack_iterator(exprs, list(vtracks))
     return intervals, iterator
+
+
+def _device_vars(device: Any, vars: dict[str, Any] | None, band: Any, func: str) -> dict[str, Any] | None:
+    """With device=, the variables an expression may use (only *vars*: the caller's namespace
+    is not read); None without device. band is refused with device=."""
+    if device is None:
+        return None
+    if band is not None:
+        raise ValueError(f"{func}(device=...) does not support band")
+    return dict(vars or {})
 
 
 def _positive_zero(q: Any) -> np.ndarray:
@@ -127,6 +150,7 @@ def gdist(
     dataframe: bool = False,
     names: str | list[str] | None = None,
     vars: dict[str, Any] | None = None,
+    device: Any = None,
     **kwargs: Any,
 ) -> np.ndarray | pd.DataFrame:
     """
@@ -150,8 +174,9 @@ def gdist(
         With include_lowest=True: [0, 0.2], (0.2, 0.5].
     iterator : int or str, optional
         Track expression iterator. If None, determined implicitly.
-    band : optional
-        Track expression band (not yet supported).
+    band : tuple of (int, int), optional
+        Diagonal band ``(d1, d2)`` for a 2D scope, as in :func:`gextract`.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
     dataframe : bool, default False
         If True, return a DataFrame instead of an N-dimensional array.
     names : str or list of str, optional
@@ -159,6 +184,11 @@ def gdist(
         (only relevant when dataframe=True).
     vars : dict, optional
         Explicit variable bindings for the expression.
+    device : str or torch.device, optional
+        Compute the values and the counts with torch on this device (``"cuda"``,
+        ``"cpu"``), as ``gextract(..., device=)`` does; the result is the same. ``band``
+        raises ``ValueError``; ``vars`` may hold only numbers, and variables of the caller
+        are not read. Default None: the CPU path.
 
     Returns
     -------
@@ -190,6 +220,8 @@ def gdist(
     --------
     gsummary, gquantiles, gpartition
     """
+    _check_kwargs("gdist", kwargs, ("progress", "progress_desc"))
+    intervals = _check_scope_arg(intervals)
     # Parse arguments: (expr1, breaks1, expr2, breaks2, ...)
     if len(args) < 2:
         raise ValueError("Usage: gdist([expr, breaks]+, intervals=None, include_lowest=False, iterator=None)")
@@ -202,10 +234,12 @@ def gdist(
     if isinstance(names, str):
         names = [names]
 
-    # Capture caller namespace for user variable resolution
-    caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    # Capture caller namespace for user variable resolution; with device=, only vars
+    caller_ns = _device_vars(device, vars, band, "gdist")
+    if caller_ns is None:
+        caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
 
-    if intervals is None:
+    if intervals is None and device is None:
         from .expr import _expr_is_2d
         from .intervals import _whole_genome_2d
         _str_exprs = [a for a in args if isinstance(a, str)]
@@ -235,6 +269,18 @@ def gdist(
     from .tracks import _check_computed_tracks
 
     _check_computed_tracks(exprs)
+    intervals = _check_empty_scope_iterator(exprs, intervals, iterator, caller_ns)
+    if isinstance(intervals, _pandas.DataFrame) and len(intervals) == 0:
+        device = None   # nothing to compute: the CPU path's empty result
+
+    if device is not None:
+        from . import _gpu_funcs
+
+        result = _gpu_funcs.dist(exprs, [_numpy.asarray(b, dtype=float) for b in breaks_list], include_lowest,
+                                 intervals, iterator, device, _gpu_funcs.user_vars(exprs, caller_ns))
+        if dataframe:
+            return _array_to_dataframe(result, breaks_list, exprs, names, include_lowest)
+        return result
 
     track_names = _track_names_set()
     vtrack_names = set(_shared._VTRACKS.keys())
@@ -273,6 +319,7 @@ def gdist(
             iterator=iterator if _is_2d_intervals(intervals) else None,
             progress=progress,
             progress_desc=progress_desc,
+            vars=caller_ns,
         )
         if dataframe:
             return _array_to_dataframe(result, breaks_list, exprs, names, include_lowest)
@@ -293,6 +340,9 @@ def gdist(
 
     # Streaming vtrack path: extract and bin values in chunks to keep memory bounded.
     _log_python_path("gdist", exprs, all_user_vars)
+    _check_result_size(int(_numpy.prod(n_bins)), "Distribution result", reached=False)
+    if iterator != -1 and len(intervals) > 1:
+        intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
     result = _gdist_vtrack_streaming(
         exprs,
         breaks_list,
@@ -325,15 +375,17 @@ def _gdist_band_path(
     iterator: Iterator | str = None,
     progress: Any = None,
     progress_desc: str | None = None,
+    vars: dict[str, Any] | None = None,
 ) -> np.ndarray:
-    """Compute distribution from 2D extraction with band filter."""
-    counts = _numpy.zeros(n_bins, dtype=_numpy.int64)
+    """Compute distribution from 2D extraction with band filter; vars: the variables of the
+    expressions."""
+    counts = _numpy.zeros(n_bins, dtype=_numpy.float64)
 
     # All the expressions are extracted together, so each iterator interval
     # gives one value per expression.
     value_cols = [f"v{i}" for i in range(len(exprs))]
     result = gextract(list(exprs), intervals, iterator=iterator, band=band, colnames=value_cols,
-                      progress=progress, progress_desc=progress_desc)
+                      progress=progress, progress_desc=progress_desc, vars=vars)
     if result is None or len(result) == 0:
         return counts
 
@@ -351,41 +403,199 @@ def _gdist_band_path(
 
 
 def _bin_values(values: np.ndarray, breaks: np.ndarray, include_lowest: bool) -> np.ndarray:
-    """Assign values to bin indices following C++ BinFinder semantics.
+    """Assign values to bin indices as the C++ BinFinder::val2bin does.
 
-    Bins are ``(breaks[i], breaks[i+1]]`` — open on left, closed on right.
-    With *include_lowest*, the first bin becomes ``[breaks[0], breaks[1]]``.
+    Bins are ``(breaks[i], breaks[i+1]]``, open on the left and closed on the right.
+    With *include_lowest*, the first bin becomes ``[breaks[0], breaks[1]]``. When all
+    the bins have the same width (compared as float32, as BinFinder does), the bin is
+    ``ceil((value - breaks[0]) / width) - 1``, which BinFinder uses instead of a search;
+    otherwise a value equal to a break belongs to the bin that ends at it.
 
-    Returns an int32 array of bin indices (0-based).  Out-of-range or NaN
-    values receive -1.
+    Returns an int32 array of bin indices (0-based). Out-of-range or NaN values
+    receive -1.
     """
     breaks = _numpy.asarray(breaks, dtype=float)
+    values = _numpy.asarray(values, dtype=float)
     n_bins = len(breaks) - 1
-    # Bins are right-closed (breaks[i], breaks[i+1]] (R BinFinder, right=True):
-    # a value exactly equal to a break belongs to the bin *ending* at it, not
-    # the one starting at it. searchsorted(side="left")-1 reproduces this;
-    # side="right" would assign break-equal values one bin too high (harmless
-    # for continuous data, but visible for integer values landing on breaks,
-    # e.g. gcis_decay distances vs multiple-of-1000 breaks).
-    indices = _numpy.searchsorted(breaks, values, side="left") - 1
+    binsize = breaks[1] - breaks[0]
+    steps = _numpy.diff(breaks)
+    with _numpy.errstate(over="ignore"):
+        uniform = bool(_numpy.isfinite(binsize)) and bool(
+            (steps.astype(_numpy.float32) == _numpy.float32(binsize)).all())
 
-    # Exclude values at or below breaks[0] (bins are open on the left)
-    indices[values <= breaks[0]] = -1
-
+    out = _numpy.full(values.shape, -1, dtype=_numpy.int64)
+    in_range = (values > breaks[0]) & (values <= breaks[-1])  # False for NaN
+    v = values[in_range]
+    if uniform:
+        with _numpy.errstate(over="ignore", invalid="ignore"):
+            idx = _numpy.ceil((v - breaks[0]) / binsize) - 1
+        out[in_range] = _numpy.minimum(idx, n_bins - 1).astype(_numpy.int64)
+    else:
+        out[in_range] = _numpy.searchsorted(breaks, v, side="left") - 1
     if include_lowest:
-        # First bin is [breaks[0], breaks[1]]
-        indices[values == breaks[0]] = 0
+        out[values == breaks[0]] = 0
+    return out.astype(_numpy.int32)
 
-    # Exclude values above breaks[-1]
-    indices[values > breaks[-1]] = -1
 
-    # Exclude NaN values
-    indices[_numpy.isnan(values)] = -1
+# Iterator intervals the Python path reads from the tracks at a time; it evaluates them a chunk of
+# CONFIG['eval_buf_size'] at a time
+_PIECE_ROWS = 1 << 18
 
-    # Clamp any stray indices
-    indices[(indices < 0) | (indices >= n_bins)] = -1
 
-    return indices.astype(_numpy.int32)
+def _scope_pieces(scope: pd.DataFrame, binsize: int | None, max_rows: int = _PIECE_ROWS):
+    """The scope (sorted and merged, as the scan takes it) in consecutive pieces on one chromosome
+    each, whose iterator intervals, in turn, are those of the whole scope: with a bin size, of
+    about *max_rows* bins at most (a scope interval cut on the bin grid), else of *max_rows* scope
+    intervals at most. A scope with an invalid interval is one piece, so that the error is the
+    same."""
+    n = len(scope)
+    if n == 0:
+        return
+    chroms = scope["chrom"].to_numpy()
+    s = scope["start"].to_numpy()
+    e = scope["end"].to_numpy()
+    try:
+        sizes = gintervals_all().set_index("chrom")["end"]
+        names = _numpy.asarray(_pymisha.pm_normalize_chroms([str(c) for c in _pandas.unique(chroms)]))
+        size_of = dict(zip(_pandas.unique(chroms), sizes.reindex(names).to_numpy(), strict=True))
+        csize = _numpy.array([size_of[c] for c in chroms], dtype=float)
+        valid = bool(((s >= 0) & (s < e) & (e <= csize)).all())
+    except (_pymisha.error, ValueError, KeyError):
+        valid = False
+    if not valid:
+        yield scope
+        return
+    s = s.astype(_numpy.int64)
+    e = e.astype(_numpy.int64)
+    if binsize:
+        span = max_rows * binsize
+        n_piece = _numpy.maximum(1, -(-(e - s // span * span) // span))
+        row = _numpy.repeat(_numpy.arange(n), n_piece)
+        j = _numpy.arange(len(row)) - _numpy.repeat(_numpy.cumsum(n_piece) - n_piece, n_piece)
+        ps = _numpy.where(j == 0, s[row], (s[row] // span + j) * span)
+        pe = _numpy.minimum((s[row] // span + j + 1) * span, e[row])
+        weight = -(-pe // binsize) - ps // binsize
+    else:
+        row, ps, pe = _numpy.arange(n), s, e
+        weight = _numpy.ones(n, dtype=_numpy.int64)
+    group = _numpy.cumsum(weight) // max_rows
+    c = chroms[row]
+    cut = _numpy.flatnonzero(_numpy.r_[True, (c[1:] != c[:-1]) | (group[1:] != group[:-1])])
+    for a, z in zip(cut, _numpy.r_[cut[1:], len(row)], strict=True):
+        yield _pandas.DataFrame({"chrom": c[a:z], "start": ps[a:z], "end": pe[a:z]})
+
+
+def _python_path_chunks(exprs: list[str], intervals: pd.DataFrame, iterator: Any, user_vars: dict[str, Any],
+                        progress: Any = None, progress_desc: str | None = None):
+    """The values of exprs over the iterator intervals of the scope *intervals* (as the C++ scan
+    takes it: sorted and merged), evaluated in Python: yields (chrom, start, end, [values of each
+    expression]) a chunk of CONFIG['eval_buf_size'] iterator intervals at a time, in the order of
+    the scan. The tracks are read a piece of the scope at a time (_scope_pieces), so that memory
+    does not grow with the scope."""
+    from ._shared import _check_intervals_strand, _iterated_intervals
+    from .extract import _check_dense_bin_sizes, _check_df_vtrack_iterator, _default_vtrack_iterator
+
+    _check_intervals_strand(intervals)     # as R reads every scope (a merged scope has none)
+    track_names = _track_names_set()
+    vtrack_names = set(_shared._VTRACKS.keys())
+    used_tracks: set[str] = set()
+    used_vtracks: set[str] = set()
+    compiled = []
+    for e in exprs:
+        expr_eval, expr_tracks, expr_vtracks, _ = _parse_expr_vars(e, track_names, vtrack_names)
+        used_tracks.update(expr_tracks)
+        used_vtracks.update(expr_vtracks)
+        allowed_names = {"np", "numpy", "CHROM", "START", "END", *(_expr_safe_name(t) for t in expr_tracks),
+                         *(_expr_safe_name(vt) for vt in expr_vtracks), *user_vars}
+        try:
+            compiled.append(compile_safe_expression(expr_eval, allowed_names))
+        except UnsafeExpressionError as exc:
+            raise ValueError(f"Unsafe expression '{e}': {exc}") from exc
+
+    track_exprs = list(used_tracks)
+    if track_exprs:
+        # the physical tracks give the iterator
+        if iterator is None and used_vtracks:
+            _check_dense_bin_sizes(exprs, used_vtracks)
+        it = iterator
+        if it is None and len(intervals):
+            it = _pymisha.pm_implicit_iterator(track_exprs)
+        cfg = {**CONFIG, "_progress_cb": None}   # progress is reported here
+
+        def read(piece):
+            with _no_max_data_size():   # the values are reduced in chunks; the result is small
+                df = _pymisha2df(_pymisha.pm_extract(track_exprs, _df2pymisha(piece), iterator, cfg))
+            if df is None or len(df) == 0:
+                return None
+            return df, {t: df[t].to_numpy(dtype=float, copy=False) for t in track_exprs}
+    else:
+        intervals, iterator = _default_vtrack_iterator(intervals, iterator, exprs, used_vtracks, canonic_scope=True)
+        if iterator is None:
+            _check_df_vtrack_iterator(exprs, used_vtracks)
+        it = iterator
+
+        def read(piece):
+            df = _iterated_intervals(piece, iterator, unlimited=True)
+            if df is None or len(df) == 0:
+                return None
+            return df, {}
+
+    binsize = None
+    if isinstance(it, (int, float, _numpy.integer, _numpy.floating)) and not isinstance(it, bool) and it >= 1:
+        binsize = int(it)
+    if (iterator is not None and binsize is None) or intervals is None:
+        pieces = [intervals]    # an intervals iterator (iterator=-1) keeps the scope as it is
+    else:
+        pieces = list(_scope_pieces(intervals, binsize))
+
+    chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
+    if chunk_size <= 0:
+        chunk_size = 1 << 62
+
+    def evaluate(cols):
+        chrom, start, end, arrays = cols
+        n = len(chrom)
+        local_ns = {"np": _numpy, "numpy": _numpy, "CHROM": chrom, "START": start, "END": end}
+        for tname, arr in arrays.items():
+            local_ns[_expr_safe_name(tname)] = arr
+        if used_vtracks:
+            chunk_intervals = _pandas.DataFrame({"chrom": chrom, "start": start, "end": end})
+            for vt in used_vtracks:
+                local_ns[_expr_safe_name(vt)] = _compute_vtrack_values(vt, chunk_intervals)
+        local_ns.update(user_vars)
+        out = [_eval_values(code_obj, local_ns, e, n) for e, code_obj in zip(exprs, compiled, strict=True)]
+        return chrom, start, end, out
+
+    def cut(cols, a, z):
+        chrom, start, end, arrays = cols
+        return chrom[a:z], start[a:z], end[a:z], {k: v[a:z] for k, v in arrays.items()}
+
+    def join(x, y):
+        if x is None:
+            return y
+        return (_numpy.concatenate([x[0], y[0]]), _numpy.concatenate([x[1], y[1]]),
+                _numpy.concatenate([x[2], y[2]]), {k: _numpy.concatenate([x[3][k], y[3][k]]) for k in x[3]})
+
+    buf = None
+    with _progress_context(progress, total=len(pieces), desc=progress_desc) as progress_cb:
+        for i, piece in enumerate(pieces):
+            got = read(piece)
+            if got is not None:
+                df, arrays = got
+                buf = join(buf, (df["chrom"].to_numpy(), df["start"].to_numpy(dtype=int, copy=False),
+                                 df["end"].to_numpy(dtype=int, copy=False), arrays))
+                del df, got
+                n = len(buf[0])
+                full = n - n % chunk_size
+                for a in range(0, full, chunk_size):
+                    yield evaluate(cut(buf, a, a + chunk_size))
+                buf = None if full == n else tuple(x.copy() if isinstance(x, _numpy.ndarray) else
+                                                   {k: v.copy() for k, v in x.items()}
+                                                   for x in cut(buf, full, n))
+            if progress_cb:
+                progress_cb(i + 1, len(pieces), int((i + 1) * 100.0 / len(pieces)))
+        if buf is not None:
+            yield evaluate(buf)
 
 
 def _gdist_vtrack_streaming(
@@ -400,139 +610,22 @@ def _gdist_vtrack_streaming(
     progress_desc: str | None = None,
     user_vars: dict[str, Any] | None = None,
 ) -> np.ndarray:
-    """Streaming gdist for expressions containing virtual tracks.
-
-    Instead of materializing all expression values and then binning, this
-    function extracts values in chunks and accumulates bin counts per chunk.
-    This keeps peak memory proportional to chunk_size rather than total
-    number of iterated intervals.
-    """
-    if user_vars is None:
-        user_vars = {}
-
-    # Parse all expressions to find physical tracks and vtracks
-    track_names = _track_names_set()
-    vtrack_names = set(_shared._VTRACKS.keys())
-
-    parsed = []
-    used_tracks = set()
-    used_vtracks = set()
-
-    for e in exprs:
-        new_expr, expr_tracks, expr_vtracks, _ = _parse_expr_vars(e, track_names, vtrack_names)
-        used_tracks.update(expr_tracks)
-        used_vtracks.update(expr_vtracks)
-        parsed.append((e, new_expr, expr_tracks, expr_vtracks))
-
-    # Get iterated intervals (physical tracks define the iterator if present)
-    if used_tracks:
-        if iterator is None and used_vtracks:
-            from .extract import _check_dense_bin_sizes
-
-            _check_dense_bin_sizes(exprs, used_vtracks)
-        track_exprs = list(used_tracks)
-        base_result = _pymisha.pm_extract(track_exprs, _df2pymisha(intervals), iterator, CONFIG)
-        base_df = _pymisha2df(base_result)
-        if base_df is None or len(base_df) == 0:
-            return _numpy.zeros(n_bins, dtype=int)
-
-        track_arrays = {}
-        for tname in track_exprs:
-            col = tname
-            track_arrays[tname] = base_df[col].to_numpy(dtype=float, copy=False)
-        iter_df = base_df[["chrom", "start", "end", "intervalID"]]
-    else:
-        from ._shared import _iterated_intervals
-        from .extract import _default_vtrack_iterator
-
-        intervals, iterator = _default_vtrack_iterator(intervals, iterator, exprs, used_vtracks)
-        iter_df = _iterated_intervals(intervals, iterator, unlimited=True)
-        track_arrays = {}
-
-    if iter_df is None or len(iter_df) == 0:
-        return _numpy.zeros(n_bins, dtype=int)
-
-    n_rows = len(iter_df)
-    chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
-
-    # Compile expressions
-    compiled = []
-    for orig_expr, expr_eval, expr_tracks, expr_vtracks in parsed:
-        allowed_names = {
-            "np",
-            "numpy",
-            "CHROM",
-            "START",
-            "END",
-            *(_expr_safe_name(t) for t in expr_tracks),
-            *(_expr_safe_name(vt) for vt in expr_vtracks),
-        }
-        allowed_names |= set(user_vars.keys())
-        try:
-            compiled.append(compile_safe_expression(expr_eval, allowed_names))
-        except UnsafeExpressionError as exc:
-            raise ValueError(f"Unsafe expression '{orig_expr}': {exc}") from exc
-
-    # Accumulate bin counts across chunks
-    result = _numpy.zeros(n_bins, dtype=int)
+    """gdist in the Python path (virtual tracks or user variables): the bin counts accumulated
+    over the chunks of _python_path_chunks."""
+    result = _numpy.zeros(n_bins, dtype=float)
     breaks_arrays = [_numpy.asarray(b, dtype=float) for b in breaks_list]
-
-    chrom_vals = iter_df["chrom"].to_numpy()
-    start_vals = iter_df["start"].to_numpy(dtype=int, copy=False)
-    end_vals = iter_df["end"].to_numpy(dtype=int, copy=False)
-
-    with _progress_context(progress, total=n_rows, desc=progress_desc or "gdist") as progress_cb:
-        for start_idx, end_idx in _chunk_slices(n_rows, chunk_size):
-            sl = slice(start_idx, end_idx)
-
-            local_ns = {
-                "np": _numpy,
-                "numpy": _numpy,
-                "CHROM": chrom_vals[sl],
-                "START": start_vals[sl],
-                "END": end_vals[sl],
-            }
-
-            for tname, arr in track_arrays.items():
-                local_ns[_expr_safe_name(tname)] = arr[sl]
-
-            if used_vtracks:
-                chunk_intervals = iter_df.iloc[start_idx:end_idx][["chrom", "start", "end"]]
-                for vt in used_vtracks:
-                    local_ns[_expr_safe_name(vt)] = _compute_vtrack_values(vt, chunk_intervals)
-
-            local_ns.update(user_vars)
-
-            # Evaluate each expression and bin
-            chunk_indices = []
-            for i, code_obj in enumerate(compiled):
-                vals = eval(code_obj, {"__builtins__": {}}, local_ns)
-                if _numpy.isscalar(vals):
-                    vals = _numpy.full(end_idx - start_idx, vals)
-                vals = _numpy.asarray(vals, dtype=float)
-                chunk_indices.append(_bin_values(vals, breaks_arrays[i], include_lowest))
-
-            # Accumulate valid bin combinations
-            chunk_len = end_idx - start_idx
-            valid = _numpy.ones(chunk_len, dtype=bool)
-            for idx_arr in chunk_indices:
-                valid &= idx_arr >= 0
-
-            if valid.any():
-                valid_idx = [idx[valid] for idx in chunk_indices]
-                if len(exprs) == 1:
-                    _numpy.add.at(result, valid_idx[0], 1)
-                else:
-                    flat = _numpy.ravel_multi_index(valid_idx, result.shape)
-                    result += _numpy.bincount(flat, minlength=result.size).reshape(result.shape)
-
-            if progress_cb:
-                pct = int(end_idx * 100.0 / n_rows) if n_rows else 100
-                progress_cb(end_idx, n_rows, pct)
-
-        if progress_cb:
-            progress_cb(n_rows, n_rows, 100)
-
+    for _, _, _, values in _python_path_chunks(exprs, intervals, iterator, user_vars or {}, progress,
+                                               progress_desc or "gdist"):
+        chunk_indices = [_bin_values(_numpy.asarray(vals, dtype=float), breaks_arrays[i], include_lowest)
+                         for i, vals in enumerate(values)]
+        valid = _numpy.logical_and.reduce([idx >= 0 for idx in chunk_indices])
+        if valid.any():
+            valid_idx = [idx[valid] for idx in chunk_indices]
+            if len(exprs) == 1:
+                _numpy.add.at(result, valid_idx[0], 1)
+            else:
+                flat = _numpy.ravel_multi_index(valid_idx, result.shape)
+                result += _numpy.bincount(flat, minlength=result.size).reshape(result.shape)
     return result
 
 
@@ -583,68 +676,8 @@ def _gsummary_vtrack_streaming(
     progress_desc: str | None = None,
     user_vars: dict[str, Any] | None = None,
 ) -> pd.Series:
-    """Streaming gsummary for expressions containing virtual tracks."""
-    if user_vars is None:
-        user_vars = {}
-
-    track_names = _track_names_set()
-    vtrack_names = set(_shared._VTRACKS.keys())
-
-    new_expr, expr_tracks, expr_vtracks, _ = _parse_expr_vars(expr, track_names, vtrack_names)
-
-    # Get iterated intervals
-    if expr_tracks:
-        if iterator is None and expr_vtracks:
-            from .extract import _check_dense_bin_sizes
-
-            _check_dense_bin_sizes([expr], expr_vtracks)
-        track_exprs = list(expr_tracks)
-        base_result = _pymisha.pm_extract(track_exprs, _df2pymisha(intervals), iterator, CONFIG)
-        base_df = _pymisha2df(base_result)
-        if base_df is None or len(base_df) == 0:
-            return _pandas.Series(
-                [0.0, 0.0, _numpy.nan, _numpy.nan, _numpy.nan, _numpy.nan, _numpy.nan],
-                index=["Total intervals", "NaN intervals", "Min", "Max", "Sum", "Mean", "Std dev"],
-            )
-
-        track_arrays = {}
-        for tname in track_exprs:
-            col = tname
-            track_arrays[tname] = base_df[col].to_numpy(dtype=float, copy=False)
-        iter_df = base_df[["chrom", "start", "end", "intervalID"]]
-    else:
-        from ._shared import _iterated_intervals
-        from .extract import _default_vtrack_iterator
-
-        intervals, iterator = _default_vtrack_iterator(intervals, iterator, [expr], expr_vtracks)
-        iter_df = _iterated_intervals(intervals, iterator, unlimited=True)
-        track_arrays = {}
-
-    if iter_df is None or len(iter_df) == 0:
-        return _pandas.Series(
-            [0.0, 0.0, _numpy.nan, _numpy.nan, _numpy.nan, _numpy.nan, _numpy.nan],
-            index=["Total intervals", "NaN intervals", "Min", "Max", "Sum", "Mean", "Std dev"],
-        )
-
-    n_rows = len(iter_df)
-    chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
-
-    allowed_names = {
-        "np",
-        "numpy",
-        "CHROM",
-        "START",
-        "END",
-        *(_expr_safe_name(t) for t in expr_tracks),
-        *(_expr_safe_name(vt) for vt in expr_vtracks),
-    }
-    allowed_names |= set(user_vars.keys())
-    try:
-        code_obj = compile_safe_expression(new_expr, allowed_names)
-    except UnsafeExpressionError as exc:
-        raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
-
-    # Accumulators
+    """gsummary in the Python path (virtual tracks or user variables): the statistics accumulated
+    over the chunks of _python_path_chunks."""
     total_count = 0.0
     nan_count = 0.0
     val_sum = 0.0
@@ -654,71 +687,35 @@ def _gsummary_vtrack_streaming(
     val_min = _numpy.inf
     val_max = -_numpy.inf
 
-    chrom_vals = iter_df["chrom"].to_numpy()
-    start_vals = iter_df["start"].to_numpy(dtype=int, copy=False)
-    end_vals = iter_df["end"].to_numpy(dtype=int, copy=False)
+    for _, _, _, (vals,) in _python_path_chunks([expr], intervals, iterator, user_vars or {}, progress,
+                                                progress_desc or "gsummary"):
+        vals = _numpy.asarray(vals, dtype=float)
+        total_count += vals.size
+        nan_mask = _numpy.isnan(vals)
+        n_nans = _numpy.count_nonzero(nan_mask)
+        nan_count += n_nans
 
-    with _progress_context(progress, total=n_rows, desc=progress_desc or "gsummary") as progress_cb:
-        for start_idx, end_idx in _chunk_slices(n_rows, chunk_size):
-            sl = slice(start_idx, end_idx)
+        if n_nans < vals.size:
+            valid = vals[~nan_mask]
+            val_sum += _numpy.sum(valid)
+            val_min = min(val_min, float(_numpy.min(valid)))
+            val_max = max(val_max, float(_numpy.max(valid)))
 
-            local_ns = {
-                "np": _numpy,
-                "numpy": _numpy,
-                "CHROM": chrom_vals[sl],
-                "START": start_vals[sl],
-                "END": end_vals[sl],
-            }
-
-            for tname, arr in track_arrays.items():
-                local_ns[_expr_safe_name(tname)] = arr[sl]
-
-            if expr_vtracks:
-                chunk_intervals = iter_df.iloc[start_idx:end_idx][["chrom", "start", "end"]]
-                for vt in expr_vtracks:
-                    local_ns[_expr_safe_name(vt)] = _compute_vtrack_values(vt, chunk_intervals)
-
-            local_ns.update(user_vars)
-
-            vals = eval(code_obj, {"__builtins__": {}}, local_ns)
-            if _numpy.isscalar(vals):
-                vals = _numpy.full(end_idx - start_idx, vals)
-            vals = _numpy.asarray(vals, dtype=float)
-
-            # Update stats
-            total_count += vals.size
-            nan_mask = _numpy.isnan(vals)
-            n_nans = _numpy.count_nonzero(nan_mask)
-            nan_count += n_nans
-
-            if n_nans < vals.size:
-                valid = vals[~nan_mask]
-                val_sum += _numpy.sum(valid)
-                val_min = min(val_min, float(_numpy.min(valid)))
-                val_max = max(val_max, float(_numpy.max(valid)))
-
-                # Parallel Welford merge: combine chunk stats with global stats.
-                chunk_count = int(valid.size)
-                chunk_mean = float(_numpy.mean(valid))
-                with _numpy.errstate(invalid="ignore"):  # an infinite value: inf - inf, a NaN sd as R
-                    chunk_m2 = float(_numpy.sum((valid - chunk_mean) ** 2))
-                if valid_count == 0:
-                    valid_count = chunk_count
-                    running_mean = chunk_mean
-                    running_m2 = chunk_m2
-                else:
-                    total_count_non_nan = valid_count + chunk_count
-                    delta = chunk_mean - running_mean
-                    running_mean += delta * (chunk_count / total_count_non_nan)
-                    running_m2 += chunk_m2 + (delta * delta) * (valid_count * chunk_count / total_count_non_nan)
-                    valid_count = total_count_non_nan
-
-            if progress_cb:
-                pct = int(end_idx * 100.0 / n_rows) if n_rows else 100
-                progress_cb(end_idx, n_rows, pct)
-
-        if progress_cb:
-            progress_cb(n_rows, n_rows, 100)
+            # Parallel Welford merge: combine chunk stats with global stats.
+            chunk_count = int(valid.size)
+            chunk_mean = float(_numpy.mean(valid))
+            with _numpy.errstate(invalid="ignore"):  # an infinite value: inf - inf, a NaN sd as R
+                chunk_m2 = float(_numpy.sum((valid - chunk_mean) ** 2))
+            if valid_count == 0:
+                valid_count = chunk_count
+                running_mean = chunk_mean
+                running_m2 = chunk_m2
+            else:
+                total_count_non_nan = valid_count + chunk_count
+                delta = chunk_mean - running_mean
+                running_mean += delta * (chunk_count / total_count_non_nan)
+                running_m2 += chunk_m2 + (delta * delta) * (valid_count * chunk_count / total_count_non_nan)
+                valid_count = total_count_non_nan
 
     # Compute final stats
     num_non_nan = total_count - nan_count
@@ -730,7 +727,7 @@ def _gsummary_vtrack_streaming(
         val_max = _numpy.nan
         val_sum = _numpy.nan
     else:
-        mean_val = running_mean
+        mean_val = val_sum / valid_count   # as the C++ path: inf for an infinite value
         stdev_val = _numpy.sqrt(running_m2 / (valid_count - 1)) if valid_count > 1 else _numpy.nan
 
     return _pandas.Series(
@@ -782,6 +779,24 @@ def _reservoir_merge_chunk(
     return sample_cap, new_total
 
 
+def _quantiles_of_values(values: np.ndarray, pct: np.ndarray) -> np.ndarray:
+    """The quantiles of values (no NaN) as misha's StreamPercentiler gives them when it holds
+    every value: v[i1] * (1 - w) + v[i2] * w of the sorted values v, at i1 and i2 the floor and the
+    ceiling of (N - 1) * percentile and w its fraction. An infinite value is kept: inf * 0 is NaN,
+    as in C++. No value gives NaN quantiles."""
+    values = _numpy.asarray(values, dtype=float)
+    if values.size == 0:
+        return _numpy.full(_numpy.shape(pct), _numpy.nan)
+    idx = (len(values) - 1) * _numpy.clip(_numpy.asarray(pct, dtype=float), 0.0, 1.0)
+    i1 = _numpy.floor(idx).astype(_numpy.int64)
+    i2 = _numpy.ceil(idx).astype(_numpy.int64)
+    w = idx - i1
+    part = _numpy.partition(values, _numpy.unique(_numpy.r_[i1, i2]))
+    with _numpy.errstate(invalid="ignore"):
+        q: np.ndarray = part[i1] * (1.0 - w) + part[i2] * w
+    return q
+
+
 def _gquantiles_vtrack_streaming(
     expr: str,
     pct: np.ndarray,
@@ -791,127 +806,40 @@ def _gquantiles_vtrack_streaming(
     progress_desc: str | None = None,
     user_vars: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, bool]:
-    """Streaming gquantiles for expressions containing virtual tracks.
-
-    Uses chunked expression evaluation and bounded reservoir sampling to keep
-    memory proportional to ``CONFIG['max_data_size']``.
-    """
-    if user_vars is None:
-        user_vars = {}
-
-    track_names = _track_names_set()
-    vtrack_names = set(_shared._VTRACKS.keys())
-
-    new_expr, expr_tracks, expr_vtracks, _ = _parse_expr_vars(expr, track_names, vtrack_names)
-
-    # Get iterated intervals
-    if expr_tracks:
-        if iterator is None and expr_vtracks:
-            from .extract import _check_dense_bin_sizes
-
-            _check_dense_bin_sizes([expr], expr_vtracks)
-        track_exprs = list(expr_tracks)
-        base_result = _pymisha.pm_extract(track_exprs, _df2pymisha(intervals), iterator, CONFIG)
-        base_df = _pymisha2df(base_result)
-        if base_df is None or len(base_df) == 0:
-            return _numpy.full(pct.shape, _numpy.nan, dtype=float), False
-
-        track_arrays = {}
-        for tname in track_exprs:
-            col = tname
-            track_arrays[tname] = base_df[col].to_numpy(dtype=float, copy=False)
-        iter_df = base_df[["chrom", "start", "end", "intervalID"]]
-    else:
-        from ._shared import _iterated_intervals
-        from .extract import _default_vtrack_iterator
-
-        intervals, iterator = _default_vtrack_iterator(intervals, iterator, [expr], expr_vtracks)
-        iter_df = _iterated_intervals(intervals, iterator, unlimited=True)
-        track_arrays = {}
-
-    if iter_df is None or len(iter_df) == 0:
-        return _numpy.full(pct.shape, _numpy.nan, dtype=float), False
-
-    n_rows = len(iter_df)
-    chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
-    # each row gives one value: a reservoir as large as the rows keeps them all
-    sample_cap = min(_config_limit("max_data_size"), n_rows)
-
-    allowed_names = {
-        "np",
-        "numpy",
-        "CHROM",
-        "START",
-        "END",
-        *(_expr_safe_name(t) for t in expr_tracks),
-        *(_expr_safe_name(vt) for vt in expr_vtracks),
-    }
-    allowed_names |= set(user_vars.keys())
-    try:
-        code_obj = compile_safe_expression(new_expr, allowed_names)
-    except UnsafeExpressionError as exc:
-        raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
-
-    chrom_vals = iter_df["chrom"].to_numpy()
-    start_vals = iter_df["start"].to_numpy(dtype=int, copy=False)
-    end_vals = iter_df["end"].to_numpy(dtype=int, copy=False)
-
-    samples = _numpy.empty(sample_cap, dtype=float)
+    """gquantiles in the Python path (virtual tracks or user variables): the values of the chunks
+    of _python_path_chunks, all of them up to CONFIG['max_data_size'], beyond it a uniform sample
+    of that size, as the C++ path keeps them."""
+    sample_cap = _config_limit("max_data_size")
+    held: list[np.ndarray] | None = []
+    n_held = 0
+    samples = _numpy.empty(0, dtype=float)
     sample_size = 0
     stream_count = 0
     # seeded from numpy's global generator, so that numpy.random.seed() reproduces the sample
     rng = _numpy.random.default_rng(_numpy.random.randint(0, 2**32, dtype=_numpy.uint64))
 
-    with _progress_context(progress, total=n_rows, desc=progress_desc or "gquantiles") as progress_cb:
-        for start_idx, end_idx in _chunk_slices(n_rows, chunk_size):
-            sl = slice(start_idx, end_idx)
+    for _, _, _, (vals,) in _python_path_chunks([expr], intervals, iterator, user_vars or {}, progress,
+                                                progress_desc or "gquantiles"):
+        vals = _numpy.asarray(vals, dtype=float)
+        valid = vals[~_numpy.isnan(vals)]
+        if held is not None:
+            if n_held + valid.size <= sample_cap:
+                held.append(valid)
+                n_held += valid.size
+                continue
+            # more values than the limit: a reservoir of that size from now on
+            samples = _numpy.empty(sample_cap, dtype=float)
+            samples[:n_held] = _numpy.concatenate(held) if held else samples[:0]
+            sample_size = stream_count = n_held
+            held = None
+        sample_size, stream_count = _reservoir_merge_chunk(samples, sample_size, stream_count, valid, sample_cap, rng)
 
-            local_ns = {
-                "np": _numpy,
-                "numpy": _numpy,
-                "CHROM": chrom_vals[sl],
-                "START": start_vals[sl],
-                "END": end_vals[sl],
-            }
-
-            for tname, arr in track_arrays.items():
-                local_ns[_expr_safe_name(tname)] = arr[sl]
-
-            if expr_vtracks:
-                chunk_intervals = iter_df.iloc[start_idx:end_idx][["chrom", "start", "end"]]
-                for vt in expr_vtracks:
-                    local_ns[_expr_safe_name(vt)] = _compute_vtrack_values(vt, chunk_intervals)
-
-            local_ns.update(user_vars)
-
-            vals = eval(code_obj, {"__builtins__": {}}, local_ns)
-            if _numpy.isscalar(vals):
-                vals = _numpy.full(end_idx - start_idx, vals)
-            vals = _numpy.asarray(vals, dtype=float)
-
-            valid = vals[~_numpy.isnan(vals)]
-            sample_size, stream_count = _reservoir_merge_chunk(
-                samples,
-                sample_size,
-                stream_count,
-                valid,
-                sample_cap,
-                rng,
-            )
-
-            if progress_cb:
-                pct_done = int(end_idx * 100.0 / n_rows) if n_rows else 100
-                progress_cb(end_idx, n_rows, pct_done)
-
-        if progress_cb:
-            progress_cb(n_rows, n_rows, 100)
-
+    if held is not None:
+        samples = _numpy.concatenate(held) if held else samples
+        sample_size = stream_count = n_held
     if sample_size == 0:
         return _numpy.full(pct.shape, _numpy.nan, dtype=float), False
-
-    quantiles = _numpy.quantile(samples[:sample_size], pct)
-    estimated = stream_count > sample_cap
-    return quantiles, estimated
+    return _quantiles_of_values(samples[:sample_size], pct), stream_count > sample_cap
 
 
 def _extract_expr_values(
@@ -921,8 +849,11 @@ def _extract_expr_values(
     band: tuple[int, int] | tuple[float, float] | None = None,
     progress: Any = None,
     progress_desc: str | None = None,
+    vars: dict[str, Any] | None = None,
 ) -> np.ndarray:
-    result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc)
+    """The values of expr (vars: its variables) over the iterator intervals of the scope."""
+    result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc,
+                      vars=vars)
     if result is None:
         return _numpy.array([], dtype=float)
 
@@ -1023,6 +954,7 @@ def gsummary(
     intervals: pd.DataFrame | str | None = None,
     iterator: Iterator | str = None,
     vars: dict[str, Any] | None = None,
+    device: Any = None,
     **kwargs: Any,
 ) -> pd.Series:
     """
@@ -1041,8 +973,14 @@ def gsummary(
         Track expression iterator. If None, determined from expression.
     vars : dict, optional
         Explicit variable bindings for the expression.
+    device : str or torch.device, optional
+        Compute the values and the statistics with torch on this device (``"cuda"``,
+        ``"cpu"``), as ``gextract(..., device=)`` does. Sum, Mean and Std dev are summed in
+        another order than on the CPU, so they agree within float64 rounding. ``band``
+        raises ``ValueError``; ``vars`` may hold only numbers, and variables of the caller
+        are not read. Default None: the CPU path.
     band : tuple of (int, int), optional
-        Diagonal band for 2D tracks as ``(d1, d2)``.
+        Diagonal band for 2D tracks as ``(d1, d2)``. With 1D intervals it raises ``ValueError``; R misha ignores it.
 
     Returns
     -------
@@ -1060,6 +998,8 @@ def gsummary(
     >>> _ = pm.gdb_init_examples()
     >>> pm.gsummary("dense_track")  # doctest: +SKIP
     """
+    _check_kwargs("gsummary", kwargs, ("progress", "progress_desc", "band"))
+    intervals = _check_scope_arg(intervals)
     if expr is None:
         raise ValueError("Usage: gsummary(expr, intervals=None, iterator=None)")
 
@@ -1067,12 +1007,22 @@ def gsummary(
 
     _checkroot()
 
-    # Capture caller namespace for user variable resolution
-    caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    # Capture caller namespace for user variable resolution; with device=, only vars
+    caller_ns = _device_vars(device, vars, band, "gsummary")
+    if caller_ns is None:
+        caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
 
     from .tracks import _check_computed_tracks
 
     _check_computed_tracks(expr)
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, caller_ns)
+    if isinstance(intervals, _pandas.DataFrame) and len(intervals) == 0:
+        device = None   # nothing to compute: the CPU path's empty result
+
+    if device is not None:
+        from . import _gpu_funcs
+
+        return _gpu_funcs.summary(expr, intervals, iterator, device, _gpu_funcs.user_vars([expr], caller_ns))
 
     if intervals is None:
         from .expr import _expr_is_2d
@@ -1102,7 +1052,8 @@ def gsummary(
     # Band or 2D intervals require extract-then-summarize path
     if band is not None or _is_2d_intervals(intervals):
         values = _extract_expr_values(
-            expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc
+            expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc,
+            vars=caller_ns,
         )
         return _gsummary_from_values(values)
 
@@ -1132,6 +1083,8 @@ def gsummary(
 
     # Streaming path for vtracks / user vars
     _log_python_path("gsummary", [expr], user_vars)
+    if iterator != -1 and len(intervals) > 1:
+        intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
     return _gsummary_vtrack_streaming(
         expr,
         intervals,
@@ -1144,8 +1097,10 @@ def gsummary(
 
 def _percentiles_arg(percentiles: Any) -> np.ndarray:
     """The percentiles as a float array, each in [0, 1] as R checks: a NaN, None
-    or pd.NA is not."""
+    or pd.NA is not. No percentile is refused, as R refuses it."""
     vals = _numpy.ravel(_numpy.asarray(percentiles, dtype=object))
+    if vals.size == 0:
+        raise _pymisha.error("percentiles must contain at least one value")
     pct = _numpy.array([_numpy.nan if v is None or v is _pandas.NA else v for v in vals], dtype=float)
     bad = ~((pct >= 0) & (pct <= 1))
     if bad.any():
@@ -1159,6 +1114,7 @@ def gquantiles(
     intervals: pd.DataFrame | str | None = None,
     iterator: Iterator | str = None,
     vars: dict[str, Any] | None = None,
+    device: Any = None,
     **kwargs: Any,
 ) -> pd.Series:
     """
@@ -1183,8 +1139,17 @@ def gquantiles(
         Track expression iterator. If None, determined from expression.
     vars : dict, optional
         Explicit variable bindings for the expression.
+    device : str or torch.device, optional
+        Compute the values and the quantiles with torch on this device (``"cuda"``,
+        ``"cpu"``), as ``gextract(..., device=)`` does. The quantiles are exact: all the
+        values are held and sorted on the device, not sampled to
+        ``CONFIG['max_data_size']``; the sort takes about 32 bytes per non-NaN value at
+        its peak (measured with torch on the CPU), so about 750 million values fit a
+        24 GB card, less the tracks held there. ``band`` raises ``ValueError``; ``vars``
+        may hold only numbers, and variables of the caller are not read. Default None:
+        the CPU path.
     band : tuple of (int, int), optional
-        Diagonal band for 2D tracks.
+        Diagonal band for 2D tracks. With 1D intervals it raises ``ValueError``; R misha ignores it.
 
     Returns
     -------
@@ -1201,6 +1166,8 @@ def gquantiles(
     >>> _ = pm.gdb_init_examples()
     >>> pm.gquantiles("dense_track", [0.25, 0.5, 0.75])  # doctest: +SKIP
     """
+    _check_kwargs("gquantiles", kwargs, ("progress", "progress_desc", "band", "percentile"))
+    intervals = _check_scope_arg(intervals)
     if expr is None:
         raise ValueError("Usage: gquantiles(expr, percentiles=0.5, intervals=None, iterator=None)")
 
@@ -1211,12 +1178,24 @@ def gquantiles(
 
     _checkroot()
 
-    # Capture caller namespace for user variable resolution
-    caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    # Capture caller namespace for user variable resolution; with device=, only vars
+    caller_ns = _device_vars(device, vars, band, "gquantiles")
+    if caller_ns is None:
+        caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
 
     from .tracks import _check_computed_tracks
 
     _check_computed_tracks(expr)
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, caller_ns)
+    if isinstance(intervals, _pandas.DataFrame) and len(intervals) == 0:
+        device = None   # nothing to compute: the CPU path's empty result
+
+    if device is not None:
+        from . import _gpu_funcs
+
+        pct = _percentiles_arg(percentiles)
+        q = _gpu_funcs.quantiles(expr, pct, intervals, iterator, device, _gpu_funcs.user_vars([expr], caller_ns))
+        return _pandas.Series(_positive_zero(q), index=pct)
 
     if intervals is None:
         from .expr import _expr_is_2d
@@ -1248,12 +1227,13 @@ def gquantiles(
     # Band or 2D intervals require extract-then-quantile path
     if band is not None or _is_2d_intervals(intervals):
         values = _extract_expr_values(
-            expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc
+            expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc,
+            vars=caller_ns,
         )
         if values.size == 0 or _numpy.all(_numpy.isnan(values)):
             quantiles = _numpy.full(pct.shape, _numpy.nan, dtype=float)
         else:
-            quantiles = _numpy.nanquantile(values, pct)
+            quantiles = _quantiles_of_values(values[~_numpy.isnan(values)], pct)
         return _pandas.Series(_positive_zero(quantiles), index=pct)
 
     vtracks_dict = _cpp_vtracks([expr], user_vars)
@@ -1269,6 +1249,8 @@ def gquantiles(
         return _pandas.Series(_positive_zero(quantiles), index=pct)
 
     _log_python_path("gquantiles", [expr], user_vars)
+    if iterator != -1 and len(intervals) > 1:
+        intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
     quantiles, estimated = _gquantiles_vtrack_streaming(
         expr,
         pct,
@@ -1321,6 +1303,8 @@ def gintervals_summary(
     --------
     gsummary, gbins_summary
     """
+    _check_kwargs("gintervals_summary", kwargs, ("progress", "progress_desc", "band", "intervals_set_out"))
+    intervals = _check_scope_arg(intervals)
     if expr is None:
         raise ValueError("Usage: gintervals_summary(expr, intervals, iterator=None)")
 
@@ -1333,6 +1317,7 @@ def gintervals_summary(
     _checkroot()
 
     intervals = _maybe_load_intervals_set(intervals)
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, _caller_namespace(depth=1))
 
     # A 2D-rect-set iterator named by string (a 2D track or a 2D interval set)
     # is loaded to its rectangles so the 2D extract path routes it through the
@@ -1385,7 +1370,10 @@ def gintervals_summary(
         else:
             out = _pymisha2df(result)
     else:
-        result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc)
+        _check_result_size(len(intervals), reached=False)   # the rows of the result, as the C++ path
+        with _no_max_data_size():   # the values of each iterator interval, not the result
+            result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress,
+                              progress_desc=progress_desc)
         if result is None or len(result) == 0:
             out = intervals[_interval_coord_cols(intervals)].copy()
             out["Total intervals"] = 0.0
@@ -1447,10 +1435,16 @@ def gintervals_summary(
                     out.iloc[idx, out.columns.get_loc("Mean")] = stats["mean"].to_numpy(dtype=float)
                     out.iloc[idx, out.columns.get_loc("Std dev")] = std
             out = out.reset_index(drop=True)
+    if use_extract_path or result is None:     # rows not made by the C++ path
+        from .intervals import _normalize_chrom_column
+
+        for col in ("chrom", "chrom1", "chrom2"):
+            _normalize_chrom_column(out, col)   # the database's names, as R writes them
     if intervals_set_out is not None:
         from .intervals import gintervals_save
 
-        gintervals_save(out, intervals_set_out)
+        if len(out):    # an empty scope: no set, as R
+            gintervals_save(out, intervals_set_out)
         return None
     return out
 
@@ -1491,6 +1485,9 @@ def gintervals_quantiles(
     --------
     gquantiles, gbins_quantiles
     """
+    _check_kwargs("gintervals_quantiles", kwargs,
+                  ("progress", "progress_desc", "band", "intervals_set_out", "percentile"))
+    intervals = _check_scope_arg(intervals)
     if expr is None:
         raise ValueError("Usage: gintervals_quantiles(expr, percentiles=0.5, intervals, iterator=None)")
 
@@ -1506,6 +1503,7 @@ def gintervals_quantiles(
     _checkroot()
 
     intervals = _maybe_load_intervals_set(intervals)
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, _caller_namespace(depth=1))
     _refuse_unsupported_2d_iterator(expr, intervals, iterator)
     orig_intervals = intervals
     orig_iterator = iterator
@@ -1543,7 +1541,10 @@ def gintervals_quantiles(
         else:
             out = _pymisha2df(result)
     else:
-        result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc)
+        _check_result_size(len(intervals), reached=False)   # the rows of the result, as the C++ path
+        with _no_max_data_size():   # the values of each iterator interval, not the result
+            result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress,
+                              progress_desc=progress_desc)
         if result is None or len(result) == 0:
             out = intervals[_interval_coord_cols(intervals)].copy()
             for name in pct_names:
@@ -1556,37 +1557,22 @@ def gintervals_quantiles(
 
             col = data_cols[0]
 
-            # Group by intervalID and calculate quantiles
-            # Note: intervalID is 1-based index
-            grouped = result.groupby("intervalID")[col]
-
-            # grouped.quantile(list) returns MultiIndex (intervalID, quantile)
-            # unstack(-1) moves quantile to columns
-            q_res = grouped.quantile(pct.tolist())
-
-            if isinstance(q_res.index, _pandas.MultiIndex):
-                q_df = q_res.unstack(-1)
-            else:
-                # Should not happen with list input, but fallback
-                if isinstance(q_res, _pandas.Series):
-                    q_df = q_res.to_frame()
-                    if len(pct) == 1:
-                        q_df.columns = pct
-                else:
-                    q_df = q_res
-
+            # the quantiles of each scope interval (intervalID, 1-based) as the C++ path computes them
             num_intervals = len(intervals)
-            all_ids = _pandas.Index(_numpy.arange(1, num_intervals + 1), name="intervalID")
-
-            q_df = q_df.reindex(all_ids)
+            q = _numpy.full((num_intervals, len(pct)), _numpy.nan)
+            ids = result["intervalID"].to_numpy(dtype=_numpy.int64)
+            vals = result[col].to_numpy(dtype=float)
+            ok = ~_numpy.isnan(vals) & (ids >= 1) & (ids <= num_intervals)
+            order = _numpy.argsort(ids[ok], kind="stable")
+            ids, vals = ids[ok][order], vals[ok][order]
+            starts = _numpy.flatnonzero(_numpy.r_[True, ids[1:] != ids[:-1]])
+            ends = _numpy.r_[starts[1:], len(ids)]
+            for a, z in zip(starts, ends, strict=True) if len(ids) else ():   # no value: NaN rows
+                q[ids[a] - 1] = _quantiles_of_values(vals[a:z], pct)
 
             out = intervals[_interval_coord_cols(intervals)].copy()
-            for i, p in enumerate(pct):
-                name = pct_names[i]
-                if p in q_df.columns:
-                    out[name] = q_df[p].values
-                else:
-                    out[name] = _numpy.nan
+            for i, name in enumerate(pct_names):
+                out[name] = q[:, i]
             out = out.reset_index(drop=True)
 
     coord_cols = set(_interval_coord_cols(out))
@@ -1594,10 +1580,16 @@ def gintervals_quantiles(
         if c not in coord_cols:
             out[c] = _positive_zero(out[c])
 
+    if use_extract_path or result is None:     # rows not made by the C++ path
+        from .intervals import _normalize_chrom_column
+
+        for col in ("chrom", "chrom1", "chrom2"):
+            _normalize_chrom_column(out, col)   # the database's names, as R writes them
     if intervals_set_out is not None:
         from .intervals import gintervals_save
 
-        gintervals_save(out, intervals_set_out)
+        if len(out):    # an empty scope: no set, as R
+            gintervals_save(out, intervals_set_out)
         return None
     return out
 
@@ -1608,6 +1600,7 @@ def gpartition(
     intervals: pd.DataFrame | str | None = None,
     include_lowest: bool = False,
     iterator: Iterator | str = None,
+    device: Any = None,
     **kwargs: Any,
 ) -> pd.DataFrame | None:
     """
@@ -1639,6 +1632,14 @@ def gpartition(
         Track expression iterator. If None, determined implicitly.
     band : tuple of (int, int), optional
         Diagonal band ``(d1, d2)`` for a 2D scope, as in :func:`gextract`.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
+    device : str or torch.device, optional
+        Compute the values and the bins with torch on this device (``"cuda"``,
+        ``"cpu"``), as ``gextract(..., device=)`` does; the result is the same. ``band``
+        raises ``ValueError``. With virtual tracks too, overlapping scope intervals are
+        merged, and values are binned as for expressions without them. The expression
+        cannot use variables of the caller, which the CPU path reads
+        (``UnsafeExpressionError``). Default None: the CPU path.
 
     Returns
     -------
@@ -1668,6 +1669,8 @@ def gpartition(
     Values outside the break range are excluded from the result.
     NaN values are also excluded.
     """
+    _check_kwargs("gpartition", kwargs, ("band", "intervals_set_out"))
+    intervals = _check_scope_arg(intervals)
     from .intervals import gintervals_all
 
     _checkroot()
@@ -1688,8 +1691,42 @@ def gpartition(
         from .intervals import _whole_genome_2d
         intervals = _whole_genome_2d() if _expr_is_2d(expr, iterator) else gintervals_all()
 
-    intervals = _maybe_load_intervals_set(intervals)
     band = kwargs.get("band")
+    intervals_set_out = kwargs.get("intervals_set_out")
+    if intervals_set_out is not None:
+        from .expr import _expr_is_2d
+        from .extract import _save_intervals_set_out
+
+        inner = {k: v for k, v in kwargs.items() if k != "intervals_set_out"}
+        with _no_max_data_size():   # limits each chromosome of the set (_save_intervals_set_out)
+            out = gpartition(expr, breaks, intervals, include_lowest, iterator, device, **inner)
+        # R parity: the saved set keeps the bin column, not just the geometry.
+        is_2d = _expr_is_2d(expr, iterator) or _is_2d_intervals(intervals)
+        _save_intervals_set_out(out, intervals_set_out, ["chrom1", "start1", "end1", "chrom2", "start2", "end2", "bin"]
+                                if is_2d else ["chrom", "start", "end", "bin"])
+        return None
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, _caller_namespace(depth=1))
+    if isinstance(intervals, _pandas.DataFrame) and len(intervals) == 0:
+        device = None   # nothing to compute: the CPU path's empty result
+
+    if device is not None:
+        if band is not None:
+            raise ValueError("gpartition(device=...) does not support band")
+        from . import _gpu_funcs
+
+        _check_breaks(breaks_arr)
+        out = _gpu_funcs.partition(expr, breaks_arr, include_lowest, intervals, iterator, device, {})
+    else:
+        out = _gpartition_cpu(expr, breaks_list, intervals, include_lowest, iterator, band)
+    if out is None:
+        return None
+    _check_result_size(len(out))   # CONFIG['max_data_size'] limits the result, as R's
+    return out
+
+
+def _gpartition_cpu(expr, breaks_list, intervals, include_lowest, iterator, band):
+    """gpartition's rows computed on the CPU, or None."""
+    intervals = _maybe_load_intervals_set(intervals)
     intervals = _maybe_load_2d_intervals_set(intervals, [expr], iterator, band)
 
     if band is not None or _is_2d_intervals(intervals):
@@ -1700,6 +1737,8 @@ def gpartition(
         # Handle DataFrame-as-iterator
         intervals, iterator, _itr_id_map = _preprocess_intervals_iterator(intervals, iterator, canonic_scope=True)
         if _find_vtracks_in_expr(expr):
+            if iterator != -1 and len(intervals) > 1:
+                intervals = _canonic_scope(intervals)  # as pm_partition merges the scope
             out = _gpartition_vtrack(expr, breaks_list, intervals, iterator, include_lowest)
             if out is None:
                 return None
@@ -1709,23 +1748,14 @@ def gpartition(
             if result is None:
                 return None
             out = _pandas.DataFrame(result)
-
-    intervals_set_out = kwargs.get("intervals_set_out")
-    if intervals_set_out is not None:
-        from .intervals import gintervals_save
-
-        # R parity: the saved set keeps the bin column, not just the geometry.
-        to_save = out.drop(columns=["intervalID"], errors="ignore").reset_index(drop=True)
-        gintervals_save(to_save, intervals_set_out)
-        return None
-
     return out
 
 
 def _gpartition_2d(expr, breaks, intervals, iterator, include_lowest, band):
     """R's 2D gpartition: each iterator rectangle whose value falls in a bin, in the
     scanner's order, with its 1-based bin; rectangles are not merged."""
-    df = gextract(expr, intervals, iterator=iterator, band=band, progress=False)
+    with _no_max_data_size():   # the values of every iterator rectangle; gpartition limits its result
+        df = gextract(expr, intervals, iterator=iterator, band=band, progress=False)
     if df is None or len(df) == 0:
         return None
     bins = _bin_values(df.iloc[:, 6].to_numpy(dtype=float), _numpy.asarray(breaks, dtype=float), include_lowest)
@@ -1743,7 +1773,8 @@ def _gpartition_vtrack(expr, breaks, intervals, iterator, include_lowest):
     iterator intervals in one bin becomes one interval; bins are 1-based)."""
     from .extract import gextract
 
-    df = gextract(expr, intervals, iterator=iterator, progress=False)
+    with _no_max_data_size():   # the values of every iterator interval; gpartition limits its result
+        df = gextract(expr, intervals, iterator=iterator, progress=False)
     if df is None or len(df) == 0:
         return None
     vals = df.iloc[:, 3].to_numpy(dtype=float)
@@ -1788,12 +1819,13 @@ def gsample(
         Iterator policy for binning the intervals.
     band : tuple of (int, int), optional
         Diagonal band ``(d1, d2)`` for a 2D scope, as in :func:`gextract`.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
 
     Returns
     -------
     numpy.ndarray
-        1-D array of sampled values (float64).  Length may be less than *n*
-        if fewer non-NaN data points exist. Over a 2D scope the values are
+        1-D array of sampled values (float64), NaN included.  Length may be
+        less than *n* if the iterator gives fewer values. Over a 2D scope the values are
         those :func:`gextract` gives, sampled with numpy's random generator.
 
     Raises
@@ -1825,20 +1857,31 @@ def gsample(
         intervals = _whole_genome_2d() if _expr_is_2d(expr, iterator) else gintervals_all()
 
     intervals = _maybe_load_intervals_set(intervals)
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, _caller_namespace)
 
     # pm_sample has no virtual tracks; sample gextract's values instead
     if _is_2d_intervals(intervals) or (band is None and _find_vtracks_in_expr(expr)):
         if int(n) < 1:
             raise ValueError("n must be at least 1")
         from .extract import gextract
-        res = gextract(expr, intervals, iterator=iterator, band=band, colnames=["_v"])
+        if (not _is_2d_intervals(intervals) and len(intervals) > 1
+                and (iterator is None or (isinstance(iterator, (int, float, _numpy.integer, _numpy.floating))
+                                          and iterator != -1))):
+            intervals = _canonic_scope(intervals)   # as pm_sample merges the scope
+        with _no_max_data_size():   # the values of every iterator interval; the samples are limited below
+            res = gextract(expr, intervals, iterator=iterator, band=band, colnames=["_v"])
+        # NaN values are sampled too, as R
         vals = _numpy.array([], dtype=_numpy.float64) if res is None else res["_v"].to_numpy(dtype=_numpy.float64)
-        vals = vals[~_numpy.isnan(vals)]
         if len(vals) > int(n):
             vals = _numpy.random.choice(vals, size=int(n), replace=False)
+        _check_result_size(len(vals))   # the samples, as R limits them
         return vals
     if band is not None:
         raise ValueError("band parameter is only supported with 2D intervals")
+    if not (iterator is None or (isinstance(iterator, (int, float, _numpy.integer, _numpy.floating))
+                                 and not isinstance(iterator, (bool, _numpy.bool_)))):
+        # a track or intervals set name, or intervals: what pm_sample iterates
+        intervals, iterator, _ = _preprocess_intervals_iterator(intervals, iterator, canonic_scope=True)
 
     result = _pymisha.pm_sample(
         expr,
@@ -1850,7 +1893,7 @@ def gsample(
 
     if result is None:
         return _numpy.array([], dtype=_numpy.float64)
-
+    _check_result_size(len(result))     # the samples, as R limits them
     return _numpy.asarray(result)
 
 
@@ -1862,6 +1905,7 @@ def gcor(
     method: str = "pearson",
     details: bool = False,
     names: str | list[str] | None = None,
+    device: Any = None,
 ) -> np.ndarray | pd.DataFrame | None:
     """
     Compute correlation between pairs of track expressions.
@@ -1883,6 +1927,7 @@ def gcor(
         Iterator policy.
     band : tuple of (int, int), optional
         Diagonal band ``(d1, d2)`` for a 2D scope, as in :func:`gextract`.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
     method : {"pearson", "spearman", "spearman.exact"}, default "pearson"
         Correlation method. ``"pearson"`` computes Pearson correlation in a
         streaming pass. ``"spearman"`` computes an approximate, memory-bounded
@@ -1896,6 +1941,18 @@ def gcor(
     names : str or list of str, optional
         Names for each correlation pair.  If ``None``, names are generated
         as ``"expr1~expr2"``.
+    device : str or torch.device, optional
+        Compute the values and the statistics with torch on this device (``"cuda"``,
+        ``"cpu"``), as ``gextract(..., device=)`` does. Sums are taken in another order
+        than on the CPU, so the statistics agree within float64 rounding. ``"spearman"``
+        ranks all the values, as ``"spearman.exact"`` does, whatever their number (the
+        values are held on the device; ranking takes about 40 bytes per pair at its peak,
+        measured with torch on the CPU); ``"spearman.exact"`` raises the CPU's error past
+        ``CONFIG['max_data_size']`` pairs. ``band`` raises ``ValueError``. With virtual
+        tracks too, each pair has its own iterator and overlapping scope intervals are
+        merged, as for expressions without them. The expressions cannot use variables of
+        the caller, which the CPU path reads (``UnsafeExpressionError``). Default None:
+        the CPU path.
 
     Returns
     -------
@@ -1952,30 +2009,57 @@ def gcor(
     if method not in {"pearson", "spearman", "spearman.exact"}:
         raise ValueError("method must be one of: 'pearson', 'spearman', 'spearman.exact'")
 
-    if intervals is None:
-        from .expr import _expr_is_2d
-        from .intervals import _whole_genome_2d
-        intervals = _whole_genome_2d() if _expr_is_2d(expr_list, iterator) else gintervals_all()
+    from .tracks import _memo_track_dims
 
-    intervals = _maybe_load_intervals_set(intervals)
+    result: list[dict[str, float]] | None
+    with _memo_track_dims():
+        # an empty scope: R's errors of the scan of each pair, which sees no variable of the caller
+        for i in range(0, len(expr_list), 2):
+            intervals = _check_empty_scope_iterator(expr_list[i:i + 2], intervals, iterator, {})
+        empty = isinstance(intervals, _pandas.DataFrame) and len(intervals) == 0
+        if empty and iterator is None:
+            for i in range(0, len(expr_list), 2):
+                _check_cor_pair_iterator(expr_list[i], expr_list[i + 1])
+    if empty:
+        result = _cor_stats([(_numpy.array([]), _numpy.array([]))] * (len(expr_list) // 2), method)
+    elif device is not None:
+        if band is not None:
+            raise ValueError("gcor(device=...) does not support band")
+        from . import _gpu_funcs
 
-    if _is_2d_intervals(intervals):
-        result = _gcor_2d(expr_list, intervals, iterator, band, method)
-    elif band is not None:
-        raise ValueError("band parameter is only supported with 2D intervals")
-    elif any(_find_vtracks_in_expr(e) for e in expr_list):
-        # pm_cor has no virtual tracks; the gextract-based computation does
-        result = _gcor_2d(expr_list, intervals, iterator, None, method)
+        result = _gpu_funcs.cor(expr_list, method, intervals, iterator, device, {})
     else:
-        # A track or interval-set name as the iterator, as R accepts it
-        intervals, iterator, _ = _preprocess_intervals_iterator(intervals, iterator, canonic_scope=True)
-        result = _pymisha.pm_cor(
-            expr_list,
-            _df2pymisha(intervals),
-            iterator,
-            method,
-            CONFIG,
-        )
+        if intervals is None:
+            from .expr import _expr_is_2d
+            from .intervals import _whole_genome_2d
+            intervals = _whole_genome_2d() if _expr_is_2d(expr_list, iterator) else gintervals_all()
+
+        intervals = _maybe_load_intervals_set(intervals)
+
+        if _is_2d_intervals(intervals):
+            result = _gcor_2d(expr_list, intervals, iterator, band, method)
+        elif band is not None:
+            raise ValueError("band parameter is only supported with 2D intervals")
+        elif any(_find_vtracks_in_expr(e) for e in expr_list):
+            # pm_cor has no virtual tracks; the gextract-based computation does
+            intervals, iterator, _ = _preprocess_intervals_iterator(intervals, iterator, canonic_scope=True)
+            if iterator != -1 and len(intervals) > 1:
+                intervals = _canonic_scope(intervals)  # as pm_cor merges the scope
+            result = _gcor_pairs(expr_list, intervals, iterator, method)
+        else:
+            # A track or interval-set name as the iterator, as R accepts it
+            intervals, iterator, _ = _preprocess_intervals_iterator(intervals, iterator, canonic_scope=True)
+            if iterator is None:
+                for i in range(0, len(expr_list), 2):
+                    _check_cor_pair_iterator(expr_list[i], expr_list[i + 1])
+            # pm_cor's scan sees no variable of the caller, as R's gcor
+            result = _pymisha.pm_cor(
+                expr_list,
+                _df2pymisha(intervals),
+                iterator,
+                method,
+                CONFIG,
+            )
 
     if result is None:
         return None
@@ -2033,9 +2117,69 @@ def _gcor_2d(
     from .extract import gextract
 
     cols = [f"_e{i}" for i in range(len(expr_list))]
-    res = gextract(expr_list, intervals, iterator=iterator, band=band, colnames=cols)
+    # no variable: R's gcor evaluates the expressions without the caller's variables
+    res = gextract(expr_list, intervals, iterator=iterator, band=band, colnames=cols, vars={})
     if res is None:
         return None
+    values = [(res[cols[i]].to_numpy(dtype=_numpy.float64), res[cols[i + 1]].to_numpy(dtype=_numpy.float64))
+              for i in range(0, len(cols), 2)]
+    return _cor_stats(values, method)
+
+
+def _check_cor_pair_iterator(e1: str, e2: str) -> None:
+    """R's error for a gcor pair, without an iterator, whose two expressions cannot share an
+    implicit iterator: tracks of different formats or bin sizes (raised by _implicit_iterator),
+    or more than one Sparse (or Array) track."""
+    from .extract import _implicit_iterator
+    from .tracks import gtrack_info
+
+    it = _implicit_iterator([e1, e2])
+    if not isinstance(it, str):
+        return
+    track_names = _track_names_set()
+    vtrack_names = set(_shared._VTRACKS.keys())
+    sources: set[str] = set()
+    for e in (e1, e2):
+        _, tracks, vtracks, _ = _parse_expr_vars(e, track_names, vtrack_names)
+        sources.update(tracks)
+        sources.update(src for vt in vtracks
+                       if isinstance(src := (_shared._VTRACKS.get(vt) or {}).get("src"), str) and src in track_names)
+    if len(sources) > 1:
+        kind = gtrack_info(it).get("type", "sparse")
+        raise _pymisha.error(
+            f"Cannot implicitly determine iterator policy: track expressions contain more than one {kind} track.")
+
+
+def _gcor_pairs(
+    expr_list: list[str],
+    intervals: pd.DataFrame,
+    iterator: Any,
+    method: str,
+) -> list[dict[str, float]]:
+    """gcor over a 1D scope from the values :func:`gextract` gives, as pm_cor's
+    CorPairScanners: each pair has its own iterator, over both expressions."""
+    from .extract import gextract
+
+    values = []
+    for i in range(0, len(expr_list), 2):
+        e1, e2 = expr_list[i], expr_list[i + 1]
+        if iterator is None:
+            _check_cor_pair_iterator(e1, e2)
+        with _no_max_data_size():   # the values; only "spearman.exact" keeps them, as pm_cor
+            # no variable: R's gcor evaluates the expressions without the caller's variables
+            res = gextract([e1, e2], intervals, iterator=iterator, colnames=["_x", "_y"], progress=False, vars={})
+        x = _numpy.array([]) if res is None else res["_x"].to_numpy(dtype=_numpy.float64)
+        y = _numpy.array([]) if res is None else res["_y"].to_numpy(dtype=_numpy.float64)
+        if method == "spearman.exact":
+            _check_result_size(int((~_numpy.isnan(x) & ~_numpy.isnan(y)).sum()))
+        values.append((x, y))
+    return _cor_stats(values, method)
+
+
+def _cor_stats(values: list[tuple[np.ndarray, np.ndarray]], method: str) -> list[dict[str, float]]:
+    """The gcor statistics of each pair of value arrays: a value pair counts in ``n``, and
+    in the statistics when both values are not NaN. Pearson as R's CorSummary; Spearman
+    as R's exact one, the average rank of ties."""
 
     def _ranks(v: np.ndarray) -> np.ndarray:
         order = _numpy.argsort(v, kind="stable")
@@ -2055,12 +2199,11 @@ def _gcor_2d(
         return float((d * e).sum() - d.sum() * e.sum() / n)
 
     out: list[dict[str, float]] = []
-    for i in range(0, len(cols), 2):
-        x = res[cols[i]].to_numpy(dtype=_numpy.float64)
-        y = res[cols[i + 1]].to_numpy(dtype=_numpy.float64)
+    for x, y in values:
         ok = ~_numpy.isnan(x) & ~_numpy.isnan(y)
+        nb = float(len(x))
         x, y = x[ok], y[ok]
-        nb, nn = float(len(res)), float(len(x))
+        nn = float(len(x))
         d: dict[str, float] = {"n": nb, "n.na": nb - nn}
         if method != "pearson":
             d["cor"] = _numpy.nan
@@ -2120,6 +2263,39 @@ def _parse_bin_args(args: tuple[str | np.ndarray | list[float], ...]) -> tuple[l
         bin_exprs.append(expr)
         breaks_list.append(brk)
     return bin_exprs, breaks_list
+
+
+def _gbins_iterator(exprs: list[str], intervals: Any, iterator: Any) -> Any:
+    """The iterator of gbins_summary and gbins_quantiles, which read every expression over the
+    same iterator intervals: for iterator=None and a 1D scope, the implicit iterator of all the
+    expressions together, with its errors (tracks of different formats or bin sizes), as R's
+    scan of them."""
+    if iterator is not None or _is_2d_intervals(intervals):
+        return iterator
+    from .expr import _expr_is_2d
+    from .extract import _implicit_iterator
+
+    if _expr_is_2d(exprs, None):
+        return iterator
+    # R's scan of several expressions takes a vtrack as its source track: tracks of different
+    # formats or bin sizes among them are an error
+    from .expr import _parse_expr_vars
+    from .tracks import gtrack_exists
+
+    names: set[str] = set()
+    any_vtrack = False
+    for e in exprs:
+        _, trks, vts, _ = _parse_expr_vars(str(e), _shared._track_names_set(), set(_shared._VTRACKS))
+        names.update(trks)
+        for vt in vts:
+            any_vtrack = True
+            src = (_shared._VTRACKS.get(vt) or {}).get("src")
+            if isinstance(src, str) and gtrack_exists(src):
+                names.add(src)
+    if any_vtrack and len(names) > 1:
+        _pymisha.pm_implicit_iterator(sorted(names), None)
+    it = _implicit_iterator(exprs)
+    return iterator if it is None else it
 
 
 def _assign_bins(values: np.ndarray, breaks: np.ndarray, include_lowest: bool) -> np.ndarray:
@@ -2185,6 +2361,7 @@ def gbins_summary(
         Track expression iterator.
     band : tuple of (float, float), optional
         Diagonal band ``(d1, d2)`` for 2D interval filtering.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
 
     Returns
     -------
@@ -2203,6 +2380,8 @@ def gbins_summary(
     --------
     gsummary, gintervals_summary, gdist
     """
+    _check_kwargs("gbins_summary", kwargs, ())
+    intervals = _check_scope_arg(intervals)
     _checkroot()
     _check_flag(include_lowest, "include_lowest")
 
@@ -2218,22 +2397,24 @@ def gbins_summary(
         intervals = _whole_genome_2d() if _expr_is_2d([*bin_exprs, expr], iterator) else gintervals_all()
 
     intervals = _maybe_load_intervals_set(intervals)
-
-    # Extract each expression individually (handles mixed track types)
-    all_exprs = list(dict.fromkeys(list(bin_exprs) + [expr]))
-    expr_cache = {}
-    for e in all_exprs:
-        if e not in expr_cache:
-            expr_cache[e] = _extract_values_direct(
-                e,
-                intervals,
-                iterator=iterator,
-                band=band,
-            )
+    if not _is_2d_intervals(intervals) and not (isinstance(iterator, int) and iterator == -1) and len(intervals) > 1:
+        intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
 
     n_bins = [len(b) - 1 for b in breaks_list]
+    all_exprs = list(dict.fromkeys(list(bin_exprs) + [expr]))
+    # an empty scope: R's errors of its scan of all the expressions together
+    intervals = _check_empty_scope_iterator(all_exprs, intervals, iterator, _caller_namespace)
+    iterator = _gbins_iterator(all_exprs, intervals, iterator)
+    _check_result_size(int(_numpy.prod(n_bins)), reached=False)   # the bins, as R
+    expr_cache = {}
+    with _no_max_data_size():   # the values of each iterator interval, not the result
+        for e in all_exprs:
+            expr_cache[e] = _extract_values_direct(e, intervals, iterator=iterator, band=band)
+
     if len(expr_cache[all_exprs[0]]) == 0:
-        return _numpy.full(n_bins + [7], _numpy.nan)
+        result = _numpy.full(n_bins + [7], _numpy.nan)
+        result[..., :2] = 0.0   # no interval in any bin, as R
+        return result
 
     # Assign bin indices for each dimension
     bin_idx_arrays = []
@@ -2365,6 +2546,7 @@ def gbins_quantiles(
         Track expression iterator.
     band : tuple of (float, float), optional
         Diagonal band ``(d1, d2)`` for 2D interval filtering.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
 
     Returns
     -------
@@ -2383,6 +2565,8 @@ def gbins_quantiles(
     --------
     gquantiles, gintervals_quantiles, gdist
     """
+    _check_kwargs("gbins_quantiles", kwargs, ())
+    intervals = _check_scope_arg(intervals)
     _checkroot()
     _check_flag(include_lowest, "include_lowest")
 
@@ -2400,19 +2584,20 @@ def gbins_quantiles(
         intervals = _whole_genome_2d() if _expr_is_2d([*bin_exprs, expr], iterator) else gintervals_all()
 
     intervals = _maybe_load_intervals_set(intervals)
-
-    all_exprs = list(dict.fromkeys(list(bin_exprs) + [expr]))
-    expr_cache = {}
-    for e in all_exprs:
-        if e not in expr_cache:
-            expr_cache[e] = _extract_values_direct(
-                e,
-                intervals,
-                iterator=iterator,
-                band=band,
-            )
+    if not _is_2d_intervals(intervals) and not (isinstance(iterator, int) and iterator == -1) and len(intervals) > 1:
+        intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
 
     n_bins = [len(b) - 1 for b in breaks_list]
+    all_exprs = list(dict.fromkeys(list(bin_exprs) + [expr]))
+    # an empty scope: R's errors of its scan of all the expressions together
+    intervals = _check_empty_scope_iterator(all_exprs, intervals, iterator, _caller_namespace)
+    iterator = _gbins_iterator(all_exprs, intervals, iterator)
+    _check_result_size(int(_numpy.prod(n_bins)), reached=False)   # the bins, as R
+    expr_cache = {}
+    with _no_max_data_size():   # the values of each iterator interval, not the result
+        for e in all_exprs:
+            expr_cache[e] = _extract_values_direct(e, intervals, iterator=iterator, band=band)
+
     if len(expr_cache[all_exprs[0]]) == 0:
         return _numpy.full(n_bins + [len(pct)], _numpy.nan)
 
@@ -2445,6 +2630,14 @@ def gbins_quantiles(
     if len(vals_nn) == 0:
         return result
 
+    # R keeps the values of each bin, up to CONFIG['max_data_size'] of them, and fails when
+    # all the bins keep more
+    limit = _config_limit("max_data_size")
+    counts = _numpy.bincount(flat_idx_nn, minlength=int(_numpy.prod(n_bins)))
+    if int(_numpy.minimum(counts, limit).sum()) > limit:
+        raise _pymisha.error("Memory limit was reached. To reduce memory usage you can lower down the number of "
+                             "bins.\nNote: the memory limit is controlled via CONFIG['max_data_size'].")
+
     sort_order = _numpy.argsort(flat_idx_nn, kind="mergesort")
     flat_sorted = flat_idx_nn[sort_order]
     vals_sorted = vals_nn[sort_order]
@@ -2456,6 +2649,6 @@ def gbins_quantiles(
 
     result_flat = result.reshape(-1, len(pct))
     for ub, s, e in zip(unique_bins, starts, ends, strict=False):
-        result_flat[int(ub)] = _numpy.quantile(vals_sorted[s:e], pct)
+        result_flat[int(ub)] = _quantiles_of_values(vals_sorted[s:e], pct)
 
     return _positive_zero(result)

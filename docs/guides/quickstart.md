@@ -24,7 +24,7 @@ stats = pm.gsummary("track1", intervals)
 
 ## Thread safety
 
-PyMisha is **not thread-safe**. All state (active database, virtual tracks, config) is process-global, so you should not call PyMisha from multiple threads or open more than one database per process. See the [README](https://github.com/tanaylab/pymisha#thread-safety) for full details.
+All PyMisha state (active database, virtual tracks, config) is process-global, and only one database is open per process. Calls from different threads run one at a time: a call waits until the call of another thread has ended, so a call must not wait on another thread's call (a function in a track expression that waits for a pymisha call in another thread never returns). See the [README](https://github.com/tanaylab/pymisha#thread-safety) for full details.
 
 ## Example DB
 

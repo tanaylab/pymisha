@@ -12,7 +12,7 @@ import numpy as _numpy
 import pandas as _pandas
 
 from . import _shared
-from ._safe_eval import compile_safe_expression
+from ._safe_eval import _EVAL_BUILTINS, compile_safe_expression
 from ._shared import CONFIG, _checkroot, _coerce_score_thresh, _df2pymisha, _pymisha, _seq_upper
 from .expr import _expr_safe_name, _parse_expr_vars
 from .extract import _build_vtracks_dict, _can_vtracks_use_cpp, gextract
@@ -91,7 +91,7 @@ def _gvariants_eval(
     for lo in range(0, len(rows), step):
         sl = slice(lo, lo + step)
         local_ns = {"np": _numpy, "numpy": _numpy, **{k: v[sl] for k, v in {**coords, **ns}.items()}}
-        val = eval(code, {"__builtins__": {}}, local_ns)
+        val = eval(code, {"__builtins__": _EVAL_BUILTINS}, local_ns)
         out[sl] = _numpy.full(len(out[sl]), val) if _numpy.isscalar(val) else _numpy.asarray(val, dtype=float)
     return out
 

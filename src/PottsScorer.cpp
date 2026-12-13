@@ -895,6 +895,8 @@ double PottsScorer::score_interval(const GInterval &interval, const GenomeChromK
         // Exactly what PWMScorer::score_interval() catches: a sequence read
         // that fails on one interval reports NaN rather than aborting the scan,
         // but nothing wider than a TGLException is swallowed.
+        if (GenomeSeqFetch::is_fasta_read_error(e))
+            throw;   // a failed read of a FASTA genome is raised, as gseq_extract raises it
         invalidate_cache();
         return std::numeric_limits<float>::quiet_NaN();
     }

@@ -95,3 +95,15 @@ class TestGextractColnames:
         )
         assert list(result.columns) == ["chrom", "start", "end", "dense_track", "dense_track_", "intervalID"]
         np.testing.assert_array_equal(result["dense_track"].values, result["dense_track_"].values)
+
+
+def test_repeated_colnames_refused_on_every_path():
+    """Repeated colnames are refused on the C++ and Python paths, as in R; without colnames a
+    repeated expression name still gets "_"."""
+    scope = pm.gintervals("chr1", 0, 300)
+    with pytest.raises(ValueError, match='two columns named "x"'):
+        pm.gextract(["dense_track", "dense_track * 3"], scope, iterator=50, colnames=["x", "x"])
+    with pytest.raises(ValueError, match='two columns named "x"'):
+        pm.gextract(["dense_track", "dense_track * k"], scope, iterator=50, colnames=["x", "x"], vars={"k": 3})
+    py = pm.gextract(["dense_track * k", "dense_track * k"], scope, iterator=50, vars={"k": 3})
+    assert list(py.columns) == ["chrom", "start", "end", "dense_track * k", "dense_track * k_", "intervalID"]

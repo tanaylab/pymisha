@@ -275,3 +275,49 @@ def test_onehot_reads_strand_in_every_dtype():
     bad["strand"] = ["+", "x"] * 3
     with pytest.raises(Exception, match="strand"):
         pm.gseq_onehot(bad)
+
+
+def _masked_ref(iv, seqs, mask):
+    """The sequences with N at every genome position inside an interval of mask (a loop)."""
+    names = dict(zip(pm.gintervals_all()["chrom"].astype(str).str.replace("chr", ""),
+                     pm.gintervals_all()["chrom"].astype(str), strict=True))
+    canon = [names[str(c).replace("chr", "")] for c in mask["chrom"]]
+    out = []
+    for (_, r), s in zip(iv.iterrows(), seqs, strict=True):
+        minus = r.get("strand", 1) == -1
+        chars = list(s)
+        for k in range(len(chars)):
+            p = r["end"] - 1 - k if minus else r["start"] + k
+            if any(c == r["chrom"] and a <= p < b for c, a, b in zip(canon, mask["start"], mask["end"], strict=True)):
+                chars[k] = "N"
+        out.append("".join(chars))
+    return out
+
+
+def test_onehot_and_gseq_extract_mask():
+    iv = windows_iv(num=24, width=120, seed=60427)
+    iv["strand"] = np.where(np.arange(24) % 2, -1, 1)
+    rng = np.random.default_rng(60427)
+    # around the windows: nested, overlapping, unsorted, named by alias ("1" for "chr1")
+    pick = rng.integers(0, 24, 30)
+    a = iv["start"].to_numpy()[pick] + rng.integers(-20, 120, 30)
+    mask = pd.DataFrame({"chrom": iv["chrom"].to_numpy()[pick], "start": a, "end": a + rng.integers(1, 40, 30)})
+    mask.loc[::3, "chrom"] = mask.loc[::3, "chrom"].str.replace("chr", "")
+    want = _masked_ref(iv, pm.gseq_extract(iv), mask)
+    assert want != pm.gseq_extract(iv) and sum(s.count("N") for s in want) > 100
+    assert pm.gseq_extract(iv, mask=mask) == want
+    np.testing.assert_array_equal(pm.gseq_onehot(iv, mask=mask, dtype=np.float32), onehot_ref(want))
+    # past the chromosome ends with pad
+    ivp = iv.assign(start=iv["start"] - iv["start"].min() - 30, end=iv["end"] - iv["start"].min() - 30)
+    maskp = mask.assign(start=mask["start"] - iv["start"].min() - 30, end=mask["end"] - iv["start"].min() - 30)
+    want = _masked_ref(ivp, pm.gseq_extract(ivp, pad=True), maskp)
+    assert pm.gseq_extract(ivp, pad=True, mask=maskp) == want
+    np.testing.assert_array_equal(pm.gseq_onehot(ivp, pad=True, mask=maskp), onehot_ref(want))
+    # an empty mask changes nothing
+    assert pm.gseq_extract(iv, mask=mask.iloc[:0]) == pm.gseq_extract(iv)
+    with pytest.raises(ValueError, match="not in the genome"):
+        pm.gseq_extract(iv, mask=mask.assign(chrom="chr9"))
+    with pytest.raises(ValueError, match="intervals of the genome"):
+        pm.gseq_onehot(["ACGT"], mask=mask)
+    with pytest.raises(ValueError, match="DataFrame of intervals"):
+        pm.gseq_onehot(iv, mask=[1, 2])

@@ -168,7 +168,22 @@ v["vt"], v["chrom"], v["start"], v["intervalID"]      # tensors, in gextract's r
 df = pm.gextract("vt", intervals, iterator=32, device="cuda")
 ```
 
-Dense and Sparse tracks, the vtrack functions avg, sum, min, max, nearest, stddev, quantile, exists, size, first, last, lse, sample, pwm and pwm.max, shifts and filters are supported; anything else raises `NotImplementedError`. With `dtype="float32"` the values are gextract's, except within float rounding for lse and pwm; quantile is exact where gextract samples windows of more than 10000 values, and sample uses torch's generator. On an L40S, 16,384 windows of 2 kb in 32 bp bins (1M bins) were 48-93x faster than gextract in one process for Dense vtracks, 8-20x for Sparse ones, 51-62x for pwm, and 4-31x for vtracks with a filter (`dev/benchmarks/results/gpu_ops/hg38_cuda.json`).
+Dense, Sparse and Array tracks are supported, with the vtrack functions avg, sum, min, max, nearest, stddev, quantile, exists, size, first, last, lse, sample, weighted.sum, the positions max.pos.\*, min.pos.\*, first.pos.\*, last.pos.\* and sample.pos.\*, global.percentile (and .min, .max) on Dense tracks, array slices (`gvtrack_array_slice`), the intervals-source functions distance, distance.center, distance.edge, coverage and neighbor.count, and the sequence functions pwm, pwm.max, pwm.max.pos, pwm.count (with `spat_factor`, `spat_bin`, `spat_min`, `spat_max`), kmer.count, kmer.frac, masked.count, masked.frac, potts, potts.max, potts.max.pos and potts.count, with shifts and filters (no filters on the sequence functions); anything else (2D tracks, an intervals source with a value column, the pwm edit-distance functions) raises `NotImplementedError`. `gextract(device=)` also writes `file=` and `intervals_set_out=` and joins with `intervals_join=`, as without `device`.
+
+A track is loaded on the device whole (all chromosomes, whatever the scope) and stays there between calls: a 1 bp Dense track of hg38 takes 12 GB in float32. When a new track does not fit, the tracks kept from earlier calls are dropped first; `pm.gpu_clear()` frees them all.
+
+The other functions that evaluate track expressions take the same `device=` and return what they return on the CPU, with the values computed and reduced on the device: `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gtrack_create` (the track is written as usual), `gextract_matrix` and `gextract_windows` (the signals). The iterator is evaluated a piece of about 16M intervals at a time, so a genome-wide call at a small bin size fits in device memory:
+
+```python
+pm.gsummary("np.log2(1 + atac)", iterator=32, device="cuda")
+pm.gquantiles("vt", [0.5, 0.99], iterator=32, device="cuda")      # exact, all the values on the device
+pm.gscreen("atac > 5", device="cuda")
+pm.gtrack_create("atac_log", "log2 of atac", "np.log2(1 + atac)", iterator=32, device="cuda")
+```
+
+What differs from the CPU: gsummary's Sum, Mean and Std dev and gcor's statistics are summed in another order, so they agree within float64 rounding; gquantiles and gcor's "spearman" are exact, where the CPU estimates them from a sample beyond `CONFIG['max_data_size']` values. For that the values are held and sorted on the device: measured with torch on the CPU, the peak is about 32 bytes per value for gquantiles (about 750 million values on a 24 GB card, less the tracks held there) and about 40 bytes per pair for gcor. Otherwise `CONFIG['max_data_size']` limits results as on the CPU (the rows of gextract, gscreen and glookup, the bins of gdist, the pairs of gcor's "spearman.exact"). `band` raises; `vars` may hold only numbers (numpy scalars and 0-d arrays keep their numpy type), and variables of the caller are not read (gpartition, gcor, glookup and gtrack_create, which have no `vars`, cannot use them on the device). Expressions can use `START` and `END`, not `CHROM`. An expression whose result numpy computes in uint64, long double or complex raises `NotImplementedError`, as does anything whose value on the CPU depends on how the iterator intervals are split into chunks: the builtin `min` or `max` of a track value, a numpy function outside the element-wise ones or a ufunc method (`np.sum`, `np.add.reduce`) given a track value (also inside a list, tuple or dict), an index into a track value (but `x[...]`, `x[:]`), a track value as an index, `in` a track value, and the truth value of a track value of one row (in `if`, `and`, `or`, `not` or a chained comparison; more rows raise numpy's error). With `vars`, an expression whose result is a 0-d array raises `NotImplementedError` (on the CPU `gsummary`, `gdist` and `gscreen` count it as one value). `gsegment` has no `device=`.
+
+With `dtype="float32"` the values are gextract's, except within float rounding for pwm, pwm.max, potts, the two-strand potts.max and potts.count; lse of a Dense track is exact, but lse of a Sparse or Array track differs more the more values a window holds (about 3e-6 relative at 3,000 values, 3e-5 at 12,800), since gextract adds them one at a time in single precision, as R misha does, and the device in double; stddev under a filter is computed in double, where gextract merges the float mean and stddev of each unmasked part, so the two differ more the larger the mean is against the spread (1e-3 relative for values near 10000 that spread over 0.1); quantile is exact where gextract samples windows of more than 10000 values, and sample and sample.pos use torch's generator. Rows where two source intervals of a distance function are equally near with different answers, and rows of nearest under a filter on a Sparse or Array track without an unmasked value, are computed by gextract's code on the CPU. On CUDA, numpy functions in expressions and divisions can differ from the CPU in the last bit of a double, min and max over a window holding both 0 and -0 can return either zero, the negation of NaN can lose the sign bit (seen only by `np.signbit` and `np.copysign`), avg and sum over many values can differ from the CPU in the last bit (the additions are in another order), and under a filter also between runs (that order is not fixed); on either device the numpy functions that are not exactly rounded (`np.exp`, `np.log`, `np.sin`, `np.tanh`, `np.power`, `**` and the like) can differ from numpy's in the last bits of a double, and on torch's CPU device so can `np.sqrt` and `** 0.5` (torch does not round them exactly there). float16 storage keeps about 3 digits, and values below about 3e-8 become 0 (below 6e-5 it keeps only multiples of 6e-8). On an L40S, 16,384 windows of 2 kb in 32 bp bins (1M bins) were 48-93x faster than gextract in one process for Dense vtracks, 8-20x for Sparse ones, 51-62x for pwm, and 4-31x for vtracks with a filter (`dev/benchmarks/results/gpu_ops/hg38_cuda.json`).
 
 `pm.GpuWindows` keeps the genome and binned targets on the device and gathers training batches there, with reverse complement and shift jitter:
 
@@ -181,12 +196,16 @@ for epoch in range(10):
         ...   # x (64, 4, L), y (64, 3, L / 32 - 16), on the device
 ```
 
-The targets are evaluated once over the genome at `binsize`, so the windows must start on the bin grid. The order of the windows and the random draws depend only on `seed` and `epoch`. hg38 at one byte per base takes 3.1 GB, a quarter of that with `seq="2bit"`; each target takes 2 bytes per bin in float16 (190 MB per track at 32 bp). `cache_dir` keeps the decoded tracks and sequence on a local disk for the next session.
+The targets are evaluated once over the genome at `binsize`, so the windows must start on the bin grid. The order of the windows and the random draws depend only on `seed` and `epoch`. hg38 at one byte per base takes 3.1 GB, a quarter of that with `seq="2bit"`; each target takes 2 bytes per bin in float16 (190 MB per track at 32 bp). A device holds one copy of the genome per form: with `seq="uint8"` it is the copy `gseq_extract_edited` and `gextract_torch` read, so using them together does not take a second 3.1 GB; the 2-bit form is a copy of its own. `cache_dir` keeps the decoded tracks and sequence on a local disk for the next session.
+
+`batches(..., mask=held_out)` reads the genome bases inside the `held_out` intervals as N in every batch, after the shift and the reverse complement, for regions a model must not see; `gseq_onehot`, `gseq_extract` and `gseq_extract_edited` take the same `mask=`. The targets are not masked: mask them out of the loss, or keep the windows that hold them out of the training set.
+
+Predictions made on the GPU go back to tracks without a host copy of the whole genome: `gtrack_writer`'s `write()` (and `gtrack_create_dense` and `gtrack_create_sparse`) take torch tensors on any device, and `write()` copies them to host memory one column at a time.
 
 
 ## Edited sequences for model interpretation
 
-In-silico perturbation scores a model on windows whose sequence was edited: every substitution of a region, a motif written in, a site shuffled, a segment inserted. `pm.gseq_extract_edited` builds such a batch on the device in one call. The edits are a DataFrame, one edit per row, made by the `gseq_edit_*` functions and joined with `pandas.concat`:
+In-silico perturbation scores a model on windows whose sequence was edited: every substitution of a region, a motif written in, a site shuffled, a segment inserted. `pm.gseq_extract_edited` builds such a batch on the device in one call. The edits are a DataFrame, one edit per row, made by the `gseq_edit_*` functions and joined with `pandas.concat`: A call needs about 23 bytes of device memory per output base (800 M bases fit in 24 GB), so split larger calls by rows.
 
 | function | edit |
 |---|---|
@@ -210,7 +229,7 @@ ed = pd.concat([pm.gseq_edit_implant(1, 10_000_500, "TGACTCA"),      # row 1: a 
 x = pm.gseq_extract_edited(window.iloc[[0, 0, 0]], ed, onehot=True, device="cuda")   # (3, 4, 1024); row 0 unedited
 ```
 
-The result is `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or with `onehot=True` a float32 `(n, 4, L)` as `gseq_onehot`; `x.transpose(1, 2)` gives `(n, L, 4)`. The genome is read into the device's memory once, the copy `gextract_torch` keeps there; that first call took 28 s for hg38 on an L40S node. Positions are chromosome coordinates on the plus strand, and the windows must lie inside their chromosomes (`pad=True` allows windows past the ends, with N there); for windows given as strings or as an array of codes (sequences that are not in the genome) they are offsets. Edits of one row must not overlap.
+The result is `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or with `onehot=True` a float32 `(n, 4, L)` as `gseq_onehot`; `x.transpose(1, 2)` gives `(n, L, 4)`. The genome is read into the device's memory once, the copy `gextract_torch` and `GpuWindows(seq="uint8")` keep there; that first call took 28 s for hg38 on an L40S node. Positions are chromosome coordinates on the plus strand, and the windows must lie inside their chromosomes (`pad=True` allows windows past the ends, with N there). `mask=` takes intervals whose genome bases read as N, for held-out regions a model must not see; it also covers transplant sources and revcomp and shuffle spans, and `gseq_edit_ism` takes the same `mask=`; for windows given as strings or as an array of codes (sequences that are not in the genome) they are offsets. Edits of one row must not overlap.
 
 **Length changes.** Every row keeps the window's length. After an insertion, a deletion, or a transplant of another length, `anchor` says which position stays in place (`"left"`, `"right"`, `"center"`, or positions; the names are genomic, also on strand -1 rows); sequence on the other side moves and the far edge of the window takes in or drops bases. `maps=True` also returns `ref_pos` (the reference position of every output base, -1 for edited bases) and `edit_id` (the edit that wrote it, as its 0-based position in the edits DataFrame), to align model outputs with reference coordinates.
 
@@ -237,6 +256,19 @@ x = pm.gseq_extract_edited(tile.iloc[np.zeros(2 * len(offsets), int)], ed, oneho
 
 A motif instance drawn from a PWM instead of its consensus: `pm.gseq_pwm_sample(pssm, n)`.
 
+**Scoring the edited sequences.** `gseq_pwm`, `gseq_kmer` and `gseq_potts` take the `(n, L)` codes and compute on their device, returning tensors there; strings with `device=` go to the device too. The values are those of the same call on the decoded strings (code 4 is N):
+
+```python
+x = pm.gseq_extract_edited(window.iloc[[0, 0, 0]], ed, device="cuda")     # codes, not onehot
+best = pm.gseq_pwm(x, pssm, mode="max")                                    # (3,) float64 on cuda
+pos, strand = pm.gseq_pwm(x, pssm, mode="pos", return_strand=True)
+per_base = pm.gseq_pwm(x, pssm, mode="scores", extend=True)                # (3, L) float32, NaN where no window starts
+cg = pm.gseq_kmer(x, "CG", strand=1)
+e = pm.gseq_potts(x, model, mode="lse")
+```
+
+Every mode and argument of the CPU functions works, except that codes hold no gap characters (strings with gaps and `skip_gaps`, or with other characters than ACGTN together with `neutral_chars`, raise `NotImplementedError`). `gseq_pwm` and `gseq_potts` compute in double, as their CPU versions do; `gseq_pwm(mode="scores")` adds float terms in the order of the pwm vtrack, as on the CPU.
+
 **Two sites alone and together** (wild type, A, B, A and B), each replaced by background sequence sampled from a gsynth model. Because the edits are a table, A in the double variant is the same draw as in the single one:
 
 ```python
@@ -247,7 +279,17 @@ ed = pd.concat([pm.gseq_edit_implant([1, 3], a_start, sample_a),
 x = pm.gseq_extract_edited(window.iloc[[0, 0, 0, 0]], ed, onehot=True, device="cuda")
 ```
 
-`pm.gsynth_sample(..., device="cuda")` returns whole sampled windows as codes on the device, which `gseq_extract_edited` takes as windows.
+`pm.gsynth_sample(..., device="cuda")` samples whole windows with torch on the device and returns them as codes there, which `gseq_extract_edited` takes as windows.
+
+**Synthetic background around kept sites.** To replace a window's sequence outside some sites by sequence sampled from a gsynth model, sample the whole window with the sites in `mask_copy`: the sites keep the reference, and every gap between them, of any length, is sampled, its first bases following the kept bases before it. A `bin_merge` that maps every bin of each dimension to one bin samples all windows from one cell of the model, here the cell of G+C 0.45 and CpG 0.015 of a model stratified by those two:
+
+```python
+cell = [[{"from": (-np.inf, np.inf), "to": 0.45}], [{"from": (-np.inf, np.inf), "to": 0.015}]]
+x = pm.gsynth_sample(model, intervals=windows, mask_copy=sites, bin_merge=cell,
+                     n_samples=3, seed=60427, device="cuda")      # (3 * len(windows), L) codes
+```
+
+Positions whose track value is outside the model's breaks (or NaN) have no bin and are drawn uniformly, also with such a `bin_merge`, so train with breaks over the whole range. Without `device`, `pm.gsynth_sample(model, intervals=pm.gintervals_diff(windows, sites))` returns one string per gap, of its length, each starting with `k` uniform bases. On the device the draws come from torch's generator: a seed gives the same sequences on one device, but not those of the C++ sampler. The model's expressions are evaluated with torch where `gextract_torch` supports them, otherwise by `gextract` on the CPU (`kmer.frac` vtracks, for example). On the CPU, sampling 600 windows of 1 kb 3 times took 0.07 s with the C++ sampler and 0.15 s with torch.
 
 **An insertion scan**: a spacer of L bp inserted at x, the window clipped at its far left so that everything right of x stays in place:
 

@@ -2,6 +2,7 @@
 import os
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import pymisha as pm
@@ -71,6 +72,59 @@ def test_rebins_like_gtrack_create_dense(db):
     pm.gtrack_create_dense("ref", "", iv, vals, 10, np.nan)
     np.testing.assert_allclose(_values("rebinned", "chr1", 10), _values("ref", "chr1", 10),
                                rtol=1e-6, equal_nan=True)
+
+
+def test_interval_on_a_bin_running_to_the_chromosome_end(db):
+    with pm.gtrack_writer("to_end", binsize=10) as w:
+        w.write("chr1", [0, 10], [10, 1000], [1.0, 2.0])
+        w.write("chr2", [0, 320], [320, 330], [3.0, 4.0])   # the last bin is whole: 330 = 33 * 10
+    np.testing.assert_array_equal(_values("to_end", "chr1", 10), [1.0] + [2.0] * 99)
+    np.testing.assert_array_equal(_values("to_end", "chr2", 10), [3.0] * 32 + [4.0])
+
+
+def _random_intervals(rng, kind, size, binsize):
+    nb = -(-size // binsize)
+    if kind == "aligned":
+        s = np.sort(rng.choice(nb, rng.integers(1, nb + 1), replace=False)) * binsize
+        e = np.minimum(s + binsize, size)
+    elif kind == "aligned_run_to_end":
+        s = np.arange(rng.integers(0, nb) + 1) * binsize
+        e = np.minimum(s + binsize, size)
+        e[-1] = size
+    elif kind == "aligned_unsorted":
+        s = rng.permutation(nb) * binsize
+        e = np.minimum(s + binsize, size)
+    elif kind == "aligned_twice":
+        s = np.repeat(np.arange(nb) * binsize, 2)
+        e = np.minimum(s + binsize, size)
+    elif kind == "unaligned":
+        s = np.sort(rng.integers(0, size, rng.integers(1, 40)))
+        e = np.minimum(s + rng.integers(1, 3 * binsize, len(s)), size)
+    elif kind == "overlapping":
+        s = rng.integers(0, size, rng.integers(1, 40))
+        e = np.minimum(s + rng.integers(1, 4 * binsize, len(s)), size)
+    else:   # all touching the chromosome end
+        s = rng.integers(max(0, size - 3 * binsize), size, rng.integers(1, 6))
+        e = np.full(len(s), size)
+    v = rng.normal(size=len(s)).astype(np.float32)
+    v[rng.random(len(s)) < 0.1] = np.nan
+    return s, e, v
+
+
+@pytest.mark.parametrize("binsize", [1, 25, 32, 330])   # 25 divides 1000 and not 330; 32 neither
+def test_matches_gtrack_create_dense_on_random_intervals(db, binsize):
+    rng = np.random.default_rng(60427)
+    kinds = ["aligned", "aligned_run_to_end", "aligned_unsorted", "aligned_twice", "unaligned",
+             "overlapping", "chrom_end"]
+    for kind in kinds:
+        for c, size in SIZES.items():
+            s, e, v = _random_intervals(rng, kind, size, binsize)
+            with pm.gtrack_writer("w", binsize=binsize, overwrite=True) as w:
+                w.write(c, s, e, v)
+            pm.gtrack_create_dense("r", "", pd.DataFrame({"chrom": c, "start": s, "end": e}), v, binsize)
+            np.testing.assert_allclose(_values("w", c, binsize), _values("r", c, binsize),
+                                       rtol=1e-6, equal_nan=True, err_msg=f"{kind} {c}")
+            pm.gtrack_rm("r", force=True)
 
 
 def test_clips_past_the_chromosome_end_and_inf_is_nan(db):
@@ -164,3 +218,36 @@ def test_bad_input(db):
         w.write("chr1", starts, starts + 10, np.ones(100))
     assert not pm.gtrack_ls()
     assert _hidden(db) == []
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "bfloat16"])
+def test_torch_tensors_written_as_arrays(db, dtype):
+    torch = pytest.importorskip("torch")
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    rng = np.random.default_rng(60427)
+    for dev in devices:
+        st = np.arange(0, 1000, 10)
+        v = torch.as_tensor(rng.normal(size=(len(st), 2)), dtype=getattr(torch, dtype), device=dev)
+        v[3, 1] = float("inf")
+        host = v.float().cpu().numpy()
+        # chr1 on the bins; chr2 off the grid, with a dropped empty interval and tensor coordinates
+        s2 = np.array([0, 15, 40, 40, 100])
+        e2 = np.array([15, 40, 40, 90, 330])
+        with pm.gtrack_writer(["tt.a", "tt.b"], binsize=10, overwrite=True) as w:
+            w.write("chr1", st, st + 10, v)
+            w.write("chr2", torch.as_tensor(s2, device=dev), torch.as_tensor(e2, device=dev), v[:5])
+        with pm.gtrack_writer(["tn.a", "tn.b"], binsize=10, overwrite=True) as w:
+            w.write("chr1", st, st + 10, host)
+            w.write("chr2", s2, e2, host[:5])
+        for t, n in (("tt.a", "tn.a"), ("tt.b", "tn.b")):
+            for c in SIZES:
+                np.testing.assert_array_equal(_values(t, c, 10), _values(n, c, 10))
+        np.testing.assert_array_equal(_values("tt.a", "chr1", 10), host[:, 0])
+        # a 1D tensor for gtrack_create_dense and gtrack_create_sparse
+        iv = pm.gintervals("chr1", st, st + 10)
+        pm.gtrack_create_dense("td", "", iv, v[:, 0], 10)
+        pm.gtrack_create_sparse("ts", "", iv, v[:, 0])
+        np.testing.assert_array_equal(_values("td", "chr1", 10), host[:, 0])
+        np.testing.assert_array_equal(_values("ts", "chr1", 10), host[:, 0])
+        for t in ("tt.a", "tt.b", "tn.a", "tn.b", "td", "ts"):
+            pm.gtrack_rm(t, force=True)

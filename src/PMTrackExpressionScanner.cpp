@@ -17,6 +17,96 @@
 
 namespace {
 
+// numpy's error state set to "ignore" while the object lives: expressions evaluate without numpy
+// warnings (NaN and inf as in C++ and in R), and the caller's numpy error state and warning
+// filters are left as they were. The state is read before it is changed and put back with
+// numpy.seterr: numpy.errstate loses its way back when a signal handler raises inside its
+// __enter__, which left the caller's state at "ignore" after Ctrl-C.
+class NumpyErrstateIgnore {
+public:
+    NumpyErrstateIgnore()
+    {
+        static PyObject *geterr = NULL, *seterr = NULL;     // kept for the life of the process
+        if (!seterr) {
+            PyObject *numpy = PyImport_ImportModule("numpy");
+            if (numpy) {
+                geterr = PyObject_GetAttrString(numpy, "geterr");
+                seterr = PyObject_GetAttrString(numpy, "seterr");
+                Py_DECREF(numpy);
+            }
+        }
+        if (geterr && seterr) {
+            m_seterr = seterr;
+            m_old = PyObject_CallNoArgs(geterr);
+        }
+        if (m_old) {
+            PyObject *r = PyObject_CallFunction(m_seterr, "s", "ignore");
+            if (r)
+                Py_DECREF(r);
+            else {
+                restore();     // a signal handler raised inside seterr, maybe after it set the state
+                Py_CLEAR(m_old);
+            }
+        }
+        // a Python signal handler runs inside numpy's code: its exception (KeyboardInterrupt
+        // included) stays pending and stops the scan, as in check_interrupt()
+        if (!m_old && PyErr_Occurred())
+            TGLError("Command interrupted!");
+    }
+
+    // Restores the error state; an exception raised meanwhile (by a signal handler) stays pending
+    // and stops the scan
+    void close()
+    {
+        if (!m_old)
+            return;
+        bool ok = restore();
+        Py_CLEAR(m_old);
+        if (!ok)
+            TGLError("Command interrupted!");
+    }
+
+    // on an error of the scan: its pending exception, if any, is kept over one the restore raises
+    ~NumpyErrstateIgnore()
+    {
+        if (!m_old)
+            return;
+        restore();
+        Py_DECREF(m_old);
+    }
+
+    NumpyErrstateIgnore(const NumpyErrstateIgnore &) = delete;
+    NumpyErrstateIgnore &operator=(const NumpyErrstateIgnore &) = delete;
+
+private:
+    // numpy.seterr(**m_old), run again if a signal handler raised before it took effect. A
+    // pending exception stays pending. Returns false if there is one at the end.
+    bool restore()
+    {
+        PyObject *type, *value, *traceback;
+        PyErr_Fetch(&type, &value, &traceback);
+        PyObject *args = PyTuple_New(0);
+        for (int i = 0; args && i < 4; ++i) {
+            PyObject *r = PyObject_Call(m_seterr, args, m_old);
+            if (r) {
+                Py_DECREF(r);
+                break;
+            }
+            if (!type)
+                PyErr_Fetch(&type, &value, &traceback);     // the handler's exception
+            else
+                PyErr_Clear();
+        }
+        Py_XDECREF(args);
+        if (type)
+            PyErr_Restore(type, value, traceback);
+        return !type;
+    }
+
+    PyObject *m_seterr = NULL;     // borrowed
+    PyObject *m_old = NULL;        // the caller's numpy.geterr()
+};
+
 // Reparenthesize & and | to R operator precedence before Python compilation.
 // In R these bind looser than comparisons (and & tighter than |), so
 // "track > a & track < b" means "(track > a) & (track < b)". Python binds
@@ -99,7 +189,32 @@ std::string recurse_into_parens(const std::string &atom)
     return res;
 }
 
+std::string reassociate_part(const std::string &expr);
+
+// Reassociate &/| in each top-level comma-separated part of expr (the arguments of a call, the
+// elements of a tuple): an operand never extends across a comma.
 std::string reassociate_logical(const std::string &expr)
+{
+    std::vector<std::string> parts = split_top_level(strip_ws(expr), ',');
+    if (parts.size() == 1)
+        return reassociate_part(expr);
+    std::string res;
+    for (size_t k = 0; k < parts.size(); ++k) {
+        const std::string &p = parts[k];
+        if (k)
+            res += ",";
+        size_t a = p.find_first_not_of(" \t\n");
+        if (a == std::string::npos) {
+            res += p;
+            continue;
+        }
+        size_t b = p.find_last_not_of(" \t\n");
+        res += p.substr(0, a) + reassociate_part(p) + p.substr(b + 1);
+    }
+    return res;
+}
+
+std::string reassociate_part(const std::string &expr)
 {
     std::vector<std::string> out_or;
     for (const std::string &or_part : split_top_level(expr, '|')) {
@@ -148,6 +263,26 @@ std::string normalize_logical_precedence(const std::string &expr)
 }
 
 }  // namespace
+
+// Sets other_names if code, or a code object nested in it (a lambda, a comprehension), reads a
+// name that is not in ldict, and nested_code if there is a nested code object
+static void scan_code_names(PyObject *code, PyObject *ldict, bool &other_names, bool &nested_code)
+{
+    PMPY names(PyObject_GetAttrString(code, "co_names"), true);
+    for (Py_ssize_t i = 0; !other_names && names && i < PyTuple_Size(names); ++i) {
+        if (!PyDict_Contains(ldict, PyTuple_GetItem(names, i)))
+            other_names = true;
+    }
+    PMPY consts(PyObject_GetAttrString(code, "co_consts"), true);
+    for (Py_ssize_t i = 0; consts && i < PyTuple_Size(consts); ++i) {
+        PyObject *c = PyTuple_GetItem(consts, i);
+        if (PyCode_Check(c)) {
+            nested_code = true;
+            scan_code_names(c, ldict, other_names, nested_code);
+        }
+    }
+    PyErr_Clear();
+}
 
 // An expression Python evaluates with numpy, which a forked kid evaluates in C++ instead (a kid's
 // scan does not call into Python): numbers, the names of track and virtual track variables, parentheses,
@@ -595,6 +730,52 @@ void PMTrackExprScanner::define_py_vars(unsigned eval_buf_limit)
         PyDict_SetItemString(m_py_ldict, "START", m_py_start_array);
         PyDict_SetItemString(m_py_ldict, "END", m_py_end_array);
 
+        // abs, min, max, round, float, int and bool are Python's, whatever the caller names so
+        // (as on pymisha's other paths), unless a track has the name
+        static const char *const expr_builtins[] = {"abs", "min", "max", "round", "float", "int", "bool"};
+        PyObject *builtins = PyEval_GetBuiltins();
+        for (const char *name : expr_builtins) {
+            PyObject *f = PyDict_GetItemString(builtins, name);
+            if (f && !PyDict_GetItemString(m_py_ldict, name))
+                PyDict_SetItemString(m_py_ldict, name, f);
+        }
+
+        // The other names of an expression, also those in the body of a lambda or a comprehension
+        // in it, are read from the namespace of the user's calling frame (pymisha's
+        // _scan_namespace), asked for only when an expression has such a name
+        m_py_gdict.assign(g_pymisha->gdict());
+        bool other_names = false;
+        bool nested_code = false;
+        for (size_t iexpr = 0; iexpr < m_py_compiled_exprs.size(); ++iexpr) {
+            if (m_py_compiled_exprs[iexpr])
+                scan_code_names(m_py_compiled_exprs[iexpr], m_py_ldict, other_names, nested_code);
+        }
+        if (other_names && m_caller_names) {
+            PMPY py_scan_namespace(PyDict_GetItemString(g_pymisha->py_module_dict(), "_scan_namespace"));
+            if (py_scan_namespace) {
+                // (globals, locals or None): the locals go to the local dictionary, below its names
+                PMPY ns(PyObject_CallNoArgs(py_scan_namespace), true);
+                PyObject *globals = ns && PyTuple_Check(ns) && PyTuple_Size(ns) == 2 ? PyTuple_GetItem(ns, 0) : NULL;
+                PyObject *locals = globals ? PyTuple_GetItem(ns, 1) : NULL;
+                if (!globals || !PyDict_Check(globals) || (locals != Py_None && !PyDict_Check(locals)) ||
+                    (locals != Py_None && PyDict_Merge(m_py_ldict, locals, 0)) ||
+                    (nested_code && PyDict_Merge(m_py_ldict, globals, 0))) {
+                    PyErr_Clear();
+                    TGLError("Failed to read the caller's namespace");
+                }
+                Py_INCREF(globals);
+                m_py_gdict.assign(globals, true);
+            }
+        }
+        // A lambda or a comprehension body reads names from the globals only: make the local
+        // dictionary (with the caller's names merged in above, if any) the globals. With no caller
+        // names the globals hold nothing else either.
+        if (nested_code || !m_caller_names) {
+            if (!PyDict_GetItemString(m_py_ldict, "__builtins__"))
+                PyDict_SetItemString(m_py_ldict, "__builtins__", PyEval_GetBuiltins());
+            m_py_gdict.assign(m_py_ldict);
+        }
+
         // Scan expressions to determine which coordinate arrays are actually referenced
         m_need_chrom = m_need_start = m_need_end = false;
         for (const auto &expr : m_track_exprs) {
@@ -933,10 +1114,11 @@ bool PMTrackExprScanner::eval_next()
                     m_eval_doubles[iexpr] = out;
             }
         } else if (m_use_python) {
+            NumpyErrstateIgnore quiet;
             for (size_t iexpr = 0; iexpr < m_track_exprs.size(); ++iexpr) {
                 if (m_py_compiled_exprs[iexpr]) {
                     m_py_eval_bufs[iexpr].assign(
-                        PyEval_EvalCode(m_py_compiled_exprs[iexpr], g_pymisha->gdict(), m_py_ldict), true);
+                        PyEval_EvalCode(m_py_compiled_exprs[iexpr], m_py_gdict, m_py_ldict), true);
 
                     if (PyErr_Occurred()) {
                         PyObject *py_type, *py_value, *py_traceback;
@@ -1042,6 +1224,7 @@ bool PMTrackExprScanner::eval_next()
                     m_py_eval_bufs[iexpr].assign(NULL, false);
                 }
             }
+            quiet.close();
         }
 
         report_progress_impl();

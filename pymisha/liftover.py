@@ -41,6 +41,7 @@ from ._shared import (
     _check_intervals_strand,
     _checkroot,
     _chrom_names,
+    _import_fields,
     _pm_dbreload,
     _pymisha,
     _sort_by_chrom,
@@ -173,7 +174,7 @@ def _parse_chain_file_python(
     b_score = []
     src_chrom_sizes: dict[str, int] = {}  # track source chrom sizes for consistency validation
 
-    with open(chain_path, encoding="utf-8") as f:
+    with open(chain_path, encoding="utf-8", errors="surrogateescape") as f:
         lineno = 0
         # State for current chain
         in_chain = False
@@ -205,7 +206,8 @@ def _parse_chain_file_python(
             if line.startswith("#"):
                 continue
 
-            parts = line.split()
+            # the source and target chromosome names of a header line
+            parts = _import_fields(line, None, (2, 7) if line.startswith("chain") else ())
 
             # Chain header line
             if parts[0] == "chain":
@@ -1281,7 +1283,7 @@ def _check_chain_src(chain: pd.DataFrame, path: str, src_groot: str) -> None:
     if past:
         line = 0
         opener = gzip.open if str(path).endswith(".gz") else open
-        with opener(path, "rt") as fh:
+        with opener(path, "rt", errors="backslashreplace") as fh:
             for i, ln in enumerate(fh, 1):
                 if ln.startswith("chain") and ln.split()[-1] == str(past[0]):
                     line = i

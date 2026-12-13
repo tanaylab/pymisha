@@ -69,11 +69,18 @@ class TestGextractUserVars:
         np.testing.assert_array_equal(result[res_col].values, result_ref[ref_col].values)
 
     def test_gextract_with_closure_var(self):
-        """A variable from an enclosing (non-local, non-global) scope should
-        be resolvable — i.e. closure / free variables."""
+        """A variable of an enclosing scope that the calling function uses (a
+        closure variable) is resolvable; one it does not use is not."""
         factor = 3.0
 
+        def _unused():
+            with pytest.raises(ValueError, match="factor"):
+                pm.gextract("dense_track * factor", INTERVALS, iterator=1000)
+
+        _unused()
+
         def _inner():
+            assert factor
             result_ref = pm.gextract("dense_track * 3", INTERVALS, iterator=1000)
             result = pm.gextract("dense_track * factor", INTERVALS, iterator=1000)
             assert result is not None
@@ -353,3 +360,16 @@ class TestUserVarNumpy:
         ref_col = _data_cols(result_ref)[0]
         res_col = _data_cols(result)[0]
         np.testing.assert_array_equal(result[res_col].values, result_ref[ref_col].values)
+
+
+def test_gextract_vars_with_vtrack_and_no_iterator():
+    """A vtrack with vars= and iterator=None iterates the vtrack source's bins, as without vars."""
+    pm.gvtrack_create("vt_vars_noit", "dense_track", func="avg")
+    try:
+        scope = pm.gintervals("chr1", 0, 300)
+        expected = pm.gextract("vt_vars_noit * 2", scope)
+        got = pm.gextract("vt_vars_noit * k", scope, vars={"k": 2})
+        assert len(got) == len(expected) == 6
+        np.testing.assert_array_equal(got.iloc[:, 3].to_numpy(), expected.iloc[:, 3].to_numpy())
+    finally:
+        pm.gvtrack_rm("vt_vars_noit")

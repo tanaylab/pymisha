@@ -35,7 +35,8 @@ def test_gintervals_summary_optimization():
     # Patch gextract and _find_vtracks_in_expr
     with patch('pymisha.summary.gextract', return_value=extract_df), \
          patch('pymisha.summary._find_vtracks_in_expr', return_value=True), \
-         patch('pymisha.summary._checkroot'):
+         patch('pymisha.summary._checkroot'), \
+         patch('pymisha.summary._check_empty_scope_iterator', side_effect=lambda e, s, i, ns: s):
 
         print(f"Running summary with {n_intervals} intervals and {n_points} points...")
         start_time = time.time()
@@ -73,7 +74,8 @@ def test_gintervals_quantiles_optimization():
 
     with patch('pymisha.summary.gextract', return_value=extract_df), \
          patch('pymisha.summary._find_vtracks_in_expr', return_value=True), \
-         patch('pymisha.summary._checkroot'):
+         patch('pymisha.summary._checkroot'), \
+         patch('pymisha.summary._check_empty_scope_iterator', side_effect=lambda e, s, i, ns: s):
 
         print(f"Running quantiles with {n_intervals} intervals and {n_points} points...")
         start_time = time.time()

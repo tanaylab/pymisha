@@ -329,6 +329,8 @@ static PyObject *get_progress_cb_local(PyObject *py_config)
     }
 
     PyObject *cb = PyDict_GetItemString(py_config, "_progress_cb");
+    if (!cb)
+        cb = thread_progress_cb();
     if (cb && cb != Py_None && !PyCallable_Check(cb)) {
         verror("progress callback must be callable");
     }

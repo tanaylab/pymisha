@@ -91,15 +91,16 @@ class TestGsample:
         assert len(result) == 100
 
     def test_nan_handling(self):
-        """NaN values from sparse track gaps should not appear in samples."""
+        """A sparse track over its own intervals (the implicit iterator) has no NaN to sample; over
+        bins, its gaps are NaN values, sampled as R samples them."""
         # Extract values to check NaN presence in source
         full = pm.gextract("sparse_track", pm.gintervals(1, 0, 10000))
         col = [c for c in full.columns if c not in {"chrom", "start", "end", "intervalID"}][0]
         full[col].isna().any()
 
         result = pm.gsample("sparse_track", 100, pm.gintervals(1, 0, 10000))
-        # StreamSampler should skip NaN values
         assert not np.any(np.isnan(result))
+        assert np.isnan(pm.gsample("sparse_track", 100, pm.gintervals(1, 0, 10000), iterator=100)).any()
 
 
 class TestGsampleStatistical:
@@ -139,6 +140,7 @@ class TestGsampleStatistical:
 
         n_samples = 5000
         result = pm.gsample("dense_track", n_samples, intervals)
+        result = result[~np.isnan(result)]    # NaN values are sampled too, as R
         sample_mean = result.mean()
 
         # The sample mean should be within ~4 standard errors of the

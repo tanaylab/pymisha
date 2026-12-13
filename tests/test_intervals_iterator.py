@@ -13,6 +13,7 @@ These tests define the expected behaviour BEFORE the feature is implemented
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import pymisha as pm
 
@@ -351,3 +352,39 @@ class TestIntervalsIteratorStringName:
                 assert result_str is None
         finally:
             pm.gintervals_rm("test_itr_set3", force=True)
+
+
+@pytest.mark.parametrize("rows, msg", [
+    ([("1", 100, 100), ("1", 300, 400)], r"Interval \(chr1, 100, 100\): start coordinate must be lesser than end"),
+    ([("1", 500, 100)], r"Interval \(chr1, 500, 100\): start coordinate must be lesser than end"),
+    ([("1", -10, 100)], "start coordinate must be greater or equal than zero"),
+    ([("1", 0, 10**9)], "end coordinate exceeds chromosome boundaries"),
+    ([("chr9", 0, 100)], 'Chromosome "chr9" does not exist'),
+])
+def test_bad_iterator_intervals_raise_as_r(rows, msg):
+    """The intervals of a DataFrame iterator are checked as R checks them, not dropped or clipped."""
+    it = pd.DataFrame(rows, columns=["chrom", "start", "end"])
+    scope = pm.gintervals("1", 0, 5000)
+    for f in (lambda: pm.gsummary("dense_track", scope, iterator=it),
+              lambda: pm.gextract("dense_track", scope, iterator=it)):
+        with pytest.raises(pm.error, match=msg):
+            f()
+
+
+@pytest.mark.parametrize("it, msg", [(0, r"Bin size of a fixed bin iterator \(0\) must be positive"),
+                                     (-5, r"Bin size of a fixed bin iterator \(-5\) must be positive"),
+                                     (0.5, r"Bin size of a fixed bin iterator \(0\) must be positive"),
+                                     (True, "Invalid format of intervals argument")])
+def test_bad_bin_size_iterator_raises_as_r(it, msg):
+    scope = pm.gintervals("1", 0, 5000)
+    with pytest.raises(pm.error, match=msg):
+        pm.gsummary("dense_track", scope, iterator=it)
+    with pytest.raises(pm.error, match=msg):
+        pm.gextract("dense_track", scope, iterator=it)
+
+
+def test_minus_one_iterator_takes_the_scope_intervals():
+    """iterator=-1 (not an R value) iterates the scope intervals as they are, as callers use it."""
+    scope = pm.gintervals("1", [0, 1000], [500, 3000])
+    res = pm.gextract("dense_track", scope, iterator=-1)
+    assert res[["start", "end"]].values.tolist() == [[0, 500], [1000, 3000]]

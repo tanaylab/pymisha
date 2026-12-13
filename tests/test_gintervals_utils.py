@@ -131,6 +131,21 @@ class TestGiteratorIntervals:
                 interval_relative=True,
             )
 
+    def test_overlapping_scope_is_merged(self):
+        """An overlapping, unsorted scope is merged before binning, as R does (values from R
+        misha 5.20.0)."""
+        sc = pd.DataFrame({"chrom": ["chr1", "chr1", "chr1", "chr2"], "start": [100, 150, 400, 0],
+                           "end": [300, 260, 500, 120]})
+        got = pm.giterator_intervals(intervals=sc, iterator=100)
+        expected = pd.DataFrame({"chrom": ["chr1", "chr1", "chr1", "chr2", "chr2"],
+                                 "start": [100, 200, 400, 0, 100], "end": [200, 300, 500, 100, 120]})
+        pd.testing.assert_frame_equal(got.reset_index(drop=True), expected, check_dtype=False)
+        got = pm.giterator_intervals("dense_track", sc)
+        assert len(got) == 9 and not got.duplicated(["chrom", "start"]).any()
+        sc2 = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [300, 100], "end": [400, 300]})
+        got = pm.giterator_intervals(intervals=sc2, iterator=100)
+        assert got["start"].tolist() == [100, 200, 300] and got["end"].tolist() == [200, 300, 400]
+
     def test_intervals_iterator_no_args_raises(self):
         """Calling with no expression and no iterator should raise."""
         with pytest.raises((ValueError, TypeError, Exception)):

@@ -43,3 +43,4 @@ site/
 .a5c/
 .worktrees/
 .claude/
+.gpu-tests/

@@ -57,8 +57,10 @@ def test_parse_rmsk_out_skips_header_and_blanks():
         "chrom",
         "start",
         "end",
-        "repeat_name",
-        "repeat_class",
+        "strand",
+        "name",
+        "class",
+        "family",
     ]
     assert set(df["chrom"]) == {"1", "2"}
 
@@ -96,8 +98,8 @@ def test_install_rmsk_writes_whole_set(monkeypatch):
     # 7 data rows in the fixture.
     assert len(by_name["rmsk"]) == 7
     assert installed["rmsk"] == 7
-    # Only chrom/start/end columns get saved.
-    assert list(by_name["rmsk"].columns) == ["chrom", "start", "end"]
+    # The columns of R misha's rmsk set.
+    assert list(by_name["rmsk"].columns) == ["chrom", "start", "end", "strand", "name", "class", "family"]
 
 
 def test_install_rmsk_writes_per_class_subsets(monkeypatch):
@@ -106,16 +108,17 @@ def test_install_rmsk_writes_per_class_subsets(monkeypatch):
     by_name = {name: df for df, name in calls}
     # Fixture has 2 SINE/Alu, 1 LINE/L1, 1 LTR/ERV1, 1 DNA/hAT-Charlie,
     # 1 Simple_repeat, 1 Low_complexity.
-    assert installed["rmsk_SINE"] == 2
-    assert installed["rmsk_LINE"] == 1
-    assert installed["rmsk_LTR"] == 1
-    assert installed["rmsk_DNA"] == 1
-    assert installed["rmsk_Simple_repeat"] == 1
-    assert installed["rmsk_Low_complexity"] == 1
-    # Per-class DataFrames have only the canonical 3 columns.
+    assert installed["rmsk_sine"] == 2
+    assert installed["rmsk_line"] == 1
+    assert installed["rmsk_ltr"] == 1
+    assert installed["rmsk_dna"] == 1
+    assert installed["rmsk_simple_repeat"] == 1
+    assert installed["rmsk_low_complexity"] == 1
+    # Per-class DataFrames have the columns of the whole set.
     for cls in ("SINE", "LINE", "LTR", "DNA", "Simple_repeat", "Low_complexity"):
-        sub = by_name[f"rmsk_{cls}"]
-        assert list(sub.columns) == ["chrom", "start", "end"]
+        sub = by_name[f"rmsk_{cls.lower()}"]
+        assert list(sub.columns) == ["chrom", "start", "end", "strand", "name", "class", "family"]
+        assert (sub["class"] == cls).all()
 
 
 def test_install_rmsk_skips_unmappable_chroms(monkeypatch):
@@ -128,11 +131,11 @@ def test_install_rmsk_skips_unmappable_chroms(monkeypatch):
         assert (df["chrom"] == "1").all()
     # SINE on chrom 2 (AluY) and DNA/Simple_repeat/Low_complexity (all on
     # chrom 2) should be dropped.
-    assert "rmsk_DNA" not in by_name
-    assert "rmsk_Simple_repeat" not in by_name
-    assert "rmsk_Low_complexity" not in by_name
+    assert "rmsk_dna" not in by_name
+    assert "rmsk_simple_repeat" not in by_name
+    assert "rmsk_low_complexity" not in by_name
     # SINE survives because there's an Alu on chrom 1.
-    assert installed["rmsk_SINE"] == 1
+    assert installed["rmsk_sine"] == 1
 
 
 def test_install_rmsk_respects_prefix(monkeypatch):
@@ -142,8 +145,8 @@ def test_install_rmsk_respects_prefix(monkeypatch):
     )
     names = {n for _, n in calls}
     assert "ucsc.rmsk" in names
-    assert "ucsc.rmsk_SINE" in names
-    assert "ucsc.rmsk_LINE" in names
+    assert "ucsc.rmsk_sine" in names
+    assert "ucsc.rmsk_line" in names
     assert all(n.startswith("ucsc.") for n in names)
     assert all(n.startswith("ucsc.") for n in installed)
 

@@ -289,3 +289,33 @@ class TestGpartitionInfBreaks:
         assert len(result) > 0
         # All three bins must actually appear.
         assert set(result["bin"].unique()) == {1, 2, 3}
+
+
+def test_gpartition_vtrack_merges_overlapping_scope():
+    """A virtual track equal to a track partitions as the track does over an
+    overlapping scope: the scope is merged, as the C++ path merges it."""
+    scope = pm.gintervals(["1", "1", "1", "2"], [1000, 5000, 9000, 0], [8000, 12000, 9500, 40000])
+    breaks = [0, 0.05, 0.1, 0.15, 0.2]
+    pm.gvtrack_create("gpartition_v", "dense_track", func="avg")
+    try:
+        expected = pm.gpartition("dense_track", breaks, scope, iterator=50)
+        got = pm.gpartition("gpartition_v", breaks, scope, iterator=50)
+    finally:
+        pm.gvtrack_rm("gpartition_v")
+    pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True), check_dtype=False)
+
+
+def test_gpartition_vtrack_equal_width_breaks_bin_as_the_cpp_path():
+    """With equal-width breaks the C++ BinFinder computes the bin from the width
+    instead of searching the breaks; a value on a break whose quotient rounds up
+    (0.30000000000000004 / 0.1) lands in the next bin, on both paths."""
+    breaks = list(np.linspace(0, 1, 11))  # breaks[3] == 0.30000000000000004
+    scope = pm.gintervals("1", 0, 1000)
+    pm.gvtrack_create("gpartition_v", "dense_track", func="avg")
+    try:
+        expected = pm.gpartition("dense_track * 0 + 0.30000000000000004", breaks, scope, iterator=50)
+        got = pm.gpartition("gpartition_v * 0 + 0.30000000000000004", breaks, scope, iterator=50)
+    finally:
+        pm.gvtrack_rm("gpartition_v")
+    assert expected["bin"].tolist() == [4]
+    pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True), check_dtype=False)

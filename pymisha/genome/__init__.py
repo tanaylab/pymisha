@@ -24,11 +24,91 @@ from .._log import get_logger
 _logger = get_logger(__name__)
 
 
+# the interval sets gdb_install_intervals installs
+_SET_NAMES = ("genes", "rmsk", "cgi", "cytoband", "blacklist")
+# the sets a source never provides: its fetcher has no file for them
+_SETS_NOT_PROVIDED = {"ncbi": {"cgi", "cytoband"}, "ucsc-hub": {"cytoband"}}
+
+
+def _match_sets(sets) -> tuple[str, ...]:
+    """The set names of ``sets``: None or empty is no sets, a string is one name, and each name
+    is a set name or the start of exactly one (as R's match.arg: "cyto" is "cytoband", "c" is
+    ambiguous). A name that matches no set is an error."""
+    if sets is None:
+        return ()
+    sets = (sets,) if isinstance(sets, str) else tuple(sets)
+    out: list[str] = []
+    unknown = []
+    for x in sets:
+        hits = [] if not isinstance(x, str) or not x else \
+            [x] if x in _SET_NAMES else [n for n in _SET_NAMES if n.startswith(x)]
+        if len(hits) != 1:
+            unknown.append(repr(x) + (" (ambiguous)" if len(hits) > 1 else ""))
+        elif hits[0] not in out:
+            out.append(hits[0])
+    if unknown:
+        raise ValueError(f"sets must be among {', '.join(_SET_NAMES)} (or the start of one); "
+                         f"unknown: {', '.join(unknown)}")
+    return tuple(out)
+
+
+def _check_interval_options(sets, prefix: str, gene_sets: dict[str, str] | None, naming: str | None,
+                            blacklist: str | None) -> tuple[tuple[str, ...], str, dict[str, str] | None]:
+    """Check the interval-set options of gdb_install_intervals before anything is fetched:
+    ``sets`` (known names; a string is one name), ``naming``, the set names that ``prefix``
+    and ``gene_sets`` make, and a local ``blacklist`` file. Returns the sets as a tuple and
+    the prefix and gene sets to use (those of naming="tgdb")."""
+    from .._name_validation import validate_dotted_name
+
+    sets = _match_sets(sets)
+
+    if naming not in (None, "tgdb"):
+        raise ValueError(f'naming must be None or "tgdb", got {naming!r}')
+    if naming == "tgdb":
+        if prefix or gene_sets is not None:
+            raise ValueError('naming="tgdb" fixes the set names; do not pass prefix or gene_sets')
+        prefix = "intervs.global."
+        gene_sets = {"tss": "tss", "exons": "exon", "utr3": "utr3", "utr5": "utr5"}
+    if not isinstance(prefix, str):
+        raise ValueError(f"prefix must be a string, got {prefix!r}")
+    if gene_sets is not None and (not isinstance(gene_sets, dict)
+                                  or not all(isinstance(v, str) for v in gene_sets.values())):
+        raise ValueError(f"gene_sets must be a dict of set names, got {gene_sets!r}")
+    for v in (gene_sets or {"tss": "tss"}).values():
+        validate_dotted_name(f"{prefix}{v}", "interval set name")
+    if "blacklist" in sets and blacklist is not None and "://" not in blacklist \
+            and not Path(blacklist).expanduser().is_file():
+        raise FileNotFoundError(f"blacklist file does not exist: {blacklist}")
+    return sets, prefix, gene_sets
+
+
+def _check_sets_provided(sets: tuple[str, ...], src: str, hint: str = "") -> None:
+    """Refuse the sets that source ``src`` never provides."""
+    missing = sorted(set(sets) & _SETS_NOT_PROVIDED.get(src, set()))
+    if missing:
+        raise ValueError(f"Source {src!r} does not provide sets {missing}{hint}")
+
+
+def _check_asset_source(recipe: dict) -> None:
+    """Refuse a recipe whose backend supplies no interval assets."""
+    src = recipe["source"]
+    if src in {"local", "s3"}:
+        raise ValueError(
+            f"source {src!r} does not provide assets; use ucsc/ucsc-hub/ncbi"
+        )
+    if src == "manual":
+        raise NotImplementedError(
+            "source 'manual' interval-asset installation has no scheduled release"
+        )
+    if src not in {"ucsc", "ucsc-hub", "ncbi"}:
+        raise NotImplementedError(f"unsupported source {src!r}")
+
+
 def gdb_install_intervals(
     groot: str,
     source: str | dict,
     *,
-    sets: tuple[str, ...] = ("genes", "rmsk", "cgi", "cytoband"),
+    sets: tuple[str, ...] | str | None = ("genes", "rmsk", "cgi", "cytoband"),
     prefix: str = "",
     gene_sets: dict[str, str] | None = None,
     naming: str | None = None,
@@ -63,9 +143,23 @@ def gdb_install_intervals(
         assets. ``local`` and ``s3`` recipes raise ``ValueError`` and
         ``manual`` recipes raise ``NotImplementedError``.
     sets : tuple of str, default ("genes","rmsk","cgi","cytoband")
-        Which annotation sets to install. Unknown values are ignored by
-        the fetcher. ``"blacklist"`` (the ENCODE blacklist, not installed
-        by default) is also accepted; see ``blacklist``.
+        Which annotation sets to install; a string is one set, and a name
+        may be shortened to the start of one set name (``"cyto"``), as
+        R's ``match.arg``. None installs nothing; an empty tuple is an
+        error, as in R. ``"blacklist"``
+        (the ENCODE blacklist, not installed by default) is also accepted;
+        see ``blacklist``. Another name is an error, and so (without
+        ``force``) is a set the source never provides (``cgi`` and
+        ``cytoband`` from ``ncbi``, ``cytoband`` from ``ucsc-hub``), before
+        anything is fetched. ``"rmsk"``
+        installs ``<prefix>rmsk`` and one ``<prefix>rmsk_<class>`` per
+        RepeatMasker class of the file, the class in lower case and a
+        trailing ``?`` written as ``_qmark`` (``rmsk_line``,
+        ``rmsk_dna_qmark``), as in R misha, with the columns ``strand``
+        (1 or -1), ``name``, ``class`` and ``family`` (missing when the
+        class has no family) after the coordinates. With ``overwrite``,
+        a set named with the class's case (``rmsk_LINE``, the name earlier
+        pymisha releases used) is removed as well.
     prefix : str, default ""
         Prefix prepended to every installed set name.
     gene_sets : dict[str, str], optional
@@ -75,8 +169,9 @@ def gdb_install_intervals(
         ``"tgdb"`` stores the sets under the names of the Tanay lab
         databases: ``intervs.global.tss``, ``intervs.global.exon``,
         ``intervs.global.utr3``, ``intervs.global.utr5``,
-        ``intervs.global.rmsk``, ``intervs.global.rmsk_line`` (the
-        RepeatMasker class in lower case), ``intervs.global.cgi``,
+        ``intervs.global.rmsk``, ``intervs.global.rmsk_line`` (one set
+        per RepeatMasker class of the file, see ``sets``),
+        ``intervs.global.cgi``,
         ``intervs.global.cytoband`` and ``ENCODE.blacklist``. Only the
         names change, not the columns. Cannot be combined with ``prefix``
         or ``gene_sets``.
@@ -153,14 +248,12 @@ def gdb_install_intervals(
     from ._ucsc import _ucsc_fetch_assets
     from .registry import _normalize_recipe, _resolve_genome, _validate_recipe
 
-    if naming not in (None, "tgdb"):
-        raise ValueError(f'naming must be None or "tgdb", got {naming!r}')
+    if sets is not None and not isinstance(sets, str):
+        sets = tuple(sets)
+        if not sets:    # as R's match.arg, which refuses character(0)
+            raise ValueError("sets must hold at least one set name, or be None to install nothing")
+    sets, prefix, gene_sets = _check_interval_options(sets, prefix, gene_sets, naming, blacklist)
     tgdb = naming == "tgdb"
-    if tgdb:
-        if prefix or gene_sets is not None:
-            raise ValueError('naming="tgdb" fixes the set names; do not pass prefix or gene_sets')
-        prefix = "intervs.global."
-        gene_sets = {"tss": "tss", "exons": "exon", "utr3": "utr3", "utr5": "utr5"}
 
     # 1. Resolve / normalize / validate the recipe.
     recipe = (
@@ -170,23 +263,22 @@ def gdb_install_intervals(
     )
     _validate_recipe(recipe)
 
-    # 2. Reject backends that don't supply assets.
+    # 2-3. Reject backends that don't supply assets.
+    _check_asset_source(recipe)
     src = recipe["source"]
-    if src in {"local", "s3"}:
-        raise ValueError(
-            f"source {src!r} does not provide assets; use ucsc/ucsc-hub/ncbi"
-        )
-
-    # 3. v0.1.46 supports ucsc, ucsc-hub, and ncbi for asset installation.
-    if src == "manual":
-        raise NotImplementedError(
-            "source 'manual' interval-asset installation has no scheduled release"
-        )
-    if src not in {"ucsc", "ucsc-hub", "ncbi"}:
-        raise NotImplementedError(f"unsupported source {src!r}")
+    if not force:
+        _check_sets_provided(sets, src, "; pass force=True to install only the available subset")
+    if not sets:
+        return {"installed": {}, "skipped": [], "failed": []}
 
     # 4. Initialize the groot so the per-set installers see the right _GROOT.
-    pm.gdb_init(str(groot))
+    from .. import _shared
+
+    if Path(groot).is_file():
+        pm.gsetroot(str(groot))
+    else:
+        pm.gdb_init(str(groot))
+    _shared._check_writable("install interval sets")
 
     # 5. Fetch the requested assets.
     if src == "ucsc":
@@ -260,13 +352,6 @@ def gdb_install_intervals(
 
     installed: dict[str, int] = {}
 
-    # Pre-compute the *possible* names (per the design doc the installer
-    # doesn't know them in advance). Per-rmsk-class names will be computed
-    # for the standard six classes; subsets that end up empty are still
-    # listed for pre-deletion because the previous install may have
-    # written them.
-    _RMSK_CLASSES = ("SINE", "LINE", "LTR", "DNA", "Simple_repeat", "Low_complexity")
-
     if "genes" in available:
         gene_names = [f"{prefix}{v}" for v in gene_set_map.values()]
         _maybe_remove(gene_names)
@@ -278,12 +363,8 @@ def gdb_install_intervals(
         )
 
     if "rmsk" in available:
-        rmsk_names = [f"{prefix}rmsk"] + [
-            f"{prefix}rmsk_{c.lower() if tgdb else c}" for c in _RMSK_CLASSES
-        ]
-        _maybe_remove(rmsk_names)
         installed.update(
-            _install_rmsk(assets["rmsk"], translator, prefix=prefix, lower_class=tgdb)
+            _install_rmsk(assets["rmsk"], translator, prefix=prefix, remove=_maybe_remove)
         )
 
     if "cgi" in available:
@@ -373,7 +454,11 @@ def gdb_install_gc_track(groot: str, track: str = "seq.G_or_C", *, overwrite: bo
     from .. import tracks as _tracks
     from ..figwig import _SPARSE_RECORD, _SPARSE_SIGNATURE
 
-    pm.gdb_init(str(groot))
+    if Path(groot).is_file():
+        pm.gsetroot(str(groot))
+    else:
+        pm.gdb_init(str(groot))
+    _shared._check_writable("install a track")
     if overwrite and pm.gtrack_exists(track):
         pm.gtrack_rm(track, force=True)
     chroms = pm.gintervals_all()
@@ -410,7 +495,7 @@ def gdb_build_genome(
     *,
     path: str | None = None,
     registry: str | None = None,
-    sets: tuple[str, ...] = (),
+    sets: tuple[str, ...] | str | None = (),
     prefix: str = "",
     gene_sets: dict[str, str] | None = None,
     naming: str | None = None,
@@ -450,8 +535,10 @@ def gdb_build_genome(
     sets : tuple of str, optional
         Interval sets to install after the sequence is in place, any of
         ``("genes","rmsk","cgi","cytoband","blacklist")``; only ``ucsc``,
-        ``ucsc-hub`` and ``ncbi`` recipes provide them. Default ``()``
-        skips the install step.
+        ``ucsc-hub`` and ``ncbi`` recipes provide them; a string is one set,
+        and a name may be shortened to the start of one set name. Another
+        name, or a set the source never provides, is an error before
+        anything is built. Default ``()`` (or None) skips the install step.
     prefix : str, default ""
         Prefix forwarded to ``gdb_install_intervals``.
     gene_sets : dict, optional
@@ -510,6 +597,11 @@ def gdb_build_genome(
         else _normalize_recipe(name)
     )
     _validate_recipe(recipe)
+    # the interval-set options are checked before the genome is downloaded and built
+    sets = _check_interval_options(sets, prefix, gene_sets, naming, blacklist)[0]
+    if sets:
+        _check_asset_source(recipe)
+        _check_sets_provided(sets, recipe["source"])
 
     groot = path or name
     _build_seq(recipe, groot, format=format, verbose=verbose)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bz2
 import contextlib
+import contextvars
 import datetime as _datetime
 import errno
 import fnmatch
@@ -20,6 +21,7 @@ import re
 import secrets
 import shutil
 import struct
+import sys
 import tempfile
 import warnings
 import zipfile
@@ -41,6 +43,8 @@ from ._shared import (
     _check_intervals_strand,
     _checkroot,
     _df2pymisha,
+    _import_fields,
+    _import_text,
     _pm_dbreload,
     _preprocess_intervals_iterator,
     _pymisha,
@@ -538,6 +542,54 @@ def gtrack_info(track: str) -> dict[str, Any]:
     {'type': 'sparse', 'dimensions': 1, ...}
     """
     _checkroot()
+    info = _track_core_info(track)
+    attrs = _load_track_attributes(track)
+    if attrs:
+        info['attributes'] = attrs
+    return info
+
+
+_TRACK_DIMS_MEMO: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "_TRACK_DIMS_MEMO", default=None)
+
+
+# The implicit iterators of expressions (extract._implicit_iterator) within _memo_track_dims
+_IMPLICIT_ITERATOR_MEMO: contextvars.ContextVar[dict[tuple[str, ...], Any] | None] = contextvars.ContextVar(
+    "_IMPLICIT_ITERATOR_MEMO", default=None)
+
+
+@contextlib.contextmanager
+def _memo_track_dims():
+    """Within the block, _track_dims reads each track's header once, and the implicit iterator
+    of the same expressions is found once."""
+    if _TRACK_DIMS_MEMO.get() is not None:
+        yield
+        return
+    token = _TRACK_DIMS_MEMO.set({})
+    itoken = _IMPLICIT_ITERATOR_MEMO.set({})
+    try:
+        yield
+    finally:
+        _IMPLICIT_ITERATOR_MEMO.reset(itoken)
+        _TRACK_DIMS_MEMO.reset(token)
+
+
+def _track_dims(track: str) -> int:
+    """The dimensions of a track (1 or 2), as gtrack_info gives them, without its attributes; 0
+    if there is no track of that name."""
+    memo = _TRACK_DIMS_MEMO.get()
+    if memo is not None and track in memo:
+        return memo[track]
+    dims = _pymisha.pm_track_dimensions(track) if _track_exists(track) else 0
+    if dims < 0:    # an unreadable 2D header: as gtrack_info reports it
+        dims = int(_track_core_info(track).get("dimensions", 1) or 1)
+    if memo is not None:
+        memo[track] = dims
+    return dims
+
+
+def _track_core_info(track: str) -> dict[str, Any]:
+    """gtrack_info without the attributes."""
     info: dict[str, Any] = dict(_pymisha.pm_track_info(track))
 
     if 'attributes_path' in info:
@@ -570,11 +622,6 @@ def gtrack_info(track: str) -> dict[str, Any]:
                 # otherwise indistinguishable from a genuinely 1D track.
                 _logger.warning("could not read the 2D header of %s; reporting %r as the engine "
                                 "sees it", idx_path, track, exc_info=True)
-
-    attrs = _load_track_attributes(track)
-    if attrs:
-        info['attributes'] = attrs
-
     return info
 
 
@@ -694,6 +741,7 @@ def _target_root() -> str | None:
     is in otherwise (the working database when it is in none)."""
     if _shared._GROOT is None:
         return None
+    _shared._check_writable()
     if _shared._gwd_is_subdir():
         return _shared._gwd_db() or _shared._GROOT
     # the working directory is the tracks/ of the working database, the user root or a dataset
@@ -707,6 +755,7 @@ def _track_dir_for_create(track: str) -> Path:
     database's tracks/."""
     if _shared._GROOT is None:
         raise ValueError("Database not initialized. Call gdb_init() first.")
+    _shared._check_writable()
     track_dir = Path(_pymisha.pm_new_track_path(track))
     # In a subdirectory (gdir_cd), a track of an indexed working database is written in the
     # session's chromosome ids, so only into a loaded database that uses them: not through a
@@ -973,12 +1022,8 @@ def _format_chrom_names(names: list[str], total: int, truncated: bool) -> str:
 
 
 def _alias_hint() -> str:
-    from . import _shared
-
-    return (f"Chromosome aliases are resolved automatically (chr1 <-> 1, M <-> MT, plus "
-            f"{_shared._GROOT}/chrom_aliases.tsv if present). If the file's names should map to "
-            f"database chromosomes, add them to that file (tab separated: canonical<TAB>alias<TAB>source) "
-            f"and reload the database with gdb_reload(), or rename the chromosomes in the file.")
+    return ("Chromosome aliases are resolved automatically (chr1 <-> 1, M <-> MT <-> chrM). If the "
+            "file's names should map to database chromosomes, rename the chromosomes in the file.")
 
 
 def _verify_chroms_matched(unknown: dict[str, Any], n_matched: int, file_path: str) -> None:
@@ -1170,20 +1215,22 @@ def _write_created_attrs_at_path(
 
 
 def _open_text_auto(path: str | Path) -> Any:
+    """*path* as text, decompressed by its suffix; bytes that are not UTF-8 are read with
+    errors="surrogateescape", for _import_fields."""
     lower = str(path).lower()
     if lower.endswith(".gz"):
-        return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", errors="replace")
+        return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", errors="surrogateescape")
     if lower.endswith(".bz2"):
-        return io.TextIOWrapper(bz2.open(path, "rb"), encoding="utf-8", errors="replace")
+        return io.TextIOWrapper(bz2.open(path, "rb"), encoding="utf-8", errors="surrogateescape")
     if lower.endswith((".xz", ".lzma")):
-        return io.TextIOWrapper(lzma.open(path, "rb"), encoding="utf-8", errors="replace")
+        return io.TextIOWrapper(lzma.open(path, "rb"), encoding="utf-8", errors="surrogateescape")
     if lower.endswith(".zip"):
         zf = zipfile.ZipFile(path, "r")
         names = [n for n in zf.namelist() if not n.endswith("/")]
         if len(names) == 0:
             zf.close()
             raise ValueError(f"Zip file '{path}' does not contain a regular file")
-        stream = io.TextIOWrapper(zf.open(names[0], "r"), encoding="utf-8", errors="replace")
+        stream = io.TextIOWrapper(zf.open(names[0], "r"), encoding="utf-8", errors="surrogateescape")
         base_close = stream.close
 
         def _close_with_zip(*args, **kwargs):
@@ -1194,11 +1241,22 @@ def _open_text_auto(path: str | Path) -> Any:
 
         stream.close = _close_with_zip  # type: ignore[method-assign]
         return stream
-    return open(path, encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="surrogateescape")
 
 
 def _close_text_auto(stream: Any) -> None:
     stream.close()
+
+
+def _import_tab_lines(kept: list[str], chrom_col: int) -> str:
+    """Lines read by _open_text_auto, joined, for a parser that splits them at tabs: each field
+    read as _import_fields reads it, the chromosome name at *chrom_col*, the others with
+    errors="replace"."""
+    text = "".join(kept)
+    if _import_text(text) == text:
+        return text
+    return "".join("\t".join(_import_fields(line.rstrip("\n"), "\t", (chrom_col,), "replace")) + "\n"
+                   for line in kept)
 
 
 def _filter_track_lines(path: str, skip_prefixes: tuple[str, ...]) -> list[str]:
@@ -1296,7 +1354,7 @@ def _parse_bed_fast_tab(kept: list[str]) -> pd.DataFrame | None:
     # chrom is forced to str so a bare numeric chrom ("1") stays "1".
     usecols = [0, 1, 2, 4] if maxc >= 5 else [0, 1, 2]
     df = pd.read_csv(
-        io.StringIO("".join(kept)), sep="\t", header=None,
+        io.StringIO(_import_tab_lines(kept, 0)), sep="\t", header=None,
         names=range(maxc), usecols=usecols, dtype={0: str}, engine="c",
     )
     start, end = df[1], df[2]
@@ -1328,9 +1386,9 @@ def _parse_bed_generic(kept: list[str]) -> pd.DataFrame:
     value: list[float] = []
     for raw in kept:
         line = raw.strip()
-        fields = line.split()
+        fields = _import_fields(line, None, (0,), "replace")
         if len(fields) < 3:
-            raise ValueError(f"Malformed BED line: {line}")
+            raise ValueError(f"Malformed BED line: {_import_text(line, 'replace')}")
         chrom.append(fields[0])
         start.append(int(float(fields[1])))
         end.append(int(float(fields[2])))
@@ -1495,10 +1553,12 @@ def _parse_tabular_track(path: str) -> pd.DataFrame:
     # parser hiccup (e.g. rows wider than the header) defers to the general
     # parser, which preserves the original lenient per-row behavior.
     if "\t" in kept[0]:
+        header = [c.strip() for c in kept[0].split("\t")]
+        chrom_col = header.index("chrom") if "chrom" in header else -1
         try:
             # Inferred dtypes: the C parser converts start/end/value directly
             # (reading as str + pd.to_numeric is markedly slower).
-            df = pd.read_csv(io.StringIO("".join(kept)), sep="\t", header=0, engine="c")
+            df = pd.read_csv(io.StringIO(_import_tab_lines(kept, chrom_col)), sep="\t", header=0, engine="c")
         except ValueError:
             # pandas' ParserError / EmptyDataError / dtype coercion all derive
             # from ValueError; the lenient per-row parser takes it from here.
@@ -1544,7 +1604,7 @@ def _tabular_finish(df: pd.DataFrame, path: str, lines: NumpyArray) -> pd.DataFr
 
 
 def _parse_tabular_generic(kept: list[str], path: str, lines: NumpyArray) -> pd.DataFrame:
-    header_line = kept[0].strip()
+    header_line = _import_text(kept[0].strip(), "replace")
     header = header_line.split("\t") if "\t" in header_line else header_line.split()
     cols = [c.strip() for c in header]
     req = ["chrom", "start", "end"]
@@ -1559,7 +1619,7 @@ def _parse_tabular_generic(kept: list[str], path: str, lines: NumpyArray) -> pd.
     out: dict[str, list[Any]] = {"chrom": [], "start": [], "end": [], "value": [], "line": []}
     for raw, lineno in zip(kept[1:], lines, strict=True):
         line = raw.strip()
-        fields = line.split("\t") if "\t" in line else line.split()
+        fields = _import_fields(line, "\t" if "\t" in line else None, (idx["chrom"],), "replace")
         if len(fields) < len(cols):
             continue
         out["chrom"].append(fields[idx["chrom"]])
@@ -1638,11 +1698,11 @@ def gtrack_create_sparse(
     intervals : pandas.DataFrame
         One-dimensional intervals with columns ``chrom``, ``start``,
         ``end``.
-    values : array-like of float, optional
+    values : array-like of float or torch tensor, optional
         Numeric values, one per interval, in the same order as the rows
-        of *intervals*. Length must match the number of rows in
-        *intervals*. If ``None``, the ``value`` column of *intervals* is
-        used.
+        of *intervals* (a torch tensor may be on any device). Length must
+        match the number of rows in *intervals*. If ``None``, the
+        ``value`` column of *intervals* is used.
 
     Returns
     -------
@@ -1693,7 +1753,7 @@ def _create_sparse(track: str, description: str, intervals: Intervals, values: A
         values = intervals["value"].to_numpy()
 
     data = _normalize_intervals_df(intervals, strict=not r_import)
-    vals = np.asarray(values, dtype=np.float64)
+    vals = np.asarray(_host(values), dtype=np.float64)
     if len(vals) != len(data):
         raise ValueError(f"Number of intervals ({len(data)}) does not match the number of values ({len(vals)})")
     if len(data) == 0:
@@ -1802,9 +1862,9 @@ def gtrack_create_dense(
     intervals : pandas.DataFrame
         One-dimensional intervals with columns ``chrom``, ``start``,
         ``end``.
-    values : array-like of float
+    values : array-like of float or torch tensor
         Numeric values, one per interval. Length must match the number
-        of rows in *intervals*.
+        of rows in *intervals*. A torch tensor may be on any device.
     binsize : int
         Bin size in base pairs. Must be a positive integer.
     defval : float, default numpy.nan
@@ -1886,7 +1946,7 @@ def _create_dense(track: str, description: str, intervals: Intervals, values: An
     defval = float(defval)
 
     data = _normalize_intervals_df(intervals, strict=not r_import)
-    vals = np.asarray(values, dtype=np.float64)
+    vals = np.asarray(_host(values), dtype=np.float64)
     if len(vals) != len(data):
         raise ValueError("Length of values must match the number of intervals")
     if len(data) == 0:
@@ -1982,9 +2042,9 @@ def gtrack_create_dense_direct(
     intervals : pandas.DataFrame
         One-dimensional intervals with columns ``chrom``, ``start``,
         ``end``.
-    values : array-like of float
+    values : array-like of float or torch tensor
         Numeric values, one per interval. Length must match the number
-        of rows in *intervals*.
+        of rows in *intervals*. A torch tensor may be on any device.
     binsize : int
         Bin size in base pairs. Must be a positive integer.
     defval : float, default numpy.nan
@@ -2011,7 +2071,7 @@ def gtrack_create_dense_direct(
     defval = float(defval)
 
     data = _normalize_intervals_df(intervals)
-    vals = np.asarray(values, dtype=np.float64)
+    vals = np.asarray(_host(values), dtype=np.float64)
     if len(vals) != len(data):
         raise ValueError("Length of values must match the number of intervals")
 
@@ -2114,23 +2174,54 @@ def gtrack_create_dense_direct(
             raise
 
 
-def _dense_bin_columns(starts: np.ndarray, ends: np.ndarray, vals: np.ndarray,
-                       binsize: int, chrom_size: int) -> Iterable[np.ndarray]:
-    """The Dense bins of one chromosome for each column of *vals* (a row per interval): each
-    bin is the mean of the values weighted by their overlap with it, NaN where no value
-    covers it (as gtrack_create_dense with defval NaN)."""
+def _is_tensor(x: Any) -> bool:
+    """Whether x is a torch tensor (torch is not imported for this)."""
+    torch = sys.modules.get("torch")
+    return torch is not None and bool(torch.is_tensor(x))
+
+
+def _host(x: Any) -> Any:
+    """x, or a torch tensor on any device as a numpy array in host memory."""
+    if not _is_tensor(x):
+        return x
+    t = x.detach().cpu()
+    if t.is_floating_point() and t.dtype != sys.modules["torch"].float64:
+        t = t.float()      # numpy has no bfloat16
+    return t.numpy()
+
+
+def _column(vals: Any, j: int, rows: np.ndarray | None) -> np.ndarray:
+    """Column j of a (rows, columns) array or torch tensor as float32 in host memory, at
+    *rows* (all when None). A tensor is copied one column at a time."""
+    if _is_tensor(vals):
+        torch = sys.modules["torch"]
+        col: np.ndarray = vals[:, j].to("cpu", torch.float32).numpy()
+    else:
+        col = vals[:, j]
+    return col if rows is None else col[rows]
+
+
+def _dense_bin_columns(starts: np.ndarray, ends: np.ndarray, vals: Any,
+                       binsize: int, chrom_size: int, rows: np.ndarray | None = None) -> Iterable[np.ndarray]:
+    """The Dense bins of one chromosome for each column of *vals* (a row per interval, or
+    with *rows* the rows of the intervals; a numpy array or a torch tensor): each bin is the
+    mean of the values weighted by their overlap with it, NaN where no value covers it (as
+    gtrack_create_dense with defval NaN), except that an infinite value is dropped, as NaN is,
+    where gtrack_create_dense makes NaN of every bin it covers."""
     num_bins = math.ceil(chrom_size / binsize)
     aligned = (
         len(starts) > 0
         and not (starts % binsize).any()
-        and bool(((ends == starts + binsize) | (ends == chrom_size)).all())
+        # only an interval in the last bin may end short of the next bin (the chromosome end)
+        and bool(((ends == starts + binsize)
+                  | ((ends == chrom_size) & (starts == (num_bins - 1) * binsize))).all())
         and bool((np.diff(starts) > 0).all())
     )
     if aligned:   # one interval per bin: nothing to average
         bins = starts // binsize
         for j in range(vals.shape[1]):
             dense = np.full(num_bins, np.nan, dtype=np.float32)
-            dense[bins] = vals[:, j]
+            dense[bins] = _column(vals, j, rows)
             dense[np.isinf(dense)] = np.nan
             yield dense
         return
@@ -2143,7 +2234,7 @@ def _dense_bin_columns(starts: np.ndarray, ends: np.ndarray, vals: np.ndarray,
     overlap = (np.minimum(ends[interval], (bins + 1) * binsize)
                - np.maximum(starts[interval], bins * binsize)).astype(np.float64)
     for j in range(vals.shape[1]):
-        col = vals[:, j].astype(np.float64)
+        col = _column(vals, j, rows).astype(np.float64)
         col[np.isinf(col)] = np.nan   # an Inf would spread over a whole bin
         col = col[interval]
         ok = ~np.isnan(col)
@@ -2156,9 +2247,10 @@ def _dense_bin_columns(starts: np.ndarray, ends: np.ndarray, vals: np.ndarray,
 class _TrackWriter:
     """What :func:`gtrack_writer` yields. Only ``write`` is public."""
 
-    def __init__(self, tracks: list[str], staging: list[Path], binsize: int) -> None:
+    def __init__(self, tracks: list[str], staging: list[Path], binsize: int, groot: str | None = None) -> None:
         from .intervals import gintervals_all
 
+        self._groot = groot
         self._tracks = tracks
         self._staging = staging
         self._binsize = binsize
@@ -2186,16 +2278,20 @@ class _TrackWriter:
             bin gets the mean of the values weighted by their overlap with it, and bins
             no value covers are NaN. An interval that ends past the chromosome end is
             clipped.
-        values : array-like of float
+        values : array-like of float or torch tensor
             One row per interval and one column per track, in the order of the tracks.
             A writer of one track also takes a 1D array. NaN is a missing value;
-            infinite values are written as NaN.
+            infinite values are written as NaN. A torch tensor may be on any device
+            (a GPU's predictions): it is copied to host memory one column at a time, as
+            float32. ``starts`` and ``ends`` may be tensors too.
 
         Raises
         ------
         ValueError
-            If the chromosome was already written, or the shapes do not match.
+            If the chromosome was already written, the shapes do not match, or an interval
+            starts after its end (an empty interval, start equal to end, is skipped).
         """
+        _check_writer_root(self._groot)
         try:
             name = str(_pymisha.pm_normalize_chroms([str(chrom)])[0])
         except (_pymisha.error, IndexError):
@@ -2209,24 +2305,36 @@ class _TrackWriter:
         if name in self._written:
             raise ValueError(f"chromosome {name} was already written")
         size = self._sizes[name]
-        starts = np.asarray(starts, dtype=np.int64)
-        ends = np.minimum(np.asarray(ends, dtype=np.int64), size)
-        vals = np.asarray(values, dtype=np.float32)
+        starts = np.asarray(_host(starts), dtype=np.int64)
+        ends = np.asarray(_host(ends), dtype=np.int64)
+        if starts.shape == ends.shape and (starts > ends).any():
+            i = int(np.flatnonzero(starts > ends)[0])
+            raise ValueError(f"Interval ({name}, {starts[i]}, {ends[i]}): start coordinate must be lesser than "
+                             "end coordinate. misha uses 0-based, half-open [start, end) coordinates; if your "
+                             "input is 1-based (GFF/GTF/VCF), subtract 1 from start.")
+        ends = np.minimum(ends, size)
+        # a tensor stays where it is and is copied to host memory a column at a time
+        vals = values.detach() if _is_tensor(values) else np.asarray(values, dtype=np.float32)
         if vals.ndim == 1:
             vals = vals[:, None]
         if starts.ndim != 1 or starts.shape != ends.shape:
             raise ValueError("starts and ends must be 1D arrays of one length")
-        if vals.ndim != 2 or vals.shape != (len(starts), len(self._tracks)):
+        if vals.ndim != 2 or tuple(vals.shape) != (len(starts), len(self._tracks)):
             raise ValueError(
                 f"values must have a row per interval and a column per track "
-                f"({len(starts)} intervals, {len(self._tracks)} tracks); got shape {vals.shape}"
+                f"({len(starts)} intervals, {len(self._tracks)} tracks); got shape {tuple(vals.shape)}"
             )
         if len(starts) and int(starts.min()) < 0:
             raise ValueError("starts must not be negative")
         keep = ends > starts
-        if not keep.all():   # vals is copied only when rows are dropped
-            starts, ends, vals = starts[keep], ends[keep], vals[keep]
-        self._write_dense(name, _dense_bin_columns(starts, ends, vals, self._binsize, size))
+        rows = None
+        if not keep.all():   # vals is copied only when rows are dropped, a tensor never
+            starts, ends = starts[keep], ends[keep]
+            if _is_tensor(vals):
+                rows = np.flatnonzero(keep)
+            else:
+                vals = vals[keep]
+        self._write_dense(name, _dense_bin_columns(starts, ends, vals, self._binsize, size, rows))
 
     def _write_dense(self, name: str, columns: Iterable[np.ndarray]) -> None:
         """Write a chromosome from float32 columns already on the track's bins, one per
@@ -2241,6 +2349,30 @@ class _TrackWriter:
             if chrom not in self._written:
                 empty = np.full(math.ceil(size / self._binsize), np.nan, dtype=np.float32)
                 self._save(chrom, [empty] * len(self._tracks))
+
+
+def _check_writer_root(groot: str | None) -> None:
+    """Refuse a write or close of a writer while another database than its own is the working one."""
+    if groot is not None and groot != _shared._GROOT:
+        raise ValueError(f"the writer was created in the database {groot}, but the working database is "
+                         f'{_shared._GROOT or "not set"}: call gsetroot("{groot}") before writing to or closing it')
+
+
+@contextlib.contextmanager
+def _at_gwd(gwd: str | None):
+    """The working directory set to gwd for the block (the names of a writer's tracks are relative
+    to the directory it was created in), and back after it."""
+    cur = _shared._GWD
+    if gwd is None or cur is None or cur == gwd:
+        yield
+        return
+    from .db import _set_gwd
+
+    _set_gwd(gwd)
+    try:
+        yield
+    finally:
+        _set_gwd(cur)
 
 
 @contextlib.contextmanager
@@ -2259,6 +2391,12 @@ def gtrack_writer(
     chromosome and only that chromosome is held in memory. The tracks appear together
     when the block ends. If the block raises, no track is created and tracks that
     were to be overwritten are left as they were.
+
+    The track names are relative to the directory (:func:`gdir_cd`) the writer was
+    created in, wherever the block ends. ``write`` and the end of the block need the
+    writer's database to be the working one: after :func:`gsetroot` to another
+    database ``write`` raises (and works again once its database is set back), and a
+    block that ends then raises and creates no track.
 
     Parameters
     ----------
@@ -2325,6 +2463,7 @@ def gtrack_writer(
         raise ValueError("attrs must be a dict of attribute name -> value")
 
     root = _target_root()
+    groot, gwd = _shared._GROOT, _shared._GWD     # the names are relative to the directory gwd
     finals = [_track_dir_for_create(t) for t in names]
     # Old tracks a writer killed during its swap left under their hidden names: back in
     # place if the track is missing, removed at the end of this write otherwise
@@ -2354,8 +2493,15 @@ def gtrack_writer(
                 parent.mkdir(parents=True, exist_ok=True)
             for stage_dir in staging:
                 stage_dir.mkdir()
-        writer = _TrackWriter(names, staging, binsize)
+        writer = _TrackWriter(names, staging, binsize, groot)
         yield writer
+        if groot != _shared._GROOT:
+            names_shown = ", ".join(names)
+            raise ValueError(f"the gtrack_writer block ended while the working database is "
+                             f'{_shared._GROOT or "not set"}, not the writer\'s database {groot}: the '
+                             f"track{'s' if len(names) > 1 else ''} {names_shown} "
+                             f"{'were' if len(names) > 1 else 'was'} not created. End the block while "
+                             f"{groot} is the working database")
         # read here, so that the block can fill in values it computes while writing
         track_attrs: list[dict[str, str]] = []
         for t in names:
@@ -2374,11 +2520,12 @@ def gtrack_writer(
                 os.rename(stage_dir, final)
                 _fsync_dir(final.parent)
                 _shared._invalidate_dir_cache(final)
-            _pm_dbreload(root, tracks=names)
-            if _db_is_indexed(root):
-                for name in names:
-                    _index_created_track(name, remove_old=True)
+            with _at_gwd(gwd):
                 _pm_dbreload(root, tracks=names)
+                if _db_is_indexed(root):
+                    for name in names:
+                        _index_created_track(name, remove_old=True)
+                    _pm_dbreload(root, tracks=names)
     except BaseException:
         # BaseException: an interrupt must not leave part of the tracks behind either
         for stage_dir in staging:
@@ -2390,9 +2537,10 @@ def gtrack_writer(
             if os.path.lexists(asides[i]):
                 os.rename(asides[i], finals[i])
             _shared._invalidate_dir_cache(finals[i])
-        if swapped:
+        if swapped and groot == _shared._GROOT:
             try:
-                _pm_dbreload(root, tracks=[names[i] for i in swapped])
+                with _at_gwd(gwd):
+                    _pm_dbreload(root, tracks=[names[i] for i in swapped])
             except Exception:
                 _logger.warning("could not reload the database after a failed write of %s",
                                 names, exc_info=True)
@@ -2603,14 +2751,22 @@ def gtrack_smooth(
     all_intervs = gintervals_all()
 
     # Determine iterator: if None, infer from the expression (use track name as iterator)
-    iter_val = iterator
-    if iter_val is None:
-        # Try to infer from expression - use expr as iterator policy
-        # The C++ scanner will resolve the track's bin size
-        iter_val = 0  # Let C++ determine from expression
-
     # Handle DataFrame-as-iterator
-    all_intervs, iter_val, _itr_id_map = _preprocess_intervals_iterator(all_intervs, iter_val)
+    all_intervs, iter_val, _itr_id_map = _preprocess_intervals_iterator(all_intervs, iterator)
+    if iter_val is None:
+        # an expression of virtual tracks only takes the bin size of their Dense sources, as R's;
+        # otherwise the C++ scanner infers the iterator from the expression
+        from .expr import _parse_expr_vars
+        from .extract import _check_dense_bin_sizes, _infer_iterator_from_vtracks
+
+        _, trks, vts, _ = _parse_expr_vars(str(expr), _shared._track_names_set(), set(_shared._VTRACKS))
+        if vts:
+            _check_dense_bin_sizes([str(expr)], vts)
+        if vts and not trks:
+            inferred = _infer_iterator_from_vtracks(vts)
+            iter_val = inferred if isinstance(inferred, int) else None
+        if iter_val is None:
+            iter_val = 0
 
     vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_smooth")
 
@@ -2682,6 +2838,7 @@ def gtrack_create(
     expr: str,
     iterator: Any = None,
     band: tuple[int, int] | None = None,
+    device: Any = None,
 ) -> None:
     """
     Create a track from a track expression.
@@ -2709,7 +2866,14 @@ def gtrack_create(
         value.
     band : tuple or None, optional
         Diagonal band ``(d1, d2)`` for 2D track creation.  When provided,
-        only contacts where ``d1 <= (x - y) < d2`` are stored.
+        only contacts where ``d1 <= (x - y) < d2`` are stored. With a 1D
+        iterator it raises ``ValueError``; R misha ignores it.
+    device : str or torch.device, optional
+        Evaluate the expression with torch on this device (``"cuda"``, ``"cpu"``), as
+        ``gextract(..., device=)`` does, and write the same track. A 2D iterator raises
+        ``NotImplementedError`` and ``band`` raises ``ValueError``. The expression cannot
+        use variables of the caller, which the CPU path reads (``UnsafeExpressionError``).
+        Default None: the CPU path.
 
     Returns
     -------
@@ -2738,7 +2902,7 @@ def gtrack_create(
     >>> pm.gtrack_info("mixed")  # doctest: +SKIP
     >>> pm.gtrack_rm("mixed", force=True)  # doctest: +SKIP
     """
-    from .intervals import _gintervals_2d_all, gintervals_all
+    from .intervals import gintervals_all
 
     _checkroot()
     if expr is None:
@@ -2747,10 +2911,28 @@ def gtrack_create(
     created_by = (f'gtrack.create("{track}", description, {str(expr)!r}, '
                   f'iterator={_r_deparse_iterator(iterator)})')
 
+    from .expr import _expr_is_2d, _parse_expr_vars
+    _, _trks, _vts, _ = _parse_expr_vars(str(expr), _shared._track_names_set(), set(_shared._VTRACKS))
+    if iterator is None and not _trks and not _vts:
+        from .extract import _check_implicit_iterator
+
+        _check_implicit_iterator([str(expr)])   # R's error for an expression with no track
+
     # A 2D iterator - given, or the rectangles of the expression's 2D track:
     # evaluate the expression over the 2D genome and write a RECTS track (R's
     # gtrack.create with a 2D iterator).
-    from .expr import _expr_is_2d
+    if device is not None:
+        if band is not None:
+            raise ValueError("gtrack_create(device=...) does not support band")
+        if _expr_is_2d(expr, iterator):
+            raise NotImplementedError("gtrack_create(device=...) does not support a 2D iterator")
+        from . import _gpu_funcs
+
+        with _atomic_track_create(track) as tmp_dir:
+            _gpu_funcs.track_create(tmp_dir, str(expr), iterator, device)
+        _gtrack_create_finish(track, description, created_by)
+        return
+
     if _expr_is_2d(expr, iterator):
         _gtrack_create_2d_from_expr(track, description, str(expr), iterator, band)
         attrs = _load_track_attributes(track)
@@ -2759,32 +2941,8 @@ def gtrack_create(
         return
 
     if band is not None:
-        from .extract import _validate_band
-        band = _validate_band(band)
-        # A band keeps only intra-chromosomal pairs, so build only those.
-        all_intervs = _gintervals_2d_all("diagonal")
-        if all_intervs is None or len(all_intervs) == 0:
-            raise ValueError(
-                "band requires a genome with 2D intervals "
-                "(no 2D intervals available)"
-            )
-        from .intervals import gintervals_2d_band_intersect
-        banded = gintervals_2d_band_intersect(all_intervs, band)
-        if banded is None or len(banded) == 0:
-            raise ValueError("band filter produced no 2D intervals")
-        import pandas as _pd
-        axis1 = banded[["chrom1", "start1", "end1"]].rename(
-            columns={"chrom1": "chrom", "start1": "start", "end1": "end"}
-        )
-        axis2 = banded[["chrom2", "start2", "end2"]].rename(
-            columns={"chrom2": "chrom", "start2": "start", "end2": "end"}
-        )
-        from .intervals import gintervals_canonic
-        all_intervs = gintervals_canonic(
-            _pd.concat([axis1, axis2], ignore_index=True)
-        )
-    else:
-        all_intervs = gintervals_all()
+        raise ValueError("band parameter is only supported with 2D intervals")
+    all_intervs = gintervals_all()
 
     # Handle DataFrame-as-iterator
     all_intervs, iterator, _itr_id_map = _preprocess_intervals_iterator(all_intervs, iterator)
@@ -2793,13 +2951,16 @@ def gtrack_create(
         # an expression of virtual tracks only iterates as R's does: a value
         # vtrack by its source track's bins; a sequence vtrack is an error
         from .expr import _find_vtracks_in_expr, _parse_expr_vars
-        from .extract import _default_vtrack_iterator
+        from .extract import _check_dense_bin_sizes, _check_df_vtrack_iterator, _default_vtrack_iterator
 
         vts = _find_vtracks_in_expr(str(expr))
         if vts:
             _, trks, _, _ = _parse_expr_vars(str(expr), _shared._track_names_set(), set(_shared._VTRACKS))
+            _check_dense_bin_sizes([str(expr)], vts)
             if not trks:
                 all_intervs, iterator = _default_vtrack_iterator(all_intervs, None, [str(expr)], vts)
+                if iterator is None:
+                    _check_df_vtrack_iterator([str(expr)], vts)
 
     vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
 
@@ -2807,7 +2968,12 @@ def gtrack_create(
         _pymisha.pm_track_create_expr(
             track, str(expr), _df2pymisha(all_intervs), iterator, _shared.CONFIG, vtracks_dict
         )
+    _gtrack_create_finish(track, description, created_by)
 
+
+def _gtrack_create_finish(track: str, description: str, created_by: str) -> None:
+    """gtrack_create's steps after the track's files are written: attributes, and the index of
+    an indexed database."""
     try:
         _pm_dbreload(_target_root(), tracks=[track])
         _set_created_attrs(track, description, created_by)
@@ -2967,6 +3133,7 @@ def gtrack_create_pwm_energy(
     from .intervals import gintervals_all
 
     _checkroot()
+    _shared._check_writable()
 
     if track is None or description is None or pssmset is None or pssmid is None or prior is None or iterator is None:
         raise ValueError(
@@ -3374,6 +3541,7 @@ def gtrack_import_set(
     >>> #     pm.gtrack_import_set("Batch", "/data/*.bw", binsize=100, track_prefix="bw.")
     """
     _checkroot()
+    _shared._check_writable()
     if description is None:
         raise ValueError("description cannot be None")
     if path is None:
@@ -3945,7 +4113,7 @@ def gtrack_mv(src: str, dest: str) -> None:
 
 
 _TRACK_INTERNAL_FILES = frozenset(
-    {"track.idx", "track.dat", ".attributes", "vars", ".meta"}
+    {"track.idx", "track.dat", ".attributes", "vars", ".meta", ".colnames"}
 )
 
 
@@ -6323,8 +6491,9 @@ def gtrack_array_create(
     description : str
         Human-readable description (stored as a track attribute).
     intervals : pandas.DataFrame
-        ``chrom, start, end`` rows. Must be sorted within each chromosome
-        and non-overlapping (R's array-track invariant).
+        ``chrom, start, end`` rows, in any order. They must not overlap
+        (R's array-track invariant). An interval whose values are all NaN is
+        not stored, as in R.
     values : array_like of shape (n_intervals, n_cols)
         Float values. ``NaN`` is treated as "missing" and stored sparsely
         (matching the R format - NaN cells are not written).
@@ -6379,25 +6548,35 @@ def gtrack_array_create(
             "intervals contains rows mapping to unknown chromosomes"
         )
 
-    # Sort within chromosome.
-    ivs["_row"] = np.arange(len(ivs))
-    ivs_sorted = ivs.sort_values(["chrom", "start"], kind="mergesort").reset_index(drop=True)
-    row_order = ivs_sorted["_row"].to_numpy()
-    values_sorted = values_arr[row_order]
+    # As R's garrays_create: the intervals in genome order (chromosome, then start), refused if
+    # two overlap; an interval whose values are all NaN is left out; a file for every chromosome
+    from .intervals import gintervals_all
 
+    chrom_order = [str(c) for c in gintervals_all()["chrom"].tolist()]
+    cid = ivs["chrom"].astype(str).map({c: i for i, c in enumerate(chrom_order)}).to_numpy(np.int64)
+    starts_all = ivs["start"].to_numpy(np.int64)
+    ends_all = ivs["end"].to_numpy(np.int64)
+    order = np.lexsort((starts_all, cid))
+    cid, starts_all, ends_all = cid[order], starts_all[order], ends_all[order]
+    values_sorted = values_arr[order]
+    over = np.flatnonzero((cid[1:] == cid[:-1]) & (ends_all[:-1] > starts_all[1:]))
+    if len(over):
+        i = int(over[0])
+        raise ValueError(
+            f"Intervals ({chrom_order[cid[i]]}, {starts_all[i]}, {ends_all[i]}) and "
+            f"({chrom_order[cid[i + 1]]}, {starts_all[i + 1]}, {ends_all[i + 1]}) overlap: "
+            "the intervals of an array track must not overlap"
+        )
+    keep = ~np.isnan(values_sorted).all(axis=1)
+    cid, starts_all, ends_all, values_sorted = cid[keep], starts_all[keep], ends_all[keep], values_sorted[keep]
     with _atomic_track_create(track) as track_dir:
         track_dir.mkdir(parents=True, exist_ok=True)
-        # vars subdir is part of the standard track layout
-        (track_dir / "vars").mkdir(exist_ok=True)
         write_colnames(track_dir, list(colnames))
-        for chrom, group in ivs_sorted.groupby("chrom", sort=False):
-            chrom_path = track_dir / str(chrom)
-            starts = group["start"].to_numpy(dtype=np.int64)
-            ends = group["end"].to_numpy(dtype=np.int64)
-            block_rows = values_sorted[group.index.to_numpy()]
-            blocks = build_value_blocks(block_rows)
-            write_chrom_file(chrom_path, starts, ends, blocks)
-
+        bounds = np.searchsorted(cid, np.arange(len(chrom_order) + 1))
+        for i, chrom in enumerate(chrom_order):
+            a, b = int(bounds[i]), int(bounds[i + 1])
+            write_chrom_file(track_dir / chrom, starts_all[a:b], ends_all[a:b],
+                             build_value_blocks(values_sorted[a:b]))
     # List the new track, then set attrs. It was written through _atomic_track_create(), i.e.
     # _target_root() (_UROOT if set, else _GROOT) - not necessarily _GROOT.
     _pm_dbreload(_target_root(), tracks=[track])
@@ -6409,6 +6588,8 @@ def gtrack_array_create(
             f"values, colnames=[{', '.join(repr(n) for n in colnames)}])"
         ),
     )
+    if _db_is_indexed(_shared._GROOT):
+        _index_created_track(track, remove_old=True)
 
 
 def gtrack_array_import(

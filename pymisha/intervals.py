@@ -33,14 +33,20 @@ from ._log import get_logger, user_stacklevel
 from ._name_validation import validate_dotted_name
 from ._shared import (
     CONFIG,
+    _canonic_scope,
     _check_flag,
     _check_intervals_strand,
+    _check_result_size,
     _check_strand_column,
     _checkroot,
     _chrom_names,
     _config_limit,
     _config_no_mt,
     _df2pymisha,
+    _import_batches,
+    _import_fields,
+    _import_text,
+    _no_max_data_size,
     _numpy,
     _object_chroms,
     _pandas,
@@ -1478,27 +1484,28 @@ def gintervals_from_bed(path: str | Path, has_strand: bool = False) -> pd.DataFr
         raise FileNotFoundError(path)
 
     rows: list[Any] = []
-    with path.open() as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split()
-            if len(parts) < 3:
-                continue
-            chrom = parts[0]
-            start = int(parts[1])
-            end = int(parts[2])
-            strand = 0
-            if has_strand and len(parts) >= 6:
-                if parts[5] == "+":
-                    strand = 1
-                elif parts[5] == "-":
-                    strand = -1
-            if has_strand:
-                rows.append((chrom, start, end, strand))
-            else:
-                rows.append((chrom, start, end))
+    with path.open(encoding="utf-8", errors="surrogateescape") as fh:
+        for lines, utf8 in _import_batches(fh):
+            for line in lines:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split() if utf8 else _import_fields(line, None, (0,))
+                if len(parts) < 3:
+                    continue
+                chrom = parts[0]
+                start = int(parts[1])
+                end = int(parts[2])
+                strand = 0
+                if has_strand and len(parts) >= 6:
+                    if parts[5] == "+":
+                        strand = 1
+                    elif parts[5] == "-":
+                        strand = -1
+                if has_strand:
+                    rows.append((chrom, start, end, strand))
+                else:
+                    rows.append((chrom, start, end))
 
     if not rows:
         return None
@@ -1507,10 +1514,11 @@ def gintervals_from_bed(path: str | Path, has_strand: bool = False) -> pd.DataFr
 
 
 def _open_text_for_import(path: Path) -> IO[str]:
-    """Open a BED/GFF/VCF file as text, transparently handling .gz."""
+    """Open a BED/GFF/VCF file as text, transparently handling .gz; bytes that are not UTF-8
+    are read with errors="surrogateescape", for _import_fields."""
     if str(path).endswith(".gz"):
-        return cast(IO[str], gzip.open(path, "rt"))
-    return path.open("rt")
+        return cast(IO[str], gzip.open(path, "rt", encoding="utf-8", errors="surrogateescape"))
+    return path.open("rt", encoding="utf-8", errors="surrogateescape")
 
 
 def _read_table_filtered(path: Path, header_pattern: re.Pattern[str]) -> pd.DataFrame:
@@ -1521,17 +1529,18 @@ def _read_table_filtered(path: Path, header_pattern: re.Pattern[str]) -> pd.Data
     rows: list[list[str]] = []
     max_cols = 0
     with _open_text_for_import(path) as fh:
-        for raw in fh:
-            line = raw.rstrip("\n").rstrip("\r")
-            if not line:
-                continue
-            first = line.split("\t", 1)[0].strip()
-            if header_pattern.match(first):
-                continue
-            parts = line.split("\t")
-            rows.append(parts)
-            if len(parts) > max_cols:
-                max_cols = len(parts)
+        for lines, utf8 in _import_batches(fh):
+            for raw in lines:
+                line = raw.rstrip("\n").rstrip("\r")
+                if not line:
+                    continue
+                first = line.split("\t", 1)[0].strip()
+                if header_pattern.match(first):
+                    continue
+                parts = line.split("\t") if utf8 else _import_fields(line, "\t", (0,))
+                rows.append(parts)
+                if len(parts) > max_cols:
+                    max_cols = len(parts)
     if not rows:
         return _pandas.DataFrame()
     for r in rows:
@@ -4542,6 +4551,7 @@ def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
         raise ValueError(f"Intervals set '{intervals_set}' already exists")
     _check_intervals_strand(intervals)
 
+    _shared._check_writable("save interval sets")
     # written under the working directory (gdir_cd), as R misha does
     path_part = intervals_set.replace(".", "/")
     interv_path = Path(_shared._names_dir()) / f"{path_part}.interv"
@@ -4560,6 +4570,15 @@ def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
             "Intervals must have 'chrom', 'start', 'end' columns (1D) "
             "or 'chrom1', 'start1', 'end1', 'chrom2', 'start2', 'end2' columns (2D)"
         )
+
+    # a chain source name that is not UTF-8 is loaded as its bytes escaped plus a space
+    # (_import_chrom): that form is not the name, so it is not saved
+    if "chromsrc" in intervals.columns:
+        src = intervals["chromsrc"].astype(str)
+        bad = src[src.str.endswith(" ") & src.str.contains(r"\\x[89a-f][0-9a-f]")]
+        if len(bad):
+            raise ValueError(f"Chromosome name {bad.iloc[0]!r} in column 'chromsrc' is not UTF-8 text "
+                             "(its bytes are shown escaped); it cannot be saved")
 
     # Prepare DataFrame for saving
     df = intervals.copy()
@@ -4860,7 +4879,7 @@ def gintervals_mapply(
         ``**kwargs`` or an explicit ``gapply_intervals`` parameter.
     band : (int, int), optional
         2D-band filter for 2D track expressions. Forwarded to
-        :func:`gextract`.
+        :func:`gextract`. With 1D intervals it raises ``ValueError``; R misha ignores it.
 
     Returns
     -------
@@ -5779,7 +5798,8 @@ def giterator_intervals(
     band : tuple of (int, int), optional
         Diagonal band ``(d1, d2)`` restricting a 2D iterator to rectangles
         whose offset from the diagonal lies within the band (as in
-        :func:`gextract`). Ignored for 1D iterators.
+        :func:`gextract`). With 1D intervals it raises ``ValueError``; R
+        misha ignores it.
     intervals_set_out : str, optional
         If given, save the resulting iterator intervals as a named interval
         set under this name and return ``None`` instead of a DataFrame
@@ -5833,21 +5853,102 @@ def giterator_intervals(
         )
     _checkroot()
     _check_flag(interval_relative, "interval_relative", "interval_relative must be True or False")
+    from .expr import _caller_namespace
+
+    caller_ns = _caller_namespace(depth=1)
+    if expr is not None and not interval_relative:   # R does not scan expr for relative bins
+        if iterator is None:
+            from .extract import _check_dim_vtrack_implicit_iterator, _check_implicit_iterator
+
+            _check_implicit_iterator([expr])
+            _check_dim_vtrack_implicit_iterator([expr], intervals, iterator)
+        _check_iterator_expr(expr, iterator, caller_ns)
 
     if intervals_set_out is not None:
-        df = giterator_intervals(expr, intervals, iterator, band, None, interval_relative, partial_bins)
-        if df is None or len(df) == 0:
-            # as R: an empty set, of the iterator's dimension
-            from .expr import _expr_is_2d
-            is_2d = _expr_is_2d(expr if expr is not None else [], iterator) or _is_2d_intervals_df(intervals)
-            df = _pandas.DataFrame({c: [] for c in (
-                ["chrom1", "start1", "end1", "chrom2", "start2", "end2"] if is_2d else ["chrom", "start", "end"])})
-        gintervals_save(df, intervals_set_out)
+        from .expr import _expr_is_2d
+        from .extract import _save_intervals_set_out
+
+        with _no_max_data_size():   # limits each chromosome of the set (_save_intervals_set_out)
+            df = _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative, partial_bins,
+                                           caller_ns)
+        # as R: an empty set, of the iterator's dimension
+        is_2d = _expr_is_2d(expr if expr is not None else [], iterator) or _is_2d_intervals_df(intervals)
+        _save_intervals_set_out(df, intervals_set_out, ["chrom1", "start1", "end1", "chrom2", "start2", "end2"]
+                                if is_2d else ["chrom", "start", "end"])
         return None
 
+    df = _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative, partial_bins, caller_ns)
+    if df is not None and "chrom1" in df.columns:
+        _check_result_size(len(df))     # as R; a 1D result is limited by the C++ iteration
+    return df
+
+
+def _check_iterator_expr(expr: str, iterator: Any, caller_ns: dict[str, Any]) -> None:
+    """The errors of R's scan of expr over the iterator, with no data read, in R's order: an
+    iterator name that is not a track or an intervals set; a 2D track with a 1D iterator, a 1D
+    track with a 2D one (not checked with no iterator over a 2D expression), a virtual track with
+    a dimension projection with a 1D iterator; a syntax error; a name that is not a track, a
+    virtual track, a variable of caller_ns or an allowed function."""
+    from . import _shared
+    from ._safe_eval import UnsafeExpressionError, compile_safe_expression
+    from .expr import _expr_is_2d, _expr_safe_name, _parse_expr_vars, _resolve_user_vars
+    from .extract import _dim_vtrack_1d_message, _resolve_2d_vtrack_source, _unknown_iterator_error
+    from .tracks import _track_dims as _dims
+    from .tracks import gtrack_exists
+
+    expr_eval, trks, vts, _ = _parse_expr_vars(expr, _shared._track_names_set(), set(_shared._VTRACKS))
+
+    iter_2d: bool | None
+    if iterator is None:
+        iter_2d = None if _expr_is_2d(expr) else False
+    elif isinstance(iterator, numbers.Number) and not isinstance(iterator, bool):
+        iter_2d = False
+    elif isinstance(iterator, pd.DataFrame):
+        iter_2d = "chrom1" in iterator.columns
+    elif isinstance(iterator, str):
+        if gtrack_exists(iterator):
+            iter_2d = _dims(iterator) == 2
+        elif gintervals_exists(iterator):
+            iter_2d = _expr_is_2d([], iterator)
+        else:
+            raise _unknown_iterator_error(iterator)
+    else:
+        iter_2d = _expr_is_2d([], iterator)
+
+    if iter_2d is not None:
+        for t in sorted(trks):
+            if iter_2d and _dims(t) != 2:
+                raise ValueError(f"2D iterator is applied to a 1D track {t} without explicit dimension projection")
+            if not iter_2d and _dims(t) == 2:
+                raise _pymisha.error(f"1D iterator is applied to a 2D track {t}")
+        for v in sorted(vts):
+            cfg = _shared._VTRACKS[v]
+            src = cfg.get("src")
+            if iter_2d and not cfg.get("dim"):
+                _resolve_2d_vtrack_source(v)
+            elif not iter_2d and cfg.get("dim"):
+                raise ValueError(_dim_vtrack_1d_message(v))
+            elif not iter_2d and isinstance(src, str) and gtrack_exists(src) and _dims(src) == 2:
+                raise ValueError(f"Virtual track {v}: 1D iterator is applied to a 2D track {src}")
+
+    names = {*(_expr_safe_name(t) for t in trks), *(_expr_safe_name(v) for v in vts)}
+    if expr_eval in names:
+        return      # a track or a virtual track alone
+    user_vars = _resolve_user_vars(expr_eval, caller_ns)
+    allowed = {"np", "numpy", "CHROM", "START", "END", *user_vars, *names}
+    try:
+        compile_safe_expression(expr_eval, allowed)
+    except UnsafeExpressionError as exc:
+        raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
+
+
+def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative, partial_bins, caller_ns):
+    """giterator_intervals' rows (with intervals_set_out None); caller_ns holds the variables of
+    the expression."""
     # CartesianGrid 2D iterator: enumerate the grid cells over the 2D scope
     # (R's giterator.intervals(expr, scope, iterator = cartesian_grid[, band])).
     from ._iterator_policy import CartesianGridSpec
+    from .expr import _expr_is_2d
     if isinstance(iterator, CartesianGridSpec):
         return _enumerate_cartesian_grid_cells(iterator, intervals, band=band)
 
@@ -5876,6 +5977,16 @@ def giterator_intervals(
             # resolved by the 2D branch below (dims==2) or by
             # _preprocess_intervals_iterator (1D sparse/array -> its intervals).
             itr = int(float(bin_size)) if bin_size is not None else expr
+        elif isinstance(expr, str) and _expr_is_2d(expr):
+            # a 2D expression: the rectangles of its scan, gextract's (below)
+            itr = expr
+        elif isinstance(expr, str):
+            # an expression: gextract's implicit iterator (a bin size or a Sparse/Array track)
+            from .extract import _implicit_iterator
+            itr = _implicit_iterator([expr])
+            if itr is None:
+                raise ValueError(f'Cannot implicitly determine iterator policy:\ntrack expression "{expr}" '
+                                 "does not contain any tracks.")
         if itr is None:
             raise ValueError(
                 "Could not determine iterator from expression. "
@@ -5889,8 +6000,9 @@ def giterator_intervals(
     if isinstance(itr, str):
         from .tracks import gtrack_exists, gtrack_info
 
-        if gtrack_exists(itr):
-            info = gtrack_info(itr)
+        expr_2d = iterator is None and itr == expr and not gtrack_exists(itr) and _expr_is_2d(expr)
+        if gtrack_exists(itr) or expr_2d:
+            info = {"dimensions": 2} if expr_2d else gtrack_info(itr)
             dims = int(info.get("dimensions", 1) or 1)
             if dims == 2:
                 from .extract import gextract
@@ -5914,7 +6026,8 @@ def giterator_intervals(
                 if not isinstance(intervals, _pandas.DataFrame) or "chrom1" not in intervals.columns:
                     raise ValueError("2D iterator is used along with 1D intervals")
 
-                res = gextract(itr, intervals=intervals, iterator=itr, band=band)
+                res = gextract(itr, intervals=intervals, iterator=None if expr_2d else itr, band=band,
+                               vars=caller_ns)
                 if res is None or len(res) == 0:
                     return None
                 cols = ["chrom1", "start1", "end1", "chrom2", "start2", "end2"]  # no intervalID, as R
@@ -5938,7 +6051,7 @@ def giterator_intervals(
             return None
 
     if len(intervals) == 0:
-        return None
+        return _empty_relative_bins(intervals, interval_relative)
 
     # A 2D interval-set name used as the iterator (e.g. "test.bigintervs_2d_5")
     # is loaded to its rectangles so the DataFrame branch below routes it through
@@ -5969,10 +6082,18 @@ def giterator_intervals(
             return None
         return units.drop(columns=["intervalID"], errors="ignore")  # as R
 
+    if band is not None and isinstance(intervals, _pandas.DataFrame) and not _is_2d_intervals_df(intervals):
+        raise ValueError("band parameter is only supported with 2D intervals")
+
     # Handle DataFrame-as-iterator
     intervals, itr, _itr_id_map = _preprocess_intervals_iterator(intervals, itr, canonic_scope=True)
     if isinstance(intervals, _pandas.DataFrame) and len(intervals) == 0:
-        return None
+        return _empty_relative_bins(intervals, interval_relative)
+    if (not interval_relative and not isinstance(itr, str) and itr != -1
+            and isinstance(intervals, _pandas.DataFrame) and not _is_2d_intervals_df(intervals)
+            and len(intervals) > 1):
+        _check_intervals_strand(intervals)   # read before merging, as R reads it
+        intervals = _canonic_scope(intervals)  # as R merges the scope (interval_relative bins each interval)
 
     with _config_no_mt(_itr_id_map) as _cfg:
         if interval_relative:
@@ -6007,6 +6128,15 @@ def giterator_intervals(
         df = df.drop(columns=["intervalID"], errors="ignore")
 
     return df
+
+
+def _empty_relative_bins(intervals: Any, interval_relative: bool) -> pd.DataFrame | None:
+    """giterator_intervals of an empty 1D scope: None, or with interval_relative R's frame of no
+    row with intervalID."""
+    if not interval_relative or _is_2d_intervals_df(intervals):
+        return None
+    return _pandas.DataFrame({"chrom": _pandas.Series([], dtype=object),
+                              **{c: _pandas.Series([], dtype=_numpy.int64) for c in ("start", "end", "intervalID")}})
 
 
 def gintervals_rbind(*intervals: pd.DataFrame | str, intervals_set_out: str | None = None) -> pd.DataFrame | None:
@@ -7156,7 +7286,8 @@ def gintervals_rm(intervals_set: str, force: bool = False) -> None:
 def _open_genes_file(path_or_url: str) -> tuple[IO[str], str | None]:
     """Open a genes/annotations file, handling URLs, .gz, and plain files.
 
-    Returns an open text-mode file handle (caller must close).
+    Returns an open text-mode file handle (caller must close), which reads bytes that are not
+    UTF-8 with errors="surrogateescape", for _import_fields.
     Also returns a temporary directory path that must be cleaned up, or None.
     """
     tmpdir = None
@@ -7171,8 +7302,8 @@ def _open_genes_file(path_or_url: str) -> tuple[IO[str], str | None]:
 
     # Decompress if gzipped
     if filepath.endswith(".gz"):
-        return gzip.open(filepath, "rt"), tmpdir
-    return open(filepath), tmpdir  # noqa: SIM115
+        return gzip.open(filepath, "rt", encoding="utf-8", errors="surrogateescape"), tmpdir
+    return open(filepath, encoding="utf-8", errors="surrogateescape"), tmpdir  # noqa: SIM115
 
 
 def _parse_annots_file(annots_file: IO[str], num_annots: int) -> dict[str, list[str]]:
@@ -7186,7 +7317,7 @@ def _parse_annots_file(annots_file: IO[str], num_annots: int) -> dict[str, list[
     lineno = 0
     for raw_line in annots_file:
         lineno += 1
-        line = raw_line.rstrip("\n\r")
+        line = _import_text(raw_line.rstrip("\n\r"))
         if not line:
             continue
         fields = line.split("\t", num_annots)
@@ -7247,7 +7378,7 @@ def _parse_genes_file(
         line = raw_line.rstrip("\n\r")
         if not line:
             continue
-        fields = line.split("\t")
+        fields = _import_fields(line, "\t", (CHROM,))
         if len(fields) != NUM_COLS:
             raise ValueError(
                 f"Genes file, line {lineno}: expected {NUM_COLS} columns, "

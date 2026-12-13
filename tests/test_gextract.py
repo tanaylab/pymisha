@@ -288,3 +288,18 @@ class TestGextractIntervalsPositionTrackName:
             assert result is not None
         finally:
             pm.gintervals_rm(collision_name, force=True)
+
+
+def test_vtrack_on_sparse_track_iterates_its_intervals():
+    """R: a vtrack on a Sparse track, alone, with iterator=None iterates the track's intervals."""
+    pm.gvtrack_create("gextract_sparse_vt", "sparse_track", func="avg")
+    try:
+        scope = pm.gintervals(["chr1", "chr2"], [0, 1000], [20000, 30000])
+        expected = pm.gextract("sparse_track", scope)
+        got = pm.gextract("gextract_sparse_vt", scope)
+        assert len(got) == len(expected) > 2
+        np.testing.assert_array_equal(got[["start", "end", "intervalID"]].to_numpy(),
+                                      expected[["start", "end", "intervalID"]].to_numpy())
+        np.testing.assert_allclose(got["gextract_sparse_vt"], expected["sparse_track"])
+    finally:
+        pm.gvtrack_rm("gextract_sparse_vt")

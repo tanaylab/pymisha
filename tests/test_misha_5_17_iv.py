@@ -313,11 +313,12 @@ def test_the_file_suggestion_is_gextracts_only(monkeypatch):
 
 
 def test_gextract_still_reads_the_callers_variables():
-    factor = 3.0  # noqa: F841 (read by the expression)
+    factor = 3.0
     iv = pm.gintervals("chr1", 0, 1000)
 
     def inner():
         scale = 2.0  # noqa: F841 (read by the expression)
+        assert factor   # an enclosing variable is seen when the function uses it
         return pm.gextract("dense_track * scale * factor", iv, iterator=500)
 
     base = pm.gextract("dense_track", iv, iterator=500)["dense_track"].to_numpy()

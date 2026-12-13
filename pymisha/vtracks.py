@@ -1974,6 +1974,10 @@ def _compute_vtrack_values(
     dim = vtrack_config.get("dim")
     if dim is not None and dim != 0 and "chrom1" in intervals.columns:
         intervals = _project_intervals_by_dim(intervals, dim)
+    elif dim:
+        from .extract import _dim_vtrack_1d_message
+
+        raise ValueError(_dim_vtrack_1d_message(vtrack_name))
 
     payload = dict(vtrack_config)
     # an array-slice vtrack: the slice as the C++ spec keys; the vtrack's func, shifts and filter
@@ -2462,6 +2466,11 @@ def gvtrack_create(
     if func is None:
         func = _infer_default_vtrack_func(src)
     func_lc = str(func).lower()
+    if isinstance(params, _numpy.ndarray) and params.ndim == 0:
+        params = params.item()  # a 0-d array: its number
+    if (isinstance(params, (tuple, _numpy.ndarray)) and len(params) == 1
+            and isinstance(params[0], (int, float, _numpy.integer, _numpy.floating))):
+        params = float(params[0])  # the C++ reads a number or a list, not a tuple or an array
     _r_vtrack_checks(vtrack_name, src, func_lc, params)
     if func_lc in _EDIT_DISTANCE_FUNCS_MAX_EDITS or func_lc == "pwm.n_mutations":
         from .sequence import _check_max_edits

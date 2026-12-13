@@ -216,7 +216,7 @@ class TestGtrackArrayCreate:
             "start": [0, 50],
             "end":   [100, 150],
         })
-        with pytest.raises(ValueError, match="non-overlapping"):
+        with pytest.raises(ValueError, match="must not overlap"):
             pm.gtrack_array_create(
                 "test_arr_o", "o", ivs, np.array([[1.0], [2.0]]),
                 colnames=["a"],

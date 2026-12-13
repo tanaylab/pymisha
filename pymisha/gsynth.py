@@ -744,6 +744,7 @@ def _extract_bin_data(
     intervals: _pd.DataFrame | None,
     iterator: int | None,
     sample_bin_merge: list[_Any] | None = None,
+    device: _Any = None,
 ) -> tuple[
     _numpy.ndarray, _numpy.ndarray, _numpy.ndarray, list[float], _numpy.ndarray | None, list[int],
     _numpy.ndarray, _numpy.ndarray,
@@ -762,6 +763,9 @@ def _extract_bin_data(
         Optional sampling-time bin merge overrides, one per dimension.
         Each element is either ``None`` (use training-time bin_merge) or
         a list of merge-range dicts passed to :func:`gsynth_bin_map`.
+    device : str, torch.device or None
+        Evaluate the expressions with torch on this device (``gextract(device=)``); an
+        expression it does not support is evaluated by :func:`gextract`.
 
     Returns
     -------
@@ -818,7 +822,14 @@ def _extract_bin_data(
         dim_sizes.append(n_bins)
 
         # Extract track values using the iterator
-        df = gextract(expr, intervals=intervals, iterator=iterator)
+        df = None
+        if device is not None:
+            try:
+                df = gextract(expr, intervals=intervals, iterator=iterator, device=device)
+            except NotImplementedError:
+                device = None
+        if device is None:
+            df = gextract(expr, intervals=intervals, iterator=iterator)
         if df is None or len(df) == 0:
             raise ValueError(f"No data extracted for expression '{expr}'")
 
@@ -1552,6 +1563,9 @@ def gsynth_sample(
         seed of its own, drawn from *seed* (or numpy's generator): the
         sequences are the same whatever *allow_parallel* and *num_cores*,
         but differ from those of other chunks of the same intervals.
+        Calls with the same seed use the same random numbers, also with
+        different models, so their sequences are correlated: give each call
+        a seed of its own for independent draws.
     bin_merge : list, optional
         Sampling-time bin merge overrides, one element per model dimension.
         Each element is either ``None`` (use the training-time bin_merge)
@@ -1588,12 +1602,22 @@ def gsynth_sample(
         extraction; a single row of more bins than
         ``CONFIG['max_data_size']`` still exceeds it.
     device : str or torch.device, optional
-        Return the sequences as a torch tensor of codes on this device
-        (``"cuda"``, ``"cpu"``), shape ``(n, L)``, A=0, C=1, G=2, T=3 and N=4,
-        for example as the windows of :func:`gseq_extract_edited`.  The
-        intervals must have one length and *output* must be ``None``.  The
-        sequences are those of the same call without *device*: they are
-        sampled on the CPU and copied.
+        Sample with torch on this device (``"cuda"``, ``"cpu"``) and return
+        a tensor of codes there, shape ``(n, L)``, A=0, C=1, G=2, T=3 and
+        N=4, for example as the windows of :func:`gseq_extract_edited`.  The
+        intervals must have one length and lie inside their chromosomes, and
+        *output* must be ``None``.  The rows are in the order of the call
+        without *device* (genome order, the *n_samples* samples of an
+        interval one after the other) and follow the same rules: the bins,
+        *mask_copy*, *preserve_n* (an N or n of the reference is kept, as
+        N), *bin_merge* and *cell_merge*.  The draws
+        come from torch's generator seeded with *seed*, so they differ from
+        those of the C++ sampler without *device*, and from one device type
+        to another; on one device a seed gives the same sequences.  The
+        model's expressions are evaluated with ``gextract(device=)`` where it
+        supports them (Dense and Sparse tracks, most vtrack functions), else
+        by :func:`gextract` on the CPU (``kmer.frac``, for example).
+        *allow_parallel*, *num_cores* and *max_chunk_size* are not used.
 
     Returns
     -------
@@ -1601,6 +1625,35 @@ def gsynth_sample(
         List of nucleotide strings when *output* is ``None`` or
         *output_format* is ``"vector"``; a tensor with *device*.  ``None``
         otherwise (output is written to file).
+
+    Notes
+    -----
+    **Speed on a device.**  With *device* one position of every interval is
+    sampled per step, so the time grows with the length of the longest
+    interval: it pays for many short intervals, and is far slower than the
+    CPU for long ones (10 intervals of 1 Mb took 213 s on an A10 against
+    0.3 s).
+
+    **Sampling from a chosen cell.**  A *bin_merge* that maps every bin of
+    each dimension to one bin samples every interval from that cell of the
+    model, whatever the track values at its position.  For a model
+    stratified by G+C and then CpG content, the cell holding the values
+    0.45 and 0.015::
+
+        bin_merge = [[{"from": (-np.inf, np.inf), "to": 0.45}],
+                     [{"from": (-np.inf, np.inf), "to": 0.015}]]
+
+    Positions whose value is outside the model's breaks, or NaN, still have
+    no bin and are drawn uniformly, so give the breaks the whole range of
+    the expressions (for example 0 and 1 for fractions).
+
+    **Gaps of different lengths.**  To replace the sequence between kept
+    sites, sample the whole windows with the sites in *mask_copy*: every
+    gap is sampled, whatever its length, and its first bases follow the
+    kept bases before it.  The intervals between the sites
+    (``gintervals_diff(windows, sites)``) given to the sampler without
+    *device* return one string per gap, of its length; each starts with
+    *k* uniform bases, independent of its flanks.
 
     Raises
     ------
@@ -1626,35 +1679,20 @@ def gsynth_sample(
     >>> len(seqs[0])
     1000
 
-    As codes on a torch device, the same sequences:
+    Sampled with torch, as codes on the device; 3 samples of each window,
+    two sites of the reference kept in every sample:
 
     >>> import pytest
     >>> torch = pytest.importorskip("torch")
     >>> iv = pm.gintervals(["1", "1"], [0, 5000], [1000, 6000])
-    >>> x = pm.gsynth_sample(model, intervals=iv, seed=60427, device="cpu")
+    >>> sites = pm.gintervals(["1", "1"], [100, 5600], [150, 5700])
+    >>> x = pm.gsynth_sample(model, intervals=iv, mask_copy=sites, n_samples=3, seed=60427, device="cpu")
     >>> x.shape, x.dtype
-    (torch.Size([2, 1000]), torch.uint8)
+    (torch.Size([6, 1000]), torch.uint8)
     """
     if device is not None:
-        if output is not None:
-            raise ValueError("device returns the sequences as a tensor; output must be None")
-        # ponytail: sampled by the C++ sampler on the CPU and copied to the device, so the
-        # sequences are those of the call without device. A sampler on the device would pay
-        # only if the copy of long samples shows up in a profile.
-        from ._gpu import _device, _torch
-        from ._gpu_edit import encode
-
-        iv: _Any = gintervals_all() if intervals is None else _maybe_load_intervals_set(intervals)
-        if len(set((iv["end"] - iv["start"]).tolist())) > 1:
-            raise ValueError("device needs intervals of one length")
-        seqs = gsynth_sample(model, None, intervals=intervals, iterator=iterator, mask_copy=mask_copy,
-                             preserve_n=preserve_n, n_samples=n_samples, seed=seed, bin_merge=bin_merge,
-                             cell_merge=cell_merge, allow_parallel=allow_parallel, num_cores=num_cores,
-                             max_chunk_size=max_chunk_size)
-        codes, lens = encode(seqs)
-        if len(set(lens.tolist())) > 1:
-            raise ValueError("device needs intervals of one length")
-        return _torch().as_tensor(codes, device=_device(device)).view(len(seqs), -1)
+        return _sample_device(model, output, intervals, iterator, mask_copy, preserve_n, n_samples,
+                              seed, bin_merge, cell_merge, device)
 
     _checkroot()
 
@@ -1776,6 +1814,49 @@ def gsynth_sample(
         None,  # bases without a valid context or bin are drawn uniformly
     )
     return list(_raw) if _raw is not None else None
+
+
+def _sample_device(model: GsynthModel, output: str | None, intervals: _Any, iterator: int | None,
+                   mask_copy: _Any, preserve_n: bool, n_samples: int, seed: int | None,
+                   bin_merge: list[_Any] | None, cell_merge: _Any, device: _Any) -> _Any:
+    """gsynth_sample(device=...): the rows in genome order, sampled with torch (_gpu_synth)."""
+    from . import _gpu_synth
+
+    if output is not None:
+        raise ValueError("device returns the sequences as a tensor; output must be None")
+    _checkroot()
+    if not isinstance(model, GsynthModel):
+        raise TypeError("model must be a GsynthModel")
+    if bin_merge is not None and (not isinstance(bin_merge, list) or len(bin_merge) != model.n_dims):
+        raise ValueError(f"bin_merge must be a list with {model.n_dims} elements (one per dimension)")
+    iv: _Any = gintervals_all() if intervals is None else _maybe_load_intervals_set(intervals)
+    if len(set((iv["end"] - iv["start"]).tolist())) > 1:
+        raise ValueError("device needs intervals of one length")
+    if len(iv) == 0:
+        from ._gpu import _device, _torch
+
+        return _torch().empty(0, 0, dtype=_torch().uint8, device=_device(device))
+    iv = _genome_order(iv)
+    sizes = dict(zip(gintervals_all()["chrom"].astype(str), gintervals_all()["end"].astype(int), strict=True))
+    from .intervals import _normalize_chroms
+
+    size = _numpy.array([sizes.get(c, -1) for c in _normalize_chroms(iv["chrom"].astype(str).tolist())])
+    if ((iv["start"].to_numpy() < 0) | (iv["end"].to_numpy() > size)).any():
+        raise ValueError("device needs intervals inside their chromosomes")
+    if model.n_dims > 0:
+        iterator = _model_iterator(model, iterator)
+    sparse = _nan_cdf_bins(model.model_data["cdf"])
+    cdf_list = _apply_cell_merge_to_cdf_list(model, cell_merge, bin_merge, sparse)
+    bin_indices, iter_starts, _, _, _, _, iter_ends, iter_ivids = _extract_bin_data(
+        model.dim_specs, iv, iterator, sample_bin_merge=bin_merge, device=device)
+    _warn_sparse_used(sparse, model.min_obs, bin_indices)
+    if mask_copy is not None:
+        mask_copy = _maybe_load_intervals_set(mask_copy)
+        # checked by the converter the CPU sampler reads it with (and R): an infinite or missing
+        # coordinate, or an interval outside its chromosome, is an error
+        _pymisha.pm_intervals_covered_bp(_df2pymisha(mask_copy))
+    return _gpu_synth.sample(cdf_list, model.k, (bin_indices, iter_starts, iter_ends, iter_ivids), iv,
+                             mask_copy, preserve_n, max(1, int(n_samples)), seed, device)
 
 
 def _genome_order(intervals: _pd.DataFrame) -> _pd.DataFrame:

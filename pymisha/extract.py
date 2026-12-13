@@ -11,6 +11,7 @@ import numbers
 import os
 import re
 import socket
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -20,9 +21,12 @@ import pandas as pd
 
 from . import _shared
 from ._log import get_logger
-from ._safe_eval import UnsafeExpressionError, compile_safe_expression
+from ._safe_eval import _EVAL_BUILTINS, UnsafeExpressionError, _eval_values, compile_safe_expression
 from ._shared import (
     CONFIG,
+    _canonic_scope,
+    _check_kwargs,
+    _check_result_size,
     _checkroot,
     _chrom_names,
     _chunk_slices,
@@ -30,6 +34,7 @@ from ._shared import (
     _df2pymisha,
     _iterated_intervals,
     _log_one_process,
+    _no_max_data_size,
     _numpy,
     _one_random_stream,
     _pandas,
@@ -263,18 +268,20 @@ def _check_dense_bin_sizes(exprs, used_vtracks) -> None:
                          "different bin sizes.")
 
 
-def _default_vtrack_iterator(intervals, iterator, exprs, used_vtracks):
+def _default_vtrack_iterator(intervals, iterator, exprs, used_vtracks, canonic_scope=False):
     """R's default iterator for an expression whose only sources are vtracks:
     a sequence vtrack is an error, a value vtrack iterates its source track's
-    bins (or array bins). Returns (intervals, iterator); intervals change only
-    for an array source, whose bins become the scope."""
+    bins (or array bins, or sparse intervals). Returns (intervals, iterator);
+    intervals change only for an array or sparse source, whose intervals become
+    the scope (with *canonic_scope*, cut from the merged scope, as the
+    aggregating functions scan it)."""
     if iterator is not None or not used_vtracks:
         return intervals, iterator
     _check_seq_vtrack_iterator(exprs, used_vtracks)
     _check_dense_bin_sizes(exprs, used_vtracks)
-    it = _infer_iterator_from_vtracks(used_vtracks)
+    it = _infer_iterator_from_vtracks(used_vtracks, sparse=True)
     if isinstance(it, str):
-        intervals, it, _ = _preprocess_intervals_iterator(intervals, it)
+        intervals, it, _ = _preprocess_intervals_iterator(intervals, it, canonic_scope=canonic_scope)
     return intervals, it
 
 
@@ -283,6 +290,20 @@ def _implicit_iterator(exprs):
     caller: a bin size, a track name (a Sparse or Array track, whose intervals are iterated), or
     None for the scope intervals. Raises gextract's errors. The same steps as gextract, which the
     torch path (_gpu) follows."""
+    from .tracks import _IMPLICIT_ITERATOR_MEMO
+
+    memo = _IMPLICIT_ITERATOR_MEMO.get()
+    key = tuple(exprs)
+    if memo is not None and key in memo:
+        return memo[key]
+    it = _find_implicit_iterator(exprs)
+    if memo is not None:
+        memo[key] = it
+    return it
+
+
+def _find_implicit_iterator(exprs):
+    """_implicit_iterator, not memoized."""
     from .expr import _parse_expr_vars
 
     track_names = _track_names_set()
@@ -294,7 +315,7 @@ def _implicit_iterator(exprs):
         used_vtracks.update(expr_vtracks)
     if used_vtracks:
         _check_dense_bin_sizes(exprs, used_vtracks)
-        it = _infer_iterator_from_vtracks(used_vtracks)
+        it = _infer_iterator_from_vtracks(used_vtracks, sparse=not used_tracks)
         if it is not None:
             return it
     if not used_tracks:
@@ -315,6 +336,91 @@ def _implicit_iterator(exprs):
         real = os.path.realpath(it)
         it = next((t for t in sorted(used_tracks) if os.path.realpath(str(_track_dir(t))) == real), it)
     return it
+
+
+def _check_implicit_iterator(exprs) -> None:
+    """R's errors when no iterator can be chosen from the tracks of exprs (iterator=None): no
+    track, tracks of different formats or dimensions, a sequence-based virtual track alone. Reads
+    no data."""
+    from .expr import _expr_is_2d, _parse_expr_vars
+
+    tracks: set[str] = set()
+    vtracks: set[str] = set()
+    for e in exprs:
+        _, t, v, _ = _parse_expr_vars(e, _track_names_set(), set(_shared._VTRACKS))
+        tracks |= t
+        vtracks |= v
+    what = f'track expression "{exprs[0]}"' if len(exprs) == 1 else "track expressions"
+    if not tracks and not vtracks:
+        if len(exprs) == 1:
+            raise ValueError(f"Cannot implicitly determine iterator policy:\n{what} does not contain any tracks.")
+        raise ValueError("Cannot implicitly determine iterator policy: track expressions do not contain "
+                         "any tracks.")
+    if not _expr_is_2d(list(exprs)):
+        _implicit_iterator(list(exprs))
+    elif any(not _expr_is_2d([n]) for n in tracks | vtracks):
+        raise ValueError(f"Cannot implicitly determine iterator policy:\n{what} contains a sequence-based "
+                         "virtual track (pwm, potts, kmer or masked) or tracks in different formats.")
+
+
+def _dim_vtrack_1d_message(vtrack: str) -> str:
+    """R's error for a virtual track with a dimension projection under a 1D iterator."""
+    return (f"Virtual track {vtrack}: 1D iterator is used for a virtual track that specifies dimension "
+            "projection and hence expects 2D iterators")
+
+
+def _check_dim_vtrack_implicit_iterator(exprs, scope, iterator) -> None:
+    """R's error for virtual tracks with a dimension projection and no iterator over a 2D scope
+    with rows: the implicit iterator, from their 1D sources, is 1D; with a 2D track too, no
+    iterator can be chosen when one of them has a track as its source."""
+    from .expr import _expr_is_2d, _find_vtracks_in_expr
+
+    dim_vtracks = [v for e in exprs for v in _find_vtracks_in_expr(e) if _shared._VTRACKS[v].get("dim")]
+    if iterator is None and isinstance(scope, _pandas.DataFrame) and len(scope) and "chrom1" in scope.columns \
+            and dim_vtracks:
+        if not _expr_is_2d(list(exprs)):
+            raise ValueError("1D iterator is used along with 2D intervals")
+        if any(isinstance(_shared._VTRACKS[v].get("src"), str) and _shared._VTRACKS[v]["src"] in _track_names_set()
+               for v in dim_vtracks):
+            _check_implicit_iterator(exprs)
+
+
+def _check_empty_scope_iterator(exprs, scope, iterator, caller_ns):
+    """For a scope that is an empty intervals DataFrame, R's errors and an empty scope of the
+    iterator's dimension, else the scope as given. R checks for an empty scope (1D or 2D): with
+    no iterator, that one can be chosen from the tracks (_check_implicit_iterator) and the names;
+    with an iterator, the names and the dimensions of the tracks, as giterator_intervals. It does
+    not check the dimension of the tracks against the scope's. With no iterator, expressions with
+    no track are refused whatever the scope, as R. A scope given as an intervals set name is
+    returned loaded. caller_ns may be a function giving the namespace, called only for an empty
+    scope."""
+    from .expr import _expr_is_2d, _parse_expr_vars
+    from .intervals import _check_iterator_expr, gintervals_exists, gintervals_load
+    from .tracks import _memo_track_dims
+
+    if isinstance(scope, str) and gintervals_exists(scope):
+        scope = gintervals_load(scope)
+    if iterator is None and not any(
+            t or v for _, t, v, _ in (_parse_expr_vars(e, _track_names_set(), set(_shared._VTRACKS))
+                                      for e in exprs)):
+        _check_implicit_iterator(exprs)
+    if not (isinstance(scope, _pandas.DataFrame) and len(scope) == 0
+            and ({"chrom", "start", "end"} <= set(scope.columns)
+                 or {"chrom1", "start1", "end1", "chrom2", "start2", "end2"} <= set(scope.columns))):
+        return scope
+    if callable(caller_ns):
+        caller_ns = caller_ns()
+    with _memo_track_dims():
+        if iterator is None:
+            _check_implicit_iterator(exprs)
+        for e in exprs:
+            _check_iterator_expr(e, iterator, caller_ns)
+        is_2d = _expr_is_2d(list(exprs), iterator)
+    if is_2d == ("chrom1" in scope.columns):
+        return scope
+    cols = ("chrom1", "start1", "end1", "chrom2", "start2", "end2") if is_2d else ("chrom", "start", "end")
+    return _pandas.DataFrame({c: _pandas.Series([], dtype=object if c.startswith("chrom") else _numpy.int64)
+                              for c in cols})
 
 
 # Functions eligible for C++ inline vtrack evaluation (no filter required)
@@ -423,7 +529,7 @@ def _python_path_reason(vtrack_names: Any, user_vars: Any) -> str:
     return f"Python evaluates the virtual track(s) {', '.join(names)}"
 
 
-def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str]) -> int | str | None:
+def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str], sparse: bool = False) -> int | str | None:
     """Infer the implicit iterator from value-based vtrack sources.
 
     R determines the implicit iterator of a virtual-track expression from the
@@ -436,13 +542,16 @@ def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str]) -> int | st
       track sharing one bin size,
     - the source track **name** (``str``) when a single array-source or
       2D-source vtrack drives the expression - the caller resolves it to the
-      array's bins / the 2D track's rects,
-    - ``None`` otherwise (sparse / sequence / mixed sources unchanged).
+      array's bins / the 2D track's rects; with *sparse* (for expressions
+      without physical tracks), also when a single sparse-source vtrack does -
+      its intervals,
+    - ``None`` otherwise (sequence / mixed sources unchanged).
     """
     from .tracks import gtrack_exists, gtrack_info
 
     bin_sizes: set[int] = set()
     array_srcs: set[str] = set()
+    sparse_srcs: set[str] = set()
     for name in vtrack_names:
         cfg = _shared._VTRACKS.get(name)
         if cfg is None:
@@ -463,8 +572,16 @@ def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str]) -> int | st
             continue
         bs = info.get("bin_size") or info.get("bin.size")
         if bs is None:
-            return None  # sparse source: native iterator deferred
+            if not sparse or info.get("type") != "sparse":
+                return None
+            sparse_srcs.add(src)
+            continue
         bin_sizes.add(int(float(bs)))
+    # A sparse source iterates its intervals, as R: only as the sole source
+    if sparse_srcs:
+        if len(sparse_srcs) == 1 and not bin_sizes and not array_srcs:
+            return sparse_srcs.pop()
+        return None
     # An array source iterates its own bins; only resolvable when it is the
     # sole source (a single array track name).
     if array_srcs:
@@ -487,6 +604,8 @@ def _build_vtracks_dict(vtrack_names: set[str] | list[str]) -> dict[str, dict[st
         cfg = _shared._VTRACKS.get(name)
         if cfg is None:
             continue
+        if cfg.get("dim"):  # the C++ scan iterates in 1D
+            raise ValueError(_dim_vtrack_1d_message(name))
         spec = dict(cfg)
         # An array-slice vtrack: the slice as the C++ spec keys
         # (configure_array_slice); the vtrack's func, shifts and params as any other
@@ -512,6 +631,35 @@ def _build_vtracks_dict(vtrack_names: set[str] | list[str]) -> dict[str, dict[st
 def _is_2d_intervals(intervals: pd.DataFrame | Any) -> bool:
     """Check if intervals DataFrame has 2D columns."""
     return isinstance(intervals, _pandas.DataFrame) and "chrom1" in intervals.columns
+
+
+def _check_scope_arg(intervals: Any) -> Any:
+    """The scope, with the errors of every path for one that cannot be a scope: a name that is
+    neither an intervals set nor a track; anything but None, a name, a DataFrame or a dict of
+    columns (which is taken as a DataFrame, as the C++ path takes it); a DataFrame with no chrom
+    or chrom1 column, or with chrom and no start or end column (the C++ path's error). A 2D
+    DataFrame with partial coordinates has the error of each path."""
+    invalid = "Invalid format of intervals argument: intervals must have 'chrom', 'start', and 'end' columns"
+    if intervals is None:
+        return None
+    if isinstance(intervals, str):
+        from .intervals import gintervals_exists
+        from .tracks import gtrack_exists
+
+        if not gintervals_exists(intervals) and not gtrack_exists(intervals):
+            raise ValueError(f"Intervals set '{intervals}' does not exist")
+        return intervals
+    if isinstance(intervals, dict):
+        try:
+            intervals = pd.DataFrame(intervals)
+        except (ValueError, TypeError) as exc:
+            raise _pymisha.error(invalid) from exc
+    if not isinstance(intervals, pd.DataFrame):
+        raise _pymisha.error(invalid)
+    cols = set(intervals.columns)
+    if "chrom1" not in cols and not {"chrom", "start", "end"} <= cols:
+        raise _pymisha.error(invalid)
+    return intervals
 
 
 def _maybe_load_intervals_set(intervals: pd.DataFrame | str) -> pd.DataFrame | str:
@@ -953,7 +1101,7 @@ def _resolve_2d_vtrack_source(vtrack_name: str) -> tuple[str, dict[str, int], st
         ``{"sshift1": int, "eshift1": int, "sshift2": int, "eshift2": int}``,
         and the aggregation function name (``"mean"`` is normalized to ``"avg"``).
     """
-    from .tracks import gtrack_info
+    from .tracks import _track_dims, gtrack_info
 
     cfg = _shared._VTRACKS.get(vtrack_name)
     if cfg is None:
@@ -964,8 +1112,10 @@ def _resolve_2d_vtrack_source(vtrack_name: str) -> tuple[str, dict[str, int], st
     if not isinstance(src, str) or _is_set_source(src):
         raise ValueError(f"Virtual track {vtrack_name}: 2D iterator is used without explicit dimension projection")
 
-    info = gtrack_info(src)
-    if int(info.get("dimensions", 1) or 1) != 2:
+    dims = _track_dims(src)
+    if dims == 0:
+        gtrack_info(src)    # its error for a missing track
+    if dims != 2:
         raise ValueError(
             f"Virtual track {vtrack_name}: 2D iterator is applied to a 1D track {src} "
             "without explicit dimension projection"
@@ -1604,7 +1754,8 @@ def _gextract_2d_compound_via_scanner(
             raise ValueError(
                 f"2D compound expression {ns_orig(var_map, safe_expr)!r} is not safe to evaluate: {exc}"
             ) from exc
-        out[out_name] = eval(code, ns)  # noqa: S307 - compiled+validated AST
+        with _numpy.errstate(all="ignore"):   # no numpy warnings: NaN and inf as in C++
+            out[out_name] = eval(code, ns)  # noqa: S307 - compiled+validated AST
     out["intervalID"] = scanner_out["intervalID"].to_numpy()
     return out
 
@@ -1675,6 +1826,10 @@ def _gextract_2d(
     # below (scanner, vtrack aggregation, and the legacy per-track path) is
     # covered by one check instead of repeating it in each branch.
     _verify_2d_intervals(intervals)
+    if len(intervals) == 0:
+        return None     # no row; gextract made R's checks of an empty scope
+    if explicit_iterator:
+        _verify_2d_scope_no_overlaps(intervals)     # as R's scan over an explicit iterator
 
     # R parity: with no iterator R iterates the rects of the one 2D track the
     # expressions read - a bare track or the source of a 2D virtual track
@@ -1891,7 +2046,7 @@ def _gextract_2d(
         used_tracks.update(expr_tracks)
         used_vtracks.update(expr_vtracks)
 
-    if not used_tracks and not used_vtracks:
+    if not used_tracks and not used_vtracks and not explicit_iterator:
         if len(exprs) == 1:
             raise ValueError(
                 "Cannot implicitly determine iterator policy:\n"
@@ -2001,7 +2156,8 @@ def _gextract_2d(
         for name in (*expr_tracks, *expr_vtracks):
             local_ns[_expr_safe_name(name)] = values[_expr_safe_name(name)]
 
-        vals = _numpy.asarray(eval(code_obj, {"__builtins__": {}}, local_ns))
+        with _numpy.errstate(all="ignore"):   # no numpy warnings: NaN and inf as in C++
+            vals = _numpy.asarray(eval(code_obj, {"__builtins__": _EVAL_BUILTINS}, local_ns))
         if vals.ndim == 0:
             vals = _numpy.full(n, vals)
         # a logical result stays logical, as the C++ scan gives it: gscreen tells it from a number
@@ -2308,6 +2464,33 @@ def _apply_extract_output(
     return df
 
 
+def _save_intervals_set_out(df: pd.DataFrame | None, name: str, columns: list[str]) -> None:
+    """Save a result as the intervals set *name*, as R's intervals.set.out: without intervalID,
+    and an empty set of *columns* when there is no row. CONFIG['max_data_size'] limits each
+    chromosome (pair) of the set, not the whole result: the error names the first one over the
+    limit in genome order. The result is computed with the limit lifted (_no_max_data_size)."""
+    from .intervals import gintervals_all, gintervals_save
+
+    if df is None or len(df) == 0:
+        df = pd.DataFrame({c: [] for c in columns})
+    limit = _shared._config_limit("max_data_size")
+    if len(df) > limit:
+        cols = ["chrom1", "chrom2"] if "chrom1" in df.columns else ["chrom"]
+        counts = df.groupby(cols, sort=False, observed=True).size()
+        counts = counts[counts > limit]
+        if len(counts):
+            order = {c: i for i, c in enumerate(gintervals_all()["chrom"])}
+
+            def rank(key):
+                key = key if isinstance(key, tuple) else (key,)
+                return tuple(order.get(str(c), len(order)) for c in key)
+
+            key = min(counts.index, key=rank)
+            where = f"chroms ({key[0]}, {key[1]})" if isinstance(key, tuple) else f"chrom {key}"
+            _check_result_size(int(counts[key]), f"Big intervals set {name}, {where}")
+    gintervals_save(df.drop(columns=["intervalID"], errors="ignore").reset_index(drop=True), name)
+
+
 def _unknown_iterator_error(name: str) -> ValueError:
     """R's error for an iterator that names no track and no intervals set (as the C++
     parse_iterator_policy says it): a name with a character R's names cannot hold is an invalid
@@ -2539,17 +2722,13 @@ def _file_extraction(progress: Any, progress_desc: str, num_parts: int) -> colle
     limit the parts, and their extractions report no progress of their own; yields the progress
     callback of the parts (None if none)."""
     cb, close = _shared._make_progress_callback(progress, total=num_parts, desc=progress_desc)
-    saved = {k: CONFIG[k] for k in ("max_data_size", "_progress_cb") if k in CONFIG}
-    CONFIG["max_data_size"] = None
-    CONFIG.pop("_progress_cb", None)
+    saved = _shared._thread_progress_cb()
+    _shared._progress_state.cb = None
     try:
-        yield cb
+        with _no_max_data_size():
+            yield cb
     finally:
-        for k in ("max_data_size", "_progress_cb"):
-            if k in saved:
-                CONFIG[k] = saved[k]
-            else:
-                CONFIG.pop(k, None)
+        _shared._progress_state.cb = saved
         if close:
             close()
 
@@ -2610,16 +2789,43 @@ def _extract_to_file(
                 if df is not None and len(df):
                     yield _genome_order(df, orig_scope)
 
-        if parquet_kw:
-            names = parquet_kw["value_names"]
-            with _parquet_output(file) as (name, tmp):
-                writer = _pymisha.pm_parquet_writer_open(tmp, name, list(names), parquet_kw["int64_coords"],
-                                                         _parquet_created_by(), parquet_kw["value_metadata"])
-                for df in part_rows():
-                    _pymisha.pm_parquet_writer_add(writer, *_parquet_rows(df, names))
-                _pymisha.pm_parquet_writer_close(writer)
-        else:
-            _write_tsv_parts(file, part_rows(), ["chrom", "start", "end", *value_names])
+        _write_extract_rows(file, part_rows(), value_names, parquet_kw)
+
+
+def _write_extract_rows(file: Any, dfs: collections.abc.Iterable[pd.DataFrame], value_names: list[str],
+                        parquet_kw: dict[str, Any]) -> None:
+    """Writes gextract's rows, DataFrames in the order they come, to *file*: a Parquet file of
+    the columns of *parquet_kw* (see _parquet_output), or a tab-delimited file whose header
+    names the value columns *value_names* (see _write_tsv_parts)."""
+    if parquet_kw:
+        names = parquet_kw["value_names"]
+        with _parquet_output(file) as (name, tmp):
+            writer = _pymisha.pm_parquet_writer_open(tmp, name, list(names), parquet_kw["int64_coords"],
+                                                     _parquet_created_by(), parquet_kw["value_metadata"])
+            for df in dfs:
+                _pymisha.pm_parquet_writer_add(writer, *_parquet_rows(df, names))
+            _pymisha.pm_parquet_writer_close(writer)
+    else:
+        _write_tsv_parts(file, dfs, ["chrom", "start", "end", *value_names])
+
+
+def _verify_2d_scope_no_overlaps(scope: pd.DataFrame) -> list[Any]:
+    """R's error for a 2D scope whose intervals overlap, checked in the order R's scan sorts them
+    (r_2d_sort_order) when they are not known to be disjoint. Returns the chromosome ids of both
+    sides."""
+    from .intervals import _normalize_chroms
+
+    cids = []
+    for k in ("1", "2"):
+        codes, uniques = _pandas.factorize(_chrom_names(scope[f"chrom{k}"], f"chrom{k}"))
+        cids.append(_numpy.asarray(_pymisha.pm_chrom_ids(_normalize_chroms(list(uniques))), dtype=_numpy.int64)[codes])
+    coords = {c: scope[c].to_numpy(dtype=_numpy.int64) for c in ("start1", "end1", "start2", "end2")}
+    if not _pymisha.pm_2d_known_disjoint(cids[0], coords["start1"], coords["end1"], cids[1], coords["start2"],
+                                         coords["end2"]):
+        order = _numpy.asarray(_pymisha.pm_r_2d_sort_order(cids[0], cids[1]), dtype=_numpy.int64)
+        _pymisha.pm_verify_no_overlaps_2d(cids[0][order], *(coords[c][order] for c in ("start1", "end1")),
+                                          cids[1][order], *(coords[c][order] for c in ("start2", "end2")))
+    return cids
 
 
 def _extract_2d_to_file(
@@ -2631,18 +2837,12 @@ def _extract_2d_to_file(
     order R misha's scan takes them (r_2d_sort_order), in which the extraction also takes them,
     so that the rows are those of the whole extraction. The scope is checked as R checks it
     before anything is written."""
-    from .intervals import _normalize_chroms, _verify_2d_intervals
+    from .intervals import _verify_2d_intervals
 
     _verify_2d_intervals(scope)
-    cids = []
-    for k in ("1", "2"):
-        chroms = _normalize_chroms(_chrom_names(scope[f"chrom{k}"], f"chrom{k}").tolist())
-        codes, uniques = _pandas.factorize(_numpy.asarray(chroms, dtype=object))
-        cids.append(_numpy.asarray(_pymisha.pm_chrom_ids(list(uniques)), dtype=_numpy.int64)[codes])
+    cids = _verify_2d_scope_no_overlaps(scope)
     order = _numpy.asarray(_pymisha.pm_r_2d_sort_order(cids[0], cids[1]), dtype=_numpy.int64)
     c1, c2 = cids[0][order], cids[1][order]
-    coords = {c: scope[c].to_numpy(dtype=_numpy.int64)[order] for c in ("start1", "end1", "start2", "end2")}
-    _pymisha.pm_verify_no_overlaps_2d(c1, coords["start1"], coords["end1"], c2, coords["start2"], coords["end2"])
     bounds = _numpy.r_[0, _numpy.flatnonzero((c1[1:] != c1[:-1]) | (c2[1:] != c2[:-1])) + 1, len(order)]
     pairs = [order[b0:b1] for b0, b1 in zip(bounds[:-1], bounds[1:], strict=True)]
     # the pairs draw one random stream, as the extraction of the whole scope does
@@ -2846,7 +3046,13 @@ def _suggest_file_output(func: collections.abc.Callable[..., Any]) -> collection
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
-            return func(*args, **kwargs)
+            df = func(*args, **kwargs)
+            # a 2D result is limited as R's, when the caller is not pymisha's own code (the C++
+            # path limits a 1D one; pymisha's functions limit their own results)
+            if (isinstance(df, pd.DataFrame) and "chrom1" in df.columns
+                    and not str(sys._getframe(1).f_globals.get("__name__", "")).startswith("pymisha.")):
+                _check_result_size(len(df), unit="rows")
+            return df
         except _pymisha.error as exc:
             msg = str(exc)
             if msg.startswith("Result size (at least ") and "\nSuggestions:\n" in msg \
@@ -2855,6 +3061,27 @@ def _suggest_file_output(func: collections.abc.Callable[..., Any]) -> collection
                 raise _pymisha.error(msg) from None
             raise
     return wrapper
+
+
+_ADDED_COLUMNS = ("chrom", "start", "end", "chrom1", "start1", "end1", "chrom2", "start2", "end2", "intervalID")
+
+
+def _check_colnames(colnames: list[str] | None) -> None:
+    """Refuse value column names that repeat each other or name a column gextract adds (the
+    coordinates of 1D or 2D intervals, intervalID), as R's gextract does."""
+    if colnames is None:
+        return
+    for n in colnames:
+        if n in _ADDED_COLUMNS:
+            raise ValueError(
+                f'gextract cannot have a value column named "{n}": it is the name of a column gextract adds '
+                "(the coordinates or intervalID)"
+            )
+    seen: set[str] = set()
+    for n in colnames:
+        if n in seen:
+            raise ValueError(f'colnames would give two columns named "{n}"')
+        seen.add(n)
 
 
 @_suggest_file_output
@@ -2890,13 +3117,18 @@ def gextract(
         chrom1/start1/end1/chrom2/start2/end2 columns).
     colnames : str or list of str, optional
         Column names for expression values. Must match the number of
-        expressions. If None, uses expression strings.
+        expressions, must not repeat a name, and cannot be the name of a
+        column gextract adds (``chrom``, ``start``, ``end``, ``chrom1``,
+        ``start1``, ``end1``, ``chrom2``, ``start2``, ``end2``,
+        ``intervalID``, whether the intervals are 1D or 2D), as in R misha.
+        If None, uses expression strings.
     iterator : int or str, optional
         Track expression iterator. If None, determined from expressions.
         For multi-expression 2D extraction, pass an explicit iterator.
     band : tuple of (int, int), optional
         Diagonal band for 2D track extraction as ``(d1, d2)``. Only
-        applicable with 2D intervals.
+        applicable with 2D intervals: with 1D intervals it raises
+        ``ValueError``, where R misha ignores it.
     vars : dict, optional
         Explicit variable bindings for the expression.  When provided,
         these are used instead of auto-capturing the caller's namespace.
@@ -2913,11 +3145,15 @@ def gextract(
         - ``"none"``: drop ``intervalID``, attach nothing.
     device : str or torch.device, optional
         Compute the values with torch on this device (``"cuda"``, ``"cpu"``), as
-        :func:`gextract_torch` does, and return the same DataFrame. Needs torch; only
-        1D intervals, the functions :func:`gextract_torch` supports, and none of
-        ``band``, ``vars``, ``file`` or ``intervals_set_out``; an expression cannot use
-        variables of the caller (``UnsafeExpressionError``). Tracks stay in the device's
-        memory between calls. Default None: the CPU path.
+        :func:`gextract_torch` does, and return the same result; ``file``,
+        ``intervals_set_out`` and ``intervals_join`` work as without it. Needs torch;
+        only 1D intervals and the functions :func:`gextract_torch` supports; ``band``
+        raises ``ValueError``. An expression can use the numbers of ``vars`` (another
+        value raises ``NotImplementedError``), not variables of the caller
+        (``UnsafeExpressionError``), and ``START`` and ``END`` but not ``CHROM``
+        (``NotImplementedError``). ``CONFIG['max_data_size']`` limits the rows as without
+        it. Tracks stay in the device's memory between calls, and no progress bar is
+        shown. Default None: the CPU path.
     **kwargs
         Additional keyword arguments:
 
@@ -2981,24 +3217,24 @@ def gextract(
     >>> len(result)
     5
     """
+    _check_kwargs("gextract", kwargs, ("progress", "progress_desc", "file", "intervals_set_out"))
+    intervals = _check_scope_arg(intervals)
     _checkroot()
 
-    if device is not None:
-        bad = [k for k, v in (("band", band), ("vars", vars), ("file", kwargs.get("file")),
-                              ("intervals_set_out", kwargs.get("intervals_set_out"))) if v is not None]
-        if bad or intervals_join != "id":
-            raise ValueError(f"gextract(device=...) does not support {', '.join(bad) or 'intervals_join'}")
-        from ._gpu import _gextract_frame
-
-        return _gextract_frame(expr, intervals, iterator, colnames, device)
+    if device is not None and band is not None:
+        raise ValueError("gextract(device=...) does not support band")
 
     # Capture caller namespace for user variable resolution (the caller of _suggest_file_output's
-    # wrapper)
-    caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=2)
+    # wrapper); with device=, only vars
+    if device is not None:
+        caller_ns = dict(vars or {})
+    else:
+        caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=2)
 
     exprs = [expr] if isinstance(expr, str) else list(expr)
     if isinstance(colnames, str):
         colnames = [colnames]
+    _check_colnames(colnames)
 
     if intervals_join not in ("id", "intervals", "none"):
         raise ValueError(
@@ -3021,6 +3257,22 @@ def gextract(
     intervals_set_out = kwargs.get("intervals_set_out")
     if file is not None and intervals_set_out is not None:
         raise ValueError("Cannot use both file and intervals_set_out arguments")
+    if intervals_set_out is not None:
+        from .expr import _expr_is_2d
+
+        inner = {k: v for k, v in kwargs.items() if k != "intervals_set_out"}
+        with _no_max_data_size():   # limits each chromosome of the set (_save_intervals_set_out)
+            df = gextract(exprs, intervals, iterator, colnames, band, vars=caller_ns, intervals_join=intervals_join,
+                          device=device, **inner)
+        names: list[str] = []
+        for n in (colnames if colnames is not None else exprs):
+            while colnames is None and n in {"chrom", "start", "end", *names}:
+                n += "_"
+            names.append(n)
+        is_2d = _expr_is_2d(exprs, iterator) or _is_2d_intervals(intervals)
+        coords = ["chrom1", "start1", "end1", "chrom2", "start2", "end2"] if is_2d else ["chrom", "start", "end"]
+        _save_intervals_set_out(df, intervals_set_out, coords + names)
+        return None
 
     from .tracks import _check_computed_tracks
 
@@ -3035,6 +3287,10 @@ def gextract(
 
     intervals = _maybe_load_intervals_set(intervals)
     intervals = _maybe_load_2d_intervals_set(intervals, exprs, iterator, band)
+    intervals = _check_empty_scope_iterator(exprs, intervals, iterator, caller_ns)
+    _check_dim_vtrack_implicit_iterator(exprs, intervals, iterator)
+    if isinstance(intervals, pd.DataFrame) and len(intervals) == 0:
+        device = None   # nothing to compute: the CPU path's empty result
 
     parquet_kw: dict[str, Any] = {}
     if _is_parquet_path(file):
@@ -3050,6 +3306,21 @@ def gextract(
     # may mutate intervals, but the row order / column set we want for attach
     # is the post-loader, pre-iterator-preprocess state.
     input_intervals_for_join = intervals.copy() if isinstance(intervals, pd.DataFrame) else None
+
+    if device is not None:
+        from . import _gpu_funcs
+
+        if colnames is not None and len(colnames) != len(exprs):
+            raise ValueError(f"colnames length ({len(colnames)}) must match number of expressions ({len(exprs)})")
+        names = _gpu_funcs.colnames(exprs, list(colnames) if colnames is not None else None)
+        uvars = _gpu_funcs.user_vars(exprs, caller_ns)
+        if file is not None:
+            _write_extract_rows(file, _gpu_funcs.extract_frames(exprs, intervals, iterator, names, device, uvars),
+                                names, parquet_kw)
+            return None
+        df = _gpu_funcs.extract(exprs, intervals, iterator, names, device, uvars)
+        return _apply_extract_output(df, intervals_set_out, intervals_join=intervals_join,
+                                     input_intervals=input_intervals_for_join)
 
     # Handle DataFrame-as-iterator: intersect scope with iterator intervals
     intervals, iterator, _itr_id_map = _preprocess_intervals_iterator(intervals, iterator)
@@ -3126,9 +3397,9 @@ def gextract(
 
     # When no explicit iterator is given, a value-based vtrack defaults to its
     # source track's native iterator (R parity), not the whole interval.
-    if iterator is None and used_vtracks and not all_user_vars:
+    if iterator is None and used_vtracks:
         _check_dense_bin_sizes(exprs, used_vtracks)
-        _inferred_it = _infer_iterator_from_vtracks(used_vtracks)
+        _inferred_it = _infer_iterator_from_vtracks(used_vtracks, sparse=not used_tracks)
         if _inferred_it is not None:
             iterator = _inferred_it
             # An array source resolves to its track name; expand it to the array
@@ -3152,7 +3423,10 @@ def gextract(
         there are none. *allow_parallel*: whether the Python fork paths may be used."""
 
         if (not used_vtracks and not all_user_vars) or cpp_vtracks_extract:
-            vtracks_dict = _build_vtracks_dict(used_vtracks) if cpp_vtracks_extract else None
+            if len(scope) == 0 and (iterator is None or (isinstance(iterator, numbers.Real)
+                                                         and not isinstance(iterator, bool))):
+                return None     # the C++ scan has no row and reads nothing
+            vtracks_dict =_build_vtracks_dict(used_vtracks) if cpp_vtracks_extract else None
             # The track-parallel strategy forks Python workers, each extracting some of the
             # expressions; otherwise (the tiles strategy) the C++ scan forks, as R misha's,
             # whatever the iterator: its kids return the rows of one process, intervalIDs included.
@@ -3206,8 +3480,8 @@ def gextract(
             track_exprs = list(used_tracks)
             base_result = _pymisha.pm_extract(track_exprs, _df2pymisha(scope), iterator, CONFIG)
             base_df = _pymisha2df(base_result)
-            if base_df is None:
-                raise RuntimeError("Failed to extract physical track values for mixed expression")
+            if base_df is None:     # no iterator interval in the scope
+                return None
             base_df = _remap_interval_ids(base_df, id_map)
             for tname in track_exprs:
                 col = tname
@@ -3254,15 +3528,16 @@ def gextract(
         chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
         compiled = []
         result_cols = []
-        # Match the C++ PMDataFrame dedup: when two expressions (or user-supplied
-        # colnames) resolve to the same name, append '_' until unique so each keeps
-        # its own column instead of silently overwriting an earlier one.
+        # Match the C++ PMDataFrame dedup: when two expressions resolve to the same name,
+        # append '_' until unique so each keeps its own column. Names the caller gives
+        # are kept as given, as on the C++ path.
         used_colnames = {"chrom", "start", "end"}
         for i, (orig_expr, expr_eval, expr_tracks, expr_vtracks) in enumerate(parsed):
             colname = colnames[i] if colnames is not None else orig_expr
-            while colname in used_colnames:
-                colname += "_"
-            used_colnames.add(colname)
+            if colnames is None:
+                while colname in used_colnames:
+                    colname += "_"
+                used_colnames.add(colname)
             allowed_names = {
                 "np",
                 "numpy",
@@ -3277,10 +3552,10 @@ def gextract(
                 code_obj = compile_safe_expression(expr_eval, allowed_names)
             except UnsafeExpressionError as exc:
                 raise ValueError(f"Unsafe expression '{orig_expr}': {exc}") from exc
-            compiled.append((colname, code_obj, expr_tracks, expr_vtracks))
+            compiled.append((i, code_obj, expr_tracks, expr_vtracks))
             result_cols.append(colname)
 
-        result_arrays = {col: _numpy.empty(n_rows, dtype=float) for col in result_cols}
+        result_arrays = [_numpy.empty(n_rows, dtype=float) for _ in result_cols]
 
         chrom_vals = iter_df["chrom"].to_numpy()
         start_vals = iter_df["start"].to_numpy(dtype=int, copy=False)
@@ -3313,11 +3588,8 @@ def gextract(
 
                 local_ns.update(all_user_vars)
 
-                for colname, code_obj, _expr_tracks, _expr_vtracks in compiled:
-                    result_values = eval(code_obj, {"__builtins__": {}}, local_ns)
-                    if _numpy.isscalar(result_values):
-                        result_values = _numpy.full(end_idx - start_idx, result_values)
-                    result_arrays[colname][sl] = _numpy.asarray(result_values, dtype=float)
+                for col_i, code_obj, _expr_tracks, _expr_vtracks in compiled:
+                    result_arrays[col_i][sl] = _eval_values(code_obj, local_ns, exprs[col_i], end_idx - start_idx)
 
                 if progress_cb:
                     total = n_rows
@@ -3328,16 +3600,11 @@ def gextract(
             if progress_cb:
                 progress_cb(n_rows, n_rows, 100)
 
-        result_df = _pandas.DataFrame(
-            {
-                "chrom": chrom_vals,
-                "start": start_vals,
-                "end": end_vals,
-            }
-        )
-        for col in result_cols:
-            result_df[col] = result_arrays[col]
-        result_df["intervalID"] = iter_df["intervalID"].to_numpy(dtype=int, copy=False)
+        # by position: a value column may repeat a name the caller gave
+        cols = [chrom_vals, start_vals, end_vals, *result_arrays,
+                iter_df["intervalID"].to_numpy(dtype=int, copy=False)]
+        result_df = _pandas.DataFrame(dict(enumerate(cols)))
+        result_df.columns = _pandas.Index(["chrom", "start", "end", *result_cols, "intervalID"])
         return result_df
 
 
@@ -3373,6 +3640,7 @@ def gextract_matrix(
     intervals: pd.DataFrame | str,
     iterator: int = 1,
     colnames: str | list[str] | None = None,
+    device: Any = None,
 ) -> Any:
     """Return track expression values over equal-width intervals as a matrix.
 
@@ -3413,6 +3681,10 @@ def gextract_matrix(
         Checked against the number of expressions, as in :func:`gextract`.
         A numpy array has no dimension names: the third dimension follows the
         order of *expr*.
+    device : str or torch.device, optional
+        Compute the values with torch on this device, as ``gextract(..., device=)``
+        (the result is a numpy array all the same). The expressions cannot use
+        variables of the caller. Default None: the CPU path.
 
     Returns
     -------
@@ -3440,7 +3712,8 @@ def gextract_matrix(
     (2, 3)
     """
     _checkroot()
-    return _gextract_matrix(expr, intervals, iterator, colnames, _caller_namespace(depth=1))
+    return _gextract_matrix(expr, intervals, iterator, colnames, {} if device is not None else
+                            _caller_namespace(depth=1), device)
 
 
 def _gextract_matrix(
@@ -3449,6 +3722,7 @@ def _gextract_matrix(
     iterator: int,
     colnames: str | list[str] | None,
     caller_ns: dict[str, Any],
+    device: Any = None,
 ) -> Any:
     """gextract_matrix with the namespace its expressions' variables are looked up in."""
     from .intervals import gintervals_load, giterator_intervals
@@ -3506,10 +3780,10 @@ def _gextract_matrix(
             # the bins are also the scope: as an iterator alone, overlapping bins
             # of different intervals are merged into one block, but each scope
             # interval gets its own row, with intervalID pointing into bins
-            vals = gextract(exprs, bins, iterator=bins, vars=caller_ns, progress=False)
+            vals = gextract(exprs, bins, iterator=bins, vars=caller_ns, progress=False, device=device)
             rows = first + bin_rows[vals["intervalID"].to_numpy() - 1] - 1
         else:
-            vals = gextract(exprs, chunk, iterator=iterator, vars=caller_ns, progress=False)
+            vals = gextract(exprs, chunk, iterator=iterator, vars=caller_ns, progress=False, device=device)
             rows = first + vals["intervalID"].to_numpy() - 1
         # rows of vals map to cells by interval and start, not by their order
         cols = (vals["start"].to_numpy() - starts[rows]) // iterator
@@ -3743,7 +4017,8 @@ def gextract_to_npy(
 
 
 def gscreen(
-    expr: str, intervals: pd.DataFrame | str | None = None, vars: dict[str, Any] | None = None, **kwargs: Any
+    expr: str, intervals: pd.DataFrame | str | None = None, vars: dict[str, Any] | None = None,
+    device: Any = None, **kwargs: Any
 ) -> pd.DataFrame | None:
     """Find intervals where a logical track expression is True.
 
@@ -3762,11 +4037,19 @@ def gscreen(
         If None, uses ALLGENOME.
     vars : dict, optional
         Explicit variable bindings for the expression.
+    device : str or torch.device, optional
+        Evaluate the expression with torch on this device (``"cuda"``, ``"cpu"``), as
+        ``gextract(..., device=)`` does, and return the same intervals. ``band`` raises
+        ``ValueError``; ``vars`` may hold only numbers, and variables of the caller are
+        not read. Default None: the CPU path.
     **kwargs
         Additional keyword arguments:
 
         - **iterator** (*int or str, optional*) -- Track expression iterator.
           If None, determined from expression.
+        - **band** (*tuple of (int, int), optional*) -- Diagonal band
+          ``(d1, d2)`` for a 2D scope, as in :func:`gextract`. With 1D
+          intervals it raises ``ValueError``; R misha ignores it.
         - **progress** (*bool or str, optional*) -- Whether to show a
           progress bar.
         - **progress_desc** (*str, optional*) -- Description for the
@@ -3792,24 +4075,26 @@ def gscreen(
     >>> "chrom" in result.columns
     True
     """
+    _check_kwargs("gscreen", kwargs, ("progress", "progress_desc", "band", "intervals_set_out", "iterator"))
+    intervals = _check_scope_arg(intervals)
     _checkroot()
 
-    # Capture caller namespace for user variable resolution
-    caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    # Capture caller namespace for user variable resolution; with device=, only vars
+    if device is not None:
+        caller_ns = dict(vars or {})
+    else:
+        caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
 
     if kwargs.get("intervals_set_out") is not None:
         # as R: the hits are saved, an empty set when there are none
-        from .intervals import gintervals_save
+        from .expr import _expr_is_2d
 
         set_out = kwargs.pop("intervals_set_out")
-        df = gscreen(expr, intervals, vars=caller_ns, **kwargs)
-        if df is None or len(df) == 0:
-            from .expr import _expr_is_2d
-
-            is_2d = _expr_is_2d(expr, kwargs.get("iterator")) or _is_2d_intervals(intervals)
-            df = pd.DataFrame({c: [] for c in (
-                ["chrom1", "start1", "end1", "chrom2", "start2", "end2"] if is_2d else ["chrom", "start", "end"])})
-        gintervals_save(df, set_out)
+        with _no_max_data_size():   # limits each chromosome of the set (_save_intervals_set_out)
+            df = gscreen(expr, intervals, vars=caller_ns, device=device, **kwargs)
+        is_2d = _expr_is_2d(expr, kwargs.get("iterator")) or _is_2d_intervals(intervals)
+        _save_intervals_set_out(df, set_out, ["chrom1", "start1", "end1", "chrom2", "start2", "end2"] if is_2d
+                                else ["chrom", "start", "end"])
         return None
 
     from .tracks import _check_computed_tracks
@@ -3820,6 +4105,16 @@ def gscreen(
     progress_desc = kwargs.get("progress_desc", "gscreen")
     iterator = kwargs.get("iterator")
     band = kwargs.get("band")
+    intervals = _check_empty_scope_iterator([expr], intervals, iterator, caller_ns)
+    if isinstance(intervals, pd.DataFrame) and len(intervals) == 0:
+        device = None   # nothing to compute: the CPU path's empty result
+
+    if device is not None:
+        if band is not None:
+            raise ValueError("gscreen(device=...) does not support band")
+        from . import _gpu_funcs
+
+        return _gpu_funcs.screen(expr, intervals, iterator, device, _gpu_funcs.user_vars([expr], caller_ns))
 
     if intervals is None:
         from .expr import _expr_is_2d
@@ -3854,7 +4149,11 @@ def gscreen(
         mask = extracted[data_cols[0]].to_numpy()
         if not mask.any():
             return None
+        _check_result_size(int(mask.sum()))   # as R
         return extracted.loc[mask, ["chrom1", "start1", "end1", "chrom2", "start2", "end2"]].reset_index(drop=True)
+
+    if band is not None:
+        raise ValueError("band parameter is only supported with 2D intervals")
 
     # Handle DataFrame-as-iterator for 1D gscreen
     intervals, iterator, _scr_id_map = _preprocess_intervals_iterator(intervals, iterator, canonic_scope=True)
@@ -3882,9 +4181,11 @@ def gscreen(
         raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
 
     if not expr_tracks:
-        intervals, iterator = _default_vtrack_iterator(intervals, iterator, [expr], expr_vtracks)
+        intervals, iterator = _default_vtrack_iterator(intervals, iterator, [expr], expr_vtracks, canonic_scope=True)
         if iterator is None:
             _check_df_vtrack_iterator([expr], expr_vtracks)
+    elif iterator is None and expr_vtracks:
+        _check_dense_bin_sizes([expr], expr_vtracks)
 
     # Check if vtracks can go through C++ path
     cpp_vtracks = expr_vtracks and _can_vtracks_use_cpp(expr_vtracks) and not user_vars
@@ -3902,109 +4203,54 @@ def gscreen(
         return _pymisha2df(result)
 
     _log_one_process("gscreen", _python_path_reason(expr_vtracks, user_vars))
-    track_arrays = {}
-    base_df = None
-    iter_df = None
-
-    if expr_tracks:
-        if iterator is None and expr_vtracks:
-            _check_dense_bin_sizes([expr], expr_vtracks)
-        track_exprs = list(expr_tracks)
-        base_result = _pymisha.pm_extract(track_exprs, _df2pymisha(intervals), iterator, CONFIG)
-        base_df = _pymisha2df(base_result)
-        if base_df is None:
-            raise RuntimeError("Failed to extract physical track values for mixed expression")
-        for tname in track_exprs:
-            col = tname
-            if col not in base_df.columns:
-                raise KeyError(f"Track column not found for '{tname}'")
-            track_arrays[tname] = base_df[col].to_numpy(dtype=float, copy=False)
-        iter_df = base_df[["chrom", "start", "end", "intervalID"]]
-    else:
-        intervals, iterator = _default_vtrack_iterator(intervals, iterator, [expr], expr_vtracks)
+    if iterator != -1 and len(intervals) > 1:
+        intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
+    if not expr_tracks:
+        intervals, iterator = _default_vtrack_iterator(intervals, iterator, [expr], expr_vtracks, canonic_scope=True)
         if iterator is None:
             raise ValueError(
                 f'Cannot implicitly determine iterator policy:\ntrack expression "{expr}" does not contain any tracks.'
             )
-        iter_df = _iterated_intervals(intervals, iterator)
 
-    if iter_df is None or len(iter_df) == 0:
+    from .summary import _python_path_chunks
+
+    # the True iterator intervals, a run of touching ones as one; the last run may go on in the
+    # next chunk
+    out_c: list[Any] = []
+    out_s: list[Any] = []
+    out_e: list[Any] = []
+    n_out = 0
+    run: tuple[Any, Any, Any] | None = None
+    for chrom_vals, start_vals, end_vals, (chunk_mask,) in _python_path_chunks(
+            [expr], intervals, iterator, user_vars, progress, progress_desc):
+        chunk_mask = _numpy.asarray(chunk_mask)
+        # numbers are R misha's error, not read as true where nonzero
+        if chunk_mask.dtype != bool:
+            raise _pymisha.error(f'Expression "{expr}" does not produce a logical result')
+        k = _numpy.flatnonzero(chunk_mask)
+        if len(k) == 0:
+            continue
+        kc, ks, ke = chrom_vals[k], start_vals[k], end_vals[k]
+        first = _numpy.flatnonzero(_numpy.r_[True, (kc[1:] != kc[:-1]) | (ks[1:] != ke[:-1])])
+        last = _numpy.r_[first[1:] - 1, len(k) - 1]
+        rc, rs, re_ = kc[first], ks[first], ke[last]
+        if run is not None and run[0] == rc[0] and run[2] == rs[0]:
+            rs[0] = run[1]      # the run of the previous chunk goes on
+        elif run is not None:
+            out_c.append([run[0]])
+            out_s.append([run[1]])
+            out_e.append([run[2]])
+            n_out += 1
+        out_c.append(rc[:-1])
+        out_s.append(rs[:-1])
+        out_e.append(re_[:-1])
+        n_out += len(rc) - 1
+        run = (rc[-1], rs[-1], re_[-1])
+        _check_result_size(n_out + 1)
+    if run is None:
         return None
-
-    n_rows = len(iter_df)
-    chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
-    mask = _numpy.zeros(n_rows, dtype=bool)
-
-    chrom_vals = iter_df["chrom"].to_numpy()
-    start_vals = iter_df["start"].to_numpy(dtype=int, copy=False)
-    end_vals = iter_df["end"].to_numpy(dtype=int, copy=False)
-
-    code_obj = compile_safe_expression(expr_eval, allowed_names)
-
-    with _progress_context(progress, total=n_rows, desc=progress_desc) as progress_cb:
-        for start_idx, end_idx in _chunk_slices(n_rows, chunk_size):
-            sl = slice(start_idx, end_idx)
-            local_ns = {
-                "np": _numpy,
-                "numpy": _numpy,
-                "CHROM": chrom_vals[sl],
-                "START": start_vals[sl],
-                "END": end_vals[sl],
-            }
-            for tname, arr in track_arrays.items():
-                local_ns[_expr_safe_name(tname)] = arr[sl]
-
-            vtrack_arrays = {}
-            if expr_vtracks:
-                chunk_intervals = iter_df.iloc[start_idx:end_idx][["chrom", "start", "end"]]
-                for vt in expr_vtracks:
-                    vtrack_arrays[vt] = _compute_vtrack_values(vt, chunk_intervals)
-                    local_ns[_expr_safe_name(vt)] = vtrack_arrays[vt]
-
-            local_ns.update(user_vars)
-
-            chunk_mask = _numpy.asarray(eval(code_obj, {"__builtins__": {}}, local_ns))
-            # numbers are R misha's error, not read as true where nonzero
-            if chunk_mask.dtype != bool:
-                raise _pymisha.error(f'Expression "{expr}" does not produce a logical result')
-
-            for vt in expr_vtracks:
-                chunk_mask = _numpy.where(_numpy.isnan(vtrack_arrays[vt]), False, chunk_mask)
-
-            mask[sl] = chunk_mask
-
-            if progress_cb:
-                total = n_rows
-                done = end_idx
-                pct = int(done * 100.0 / total) if total else 100
-                progress_cb(done, total, pct)
-
-        if progress_cb:
-            progress_cb(n_rows, n_rows, 100)
-
-    if not mask.any():
-        return None
-
-    out_rows = []
-    prev_chrom = None
-    prev_start = None
-    prev_end = None
-
-    for idx in _numpy.where(mask)[0]:
-        chrom = chrom_vals[idx]
-        start = start_vals[idx]
-        end = end_vals[idx]
-        if prev_chrom is not None and chrom == prev_chrom and prev_end == start:
-            prev_end = end
-        else:
-            if prev_chrom is not None:
-                out_rows.append((prev_chrom, prev_start, prev_end))
-            prev_chrom, prev_start, prev_end = chrom, start, end
-
-    if prev_chrom is not None:
-        out_rows.append((prev_chrom, prev_start, prev_end))
-
-    if not out_rows:
-        return None
-
-    return _pandas.DataFrame(out_rows, columns=["chrom", "start", "end"])
+    out_c.append([run[0]])
+    out_s.append([run[1]])
+    out_e.append([run[2]])
+    return _pandas.DataFrame({"chrom": _numpy.concatenate(out_c), "start": _numpy.concatenate(out_s).astype(int),
+                              "end": _numpy.concatenate(out_e).astype(int)})

@@ -163,6 +163,7 @@ def gdir_create(dir: str, show_warnings: bool = True) -> None:
     >>> pm.gdir_create("my_subdir")  # doctest: +SKIP
     """
     _checkroot()
+    _shared._check_writable("create directories")
     assert _shared._GWD is not None
 
     base = Path(_shared._GWD).resolve()
@@ -305,6 +306,7 @@ def gtrack_create_dirs(track: str, mode: str = "0777") -> None:
     >>> pm.gtrack_create_dirs("proj.sample.my_track")  # doctest: +SKIP
     """
     _checkroot()
+    _shared._check_writable("create directories")
     assert _shared._GWD is not None
     validate_dotted_name(track, "track name")
 

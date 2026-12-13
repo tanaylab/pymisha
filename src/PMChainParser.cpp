@@ -444,7 +444,7 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
         chromsrc_out[i] = nullptr;
     }
     for (npy_intp i = 0; i < n_out; ++i) {
-        PyObject *s1 = PyUnicode_FromStringAndSize(b_chrom[i].data(), b_chrom[i].size());
+        PyObject *s1 = import_chrom_name(b_chrom[i]);
         if (!s1) {
             for (npy_intp j = i; j < n_out; ++j) {
                 Py_INCREF(Py_None); chrom_out[j] = Py_None;
@@ -453,7 +453,7 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
             return_err();
         }
         chrom_out[i] = s1;
-        PyObject *s2 = PyUnicode_FromStringAndSize(b_chromsrc[i].data(), b_chromsrc[i].size());
+        PyObject *s2 = import_chrom_name(b_chromsrc[i]);
         if (!s2) {
             for (npy_intp j = i + 1; j < n_out; ++j) {
                 Py_INCREF(Py_None); chrom_out[j] = Py_None;

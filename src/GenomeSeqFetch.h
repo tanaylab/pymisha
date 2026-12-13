@@ -10,15 +10,22 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "BufferedFile.h"
 #include "GenomeChromKey.h"
 #include "GenomeUtils.h"
 #include "GInterval.h"
+#include "TGLException.h"
+#include <typeinfo>
 
 // Forward declaration
 class GenomeIndex;
+
+// The file that the private root gsetroot makes for a FASTA genome carries (pymisha/db.py
+// writes it); only such a root reads seq/genome.fa
+#define FASTA_ROOT_MARKER "seq/fasta_genome"
 
 // One substituted base, applied by read_interval() to every read that covers
 // it (gextract_variants). chromid -1 means none.
@@ -37,7 +44,14 @@ struct SeqSubstitution {
 
 class GenomeSeqFetch {
 public:
-	enum Errors { FILE_READ_FAILED, INVALID_INTERVAL };
+	// FASTA_READ_FAILED: a read of a FASTA genome that failed (the FASTA or its index is not
+	// readable, or not the one the genome was opened on), which the sequence virtual tracks
+	// raise; INVALID_INTERVAL: an interval outside its chromosome
+	enum Errors { FILE_READ_FAILED, INVALID_INTERVAL, FASTA_READ_FAILED };
+
+	static bool is_fasta_read_error(const TGLException &e) {
+		return e.type() == typeid(GenomeSeqFetch) && e.code() == FASTA_READ_FAILED;
+	}
 
 	GenomeSeqFetch();
 	~GenomeSeqFetch();
@@ -75,6 +89,15 @@ private:
 	// Indexed genome support
 	bool                              m_indexed_mode;
 	std::unique_ptr<GenomeIndex>      m_index;
+
+	// FASTA genome (gsetroot on a FASTA: seq/genome.fa with its .fai in the private root): name -> .fai line
+	struct FaiEntry { int64_t size, offset, line_bases, line_bytes; };
+	bool                                     m_fasta_mode = false;
+	std::unordered_map<std::string, FaiEntry> m_fai;
+	std::string                              m_fasta_name, m_fai_name;   // the user's FASTA and .fai, for messages
+	// Reads and checks the .fai of a FASTA of fasta_size bytes into m_fai
+	void load_fai(const std::string &fai_path, int64_t fasta_size);
+	void read_fasta(const GInterval &interval, const GenomeChromKey &chromkey, std::vector<char> &result);
 };
 
 #endif /* GENOMESEQFETCH_H_ */

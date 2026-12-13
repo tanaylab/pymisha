@@ -288,7 +288,7 @@ def test_reductions_cpp_matches_python(seed, python_path):
 
 
 def test_no_iterator(python_path):
-    # gextract and gscreen refuse to guess, as R; the reductions take the scope intervals as they are
+    # every function refuses to guess, as R
     src = pd.DataFrame({"chrom": "1", "start": [100, 900], "end": [200, 1500]})
     pm.gvtrack_create("c", src, func="coverage")
     scope = pm.gintervals("1", [0, 800], [500, 2000])
@@ -298,7 +298,10 @@ def test_no_iterator(python_path):
         pm.gextract(["c", "c * 2"], scope)
     with pytest.raises(ValueError, match='track expression "c > 0" does not contain any tracks'):
         pm.gscreen("c > 0", scope)
-    npt.assert_array_equal(pm.gsummary("c", scope).to_numpy(), python_path(pm.gsummary, "c", scope).to_numpy())
+    with pytest.raises(ValueError, match='track expression "c" does not contain any tracks'):
+        pm.gsummary("c", scope)
+    with pytest.raises(ValueError, match='track expression "c" does not contain any tracks'):
+        python_path(pm.gsummary, "c", scope)
 
 
 def test_filtered_vtrack_takes_the_scanner(monkeypatch):

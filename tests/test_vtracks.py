@@ -2459,3 +2459,15 @@ class TestIntervalsSetNameSource:
         iv = pm.gintervals("1", 0, 1000)
         res = pm.gextract(["v", "dense_track"], iv, iterator=100)
         np.testing.assert_array_equal(res["v"].to_numpy(), res["dense_track"].to_numpy())
+
+
+def test_vtrack_params_zero_dim_array_is_its_number():
+    """params=np.array(0.3) (a 0-d array) is read as 0.3, as the number and a one-element array."""
+    scope = pm.gintervals("chr1", 0, 2000)
+    try:
+        pm.gvtrack_create("vq_params_num", "dense_track", func="quantile", params=0.3)
+        pm.gvtrack_create("vq_params_0d", "dense_track", func="quantile", params=np.array(0.3))
+        res = pm.gextract(["vq_params_num", "vq_params_0d"], scope, iterator=100)
+        np.testing.assert_array_equal(res["vq_params_0d"].to_numpy(), res["vq_params_num"].to_numpy())
+    finally:
+        pm.gvtrack_clear()

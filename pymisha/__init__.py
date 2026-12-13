@@ -16,7 +16,7 @@ except PackageNotFoundError:
 import numpy as np  # noqa: F401
 
 from . import _shared, ml
-from ._gpu import GpuWindows, gextract_torch
+from ._gpu import GpuWindows, gextract_torch, gpu_clear
 from ._gpu_edit import (
     gseq_edit_delete,
     gseq_edit_implant,
@@ -68,6 +68,7 @@ from .db import (
 )
 from .db_attrs import gdb_get_readonly_attrs, gdb_set_readonly_attrs
 from .db_create import gdb_convert_to_indexed, gdb_create, gdb_create_genome, gdb_create_linked, gdb_subset
+from .expr import _scan_namespace  # noqa: F401 - the C++ scan's namespace, through _PMLOCALS
 from .extract import gextract, gextract_matrix, gextract_to_npy, giterator_intervals_2d, gscreen
 from .figwig import gtrack_export_figwig, gtrack_import_figwig
 from .gdir import (
@@ -354,6 +355,7 @@ __all__ = [
     'gseq_edit_ism',
     'gseq_pwm_sample',
     'GpuWindows',
+    'gpu_clear',
     'ExtractedWindows',
     'gextract_variants',
     'gscreen',

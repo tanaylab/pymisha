@@ -80,6 +80,7 @@ PyMisha::PyMisha(bool check_db)
         // so the catch below has something valid to put back.
         m_old_umask = umask(07);
         m_old_error_handler = TGLException::set_error_handler(TGLException::throw_error_handler);
+        m_starting_call = g_pymisha;
         g_pymisha = this;
 
         // Everything from here on can throw - verror() does, and so can
@@ -141,7 +142,7 @@ PyMisha::PyMisha(bool check_db)
 
         } catch (...) {
             TGLException::set_error_handler(m_old_error_handler);
-            g_pymisha = NULL;
+            g_pymisha = m_starting_call;
             umask(m_old_umask);
             throw;
         }
@@ -197,24 +198,33 @@ PyMisha::~PyMisha()
 
             if (s_shm_sem != SEM_FAILED)
                 sem_close(s_shm_sem);
+            s_shm_sem = SEM_FAILED;
 
             if (s_shm != (Shm *)MAP_FAILED)
                 munmap(s_shm, sizeof(Shm));
+            s_shm = (Shm *)MAP_FAILED;
 
             if (s_res != (char *)MAP_FAILED)
                 munmap(s_res, s_res_size);
+            s_res = (char *)MAP_FAILED;
         }
 
         TGLException::set_error_handler(m_old_error_handler);
-
-        // reset alarm
-        alarm(0);
-
         umask(m_old_umask);
     }
 
     if (!s_ref_count)
-        g_pymisha = NULL;
+        g_pymisha = m_starting_call;
+}
+
+void PyMisha::drop_call_after_fork()
+{
+    if (g_pymisha) {   // the object is in the other thread's stack, copied into this process
+        TGLException::set_error_handler(g_pymisha->m_old_error_handler);
+        umask(g_pymisha->m_old_umask);
+    }
+    s_ref_count = 0;
+    g_pymisha = NULL;
 }
 
 string PyMisha::get_shm_sem_name()
@@ -777,6 +787,26 @@ void call_progress_cb(PyObject *progress_cb, uint64_t done, uint64_t total, int 
         TGLError("Progress callback failed");
 }
 
+PyObject *thread_progress_cb()
+{
+    PMPY name(PyUnicode_FromString("pymisha._shared"), true);
+    PMPY shared(PyImport_GetModule(name), true);
+    if (!shared) {
+        PyErr_Clear();
+        return NULL;
+    }
+    // attributes only: no Python code runs here, so no signal handler does
+    PMPY state(PyObject_GetAttrString(shared, "_progress_state"), true);
+    PMPY cb(state ? PyObject_GetAttrString(state, "cb") : NULL, true);
+    if (!cb) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+            TGLError("Failed to read the progress callback");
+        PyErr_Clear();     // none set in this thread
+        return NULL;
+    }
+    return cb == Py_None ? NULL : (PyObject *)cb;
+}
+
 void PyMisha::handle_error(const char *msg)
 {
     if (s_is_kid) {
@@ -790,7 +820,20 @@ void PyMisha::handle_error(const char *msg)
         // which can corrupt ZMQ sockets in Jupyter notebooks
         _exit(1);
     } else
-        PyErr_SetString(s_pm_err, msg);
+        set_error(msg);
+}
+
+void PyMisha::set_error(const char *msg)
+{
+    PyObject *s = PyUnicode_DecodeUTF8(msg, strlen(msg), NULL);
+    if (!s) {
+        PyErr_Clear();
+        s = PyUnicode_DecodeFSDefault(msg);
+    }
+    if (s) {
+        PyErr_SetObject(s_pm_err, s);
+        Py_DECREF(s);
+    }
 }
 
 void PyMisha::verify_max_data_size(uint64_t data_size, const char *data_name, const char *unit)

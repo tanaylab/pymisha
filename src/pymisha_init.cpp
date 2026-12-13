@@ -14,6 +14,7 @@
 #include <numpy/npy_math.h>
 #include <stdlib.h>
 #include <exception>
+#include <pthread.h>
 #include <string>
 #include "BufferedFile.h"
 #include "GenomeTrack.h"
@@ -32,9 +33,97 @@ PyObject *s_pm_err;
 // staged by the caller (_atomic_track_create) is discarded. The outer call's error is put back,
 // so a call nested in a writer (a Python function in a track expression) neither raises nor
 // drops it.
+// The extension keeps its state in globals (g_pymisha, the database, the options): calls from
+// different threads run one at a time. While a call evaluates a track expression in Python, other
+// threads run Python and wait here with the GIL released, taking it back every 50 ms to run the
+// signal handlers, so that Ctrl-C stops the wait. A call nested in it (a function of the
+// expression calling pymisha) is in the same thread. The lock belongs to a thread, not a kernel
+// task: a process forked by the thread that holds it (a multitasking kid) still holds it, and one
+// forked by another thread starts with it free (call_lock_after_fork_child).
+static pthread_mutex_t s_call_state = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_call_free = PTHREAD_COND_INITIALIZER;
+static pthread_t s_call_owner;
+static unsigned s_call_depth = 0;
+
+// Takes the lock for this thread if it is free or this thread's; true if taken
+static bool call_lock_take(pthread_t self)
+{
+    pthread_mutex_lock(&s_call_state);
+    bool taken = !s_call_depth || pthread_equal(s_call_owner, self);
+    if (taken) {
+        s_call_owner = self;
+        ++s_call_depth;
+    }
+    pthread_mutex_unlock(&s_call_state);
+    return taken;
+}
+
+// false (with the exception of a signal handler set) if a signal handler raised while waiting
+static bool call_lock_acquire()
+{
+    pthread_t self = pthread_self();
+    while (!call_lock_take(self)) {
+        Py_BEGIN_ALLOW_THREADS
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += 50000000;
+        if (deadline.tv_nsec >= 1000000000) {
+            deadline.tv_nsec -= 1000000000;
+            ++deadline.tv_sec;
+        }
+        pthread_mutex_lock(&s_call_state);
+        if (s_call_depth)
+            pthread_cond_timedwait(&s_call_free, &s_call_state, &deadline);
+        pthread_mutex_unlock(&s_call_state);
+        Py_END_ALLOW_THREADS
+        if (PyErr_CheckSignals())
+            return false;
+    }
+    return true;
+}
+
+static void call_lock_release()
+{
+    pthread_mutex_lock(&s_call_state);
+    if (s_call_depth && !--s_call_depth)
+        pthread_cond_signal(&s_call_free);
+    pthread_mutex_unlock(&s_call_state);
+}
+
+static void call_lock_before_fork() { pthread_mutex_lock(&s_call_state); }
+
+static void call_lock_after_fork_parent() { pthread_mutex_unlock(&s_call_state); }
+
+// The child has only the thread that forked: the lock of another thread is free, and the call that
+// thread was in is dropped
+static void call_lock_after_fork_child()
+{
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+    s_call_state = m;
+    s_call_free = c;
+    if (s_call_depth && !pthread_equal(s_call_owner, pthread_self())) {
+        s_call_depth = 0;
+        PyMisha::drop_call_after_fork();
+    }
+}
+
+struct CallLock {
+    bool ok;
+    CallLock() : ok(call_lock_acquire()) {}
+    ~CallLock()
+    {
+        if (ok)
+            call_lock_release();
+    }
+};
+
 template <PyCFunction F>
 static PyObject *gcall(PyObject *self, PyObject *args)
 {
+    CallLock lock;
+    if (!lock.ok)
+        return NULL;
     const std::string outer = BufferedFile::write_error();
     BufferedFile::set_write_error("");
 
@@ -55,7 +144,7 @@ static PyObject *gcall(PyObject *self, PyObject *args)
     BufferedFile::set_write_error(outer.c_str());
     if (res && !mine.empty()) {
         Py_DECREF(res);
-        PyErr_SetString(s_pm_err, mine.c_str());
+        PyMisha::set_error(mine.c_str());
         return NULL;
     }
     return res;
@@ -95,6 +184,7 @@ PyObject *pm_interv_register(PyObject *self, PyObject *args);
 PyObject *pm_interv_unregister(PyObject *self, PyObject *args);
 PyObject *pm_tracks_refresh(PyObject *self, PyObject *args);
 PyObject *pm_track_info(PyObject *self, PyObject *args);
+PyObject *pm_track_dimensions(PyObject *self, PyObject *args);
 PyObject *pm_track_path(PyObject *self, PyObject *args);
 PyObject *pm_track_dataset(PyObject *self, PyObject *args);
 PyObject *pm_normalize_chroms(PyObject *self, PyObject *args);
@@ -146,6 +236,7 @@ PyObject *pm_neighbors_2d(PyObject *self, PyObject *args);
 PyObject *pm_r_2d_sort_order(PyObject *self, PyObject *args);
 PyObject *pm_verify_max_data_size(PyObject *self, PyObject *args);
 PyObject *pm_verify_no_overlaps_2d(PyObject *self, PyObject *args);
+PyObject *pm_2d_known_disjoint(PyObject *self, PyObject *args);
 PyObject *pm_track2d_convert_to_indexed(PyObject *self, PyObject *args);
 PyObject *pm_track2d_index_info(PyObject *self, PyObject *args);
 PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args);
@@ -226,6 +317,7 @@ static PyMethodDef module_methods[] = {
     {"pm_interv_unregister", gcall<pm_interv_unregister>, METH_VARARGS, "Remove an interval-set name from the cache"},
     {"pm_tracks_refresh", gcall<pm_tracks_refresh>, METH_VARARGS, "List or drop track names as a rescan would, without rescanning the others"},
     {"pm_track_info", gcall<pm_track_info>, METH_VARARGS, "Get track information"},
+    {"pm_track_dimensions", gcall<pm_track_dimensions>, METH_VARARGS, "The dimensions of a track, as pm_track_info gives them"},
     {"pm_track_path", gcall<pm_track_path>, METH_VARARGS, "Get track path on disk"},
     {"pm_track_dataset", gcall<pm_track_dataset>, METH_VARARGS, "Get track dataset root"},
     {"pm_normalize_chroms", gcall<pm_normalize_chroms>, METH_VARARGS, "Normalize chromosome names"},
@@ -277,6 +369,7 @@ static PyMethodDef module_methods[] = {
     {"pm_r_2d_sort_order", gcall<pm_r_2d_sort_order>, METH_VARARGS, "Row order of R's sort of 2D intervals by chromosome pair"},
     {"pm_verify_max_data_size", gcall<pm_verify_max_data_size>, METH_VARARGS, "The error of a result over CONFIG['max_data_size']"},
     {"pm_verify_no_overlaps_2d", gcall<pm_verify_no_overlaps_2d>, METH_VARARGS, "Error on overlapping 2D intervals given in R's sorted order (GIntervals2D::verify_no_overlaps)"},
+    {"pm_2d_known_disjoint", gcall<pm_2d_known_disjoint>, METH_VARARGS, "True if 2D intervals are known to be disjoint without a quad tree"},
     {"pm_track2d_convert_to_indexed", gcall<pm_track2d_convert_to_indexed>, METH_VARARGS, "Convert 2D track per-pair files to indexed format"},
     {"pm_track2d_index_info", gcall<pm_track2d_index_info>, METH_VARARGS, "Get 2D track index info"},
     {"pm_gseq_pwm_edits", gcall<pm_gseq_pwm_edits>, METH_VARARGS, "Get detailed PWM edit distance information"},
@@ -368,6 +461,12 @@ PyMODINIT_FUNC PyInit__pymisha(void)
     }
 
     import_array();
+
+    static bool s_atfork_set = false;
+    if (!s_atfork_set) {
+        pthread_atfork(call_lock_before_fork, call_lock_after_fork_parent, call_lock_after_fork_child);
+        s_atfork_set = true;
+    }
 
     struct timespec tm;
     clock_gettime(CLOCK_MONOTONIC, &tm);

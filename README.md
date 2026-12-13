@@ -112,7 +112,7 @@ stats = pm.gsummary("track1", intervals)
 
 PyMisha inherits R misha's single-threaded design. Keep the following constraints in mind:
 
-- **Not thread-safe.** All module-level state (`_GROOT`, `_UROOT`, `_VTRACKS`, `CONFIG`) is process-global and unsynchronized. Do not call PyMisha from multiple threads concurrently.
+- **Calls run one at a time.** All module-level state (`_GROOT`, `_UROOT`, `_VTRACKS`, `CONFIG`) is process-global. Calls from different threads do not run in parallel: a call waits until the call of another thread has ended. So a call must not wait on another thread's call: a function in a track expression that waits for a pymisha call running in another thread (for example through a thread pool) never returns. Changing the database, virtual tracks or `CONFIG` in one thread affects the calls of the others.
 - **One database per process.** You cannot have two databases open simultaneously; `gsetroot()` replaces the active database globally.
 - **`CONFIG` is global.** Changing settings like `max_processes` affects every subsequent operation in the process.
 - **Multiprocessing uses `fork()`.** The C++ backend parallelizes via `fork()` with shared memory (mmap) and semaphores. This is transparent to the caller but means PyMisha should not be used inside already-forked worker processes or with `fork`-unsafe libraries.

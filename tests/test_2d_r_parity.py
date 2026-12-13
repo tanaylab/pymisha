@@ -18,6 +18,7 @@ import pytest
 
 import _pymisha
 import pymisha as pm
+from pymisha._shared import _no_max_data_size
 
 FIXTURE = Path(__file__).parent / "test_data" / "2d_r_parity"
 BASELINE = json.loads((FIXTURE / "baseline.json").read_text())
@@ -346,7 +347,8 @@ def _expected_contacts(files):
 
 
 def _track_contacts(track):
-    r = pm.gextract(track, pm.gintervals_2d_all())
+    with _no_max_data_size():   # the test lowers the limit to split the pairs; R refuses the read
+        r = pm.gextract(track, pm.gintervals_2d_all())
     return {(c1, c2, int(x), int(y)): float(v)
             for c1, x, c2, y, v in r[["chrom1", "start1", "chrom2", "start2", track]].itertuples(index=False)}
 

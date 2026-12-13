@@ -10,11 +10,13 @@ Use PyMisha APIs from a single controlling thread or add external locking.
 from __future__ import annotations
 
 import bisect as _bisect
+import codecs as _codecs
 import contextlib as _contextlib
 import datetime as _datetime
 import os as _os
 import subprocess as _subprocess
 import sys as _sys
+import threading as _threading
 import warnings as _warnings
 from contextlib import contextmanager
 from typing import Any
@@ -168,6 +170,10 @@ CONFIG = {
 _NO_LIMIT = 2**53
 # their values when the key is absent
 _LIMIT_DEFAULTS = {"max_data_size": _DEFAULT_MAX_DATA_SIZE, "max_mem_usage": _NO_LIMIT}
+# _no_max_data_size's state, per thread: it lifts the limit of its own thread's calls only
+_no_max_data_size_state = _threading.local()
+# _config_no_mt's state, per thread: it turns multitasking off for its own thread's calls only
+_no_mt_state = _threading.local()
 
 
 def _config_limit(name: str, config: dict | None = None) -> int:
@@ -175,6 +181,8 @@ def _config_limit(name: str, config: dict | None = None) -> int:
     in KB), as R misha reads them: None, inf or any value of 2**53 or more is no limit (2**53),
     NaN or a negative value is an error, and a max_data_size below 1 counts as 1. The C++ side
     reads them through this too (PyMisha::load_options)."""
+    if config is None and name == "max_data_size" and vars(_no_max_data_size_state).get("depth"):
+        return _NO_LIMIT
     value = (CONFIG if config is None else config).get(name, _LIMIT_DEFAULTS[name])
     if value is None:
         return _NO_LIMIT
@@ -212,6 +220,8 @@ def _config_multitasking(config: dict | None = None) -> bool:
     """CONFIG['multitasking'] (R's gmultitasking): True or False (or 1 or 0), and None or an
     absent key is False. Any other value, NaN included, is an error, so that the C++ side
     (which reads it through this, in PyMisha::load_options) and the Python fork paths agree."""
+    if config is None and vars(_no_mt_state).get("depth"):
+        return False
     value = (CONFIG if config is None else config).get("multitasking")
     if value is None:
         return False
@@ -366,6 +376,8 @@ def _dead_worker_message(dead: list[Any]) -> str:
 # Global state
 _GROOT: str | None = None    # Global database root
 _UROOT: str | None = None    # User database root
+_FASTA: str | None = None    # The FASTA when the genome is one (gsetroot on a FASTA file)
+_DB_GEN = 0                  # Counts database opens (gdb_init, gdb_unload): the chromosomes change only then
 _GWD: str | None = None      # Global working directory (tracks root or subdir)
 _GDATASETS: list[str] = []  # Loaded dataset roots (in load order)
 # The chromosome names by chrom id of each loaded dataset that numbers them differently
@@ -517,20 +529,27 @@ def _make_progress_callback(progress, total=None, desc=None):
     return None, None
 
 
+# _progress_context's callback, per thread: the C++ side reads it (thread_progress_cb in
+# pymisha.cpp) when the config it is given has no "_progress_cb"
+_progress_state = _threading.local()
+
+
+def _thread_progress_cb():
+    """The progress callback of this thread's current call, or None."""
+    return getattr(_progress_state, "cb", None)
+
+
 @contextmanager
 def _progress_context(progress=None, total=None, desc=None):
     cb, close = _make_progress_callback(progress, total=total, desc=desc)
-    prev = CONFIG.get('_progress_cb')
+    prev = _thread_progress_cb()
     if cb:
-        CONFIG['_progress_cb'] = cb
+        _progress_state.cb = cb
     try:
         yield cb
     finally:
         if cb:
-            if prev is None:
-                CONFIG.pop('_progress_cb', None)
-            else:
-                CONFIG['_progress_cb'] = prev
+            _progress_state.cb = prev
         if close:
             close()
 
@@ -539,6 +558,15 @@ def _checkroot():
     """Verify database is initialized."""
     if _GROOT is None:
         raise RuntimeError('Database not set. Call gdb_init() first.')
+
+
+def _check_writable(what: str = "create tracks", fasta: str | None = None) -> None:
+    """Refuse a write when the genome is a FASTA (``fasta``, else the current genome's): it has
+    no tracks directory."""
+    fasta = fasta or _FASTA
+    if fasta is not None:
+        raise ValueError(f"the genome is the FASTA {fasta}, which has no tracks directory, so pymisha cannot "
+                         f"{what}; open a database for that (gdb_create makes one from this FASTA)")
 
 
 # Python-side cache for `_pymisha.pm_track_names()`.  The C++ side already
@@ -1256,14 +1284,16 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
 
 
 def _canonic_scope(intervals):
-    """Sort and merge a 1D scope, preserving the caller's chromosome labels.
+    """Sort and merge a 1D scope, its chromosomes named as the database names them (an alias
+    such as "1" for chr1 replaced, so that rows labelled with both merge).
 
     Same semantics as misha's ``GIntervals::unify_overlaps(true)``: overlapping
     AND touching intervals merge. Only ``chrom``/``start``/``end`` survive - a
     scope is a coordinate mask, and any extra column would be ambiguous once two
-    rows become one.
+    rows become one. The strand column is checked first, as R reads every intervals argument.
     """
-    df = _sort_by_chrom(intervals[["chrom", "start", "end"]], ["chrom", "start", "end"])
+    _check_intervals_strand(intervals)
+    df = _sort_by_chrom(_with_canonical_chroms(intervals[["chrom", "start", "end"]]), ["chrom", "start", "end"])
     out = []
     for chrom, grp in df.groupby("chrom", sort=False):
         cur_start, cur_end = None, None
@@ -1409,6 +1439,48 @@ def _refuse_unsupported_2d_iterator(exprs, intervals, iterator):
         raise ValueError("The type of iterator is currently not supported by the function")
 
 
+def _check_bin_size(iterator) -> None:
+    """R's error for a bin size iterator below 1 (as an integer). -1 is let through: it is the
+    iterator passed on once a DataFrame iterator is intersected with the scope (the scope
+    intervals as they are), and callers pass it for that."""
+    if _numpy.isfinite(iterator) and int(iterator) <= 0 and int(iterator) != -1:
+        raise _pymisha.error(f"Bin size of a fixed bin iterator ({int(iterator)}) must be positive")
+
+
+def _check_iterator_intervals(iterator: _pandas.DataFrame) -> None:
+    """R's errors for the intervals of a 1D DataFrame iterator (its chromosomes named by the
+    database), checked as R's IntervalConverter checks them, the first bad row first: an
+    unknown chromosome, start below 0, start not below end, end past the chromosome."""
+    from .intervals import _chrom_sizes_for_2d_verify
+
+    sizes = _chrom_sizes_for_2d_verify()
+    if sizes is None or len(iterator) == 0:
+        return
+    names = iterator["chrom"].astype(str)
+    size = names.map(sizes).to_numpy(dtype=float)
+    s = _pandas.to_numeric(iterator["start"], errors="coerce").to_numpy(dtype=float)
+    e = _pandas.to_numeric(iterator["end"], errors="coerce").to_numpy(dtype=float)
+    unknown = _numpy.isnan(size)
+    with _numpy.errstate(invalid="ignore"):
+        neg = ~unknown & (s < 0)
+        inverted = ~unknown & ~neg & (s >= e)
+        past = ~unknown & ~neg & ~inverted & (e > size)
+    bad = unknown | neg | inverted | past
+    if not bad.any():
+        return
+    i = int(_numpy.argmax(bad))
+    if unknown[i]:
+        raise _pymisha.error(f'Chromosome "{names.iloc[i]}" does not exist')
+    where = f"Interval ({names.iloc[i]}, {int(s[i])}, {int(e[i])}): "
+    if neg[i]:
+        raise _pymisha.error(where + "start coordinate must be greater or equal than zero")
+    if inverted[i]:
+        raise _pymisha.error(where + "start coordinate must be lesser than end coordinate. misha uses 0-based, "
+                             "half-open [start, end) coordinates; if your input is 1-based (GFF/GTF/VCF), "
+                             "subtract 1 from start.")
+    raise _pymisha.error(where + "end coordinate exceeds chromosome boundaries")
+
+
 def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
     """Handle DataFrame-as-iterator by intersecting with scope intervals.
 
@@ -1463,7 +1535,11 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
                 # Sparse / array track -> iterate over its own intervals.
                 from .extract import gextract
 
-                track_iv = gextract(iterator, intervals)
+                # Over the merged scope, as the C++ scans it: a track interval that
+                # spans two touching scope intervals is one iterator interval.
+                scan_scope = _canonic_scope(intervals) if canonic_scope and len(intervals) > 1 else intervals
+                with _no_max_data_size():   # the iterator's intervals, not a result
+                    track_iv = gextract(iterator, scan_scope)
                 if track_iv is None or len(track_iv) == 0:
                     empty = _pandas.DataFrame(
                         {"chrom": _pandas.Series([], dtype=str),
@@ -1482,7 +1558,10 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
             isinstance(iterator, (tuple, list)) and len(iterator) == 2
         ):
             _verify_iterator_dim(intervals, True)  # a rectangle size or a cartesian grid
-        elif isinstance(iterator, (int, float, _numpy.integer, _numpy.floating)) and not isinstance(iterator, bool):
+        elif isinstance(iterator, (bool, _numpy.bool_)):
+            raise _pymisha.error("Invalid format of intervals argument")   # R's error for TRUE/FALSE
+        elif isinstance(iterator, (int, float, _numpy.integer, _numpy.floating)):
+            _check_bin_size(iterator)
             _verify_iterator_dim(intervals, False)  # a bin size
         return intervals, iterator, None
 
@@ -1508,6 +1587,7 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
     # The intersection matches the chromosomes by name: name both by the
     # database's names, as misha does (an alias such as "1" for chr1 is accepted).
     iterator = _with_canonical_chroms(iterator)
+    _check_iterator_intervals(iterator)
     if isinstance(intervals, _pandas.DataFrame) and "chrom" in intervals.columns:
         intervals = _with_canonical_chroms(intervals)
 
@@ -1546,8 +1626,9 @@ def _config_no_mt(id_map, keep=False):
 
     When a DataFrame iterator was preprocessed into a small set of
     intersected intervals, the C++ fork multitasking overhead
-    dominates the actual work.  The C++ side reads multitasking from
-    the module-level ``CONFIG`` global, so we temporarily mutate it.
+    dominates the actual work.  The C++ side reads multitasking
+    through ``_config_multitasking``, which returns False for the calls
+    of this thread while this is active; CONFIG is not changed.
 
     ``keep=True`` leaves multitasking enabled: the caller has already
     established that the workload is big enough to fork (the
@@ -1559,15 +1640,12 @@ def _config_no_mt(id_map, keep=False):
     if id_map is None or keep:
         yield CONFIG
         return
-    prev = CONFIG.get("multitasking")
-    CONFIG["multitasking"] = False
+    st = _no_mt_state
+    st.depth = getattr(st, "depth", 0) + 1
     try:
         yield CONFIG
     finally:
-        if prev is None:
-            CONFIG.pop("multitasking", None)
-        else:
-            CONFIG["multitasking"] = prev
+        st.depth -= 1
 
 
 def _remap_interval_ids(df, id_map):
@@ -1608,23 +1686,42 @@ def _object_chroms(df, as_strings=False):
     return df
 
 
+@_contextlib.contextmanager
+def _no_max_data_size():
+    """Lift CONFIG['max_data_size'] for an internal read: it limits results, not working sets.
+    The limit is lifted for the calls of this thread only (_config_limit, which the C++ side reads
+    it with); CONFIG is not changed."""
+    st = _no_max_data_size_state
+    st.depth = getattr(st, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        st.depth -= 1
+
+
+def _check_kwargs(func: str, kwargs: dict, allowed: tuple[str, ...]) -> None:
+    """A TypeError for a keyword argument of *func* not in *allowed*, as Python's own."""
+    for k in kwargs:
+        if k not in allowed:
+            raise TypeError(f"{func}() got an unexpected keyword argument '{k}'")
+
+
+def _check_result_size(n, name="Result", unit="records", reached=True):
+    """The C++ error for a result of n records over CONFIG['max_data_size']. reached: n is the
+    number reached so far, and the error, as the C++ one, gives one more than the limit."""
+    limit = _config_limit("max_data_size")
+    if n > limit:
+        _pymisha.pm_verify_max_data_size(limit + 1 if reached else n, name, unit)
+
+
 def _iterated_intervals(intervals, iterator, *, unlimited=False):
     """Return intervals after applying iterator policy (includes intervalID).
 
     *unlimited*: for the streaming summaries, which read these coordinates in
     chunks; max_data_size limits results, not their working set."""
     if unlimited:
-        # the C++ side reads max_data_size from the global CONFIG
-        absent = "max_data_size" not in CONFIG
-        prev = CONFIG.get("max_data_size")
-        CONFIG["max_data_size"] = None
-        try:
+        with _no_max_data_size():
             return _iterated_intervals(intervals, iterator)
-        finally:
-            if absent:
-                CONFIG.pop("max_data_size", None)
-            else:
-                CONFIG["max_data_size"] = prev
     cfg = CONFIG
     if isinstance(iterator, _pandas.DataFrame):
         new_intervals, new_iterator, id_map = _preprocess_intervals_iterator(
@@ -1730,6 +1827,76 @@ def _names_dir(db: str | None = None) -> str:
 def _same_path(a: Any, b: Any) -> bool:
     """Whether two paths are the same directory, links resolved (None is no path)."""
     return a is not None and b is not None and _os.path.realpath(str(a)) == _os.path.realpath(str(b))
+
+
+def _import_text(text: str, errors: str = "backslashreplace") -> str:
+    """Text of an imported file read with errors="surrogateescape", its bytes that are not
+    UTF-8 read with *errors* instead."""
+    if text.isascii():
+        return text
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", errors)
+
+
+def _import_chrom(name: str) -> str:
+    """A chromosome name of an imported file read with errors="surrogateescape". A name that is
+    not UTF-8 text is an unknown chromosome: it becomes its bytes as backslash escapes followed
+    by a space, which no database chromosome name holds, so that it matches none."""
+    if name.isascii():
+        return name
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return _import_text(name) + " "
+    return name
+
+
+def _import_fields(line: str, sep: str | None, chrom_cols: tuple[int, ...],
+                   errors: str = "backslashreplace") -> list[str]:
+    """The fields of a line read with errors="surrogateescape", split at *sep* (whitespace if
+    None): those at *chrom_cols* read by _import_chrom, the others by _import_text."""
+    fields = line.split(sep)
+    if line.isascii():
+        return fields
+    try:
+        line.encode("utf-8")  # no byte read as a surrogate: every field is already its text
+    except UnicodeEncodeError:
+        return [_import_chrom(f) if i in chrom_cols else _import_text(f, errors) for i, f in enumerate(fields)]
+    return fields
+
+
+def _import_batches(stream: Any) -> Any:
+    """The lines of a text stream read with errors="surrogateescape", in batches of about 1 MB,
+    each with whether the batch is valid UTF-8 text: its lines then hold no byte read as a
+    surrogate, and split as they are, without _import_fields."""
+    while lines := stream.readlines(1 << 20):
+        try:
+            "".join(lines).encode("utf-8")
+        except UnicodeEncodeError:
+            yield lines, False
+        else:
+            yield lines, True
+
+
+def _import_chrom_lines(data: bytes) -> bytes:
+    """Tab-separated lines whose first field is a chromosome name, each name that is not UTF-8
+    text replaced by what _import_chrom makes of it."""
+    if data.isascii():
+        return data
+    try:  # valid UTF-8: every name is already its text; checked in slices, without a copy of data
+        decoder = _codecs.getincrementaldecoder("utf-8")()
+        view = memoryview(data)
+        for i in range(0, len(data), 1 << 20):
+            decoder.decode(view[i:i + (1 << 20)])
+        decoder.decode(b"", final=True)
+        return data
+    except UnicodeDecodeError:
+        pass
+    lines = data.split(b"\n")
+    for i, line in enumerate(lines):
+        chrom, tab, rest = line.partition(b"\t")
+        if not chrom.isascii():
+            lines[i] = _import_chrom(chrom.decode("utf-8", "surrogateescape")).encode("utf-8") + tab + rest
+    return b"\n".join(lines)
 
 
 def _seq_bytes(seq: str) -> str:

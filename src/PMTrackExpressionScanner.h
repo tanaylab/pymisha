@@ -57,6 +57,10 @@ public:
     // -1, which walks the intervals as given.
     void set_row_substitutions(const std::vector<SeqSubstitution> *subs) { m_row_subs = subs; }
 
+    // Whether an expression sees the variables of the user's calling frame (gcor's do not, as in
+    // R misha). Call before prepare().
+    void set_caller_names(bool on) { m_caller_names = on; }
+
     // Advance to next value. Inside an evaluated batch a step only moves the index on (inline, as
     // misha 5.17.0); at its end next_batch() evaluates the next one.
     bool next() {
@@ -130,6 +134,8 @@ private:
 
     // Local dictionary for Python evaluation
     PMPY m_py_ldict;
+    // Global dictionary for Python evaluation: the names an expression has besides its tracks
+    PMPY m_py_gdict;
 
     // Compiled expressions
     std::vector<PMPY> m_py_compiled_exprs;
@@ -201,6 +207,7 @@ private:
     std::vector<std::vector<double>> m_cpp_out;
     std::vector<std::vector<char>> m_cpp_out_bool;
     bool m_kid_can_scan{true};
+    bool m_caller_names{true};
     std::string m_python_scan_reason;
 
     // Internal methods

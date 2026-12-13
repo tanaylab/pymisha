@@ -5,6 +5,9 @@ track, allowing 1D source tracks to be used in 2D extraction contexts.
 
 - dim=1: project onto (chrom1, start1, end1)
 - dim=2: project onto (chrom2, start2, end2)
+
+The extractions give an explicit 2D iterator: with none, the iterator taken from the 1D source
+track is 1D, which R refuses for a virtual track with a dimension projection.
 """
 
 import numpy as np
@@ -81,7 +84,7 @@ class TestDim1Projection:
         intervals_2d = pm.gintervals_2d(
             ["1"], [0], [10000], ["1"], [200000], [210000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         assert len(result) == 1
@@ -103,7 +106,7 @@ class TestDim1Projection:
             [200000, 300000],
             [210000, 310000],
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         assert len(result) == 2
@@ -126,7 +129,7 @@ class TestDim1Projection:
         intervals_2d = pm.gintervals_2d(
             ["1"], [0], [10000], ["1"], [200000], [210000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         expected = _reference_max("1", 0, 10000)
@@ -142,7 +145,7 @@ class TestDim1Projection:
         intervals_2d = pm.gintervals_2d(
             ["1"], [0], [10000], ["1"], [200000], [210000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         expected = _reference_sum("1", 0, 10000)
@@ -165,8 +168,8 @@ class TestDim1Projection:
             ["1"], [0], [10000], ["1"], [400000], [410000]
         )
 
-        result_a = pm.gextract("vt", intervals=intv_a, progress=False)
-        result_b = pm.gextract("vt", intervals=intv_b, progress=False)
+        result_a = pm.gextract("vt", intervals=intv_a, iterator=intv_a, progress=False)
+        result_b = pm.gextract("vt", intervals=intv_b, iterator=intv_b, progress=False)
 
         np.testing.assert_allclose(
             result_a["vt"].values[0],
@@ -191,7 +194,7 @@ class TestDim2Projection:
         intervals_2d = pm.gintervals_2d(
             ["1"], [200000], [210000], ["1"], [0], [10000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         assert len(result) == 1
@@ -208,7 +211,7 @@ class TestDim2Projection:
         intervals_2d = pm.gintervals_2d(
             ["1"], [0], [10000], ["2"], [0], [10000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         expected = _reference_avg("2", 0, 10000)
@@ -231,8 +234,8 @@ class TestDim2Projection:
             ["1"], [400000], [410000], ["1"], [300000], [310000]
         )
 
-        result_a = pm.gextract("vt", intervals=intv_a, progress=False)
-        result_b = pm.gextract("vt", intervals=intv_b, progress=False)
+        result_a = pm.gextract("vt", intervals=intv_a, iterator=intv_a, progress=False)
+        result_b = pm.gextract("vt", intervals=intv_b, iterator=intv_b, progress=False)
 
         np.testing.assert_allclose(
             result_a["vt"].values[0],
@@ -249,7 +252,7 @@ class TestDim2Projection:
         intervals_2d = pm.gintervals_2d(
             ["1"], [0], [10000], ["1"], [200000], [210000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         assert np.isnan(result["vt"].values[0])
@@ -271,7 +274,7 @@ class TestDimWithShifts:
         intervals_2d = pm.gintervals_2d(
             ["1"], [10000], [20000], ["1"], [200000], [210000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         # Projected interval: (1, 10000, 20000)
@@ -289,7 +292,7 @@ class TestDimWithShifts:
         intervals_2d = pm.gintervals_2d(
             ["1"], [200000], [210000], ["1"], [10000], [20000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         # Projected interval: (1, 10000, 20000)
@@ -357,7 +360,7 @@ class TestDimOutputStructure:
         intervals_2d = pm.gintervals_2d(
             ["1"], [0], [10000], ["1"], [200000], [210000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         expected_cols = {
@@ -375,7 +378,7 @@ class TestDimOutputStructure:
         intervals_2d = pm.gintervals_2d(
             ["1"], [50000], [60000], ["2"], [10000], [20000]
         )
-        result = pm.gextract("vt", intervals=intervals_2d, progress=False)
+        result = pm.gextract("vt", intervals=intervals_2d, iterator=intervals_2d, progress=False)
 
         assert result is not None
         row = result.iloc[0]
@@ -406,6 +409,7 @@ class TestDimExpressions:
         result = pm.gextract(
             "vt * 2",
             intervals=intervals_2d,
+            iterator=intervals_2d,
             progress=False,
         )
 
@@ -430,6 +434,7 @@ class TestDimExpressions:
         result = pm.gextract(
             ["vt1", "vt2"],
             intervals=intervals_2d,
+            iterator=intervals_2d,
             progress=False,
         )
 

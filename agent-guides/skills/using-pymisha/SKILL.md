@@ -44,6 +44,7 @@ pm.gdb_init_examples()            # small bundled database: nothing to download,
 pm.gdb_init_genome("hg38")        # an existing database by name, from misha.ext's .misha.yaml (lab setups)
 pm.gdb_create_genome("hg38", path="/data/genomes")  # download a prebuilt mm9, mm10, mm39, hg19 or hg38, and open it
 pm.gsetroot("/data/genomes/hg38")                    # later sessions: open it by path
+pm.gsetroot("/data/genomes/hg38.fa")                 # or just sequence: an indexed FASTA (.fai), no tracks
 ```
 
 `gdb_create_genome` downloads a whole genome database: ask the user where to put it before running it. For other assemblies, `gdb_build_genome` builds a database from a recipe (`gdb_list_genomes()` lists them), and `gdb_create` from local FASTA files; see `pymisha-advanced.md`.

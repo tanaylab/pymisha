@@ -351,7 +351,7 @@ PyObject *import_chroms_result(const UnknownChroms &unknown, uint64_t num_matche
         if (!list)
             return nullptr;
         for (size_t i = 0; i < strs.size(); ++i) {
-            PyObject *s = PyUnicode_FromStringAndSize(strs[i].data(), strs[i].size());
+            PyObject *s = PyUnicode_DecodeUTF8(strs[i].data(), strs[i].size(), "backslashreplace");
             if (!s) {
                 Py_DECREF(list);
                 return nullptr;

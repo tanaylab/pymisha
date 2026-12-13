@@ -211,6 +211,7 @@ def gdb_set_readonly_attrs(attrs: list[str] | tuple[str, ...] | str | None) -> N
     >>> pm.gdb_set_readonly_attrs(None)  # doctest: +SKIP
     """
     _checkroot()
+    _shared._check_writable("set read-only attributes")
     path = _readonly_attrs_path()
 
     if attrs is None:

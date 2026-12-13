@@ -1,9 +1,12 @@
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <memory>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <climits>
 
 #include "port.h"
 
@@ -77,6 +80,39 @@ void GenomeSeqFetch::set_seqdir(const std::string &dir) {
     std::string genome_seq_path = m_seqdir + "/genome.seq";
     struct stat st;
 
+    // FASTA genome: only the private root that gsetroot makes for a FASTA file, which carries
+    // the marker file; an ordinary database reads its own sequence files, whatever else lies in seq/
+    m_fasta_mode = false;
+    m_fai.clear();
+    std::string fa_path = m_seqdir + "/genome.fa";
+    if (stat((m_seqdir + "/../" FASTA_ROOT_MARKER).c_str(), &st) == 0) {
+        m_indexed_mode = false;
+        m_fasta_mode = true;
+        // error messages name the user's files: the FASTA from the marker (its one line), the
+        // index from the link to it
+        m_fasta_name = fa_path;
+        if (FILE *mf = fopen((m_seqdir + "/../" FASTA_ROOT_MARKER).c_str(), "r")) {
+            char line[PATH_MAX];
+            if (fgets(line, sizeof(line), mf)) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (*line)
+                    m_fasta_name = line;
+            }
+            fclose(mf);
+        }
+        m_fai_name = fa_path + ".fai";
+        char target[PATH_MAX];
+        ssize_t n = readlink(m_fai_name.c_str(), target, sizeof(target) - 1);
+        if (n > 0) {
+            target[n] = '\0';
+            m_fai_name = target;
+        }
+        if (m_bfile.open(fa_path.c_str(), "rb") < 0 || m_bfile.error())
+            TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "Failed to open %s: %s", m_fasta_name.c_str(), strerror(errno));
+        load_fai(fa_path + ".fai", m_bfile.file_size());
+        return;
+    }
+
     if (stat(idx_path.c_str(), &st) == 0 && stat(genome_seq_path.c_str(), &st) == 0) {
         // Indexed mode: load index and open main genome.seq file
         m_indexed_mode = true;
@@ -96,6 +132,142 @@ void GenomeSeqFetch::set_seqdir(const std::string &dir) {
     } else {
         // Per-chromosome mode
         m_indexed_mode = false;
+    }
+}
+
+// Parses a field of digits only (as R's ^[0-9]+$) of at most 2^63-1
+static bool parse_int64(const std::string &s, int64_t &v)
+{
+    if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    char *end;
+    errno = 0;
+    long long x = strtoll(s.c_str(), &end, 10);
+    if (errno || *end)
+        return false;
+    v = x;
+    return true;
+}
+
+// Whether s is a field of a minus sign and digits
+static bool is_negative_int(const std::string &s)
+{
+    return s.size() > 1 && s[0] == '-' && s.find_first_not_of("0123456789", 1) == std::string::npos;
+}
+
+// Whether s is well-formed UTF-8
+static bool is_utf8(const std::string &s)
+{
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        size_t len;
+        uint32_t cp;
+        if (c < 0x80) {
+            i++;
+            continue;
+        } else if ((c & 0xE0) == 0xC0) {
+            len = 2;
+            cp = c & 0x1F;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            len = 4;
+            cp = c & 0x07;
+        } else
+            return false;
+        if (i + len > n)
+            return false;
+        for (size_t k = 1; k < len; k++) {
+            unsigned char d = (unsigned char)s[i + k];
+            if ((d & 0xC0) != 0x80)
+                return false;
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        // overlong forms, surrogates and code points past U+10FFFF
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+            (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += len;
+    }
+    return true;
+}
+
+void GenomeSeqFetch::load_fai(const std::string &fai_path, int64_t fasta_size)
+{
+    FILE *f = fopen(fai_path.c_str(), "r");
+    if (!f)
+        TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "Failed to open %s: %s", m_fai_name.c_str(), strerror(errno));
+    std::unique_ptr<FILE, int (*)(FILE *)> guard(f, fclose);
+    std::string line;
+    int c;
+    auto bad = [this](const std::string &name, const char *why) {
+        TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "Invalid FASTA index %s, contig %s: %s", m_fai_name.c_str(), name.c_str(), why);
+    };
+    // lines end at LF, CRLF or a lone CR; a line of only spaces and tabs is blank (as R's
+    // readLines and trimws read the .fai in gsetroot)
+    while (true) {
+        line.clear();
+        while ((c = fgetc(f)) != EOF && c != '\n' && c != '\r')
+            line.push_back((char)c);
+        if (c == '\r') {
+            int next = fgetc(f);
+            if (next != '\n' && next != EOF)
+                ungetc(next, f);
+        }
+        if (line.find_first_not_of(" \t") != std::string::npos) {
+            std::vector<std::string> cols;
+            size_t from = 0, tab;
+            while ((tab = line.find('\t', from)) != std::string::npos) {
+                cols.push_back(line.substr(from, tab - from));
+                from = tab + 1;
+            }
+            cols.push_back(line.substr(from));
+            const std::string &name = cols[0];
+            FaiEntry e;
+            if (cols.size() != 5)
+                bad(name, "expected 5 tab-separated columns (name, length, offset, line bases, line bytes)");
+            if (!is_utf8(name))
+                bad(name, "the name is not UTF-8 text");
+            // chrom_sizes.txt must give the name back: no space or control character
+            if (name.empty() || std::any_of(name.begin(), name.end(), [](char ch) {
+                    return (unsigned char)ch <= 0x20 || (unsigned char)ch == 0x7f; }))
+                bad(name, "the name is empty or has a space or a control character");
+            if (name == "NA" || name.find('"') != std::string::npos)
+                bad(name, "the name NA and names with a double quote cannot be used (R misha refuses them)");
+            if (!parse_int64(cols[1], e.size) || !parse_int64(cols[2], e.offset) || !parse_int64(cols[3], e.line_bases) ||
+                !parse_int64(cols[4], e.line_bytes)) {
+                // the same checks in the same order as pymisha's db._read_fai
+                bool digits = true, signed_digits = true;
+                for (int k = 1; k < 5; k++) {
+                    bool d = !cols[k].empty() && cols[k].find_first_not_of("0123456789") == std::string::npos;
+                    digits = digits && d;
+                    signed_digits = signed_digits && (d || is_negative_int(cols[k]));
+                }
+                if (digits)
+                    bad(name, "the length, offset, line bases and line bytes must be at most 2^63-1");
+                if (signed_digits)
+                    bad(name, "the length, offset, line bases and line bytes must not be negative");
+                bad(name, "the length, offset, line bases and line bytes must be integers (digits only)");
+            }
+            if (e.size > 0) {
+                if (e.line_bases <= 0)
+                    bad(name, "line bases must be positive");
+                if (e.line_bytes < e.line_bases || e.line_bytes - e.line_bases > 2)
+                    bad(name, "line bytes must be line bases plus 0, 1 or 2");
+                // the size is checked first, so that the span cannot overflow
+                if (e.offset > fasta_size || e.size > fasta_size - e.offset)
+                    bad(name, "the record runs past the end of the FASTA");
+                const int64_t span = e.size + (e.line_bytes - e.line_bases) * ((e.size - 1) / e.line_bases);
+                if (span > fasta_size - e.offset)
+                    bad(name, "the record runs past the end of the FASTA");
+            }
+            if (!m_fai.emplace(name, e).second)
+                bad(name, "the contig appears more than once");
+        }
+        if (c == EOF)
+            break;
     }
 }
 
@@ -122,7 +294,9 @@ void GenomeSeqFetch::read_interval(const GInterval &interval, const GenomeChromK
 
 	result.clear();
 
-	if (m_indexed_mode) {
+	if (m_fasta_mode) {
+		read_fasta(interval, chromkey, result);
+	} else if (m_indexed_mode) {
 		// INDEXED MODE: Read from consolidated genome.seq using index
 		const ContigIndexEntry *entry = m_index->get_entry(interval.chromid);
 		if (!entry) {
@@ -170,7 +344,8 @@ void GenomeSeqFetch::read_interval(const GInterval &interval, const GenomeChromK
 			char filename[PATH_MAX];
 			const char *chrom_name = chromkey.id2chrom(interval.chromid).c_str();
 
-			m_cur_chromid = interval.chromid;
+			// set only once the file is open, so a failed open is tried again on the next read
+			m_cur_chromid = -1;
 			m_cache_valid = false;  // Invalidate cache on chromosome change
 			reset_readahead();
 
@@ -187,6 +362,7 @@ void GenomeSeqFetch::read_interval(const GInterval &interval, const GenomeChromK
 
 			if (m_bfile.error())
 				TGLError<GenomeSeqFetch>(FILE_READ_FAILED, "Reading sequence file %s failed: %s", filename, strerror(errno));
+			m_cur_chromid = interval.chromid;
 		}
 
 		interval.verify(chromkey, false);
@@ -240,4 +416,56 @@ void GenomeSeqFetch::read_interval(const GInterval &interval, const GenomeChromK
 	} else {
 		m_cache_valid = false;
 	}
+}
+
+void GenomeSeqFetch::read_fasta(const GInterval &interval, const GenomeChromKey &chromkey, vector<char> &result)
+{
+	const std::string &name = chromkey.id2chrom(interval.chromid);
+	auto it = m_fai.find(name);
+	if (it == m_fai.end())
+		TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "Chromosome %s is not in the FASTA index", name.c_str());
+	const FaiEntry &e = it->second;
+	// past the chromosome as the genome has it: an interval outside it; past the record of the
+	// index only: the FASTA is not the one the genome was opened on
+	if (interval.start < 0 || interval.end > e.size) {
+		const int64_t chrom_size = (int64_t)chromkey.get_chrom_size(interval.chromid);
+		if (interval.start < 0 || interval.end > chrom_size)
+			TGLError<GenomeSeqFetch>(INVALID_INTERVAL, "Interval %s:%ld-%ld is outside the chromosome (size %ld)",
+				name.c_str(), interval.start, interval.end, e.size);
+		TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "The FASTA %s is not the one gsetroot opened: its index %s gives "
+			"chromosome %s %ld bases, the genome has %ld; call gsetroot again to read the FASTA as it is now",
+			m_fasta_name.c_str(), m_fai_name.c_str(), name.c_str(), e.size, chrom_size);
+	}
+	int64_t start = interval.start, end = interval.end;
+	if (end < start)
+		return;
+	if (end == start) {     // as the other formats: an empty interval reads one base
+		if (start >= e.size)
+			return;
+		end = start + 1;
+	}
+	if (e.line_bases <= 0)
+		TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "Invalid FASTA index %s, contig %s: line bases must be positive",
+			m_fai_name.c_str(), name.c_str());
+	// file offsets of the first base and one past the last; the bytes between hold the bases
+	// and the line ends, which are dropped
+	auto at = [&e](int64_t pos) { return e.offset + pos / e.line_bases * e.line_bytes + pos % e.line_bases; };
+	const int64_t from = at(start), to = at(end - 1) + 1;
+	std::vector<char> raw(to - from);
+	if (read_file(from, raw.data(), raw.size()) != raw.size())
+		TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "Reading %s failed: %s", m_fasta_name.c_str(),
+			m_bfile.error() ? strerror(errno) : "short read");
+	result.resize(end - start);
+	char *out = result.data();
+	for (int64_t pos = start; pos < end;) {          // a line at a time
+		const int64_t n = std::min(e.line_bases - pos % e.line_bases, end - pos);
+		memcpy(out, raw.data() + (at(pos) - from), n);
+		out += n;
+		pos += n;
+	}
+	// a line end among the bases: the line width of the index is not the file's
+	if (memchr(result.data(), '\n', result.size()) || memchr(result.data(), '\r', result.size()))
+		TGLError<GenomeSeqFetch>(FASTA_READ_FAILED,
+			"The FASTA index %s does not match %s: a read of %s has a line end among the bases; rebuild the index with samtools faidx",
+			m_fai_name.c_str(), m_fasta_name.c_str(), name.c_str());
 }

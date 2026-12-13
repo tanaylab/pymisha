@@ -12,8 +12,11 @@ from ._shared import (
     CONFIG,
     _check_breaks,
     _check_flag,
+    _check_kwargs,
+    _check_result_size,
     _checkroot,
     _df2pymisha,
+    _no_max_data_size,
     _numpy,
     _pm_dbreload,
     _preprocess_intervals_iterator,
@@ -24,8 +27,14 @@ from ._shared import (
     _track_names_set,
 )
 from ._types import Iterator
-from .expr import _find_vtracks_in_expr, _parse_expr_vars
-from .extract import _is_2d_intervals, _maybe_load_intervals_set, gextract
+from .expr import _caller_namespace, _find_vtracks_in_expr, _parse_expr_vars
+from .extract import (
+    _check_empty_scope_iterator,
+    _check_scope_arg,
+    _is_2d_intervals,
+    _maybe_load_intervals_set,
+    gextract,
+)
 from .intervals import _whole_genome_2d, gintervals_all
 
 
@@ -37,6 +46,7 @@ def glookup(
     force_binning: bool = True,
     iterator: Iterator = None,
     band: tuple[int, int] | None = None,
+    device: Any = None,
     **kwargs: Any,
 ) -> pd.DataFrame | None:
     """
@@ -73,6 +83,14 @@ def glookup(
         Track expression iterator. If None, determined implicitly.
     band : tuple of (int, int), optional
         Diagonal band for 2D tracks. Triggers Python fallback path.
+        With 1D intervals it raises ``ValueError``; R misha ignores it.
+    device : str or torch.device, optional
+        Compute the values and the lookup with torch on this device (``"cuda"``,
+        ``"cpu"``), as ``gextract(..., device=)`` does; the result is the same. With
+        virtual tracks too, the expressions share one iterator and values equal to a break
+        fall in the bin that ends at it, as for expressions without them. ``band`` raises
+        ``ValueError``. The expressions cannot use variables of the caller, which the CPU
+        path reads (``UnsafeExpressionError``). Default None: the CPU path.
 
     Returns
     -------
@@ -99,6 +117,8 @@ def glookup(
     >>> "value" in result.columns
     True
     """
+    _check_kwargs("glookup", kwargs, ("progress", "progress_desc", "intervals_set_out"))
+    intervals = _check_scope_arg(intervals)
     if lookup_table is None:
         raise ValueError("lookup_table cannot be None")
 
@@ -116,13 +136,33 @@ def glookup(
     _check_flag(include_lowest, "include_lowest")
     _check_flag(force_binning, "force_binning")
 
-    intervals = _maybe_load_intervals_set(intervals)
+    if kwargs.get("intervals_set_out") is not None:
+        from .expr import _expr_is_2d
+        from .extract import _save_intervals_set_out
 
-    # Handle DataFrame-as-iterator
-    intervals, iterator, _itr_id_map = _preprocess_intervals_iterator(intervals, iterator)
-
-    if len(intervals) == 0:
+        set_out = kwargs.pop("intervals_set_out")
+        with _no_max_data_size():   # limits each chromosome of the set (_save_intervals_set_out)
+            df = glookup(lookup_table, *args, intervals=intervals, include_lowest=include_lowest,
+                         force_binning=force_binning, iterator=iterator, band=band, device=device, **kwargs)
+        is_2d = _expr_is_2d([str(e) for e in args[::2]], iterator) or _is_2d_intervals(intervals)
+        _save_intervals_set_out(df, set_out, ["chrom1", "start1", "end1", "chrom2", "start2", "end2", "value"]
+                                if is_2d else ["chrom", "start", "end", "value"])
         return None
+
+    intervals = _maybe_load_intervals_set(intervals)
+    if all(isinstance(e, str) for e in args[::2]):
+        intervals = _check_empty_scope_iterator(list(args[::2]), intervals, iterator, _caller_namespace(depth=1))
+        if isinstance(intervals, pd.DataFrame) and len(intervals) == 0:
+            device = None   # nothing to compute: the CPU path's empty result
+
+    _itr_id_map = None
+    scope, scope_iterator = intervals, iterator
+    if device is not None:
+        if band is not None:
+            raise ValueError("glookup(device=...) does not support band")
+    else:
+        # Handle DataFrame-as-iterator
+        intervals, iterator, _itr_id_map = _preprocess_intervals_iterator(intervals, iterator)
 
     lookup_table = _numpy.asarray(lookup_table, dtype=float)
     progress = kwargs.get("progress")
@@ -164,7 +204,12 @@ def glookup(
             raise ValueError(f"lookup_table dimension {i} has size {n} but {expected} bins expected")
 
     # Check if we need the Python path (vtracks, band, or 2D intervals)
-    intervals_set_out = kwargs.get("intervals_set_out")
+    if device is not None:
+        from . import _gpu_funcs
+
+        return _gpu_funcs.lookup(lookup_table, exprs, breaks_list, include_lowest, force_binning, intervals,
+                                 iterator, device, {})
+
     has_vtracks = any(_find_vtracks_in_expr(e) for e in exprs)
     use_python = has_vtracks or band is not None or _is_2d_intervals(intervals)
 
@@ -190,35 +235,22 @@ def glookup(
             return None
 
         df = _pymisha2df(result)
-        df = _remap_interval_ids(df, _itr_id_map)
-        if intervals_set_out is not None:
-            from .intervals import gintervals_save
-
-            to_save = df.drop(columns=["intervalID"], errors="ignore").reset_index(drop=True)
-            gintervals_save(to_save, intervals_set_out)
-            return None
-        return df
+        return _remap_interval_ids(df, _itr_id_map)
 
     # Fall back to Python implementation for virtual tracks / band / 2D
-    result = _glookup_python(
+    # gextract cuts the scope by an intervals iterator itself
+    return _glookup_python(
         lookup_table,
         exprs,
         breaks_list,
-        intervals,
+        scope,
         include_lowest=include_lowest,
         force_binning=force_binning,
-        iterator=iterator,
+        iterator=scope_iterator,
         band=band,
         progress=progress,
         progress_desc=progress_desc,
     )
-    if result is not None and intervals_set_out is not None:
-        from .intervals import gintervals_save
-
-        to_save = result.drop(columns=["intervalID"], errors="ignore").reset_index(drop=True)
-        gintervals_save(to_save, intervals_set_out)
-        return None
-    return result
 
 
 def _glookup_python(
@@ -233,114 +265,50 @@ def _glookup_python(
     progress: Any = None,
     progress_desc: str | None = None,
 ) -> pd.DataFrame | None:
-    """Pure-Python fallback for glookup (used when vtracks, band, or 2D)."""
-    all_values = []
-    extract_result = None
-    output_coord_cols: list[str] = []
+    """Pure-Python fallback for glookup (used when vtracks, band, or 2D).
 
-    for i, expr in enumerate(exprs):
-        result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc)
-        if result is None or len(result) == 0:
-            return None
+    As pm_lookup: all the expressions are evaluated over one iterator, each value is
+    binned as BinFinder::val2bin bins it, and with *force_binning* a value outside the
+    breaks goes to the first bin when it is at or below the lowest break, else to the
+    last bin. A NaN value, or an unbinned one without *force_binning*, gives NaN.
+    """
+    from .summary import _bin_values
 
-        _meta_cols = {
-            "chrom",
-            "start",
-            "end",
-            "chrom1",
-            "start1",
-            "end1",
-            "chrom2",
-            "start2",
-            "end2",
-            "intervalID",
-        }
-        data_cols = [c for c in result.columns if c not in _meta_cols]
-        if not data_cols:
-            return None
+    cols = [f"_glookup{i}" for i in range(len(exprs))]
+    extract_result = gextract(exprs, intervals, iterator=iterator, band=band, colnames=cols,
+                              progress=progress, progress_desc=progress_desc)
+    if extract_result is None or len(extract_result) == 0:
+        return None
+    if {"chrom", "start", "end", "intervalID"}.issubset(extract_result.columns):
+        coord_cols = ["chrom", "start", "end"]
+    elif {"chrom1", "start1", "end1", "chrom2", "start2", "end2", "intervalID"}.issubset(extract_result.columns):
+        coord_cols = ["chrom1", "start1", "end1", "chrom2", "start2", "end2"]
+    else:
+        raise ValueError("Unsupported extract result schema returned by gextract")
 
-        values = result[data_cols[0]].to_numpy(dtype=float, copy=False)
-        all_values.append(values)
-
-        if i == 0:
-            extract_result = result
-            if {"chrom", "start", "end", "intervalID"}.issubset(result.columns):
-                output_coord_cols = ["chrom", "start", "end", "intervalID"]
-            elif {"chrom1", "start1", "end1", "chrom2", "start2", "end2", "intervalID"}.issubset(result.columns):
-                output_coord_cols = ["chrom1", "start1", "end1", "chrom2", "start2", "end2", "intervalID"]
-            else:
-                raise ValueError("Unsupported extract result schema returned by gextract")
-        else:
-            assert extract_result is not None
-            if len(result) != len(extract_result):
-                raise ValueError(
-                    "glookup expression extraction produced mismatched row counts; "
-                    "cannot align multi-expression lookup safely"
-                )
-            for c in output_coord_cols:
-                if not _numpy.array_equal(
-                    result[c].to_numpy(),
-                    extract_result[c].to_numpy(),
-                ):
-                    raise ValueError(f"glookup expression extraction produced misaligned rows (column '{c}')")
-
-    n_values = len(all_values[0])
-
-    # Bin each expression's values
+    n_values = len(extract_result)
+    valid = _numpy.ones(n_values, dtype=bool)
     bin_indices = []
-    for values, breaks in zip(all_values, breaks_list, strict=False):
-        n_bin = len(breaks) - 1
-
-        indices = _numpy.searchsorted(breaks, values, side="right") - 1
-
-        if include_lowest:
-            at_lowest = values == breaks[0]
-            indices[at_lowest] = 0
-
-        at_max = values == breaks[-1]
-        indices[at_max] = n_bin - 1
-
-        below_min = values < breaks[0]
-        if not include_lowest:
-            at_min = values == breaks[0]
-            below_min = below_min | at_min
-
-        above_max = values > breaks[-1]
-
+    for col, breaks in zip(cols, breaks_list, strict=True):
+        values = extract_result[col].to_numpy(dtype=float)
+        indices = _bin_values(values, breaks, include_lowest).astype(_numpy.int64)
         if force_binning:
-            indices[below_min] = 0
-            indices[above_max] = n_bin - 1
-        else:
-            indices[below_min] = -1
-            indices[above_max] = -1
-
-        nan_mask = _numpy.isnan(values)
-        indices[nan_mask] = -1
-
+            unbinned = (indices < 0) & ~_numpy.isnan(values)
+            indices[unbinned & (values <= breaks[0])] = 0
+            indices[unbinned & (values > breaks[0])] = len(breaks) - 2
+        valid &= indices >= 0
         bin_indices.append(indices)
 
-    # Look up values from table
     output_values = _numpy.full(n_values, _numpy.nan, dtype=float)
-
-    valid = _numpy.ones(n_values, dtype=bool)
-    for indices in bin_indices:
-        valid &= indices >= 0
-
     if valid.any():
-        if len(exprs) == 1:
-            valid_indices = bin_indices[0][valid]
-            output_values[valid] = lookup_table[valid_indices]
-        else:
-            valid_idx = [idx[valid] for idx in bin_indices]
-            flat = _numpy.ravel_multi_index(valid_idx, lookup_table.shape)
-            output_values[valid] = lookup_table.reshape(-1)[flat]
+        flat = _numpy.ravel_multi_index([idx[valid] for idx in bin_indices], lookup_table.shape)
+        output_values[valid] = lookup_table.reshape(-1)[flat]
 
-    assert extract_result is not None
+    _check_result_size(n_values)    # as R; the internal gextract above is not limited
     # as R: the coordinates, the value, then intervalID
-    result = extract_result[output_coord_cols[:-1]].copy()
+    result = extract_result[coord_cols].copy()
     result["value"] = output_values
     result["intervalID"] = extract_result["intervalID"].to_numpy()
-
     return result
 
 

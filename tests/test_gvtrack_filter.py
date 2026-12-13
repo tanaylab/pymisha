@@ -1457,3 +1457,17 @@ def test_gvtrack_filter_mask_on_tail_equals_unfiltered_head(src, kw):
     pm.gvtrack_clear()
     assert np.isfinite(want)
     assert got == pytest.approx(want, rel=1e-6, abs=1e-9)
+
+
+def test_params_of_one_element_in_any_container():
+    iv = pm.gintervals("chr1", 0, 2000)
+    got = []
+    for i, p in enumerate([0.3, [0.3], (0.3,), np.array([0.3])]):
+        pm.gvtrack_create(f"q1el{i}", "dense_track", func="quantile", params=p)
+        try:
+            got.append(pm.gextract(f"q1el{i}", iv, iterator=500)[f"q1el{i}"].to_numpy())
+        finally:
+            pm.gvtrack_rm(f"q1el{i}")
+    assert not np.isnan(got[0]).all()
+    for g in got[1:]:
+        np.testing.assert_array_equal(g, got[0])

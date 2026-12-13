@@ -27,7 +27,7 @@ These guides are installed with the package: `pm.gagent_guides_path()` returns t
 
 ### 1.1 Track database
 
-A *track DB* is a directory tree on disk under `<GROOT>`. Each subdirectory is a namespace; each leaf is a **track**. Track names use dots, mirroring the layout: `epi.k27me3.es` lives at `<GROOT>/epi/k27me3/es/`. Attach with `pm.gsetroot(<path>)` (or the alias `pm.gdb_init(<path>)`). Tracks are not loaded into Python; every query streams off disk in C++. The common project-portability convention is a relative symlink at the project root (`db -> /full/path/to/groot`) so `pm.gsetroot("db")` works from any check-out. Project-local intervals can live in a separate **dataset** attached with `pm.gdataset_load(<path>)`.
+A *track DB* is a directory tree on disk under `<GROOT>`. Each subdirectory is a namespace; each leaf is a **track**. Track names use dots, mirroring the layout: `epi.k27me3.es` lives at `<GROOT>/epi/k27me3/es/`. Attach with `pm.gsetroot(<path>)` (or the alias `pm.gdb_init(<path>)`). Tracks are not loaded into Python; every query streams off disk in C++. The common project-portability convention is a relative symlink at the project root (`db -> /full/path/to/groot`) so `pm.gsetroot("db")` works from any check-out. Project-local intervals can live in a separate **dataset** attached with `pm.gdataset_load(<path>)`. Without a database, `pm.gsetroot("genome.fa")` opens an indexed FASTA (`.fai` next to it) as a genome with no tracks: every sequence function reads it, and tracks or interval sets need a database.
 
 ### 1.2 Tracks
 
@@ -46,7 +46,7 @@ Three storage shapes:
 A 1D intervals frame has columns `chrom, start, end` (+ optional `strand` and user columns); 2D has `chrom1, start1, end1, chrom2, start2, end2`. Build with `pm.gintervals(...)` / `pm.gintervals_2d(...)`. Genome-wide scopes: `pm.gintervals_all()` (1D), `pm.gintervals_2d_all()` (2D); whole-chrom 2D shorthand is `pm.gintervals_2d(chrom, 0, -1, chrom, 0, -1)`.
 
 Canonical sets shipped per genome:
-- **Annotation**: `intervs.global.tss`, `intervs.global.exon`, `intervs.global.tad_names`, `intervs.global.rmsk_<class>` (LINE, SINE, LTR, ...).
+- **Annotation**: `intervs.global.tss`, `intervs.global.exon`, `intervs.global.tad_names`, `intervs.global.rmsk_<class>` (the class in lower case: `rmsk_line`, `rmsk_sine`, `rmsk_ltr`, ...).
 - **Sequence content** (extract via vtracks for GC / CpG features): `seq.GC_500_mean`, `seq.CG_500_mean`, `seq.GC500_bin20`, `seq.G_or_C`, `seq.CG`. The `_<W>_mean` form is a windowed average; `_<W>_bin20` is binned for fast threshold queries.
 
 ### 1.4 Virtual tracks (vtracks)
@@ -182,7 +182,7 @@ Pick the verb by *what's returned*, not by alphabetical proximity.
 
 | Wrong | Right | Why it bites |
 |---|---|---|
-| `gquantiles(x, probs=0.9)` | `gquantiles(x, percentiles=0.9)` | `probs` is silently swallowed by `**kwargs`; default `percentiles=0.5` (median) is used. |
+| `gquantiles(x, probs=0.9)` | `gquantiles(x, percentiles=0.9)` | `probs` is not an argument: a `TypeError` (older versions swallowed it and returned the median). |
 
 ## 4. Recipes
 
@@ -625,7 +625,7 @@ pm.gscreen("epi.k27me3.es > 5",
 
 ```python
 pm.gvtrack_create("d_tss",  "intervs.global.tss",         "distance")
-pm.gvtrack_create("d_rmsk", pm.gintervals_load("intervs.global.rmsk_LINE"), "distance")   # a big set: pass it loaded, not by name
+pm.gvtrack_create("d_rmsk", pm.gintervals_load("intervs.global.rmsk_line"), "distance")   # a big set: pass it loaded, not by name
 pm.gscreen("abs(d_tss) > 5000 & abs(d_rmsk) > 100",
            intervals=peaks, iterator=20,
            intervals_set_out="intervs.peaks.intergenic")
