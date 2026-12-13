@@ -296,7 +296,7 @@ def _fasta_blobs(fa: Path, names: list[str], sizes: tuple | None = None,
         raw = np.memmap(fa, np.uint8, mode="r") if size_ else np.empty(0, np.uint8)   # memmap refuses an empty file
     except (OSError, ValueError) as ex:
         raise failed(ex) from None
-    out = []
+    out: list[np.ndarray] = []
     for i, n in enumerate(names):
         if n not in fai:
             if sizes is not None:

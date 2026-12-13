@@ -295,7 +295,9 @@ def _assert_r_track(track, expected_files, inputs):
         assert files == expected_files
         return
     assert {f: v["size"] for f, v in files.items()} == {f: v["size"] for f, v in expected_files.items()}
-    assert _objects(pm.gextract(track, pm.gintervals_2d_all()), track) == _objects(inputs, "value")
+    with _no_max_data_size():   # the test lowers the limit to split the pairs; R refuses the read
+        got = pm.gextract(track, pm.gintervals_2d_all())
+    assert _objects(got, track) == _objects(inputs, "value")
 
 
 @pytest.mark.parametrize("case,inp", [("create", "create_rects.tsv"), ("create_points", "create_points.tsv")])

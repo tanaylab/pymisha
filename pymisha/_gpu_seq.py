@@ -91,7 +91,7 @@ def as_codes(seqs: Any, device: Any = None):
     # one code per byte, as the CPU functions read a string (UTF-8 bytes past U+00FF)
     seqs = [_seq_bytes(s) if isinstance(s, str) else s for s in seqs]
     lens = np.array([len(s) if isinstance(s, str) else -1 for s in seqs], dtype=np.int64)
-    L = int(max(lens.max(initial=0), 0))
+    L = max(int(lens.max(initial=0)), 0)
     out = np.full((len(seqs), L), 4, dtype=np.uint8)
     for i, s in enumerate(seqs):
         if isinstance(s, str) and s:

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.30.1 (2026-12-13)
+
+### Fixes
+
+* Type annotations pass mypy under current and older numpy; no change in behaviour.
+
 ## v0.30.0 (2026-12-13)
 
 ### Features
