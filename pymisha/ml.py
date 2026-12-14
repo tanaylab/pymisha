@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import warnings
 from typing import Any
 
@@ -773,7 +774,7 @@ class WindowDataset:
         if self._db != (_shared._GROOT, _shared._UROOT):
             raise RuntimeError("WindowDataset requires the database and user root it was created with. "
                                "Restore them or create a new WindowDataset.")
-        if self.tracks is not None and self._gwd != _shared._GWD:
+        if self.tracks is not None and os.path.realpath(self._gwd or "") != os.path.realpath(_shared._GWD or ""):
             raise RuntimeError("WindowDataset requires the working directory it was created with. "
                                "Restore it or create a new WindowDataset.")
 

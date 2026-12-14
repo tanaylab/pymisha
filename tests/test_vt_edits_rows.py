@@ -15,6 +15,12 @@ from _potts_oracle import potts_ref_model
 import pymisha as pm
 from pymisha import _shared, _vt_edits
 
+try:
+    import torch  # noqa: F401
+    _HAS_TORCH = True
+except ImportError:
+    _HAS_TORCH = False
+
 SEED = 60427
 PSSM = np.array([
     [0.7, 0.1, 0.1, 0.1],
@@ -64,7 +70,9 @@ def _library(anchor_free: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
     three = np.flatnonzero(kind == 2)
     one = np.flatnonzero(kind == 3)
     parts = [
-        pm.gseq_edit_shuffle(spans(shuffled, 10, 40), row=shuffled, k=2, seed=SEED),
+        # shuffles need torch; without it the same spans get the motif's consensus (ACTAG) repeated
+        pm.gseq_edit_shuffle(spans(shuffled, 10, 40), row=shuffled, k=2, seed=SEED) if _HAS_TORCH
+        else pm.gseq_edit_implant(spans(shuffled, 10, 40), ["ACTAG" * 8] * len(shuffled), row=shuffled),
         pm.gseq_edit_implant(spans(two, 60, 8), bases(len(two), 8), row=two),
         pm.gseq_edit_implant(spans(three, 20 + three % 7, 12), bases(len(three), 12), row=three),
         pm.gseq_edit_implant(spans(one, 5, 30), bases(len(one), 30), row=one),

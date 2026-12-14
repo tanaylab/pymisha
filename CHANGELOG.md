@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.31.1 (2026-12-14)
+
+### Fixes
+
+* `WindowDataset` no longer refuses reads after `gdir_cd` back to its own directory when the path goes through a symbolic link (macOS `/var`).
+
 ## v0.31.0 (2026-12-14)
 
 ### Features
