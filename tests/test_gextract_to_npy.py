@@ -89,6 +89,73 @@ def test_intervals_restrict_chromosomes_and_bins(tmp_path):
     assert outside.any() and np.isnan(a[outside]).all()
 
 
+@pytest.mark.parametrize("suffix", ["", ".zarr"])
+def test_distinct_scope_pieces_in_one_bin_raise_before_writing(tmp_path, suffix):
+    out = tmp_path / f"out{suffix}"
+    intervals = pd.DataFrame({"chrom": ["1", "chr1"], "start": [70, 1], "end": [80, 10]})
+    with pytest.raises(ValueError, match="same bin on chr1 at 0"):
+        pm.gextract_to_npy("START", 100, out, intervals=intervals)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("expr", ["np.nanmean(dense_track)", "np.add.accumulate(dense_track)", "dense_track[0]"])
+def test_batch_dependent_expressions_raise_before_writing(tmp_path, expr):
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="requires element-wise expressions"):
+        pm.gextract_to_npy(expr, 100, out, max_memory_gb=1e-7)
+    assert not out.exists()
+
+
+def test_stochastic_vtrack_raises_before_export(tmp_path):
+    out = tmp_path / "out"
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("pick", "dense_track", "sample.pos.abs")
+        with pytest.raises(ValueError, match="stochastic virtual track 'pick'"):
+            pm.gextract_to_npy("pick + 1", 500, out)
+    assert not out.exists()
+
+
+def test_export_reserves_destination_before_opening_arrays(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    scope = pm.gintervals("chr1", 0, 1000)
+    open_memmap = np.lib.format.open_memmap
+
+    def try_competing_export(*args, **kwargs):
+        monkeypatch.setattr(np.lib.format, "open_memmap", open_memmap)
+        with pytest.raises(BlockingIOError, match="publication is already in progress"):
+            pm.gextract_to_npy("2", 100, out, intervals=scope)
+        return open_memmap(*args, **kwargs)
+
+    monkeypatch.setattr(np.lib.format, "open_memmap", try_competing_export)
+    pm.gextract_to_npy("1", 100, out, intervals=scope)
+    arrays, meta = load(out)
+    assert meta["exprs"] == ["1"] and arrays["chr1"][0, 0] == 1
+
+
+def test_elementwise_expressions_match_across_chunks(tmp_path):
+    out = tmp_path / "out"
+    scope = pm.gintervals("chr1", 0, 1000)
+    scale = 2.0
+    expr = "np.where(dense_track > 0, np.sqrt(dense_track) * scale, 0)"
+    expected = pm.gextract(expr, scope, iterator=50).iloc[:, 3].to_numpy(dtype=np.float32)
+    pm.gextract_to_npy(expr, 50, out, intervals=scope, max_memory_gb=1e-7)
+    np.testing.assert_array_equal(np.load(out / "chr1.npy")[:len(expected), 0], expected)
+
+
+@pytest.mark.parametrize(("start", "end", "message"), [
+    (-10, 20, "start coordinate must be greater or equal than zero"),
+    (30, 20, "start coordinate must be lesser than end coordinate"),
+    (500005, 500010, "end coordinate exceeds chromosome boundaries"),
+    (0, np.nan, "Invalid format of interval"),
+])
+def test_bad_scope_coordinates_raise_before_writing(tmp_path, start, end, message):
+    out = tmp_path / "out"
+    intervals = pd.DataFrame({"chrom": ["chr1"], "start": [start], "end": [end]})
+    with pytest.raises(pm.error, match=message):
+        pm.gextract_to_npy("START", 100, out, intervals=intervals)
+    assert not out.exists()
+
+
 def test_overwrite(tmp_path):
     out = tmp_path / "out"
     pm.gextract_to_npy("dense_track", 100, out)
@@ -102,6 +169,28 @@ def test_overwrite(tmp_path):
     # an empty directory is not a previous output
     (tmp_path / "empty").mkdir()
     pm.gextract_to_npy("dense_track", 100, tmp_path / "empty")
+
+
+def test_export_to_writable_destination_in_readonly_parent(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    tmp_path.chmod(0o555)
+    try:
+        pm.gextract_to_npy("1", 100, out, intervals=pm.gintervals("chr1", 0, 100))
+        assert np.load(out / "chr1.npy")[0, 0] == 1
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_unsafe_contig_name_rejected_before_export(tmp_path):
+    fasta = tmp_path / "genome.fa"
+    fasta.write_text(">chr/a\nACGTACGT\n")
+    (tmp_path / "genome.fa.fai").write_text("chr/a\t8\t7\t8\t9\n")
+    pm.gsetroot(fasta)
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="cannot be used as an export filename"):
+        pm.gextract_to_npy("1", 2, out)
+    assert not out.exists()
 
 
 def test_interrupted_run_leaves_no_manifest(tmp_path, monkeypatch):
@@ -141,7 +230,7 @@ def test_bad_arguments(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-def test_zarr(tmp_path):
+def test_zarr(tmp_path, monkeypatch):
     zarr = pytest.importorskip("zarr")
     out = tmp_path / "out.zarr"
     pm.gextract_to_npy(EXPRS, 70, out, max_memory_gb=1e-5)
@@ -151,3 +240,14 @@ def test_zarr(tmp_path):
         np.testing.assert_array_equal(root[chrom][:], reference(EXPRS, chrom, root.attrs["chrom_sizes"][chrom], 70))
     with pytest.raises(FileExistsError):
         pm.gextract_to_npy(EXPRS, 70, out)
+    open_group = zarr.open_group
+
+    def check_live_lock(*args, **kwargs):
+        assert (out / ".pymisha-export.lock").exists()
+        return open_group(*args, **kwargs)
+
+    monkeypatch.setattr(zarr, "open_group", check_live_lock)
+    pm.gextract_to_npy("1", 100, out, intervals=pm.gintervals("chr1", 0, 100), overwrite=True)
+    assert not (out / ".pymisha-export.lock").exists()
+    root = open_group(str(out), mode="r")
+    assert root.attrs["exprs"] == ["1"] and root["chr1"][0, 0] == 1

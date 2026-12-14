@@ -43,7 +43,7 @@ the table.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, overload
 
 import numpy as np
 import pandas as pd
@@ -518,10 +518,64 @@ def shuffle_codes(codes, k: int = 1, generator=None):
 
 # --------------------------------------------------------------------------- public functions
 
+_EDIT_COLUMNS = frozenset(("row", "op", "seq", "k", "seed", "chrom_src", "start_src", "end_src", "strand_src"))
+
+
 def _edit_frame(row, start, end, **cols) -> pd.DataFrame:
     row, start, end = np.broadcast_arrays(np.asarray(row, dtype=np.int64), np.asarray(start, dtype=np.int64),
                                           np.asarray(end, dtype=np.int64))
     return pd.DataFrame({"row": row.ravel(), "start": start.ravel(), "end": end.ravel(), **cols})
+
+
+def _edit_spans(fn: str, intervals, row, start, end, need_end: bool = True):
+    """The arguments of an edit builder in either form: (intervals, row, start, end).
+
+    With an intervals DataFrame first, the spans are its ``start`` and ``end`` and ``row`` is
+    the given one or the position of each interval; the returned intervals are the DataFrame.
+    Otherwise the first argument is ``row`` and the returned intervals are None.
+    """
+    if isinstance(intervals, pd.DataFrame):
+        if start is not None or end is not None:
+            raise TypeError(f"{fn}: with intervals, the spans are read from them (no start or end); "
+                            "give the other arguments (k, seed, row) by keyword")
+        missing = [c for c in ("chrom", "start", "end") if c not in intervals.columns]
+        if missing:
+            raise ValueError(f"{fn}: intervals need the columns chrom, start and end (missing: {', '.join(missing)})")
+        clash = [str(c) for c in intervals.columns if c in _EDIT_COLUMNS]
+        if clash:
+            raise ValueError(f"{fn}: intervals have columns named like columns of an edits table "
+                             f"({', '.join(clash)}); rename them")
+        n = len(intervals)
+        r: np.ndarray
+        if row is None:
+            r = np.arange(n, dtype=np.int64)
+        else:
+            r = np.asarray(row, dtype=np.int64)
+            if r.ndim > 1 or (r.ndim == 1 and len(r) != n):
+                raise ValueError(f"{fn}: {r.size} rows for {n} intervals")
+            r = np.broadcast_to(r, (n,))
+        return intervals, r, intervals["start"].to_numpy(np.int64), intervals["end"].to_numpy(np.int64)
+    if intervals is not None and row is not None:
+        raise TypeError(f"{fn}: row was given twice")
+    row = intervals if row is None else row
+    if row is None or start is None or (need_end and end is None):
+        raise TypeError(f"{fn} needs intervals, or row with the positions of the edits")
+    return None, row, start, end
+
+
+def _edit_table(f: pd.DataFrame, intervals: pd.DataFrame | None, by_row: bool) -> pd.DataFrame:
+    """The table a builder returns: ``f`` as it is in the row form; for edits made from
+    intervals, ``chrom`` in place of ``row`` unless rows were given, and the other columns of
+    the intervals after the edit columns."""
+    if intervals is None:
+        return f
+    if not by_row:
+        f = f.drop(columns="row")
+        f.insert(0, "chrom", intervals["chrom"].astype(str).to_numpy())
+    carried = [c for c in intervals.columns if c not in ("chrom", "start", "end")]
+    if carried:
+        f = pd.concat([f, intervals[carried].reset_index(drop=True)], axis=1)
+    return f
 
 
 def _seq_list(seqs, n: int) -> list[str]:
@@ -545,67 +599,132 @@ def _as_seqs(x):
     return list(x)
 
 
-def gseq_edit_implant(row, start, seqs) -> pd.DataFrame:
+# The overloads name the arguments as each form documents them. The implementation takes the
+# second positional argument of the intervals form (seqs, source) in the place of the row
+# form's start, which mypy reports as an implementation that does not match its overloads.
+
+@overload
+def gseq_edit_implant(intervals: pd.DataFrame, seqs: Any, *, row: Any = None) -> pd.DataFrame: ...
+@overload
+def gseq_edit_implant(row: Any, start: Any, seqs: Any) -> pd.DataFrame: ...
+def gseq_edit_implant(  # type: ignore[misc]
+        intervals: Any = None, start: Any = None, seqs: Any = None, *, row: Any = None) -> pd.DataFrame:
     """Edits that write given sequences over the bases they cover.
 
-    Each sequence replaces the bases from ``start`` to ``start + len(sequence)``: a substitution
-    for one base, a motif for more. The window length does not change. This is the per-window
-    form of :func:`ggenome_implant`.
+    Two forms:
+
+    - ``gseq_edit_implant(intervals, seqs)``: each interval is overwritten by its sequence,
+      which must have the interval's length (as in :func:`ggenome_implant`). The result
+      addresses the edits by ``chrom``, for ``edits=`` of :func:`gvtrack_create`; with
+      ``row=`` it addresses them by output row instead.
+    - ``gseq_edit_implant(row, start, seqs)``: each sequence replaces the bases from ``start``
+      to ``start + len(sequence)`` of an output row: a substitution for one base, a motif for
+      more.
+
+    The window length does not change. Sequences are written on the plus strand: a ``strand``
+    column of ``intervals`` is carried to the result and not interpreted. To write a motif in
+    the orientation of each site, give ``seqs`` so
+    (``np.where(sites.strand == -1, pm.gseq_revcomp(motif), motif)``).
 
     Parameters
     ----------
+    intervals : DataFrame
+        The overwritten intervals (``chrom``, ``start``, ``end``), one edit per interval. Their
+        other columns are copied to the result; one named like a column of an edits table
+        (``row``, ``op``, ``seq``, ``k``, ``seed``, ``chrom_src``, ``start_src``, ``end_src``,
+        ``strand_src``) is an error.
     row : int or array-like of int
-        Output row (0-based row of the windows given to :func:`gseq_extract_edited`) of each edit.
+        Output row of each edit: the 0-based row of the windows given to
+        :func:`gseq_extract_edited`, or of the iterator intervals of a query. The first
+        argument when it is not a DataFrame; by keyword together with ``intervals``.
     start : int or array-like of int
-        First replaced position: a chromosome coordinate for genome windows, an offset for
-        sequences given as strings.
+        Without ``intervals``: the first replaced position, a chromosome coordinate for genome
+        windows, an offset for sequences given as strings.
     seqs : str or list of str
         The sequences; one string is used for every edit.
 
     Returns
     -------
     DataFrame
-        One edit per row: ``row``, ``start``, ``end``, ``op`` and ``seq``. Join edits of
+        One edit per row. From ``intervals``: ``chrom``, ``start``, ``end``, ``op``, ``seq`` and
+        the other columns of the intervals; with ``row=``, ``row`` in place of ``chrom``.
+        Without ``intervals``: ``row``, ``start``, ``end``, ``op`` and ``seq``. Join edits of
         different kinds with ``pandas.concat``.
 
     See Also
     --------
     gseq_extract_edited : Applies edits to windows.
     gseq_edit_insert : Inserts sequences instead of overwriting.
+    gintervals_repeat : Repeats intervals, for several edited copies of each.
 
     Examples
     --------
     >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gseq_edit_implant(pm.gintervals(1, [100, 250], [107, 257]), "TGACTCA")
+      chrom  start  end   op      seq
+    0  chr1    100  107  seq  TGACTCA
+    1  chr1    250  257  seq  TGACTCA
     >>> pm.gseq_edit_implant([0, 1], [100, 250], "TGACTCA")
        row  start  end   op      seq
     0    0    100  107  seq  TGACTCA
     1    1    250  257  seq  TGACTCA
     """
-    row, start = np.broadcast_arrays(np.asarray(row, dtype=np.int64), np.asarray(start, dtype=np.int64))
-    seqs = _seq_list(seqs, row.size)
-    return _edit_frame(row, start, start.ravel() + np.fromiter(map(len, seqs), np.int64, len(seqs)),
-                       op="seq", seq=seqs)
+    if isinstance(intervals, pd.DataFrame) and seqs is None:
+        start, seqs = None, start
+    if seqs is None:
+        raise TypeError("gseq_edit_implant needs seqs")
+    iv, r, start, end = _edit_spans("gseq_edit_implant", intervals, row, start, None, need_end=False)
+    r, start = np.broadcast_arrays(np.asarray(r, dtype=np.int64), np.asarray(start, dtype=np.int64))
+    seqs = _seq_list(seqs, r.size)
+    size = np.fromiter(map(len, seqs), np.int64, len(seqs))
+    if iv is not None and (size != end - start).any():
+        raise ValueError("gseq_edit_implant: every sequence must have the length of its interval")
+    return _edit_table(_edit_frame(r, start, start.ravel() + size, op="seq", seq=seqs), iv, row is not None)
 
 
-def gseq_edit_insert(row, pos, seqs) -> pd.DataFrame:
+@overload
+def gseq_edit_insert(intervals: pd.DataFrame, seqs: Any, *, row: Any = None) -> pd.DataFrame: ...
+@overload
+def gseq_edit_insert(row: Any, pos: Any, seqs: Any) -> pd.DataFrame: ...
+def gseq_edit_insert(  # type: ignore[misc]
+        intervals: Any = None, pos: Any = None, seqs: Any = None, *, row: Any = None) -> pd.DataFrame:
     """Edits that insert sequences before a position.
 
+    Two forms:
+
+    - ``gseq_edit_insert(intervals, seqs)``: each sequence is inserted before the ``start`` of
+      its interval (the interval's ``end`` is not used). The result addresses the edits by
+      ``chrom``, for ``edits=`` of :func:`gvtrack_create`; with ``row=`` it addresses them by
+      output row instead.
+    - ``gseq_edit_insert(row, pos, seqs)``: each sequence is inserted before ``pos`` of an
+      output row.
+
     The window keeps its length: the sequence on one side of the insertion moves out, which
-    side is set by ``anchor`` of :func:`gseq_extract_edited`.
+    side is set by ``anchor`` of :func:`gseq_extract_edited`. Sequences are inserted on the
+    plus strand: a ``strand`` column of ``intervals`` is carried and not interpreted.
 
     Parameters
     ----------
+    intervals : DataFrame
+        Intervals (``chrom``, ``start``, ``end``), one insertion before the start of each.
+        Their other columns are copied to the result; one named like a column of an edits
+        table (see :func:`gseq_edit_implant`) is an error.
     row : int or array-like of int
-        Output row of each edit.
+        Output row of each edit. The first argument when it is not a DataFrame; by keyword
+        together with ``intervals``.
     pos : int or array-like of int
-        The inserted sequence goes before this position.
+        Without ``intervals``: the inserted sequence goes before this position.
     seqs : str or list of str
         The sequences; one string is used for every edit.
 
     Returns
     -------
     DataFrame
-        One edit per row: ``row``, ``start``, ``end`` (equal to ``start``), ``op`` and ``seq``.
+        One edit per row. From ``intervals``: ``chrom``, ``start``, ``end`` (equal to
+        ``start``), ``op``, ``seq`` and the other columns of the intervals; with ``row=``,
+        ``row`` in place of ``chrom``. Without ``intervals``: ``row``, ``start``, ``end``,
+        ``op`` and ``seq``.
 
     See Also
     --------
@@ -614,32 +733,56 @@ def gseq_edit_insert(row, pos, seqs) -> pd.DataFrame:
     Examples
     --------
     >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gseq_edit_insert(pm.gintervals(1, 120, 130), "ACGT")
+      chrom  start  end   op   seq
+    0  chr1    120  120  seq  ACGT
     >>> pm.gseq_edit_insert(0, 120, "ACGT")
        row  start  end   op   seq
     0    0    120  120  seq  ACGT
     """
-    f = _edit_frame(row, pos, pos, op="seq")
+    if isinstance(intervals, pd.DataFrame) and seqs is None:
+        pos, seqs = None, pos
+    if seqs is None:
+        raise TypeError("gseq_edit_insert needs seqs")
+    iv, r, pos, _ = _edit_spans("gseq_edit_insert", intervals, row, pos, None, need_end=False)
+    f = _edit_frame(r, pos, pos, op="seq")
     f["seq"] = _seq_list(seqs, len(f))
-    return f
+    return _edit_table(f, iv, row is not None)
 
 
-def gseq_edit_delete(row, start, end) -> pd.DataFrame:
-    """Edits that delete the bases from ``start`` to ``end``.
+def gseq_edit_delete(intervals: Any = None, start: Any = None, end: Any = None, *, row: Any = None) -> pd.DataFrame:
+    """Edits that delete spans of bases.
+
+    Two forms:
+
+    - ``gseq_edit_delete(intervals)``: each interval is deleted. The result addresses the edits
+      by ``chrom``, for ``edits=`` of :func:`gvtrack_create`; with ``row=`` it addresses them
+      by output row instead.
+    - ``gseq_edit_delete(row, start, end)``: the bases from ``start`` to ``end`` of an output
+      row are deleted.
 
     The window keeps its length by taking in sequence at the side that ``anchor`` of
     :func:`gseq_extract_edited` leaves free.
 
     Parameters
     ----------
+    intervals : DataFrame
+        The deleted intervals (``chrom``, ``start``, ``end``). Their other columns (``strand``
+        included, which is not interpreted) are copied to the result; one named like a column
+        of an edits table (see :func:`gseq_edit_implant`) is an error.
     row : int or array-like of int
-        Output row of each edit.
+        Output row of each edit. The first argument when it is not a DataFrame; by keyword
+        together with ``intervals``.
     start, end : int or array-like of int
-        The deleted span, ``end`` exclusive.
+        Without ``intervals``: the deleted span, ``end`` exclusive.
 
     Returns
     -------
     DataFrame
-        One edit per row: ``row``, ``start``, ``end``, ``op`` and an empty ``seq``.
+        One edit per row. From ``intervals``: ``chrom``, ``start``, ``end``, ``op``, an empty
+        ``seq`` and the other columns of the intervals; with ``row=``, ``row`` in place of
+        ``chrom``. Without ``intervals``: ``row``, ``start``, ``end``, ``op`` and ``seq``.
 
     See Also
     --------
@@ -648,16 +791,36 @@ def gseq_edit_delete(row, start, end) -> pd.DataFrame:
     Examples
     --------
     >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gseq_edit_delete(pm.gintervals(1, [100, 300], [110, 320]))[["chrom", "start", "end"]]
+      chrom  start  end
+    0  chr1    100  110
+    1  chr1    300  320
     >>> pm.gseq_edit_delete([0, 1], 100, 110)[["row", "start", "end"]]
        row  start  end
     0    0    100  110
     1    1    100  110
     """
-    return _edit_frame(row, start, end, op="seq", seq="")
+    iv, r, start, end = _edit_spans("gseq_edit_delete", intervals, row, start, end)
+    return _edit_table(_edit_frame(r, start, end, op="seq", seq=""), iv, row is not None)
 
 
-def gseq_edit_transplant(row, start, end, source: pd.DataFrame) -> pd.DataFrame:
+@overload
+def gseq_edit_transplant(intervals: pd.DataFrame, source: pd.DataFrame, *, row: Any = None) -> pd.DataFrame: ...
+@overload
+def gseq_edit_transplant(row: Any, start: Any, end: Any, source: pd.DataFrame) -> pd.DataFrame: ...
+def gseq_edit_transplant(  # type: ignore[misc]
+        intervals: Any = None, start: Any = None, end: Any = None, source: pd.DataFrame | None = None, *,
+        row: Any = None) -> pd.DataFrame:
     """Edits that replace a span by a copy of another interval of the genome.
+
+    Two forms:
+
+    - ``gseq_edit_transplant(intervals, source)``: each interval is replaced by its source. The
+      result addresses the edits by ``chrom``, for ``edits=`` of :func:`gvtrack_create`; with
+      ``row=`` it addresses them by output row instead.
+    - ``gseq_edit_transplant(row, start, end, source)``: the bases from ``start`` to ``end`` of
+      an output row are replaced.
 
     The copy comes from the current genome. (:func:`ggenome_transplant` copies the same intervals
     from another genome, into a FASTA.) A source of another length than the span changes the
@@ -665,10 +828,15 @@ def gseq_edit_transplant(row, start, end, source: pd.DataFrame) -> pd.DataFrame:
 
     Parameters
     ----------
+    intervals : DataFrame
+        The replaced intervals (``chrom``, ``start``, ``end``). Their other columns are copied
+        to the result (a ``strand`` column too: only the strand of ``source`` is interpreted);
+        one named like a column of an edits table (see :func:`gseq_edit_implant`) is an error.
     row : int or array-like of int
-        Output row of each edit.
+        Output row of each edit. The first argument when it is not a DataFrame; by keyword
+        together with ``intervals``.
     start, end : int or array-like of int
-        The replaced span, ``end`` exclusive.
+        Without ``intervals``: the replaced span, ``end`` exclusive.
     source : DataFrame
         Intervals to copy (``chrom``, ``start``, ``end``), one per edit or one for all. With a
         ``strand`` column, -1 or "-" copies the reverse complement.
@@ -676,8 +844,10 @@ def gseq_edit_transplant(row, start, end, source: pd.DataFrame) -> pd.DataFrame:
     Returns
     -------
     DataFrame
-        One edit per row: ``row``, ``start``, ``end``, ``op``, ``chrom_src``, ``start_src``,
-        ``end_src`` and ``strand_src``.
+        One edit per row. From ``intervals``: ``chrom``, ``start``, ``end``, ``op``,
+        ``chrom_src``, ``start_src``, ``end_src``, ``strand_src`` and the other columns of the
+        intervals; with ``row=``, ``row`` in place of ``chrom``. Without ``intervals``:
+        ``row`` and the same edit columns.
 
     See Also
     --------
@@ -687,14 +857,23 @@ def gseq_edit_transplant(row, start, end, source: pd.DataFrame) -> pd.DataFrame:
     --------
     >>> import pymisha as pm
     >>> _ = pm.gdb_init_examples()
+    >>> ed = pm.gseq_edit_transplant(pm.gintervals(1, 100, 120), pm.gintervals(2, 5000, 5020))
+    >>> ed[["chrom", "start", "end", "chrom_src", "start_src", "end_src"]]
+      chrom  start  end chrom_src  start_src  end_src
+    0  chr1    100  120      chr2       5000     5020
     >>> ed = pm.gseq_edit_transplant(0, 100, 120, pm.gintervals(2, 5000, 5020))
-    >>> ed[["start", "end", "chrom_src", "start_src", "end_src"]]
-       start  end chrom_src  start_src  end_src
-    0    100  120      chr2       5000     5020
+    >>> ed[["row", "start", "end", "chrom_src", "start_src", "end_src"]]
+       row  start  end chrom_src  start_src  end_src
+    0    0    100  120      chr2       5000     5020
     """
     from .windows import _minus_strand
 
-    f = _edit_frame(row, start, end, op="copy")
+    if isinstance(intervals, pd.DataFrame) and source is None:
+        start, source = None, start
+    if not isinstance(source, pd.DataFrame):
+        raise TypeError("gseq_edit_transplant needs source, the intervals to copy")
+    iv, r, start, end = _edit_spans("gseq_edit_transplant", intervals, row, start, end)
+    f = _edit_frame(r, start, end, op="copy")
     if len(source) not in (1, len(f)):
         raise ValueError(f"{len(source)} source intervals for {len(f)} edits")
     pick = np.zeros(len(f), dtype=np.int64) if len(source) == 1 else np.arange(len(f))
@@ -702,23 +881,38 @@ def gseq_edit_transplant(row, start, end, source: pd.DataFrame) -> pd.DataFrame:
     f["start_src"] = source["start"].to_numpy(np.int64)[pick]
     f["end_src"] = source["end"].to_numpy(np.int64)[pick]
     f["strand_src"] = np.where(_minus_strand(source), -1, 1)[pick]
-    return f
+    return _edit_table(f, iv, row is not None)
 
 
-def gseq_edit_revcomp(row, start, end) -> pd.DataFrame:
-    """Edits that reverse complement the bases from ``start`` to ``end`` in place.
+def gseq_edit_revcomp(intervals: Any = None, start: Any = None, end: Any = None, *, row: Any = None) -> pd.DataFrame:
+    """Edits that reverse complement spans of bases in place.
+
+    Two forms:
+
+    - ``gseq_edit_revcomp(intervals)``: each interval is reverse complemented. The result
+      addresses the edits by ``chrom``, for ``edits=`` of :func:`gvtrack_create`; with ``row=``
+      it addresses them by output row instead.
+    - ``gseq_edit_revcomp(row, start, end)``: the bases from ``start`` to ``end`` of an output
+      row are reverse complemented.
 
     Parameters
     ----------
+    intervals : DataFrame
+        The intervals (``chrom``, ``start``, ``end``). Their other columns (``strand``
+        included, which is not interpreted) are copied to the result; one named like a column
+        of an edits table (see :func:`gseq_edit_implant`) is an error.
     row : int or array-like of int
-        Output row of each edit.
+        Output row of each edit. The first argument when it is not a DataFrame; by keyword
+        together with ``intervals``.
     start, end : int or array-like of int
-        The span, ``end`` exclusive.
+        Without ``intervals``: the span, ``end`` exclusive.
 
     Returns
     -------
     DataFrame
-        One edit per row: ``row``, ``start``, ``end`` and ``op``.
+        One edit per row. From ``intervals``: ``chrom``, ``start``, ``end``, ``op`` and the
+        other columns of the intervals; with ``row=``, ``row`` in place of ``chrom``. Without
+        ``intervals``: ``row``, ``start``, ``end`` and ``op``.
 
     See Also
     --------
@@ -727,28 +921,47 @@ def gseq_edit_revcomp(row, start, end) -> pd.DataFrame:
     Examples
     --------
     >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gseq_edit_revcomp(pm.gintervals(1, 100, 120))
+      chrom  start  end       op
+    0  chr1    100  120  revcomp
     >>> pm.gseq_edit_revcomp(0, 100, 120)
        row  start  end       op
     0    0    100  120  revcomp
     """
-    return _edit_frame(row, start, end, op="revcomp")
+    iv, r, start, end = _edit_spans("gseq_edit_revcomp", intervals, row, start, end)
+    return _edit_table(_edit_frame(r, start, end, op="revcomp"), iv, row is not None)
 
 
-def gseq_edit_shuffle(row, start, end, k: int = 2, seed: int | None = None) -> pd.DataFrame:
-    """Edits that shuffle the bases from ``start`` to ``end`` keeping their k-mer counts.
+def gseq_edit_shuffle(intervals: Any = None, start: Any = None, end: Any = None, k: int = 2,
+                      seed: int | None = None, *, row: Any = None) -> pd.DataFrame:
+    """Edits that shuffle spans of bases keeping their k-mer counts.
+
+    Two forms:
+
+    - ``gseq_edit_shuffle(intervals, k=2, seed=None)``: each interval is shuffled. The result
+      addresses the edits by ``chrom``, for ``edits=`` of :func:`gvtrack_create`; with ``row=``
+      it addresses them by output row instead.
+    - ``gseq_edit_shuffle(row, start, end, k=2, seed=None)``: the bases from ``start`` to
+      ``end`` of an output row are shuffled.
 
     ``k=1`` permutes the bases (base counts kept); ``k=2`` keeps the dinucleotide counts, as
     :func:`gseq_shuffle` does (which draws the ``k >= 2`` shuffles). N stays at its position.
-    The shuffle is drawn when :func:`gseq_extract_edited` applies the edit.
+    The shuffle is drawn when the edit is applied.
 
     Parameters
     ----------
+    intervals : DataFrame
+        The shuffled intervals (``chrom``, ``start``, ``end``), inside their chromosomes. Their
+        other columns (``strand`` included, which is not interpreted) are copied to the result;
+        one named like a column of an edits table (see :func:`gseq_edit_implant`) is an error.
     row : int or array-like of int
-        Output row of each edit.
+        Output row of each edit. The first argument when it is not a DataFrame; by keyword
+        together with ``intervals``.
     start, end : int or array-like of int
-        The span, ``end`` exclusive. It must lie inside the chromosome.
+        Without ``intervals``: the span, ``end`` exclusive. It must lie inside the chromosome.
     k : int
-        Length of the k-mers whose counts are kept.
+        Length of the k-mers whose counts are kept. By keyword together with ``intervals``.
     seed : int, optional
         Seed of the draws. Edits made by one call share it; the same seed, edits and windows
         give the same sequences on one device type.
@@ -756,15 +969,24 @@ def gseq_edit_shuffle(row, start, end, k: int = 2, seed: int | None = None) -> p
     Returns
     -------
     DataFrame
-        One edit per row: ``row``, ``start``, ``end``, ``op``, ``k`` and ``seed``.
+        One edit per row. From ``intervals``: ``chrom``, ``start``, ``end``, ``op``, ``k``,
+        ``seed`` and the other columns of the intervals; with ``row=``, ``row`` in place of
+        ``chrom``. Without ``intervals``: ``row``, ``start``, ``end``, ``op``, ``k`` and
+        ``seed``.
 
     See Also
     --------
     gseq_extract_edited, gseq_shuffle
+    gintervals_repeat : Repeats intervals, for several shuffled copies of each.
 
     Examples
     --------
     >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gseq_edit_shuffle(pm.gintervals(1, [100, 300], [120, 320]), k=2, seed=60427)
+      chrom  start  end       op  k   seed
+    0  chr1    100  120  shuffle  2  60427
+    1  chr1    300  320  shuffle  2  60427
     >>> pm.gseq_edit_shuffle([0, 1], 100, 120, k=2, seed=60427)
        row  start  end       op  k   seed
     0    0    100  120  shuffle  2  60427
@@ -774,7 +996,9 @@ def gseq_edit_shuffle(row, start, end, k: int = 2, seed: int | None = None) -> p
         raise ValueError("k must be at least 1")
     if seed is not None and int(seed) < 0:
         raise ValueError("seed must not be negative")
-    return _edit_frame(row, start, end, op="shuffle", k=int(k), seed=-1 if seed is None else int(seed))
+    iv, r, start, end = _edit_spans("gseq_edit_shuffle", intervals, row, start, end)
+    f = _edit_frame(r, start, end, op="shuffle", k=int(k), seed=-1 if seed is None else int(seed))
+    return _edit_table(f, iv, row is not None)
 
 
 def gseq_edit_ism(intervals, start: Any = None, end: Any = None, *, mask: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -915,6 +1139,10 @@ def _edits_from_frame(ed: pd.DataFrame, sq: Seqs, chrom, cid: dict | None, B: in
     """The Edits table of an edits DataFrame, in its row order."""
     torch = _torch()
     dev = sq.device
+    if "row" not in ed.columns and "chrom" in ed.columns:
+        raise ValueError("these edits address the genome by 'chrom' and have no 'row' column, but edits "
+                         "of windows address each window by its row: give row= to the gseq_edit_* "
+                         "functions, the 0-based row of the window of each edit")
     for c in ("row", "start", "end", "op"):
         if c not in ed.columns:
             raise ValueError(f"edits need a '{c}' column (make them with the gseq_edit_* functions)")

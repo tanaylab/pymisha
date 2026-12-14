@@ -578,7 +578,7 @@ class TestBigWigExport:
             if res == "completed" and elapsed < delay:
                 pytest.skip(f"the call finished in {elapsed:.1f}s, before the {delay}s signal")
             assert "Command interrupted" in res
-            assert elapsed < delay + 3
+            assert elapsed < delay + 8  # slack for coverage builds (-O0, instrumented)
 
         saved_processes = _shared.CONFIG.get("max_processes")
         _shared.CONFIG["max_processes"] = 1

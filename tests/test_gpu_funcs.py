@@ -142,6 +142,14 @@ def _close(a, b, rtol=1e-12):
 
 # ------------------------------------------------------------------------------------- reductions
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_scope_merge_preserves_coordinate_validation(db, device):
+    intervals = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [0, 50], "end": [100, 30]})
+    for backend in (None, device):
+        with pytest.raises(pm.error, match="start coordinate must be lesser than end coordinate"):
+            pm.gsummary("START", intervals, iterator=20, device=backend)
+
+
 def test_gsummary(db):
     scopes = _scopes()
     for sname, it, expr in _cases():

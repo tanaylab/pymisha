@@ -57,6 +57,11 @@ Functions for extracting and analyzing DNA sequences, including reverse compleme
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gseq_model_score
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ## Motif Import and Export
 
 Functions to read and write motifs in standard motif file formats (MEME, JASPAR, HOMER).

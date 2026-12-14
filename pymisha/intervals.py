@@ -19,6 +19,7 @@ from typing import IO, Any, cast, overload
 
 import pandas as pd
 
+from . import _vt_edits
 from ._crc64 import (
     crc64_finalize as _crc64_finalize,
 )
@@ -28,7 +29,7 @@ from ._crc64 import (
 from ._crc64 import (
     crc64_init as _crc64_init,
 )
-from ._db_trash import _gdb_trash
+from ._db_trash import _gdb_trash, _namespace_publication_lock, _publication_locks
 from ._log import get_logger, user_stacklevel
 from ._name_validation import validate_dotted_name
 from ._shared import (
@@ -4518,7 +4519,9 @@ def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
     Raises
     ------
     ValueError
-        If the interval set name is invalid or already exists.
+        If the name is invalid or already belongs to an interval set or a track.
+    BlockingIOError
+        If another writer is publishing in the same tracks namespace.
 
     Examples
     --------
@@ -4624,7 +4627,14 @@ def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
     from ._r_serialize import write_dataframe
     with _shared._with_umask():   # a namespace directory carries misha's permissions too
         interv_path.parent.mkdir(parents=True, exist_ok=True)
-    write_dataframe(str(interv_path), df)
+        with _publication_locks([_namespace_publication_lock(interv_path)]):
+            if os.path.lexists(interv_path):
+                raise ValueError(f"Intervals set '{intervals_set}' already exists")
+            if (os.path.lexists(interv_path.with_suffix(".track"))
+                    or os.path.lexists(_pymisha.pm_new_track_path(intervals_set))
+                    or _pymisha.pm_track_path(intervals_set)):
+                raise ValueError(f"Track '{intervals_set}' already exists")
+            write_dataframe(str(interv_path), df)
 
     # Register the new interval-set name in the C++ cache so it shows up
     # in gintervals_ls() / gintervals_exists() without paying a full
@@ -4680,45 +4690,47 @@ def _replace_intervals_set(intervals: pd.DataFrame, intervals_set: str) -> None:
     # Raises before anything is destroyed if the frame is not saveable.
     gintervals_save(intervals, tmp_name)
 
-    try:
-        if dest.is_dir():
-            # A directory-backed (big) set cannot be replaced by os.replace().
-            # This is the one branch with a window, but the payload is already
-            # complete under tmp_name, so a failure here leaves the data
-            # recoverable rather than gone.
-            gintervals_rm(intervals_set, force=True)
-        os.replace(tmp_path, dest)
-    except BaseException:
-        # Deliberately BaseException, not Exception: a Ctrl-C here must still
-        # clean up. Nothing is swallowed - the exception is re-raised unchanged.
-        # Only drop the temporary copy if the original survived; if it did not,
-        # the temporary set is the only copy of the data left.
-        if dest.exists():
-            try:
-                gintervals_rm(tmp_name, force=True)
-            except Exception:
-                # Stays broad: another exception is in flight and must win.
-                _logger.warning("could not remove the temporary interval set %r", tmp_name,
-                                exc_info=True)
-        raise
+    with contextlib.ExitStack() as publication:
+        try:
+            publication.enter_context(_publication_locks([_namespace_publication_lock(dest)]))
+            if dest.is_dir():
+                # A directory-backed (big) set cannot be replaced by os.replace().
+                # This is the one branch with a window, but the payload is already
+                # complete under tmp_name, so a failure here leaves the data
+                # recoverable rather than gone.
+                gintervals_rm(intervals_set, force=True)
+            os.replace(tmp_path, dest)
+        except BaseException:
+            # Deliberately BaseException, not Exception: a Ctrl-C here must still
+            # clean up. Nothing is swallowed - the exception is re-raised unchanged.
+            # Only drop the temporary copy if the original survived; if it did not,
+            # the temporary set is the only copy of the data left.
+            if dest.exists():
+                try:
+                    gintervals_rm(tmp_name, force=True)
+                except Exception:
+                    # Stays broad: another exception is in flight and must win.
+                    _logger.warning("could not remove the temporary interval set %r", tmp_name,
+                                    exc_info=True)
+            raise
 
-    if attrs:
-        _iattr_write(dest.with_suffix(".iattr"), attrs)
+        if attrs:
+            _iattr_write(dest.with_suffix(".iattr"), attrs)
 
-    # tmp_name's registration now points at a path that no longer exists, and
-    # dest may have been unregistered by the gintervals_rm above.
-    try:
-        _pymisha.pm_interv_unregister(tmp_name)
-    except _pymisha.error:
-        _logger.warning("could not unregister the temporary interval set %r from the C++ cache",
-                        tmp_name, exc_info=True)
-    try:
-        _pymisha.pm_interv_register(intervals_set)
-    except _pymisha.error:
-        _logger.warning("could not register interval set %r in the C++ cache", intervals_set,
-                        exc_info=True)
+        # tmp_name's registration now points at a path that no longer exists, and
+        # dest may have been unregistered by the gintervals_rm above.
+        try:
+            _pymisha.pm_interv_unregister(tmp_name)
+        except _pymisha.error:
+            _logger.warning("could not unregister the temporary interval set %r from the C++ cache",
+                            tmp_name, exc_info=True)
+        try:
+            _pymisha.pm_interv_register(intervals_set)
+        except _pymisha.error:
+            _logger.warning("could not register interval set %r in the C++ cache", intervals_set,
+                            exc_info=True)
 
-    _shared._touch_db_cache_dirty()
+        _shared._touch_db_cache_dirty()
 
 
 def gintervals_update(
@@ -4901,6 +4913,8 @@ def gintervals_mapply(
     ...     intervals=pm.gintervals(["1", "2"], 0, 10000),
     ... )  # doctest: +SKIP
     """
+    _vt_edits.refuse_rows(*exprs)    # a row table is applied by gextract only
+
     from .extract import _maybe_load_intervals_set, gextract
 
     _checkroot()
@@ -6965,6 +6979,10 @@ _GINTERVALS_RANDOM_CPP_MIN_CHROMS = 1000
 _GINTERVALS_RANDOM_CPP_MIN_BP = 10_000_000
 
 
+class _NoRandomPositionsError(ValueError):
+    """There is no position from which a window can be sampled."""
+
+
 def _gintervals_random_python(
     size: int,
     n: int,
@@ -7012,7 +7030,7 @@ def _gintervals_random_python(
                 segments.append((chrom, cur_lo, hi + 1))
 
     if not segments:
-        raise ValueError(
+        raise _NoRandomPositionsError(
             f"No valid genomic positions for intervals of size {size} "
             f"with dist_from_edge {dist_from_edge}"
         )
@@ -7023,7 +7041,7 @@ def _gintervals_random_python(
 
     total_length = seg_lengths.sum()
     if total_length == 0:
-        raise ValueError("No valid genomic positions for random intervals")
+        raise _NoRandomPositionsError("No valid genomic positions for random intervals")
 
     cum_lengths = _numpy.cumsum(seg_lengths)
     rand_positions = _numpy.random.randint(0, total_length, size=n)
@@ -7073,6 +7091,77 @@ def _gintervals_random_cpp(
     if result is None:
         raise ValueError("pm_intervals_random returned no result")
     return _pandas.DataFrame(result)
+
+
+def gintervals_repeat(intervals: pd.DataFrame, n: Any) -> pd.DataFrame:
+    """
+    Repeat each interval a number of times.
+
+    The copies of an interval are consecutive rows, in the order of *intervals*. This makes
+    the rows of a library: several variants of every interval, each on a row of its own, as
+    the iterator of a query and as the rows that edits name (``row=`` of the ``gseq_edit_*``
+    functions).
+
+    Parameters
+    ----------
+    intervals : DataFrame
+        Intervals, 1D or 2D. All their columns are kept.
+    n : int or array-like of int
+        Number of copies: one number for all intervals, or one per interval. Zero drops the
+        interval.
+
+    Returns
+    -------
+    DataFrame
+        The repeated intervals with a new index, plus ``window``: the 0-based row of
+        *intervals* that the row is a copy of (as in :func:`gseq_edit_ism`).
+
+    Raises
+    ------
+    ValueError
+        If *n* is negative or not an integer, if its length is not the number of intervals,
+        or if *intervals* already has a ``window`` column.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> peaks = pm.gintervals(1, [1000, 5000], [1200, 5200])
+    >>> pm.gintervals_repeat(peaks, 2)
+      chrom  start   end  window
+    0  chr1   1000  1200       0
+    1  chr1   1000  1200       0
+    2  chr1   5000  5200       1
+    3  chr1   5000  5200       1
+    >>> pm.gintervals_repeat(peaks, [1, 2])["window"].tolist()
+    [0, 1, 1]
+
+    See Also
+    --------
+    gseq_edit_shuffle : Edits of the repeated rows, with ``row=``.
+    gseq_edit_ism : Makes one row per substitution, with the same ``window`` column.
+    """
+    if not isinstance(intervals, pd.DataFrame):
+        raise ValueError("intervals must be a DataFrame")
+    if "window" in intervals.columns:
+        raise ValueError("intervals already have a 'window' column; rename it")
+    counts = _numpy.asarray(n)
+    if counts.ndim == 1 and counts.size == 0:                        # an empty list has no integer dtype
+        counts = counts.astype(_numpy.int64)
+    if counts.dtype.kind not in "iu" or counts.ndim > 1:
+        raise ValueError("n must be an integer, or one integer per interval")
+    if counts.ndim == 1 and len(counts) != len(intervals):
+        raise ValueError(f"{len(counts)} counts for {len(intervals)} intervals")
+    if (counts < 0).any():
+        raise ValueError("n must not be negative")
+    if counts.dtype.kind == "u":     # numpy.repeat takes no uint64 counts
+        if counts.size and int(counts.max()) > _numpy.iinfo(_numpy.int64).max:
+            raise ValueError("n is too large")
+        counts = counts.astype(_numpy.int64)
+    window = _numpy.repeat(_numpy.arange(len(intervals), dtype=_numpy.int64), counts)
+    out = intervals.iloc[window].reset_index(drop=True)
+    out["window"] = window
+    return out
 
 
 def gintervals_random(

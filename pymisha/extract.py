@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import collections.abc
 import contextlib
 import functools
@@ -10,8 +11,10 @@ import math
 import numbers
 import os
 import re
+import shutil
 import socket
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -19,12 +22,14 @@ if TYPE_CHECKING:
 
 import pandas as pd
 
-from . import _shared
+from . import _model_vt, _shared, _vt_edits
+from ._db_trash import _publication_locks
 from ._log import get_logger
 from ._safe_eval import _EVAL_BUILTINS, UnsafeExpressionError, _eval_values, compile_safe_expression
 from ._shared import (
     CONFIG,
     _canonic_scope,
+    _check_iterator_intervals,
     _check_kwargs,
     _check_result_size,
     _checkroot,
@@ -50,7 +55,7 @@ from ._shared import (
 )
 from ._types import Iterator
 from .expr import _caller_namespace, _expr_safe_name, _parse_expr_vars, _resolve_user_vars
-from .vtracks import _array_slice_spec, _compute_vtrack_values, _is_set_source, _vtrack_source
+from .vtracks import _array_slice_spec, _compute_vtrack_values, _edits_spec, _is_set_source, _vtrack_source
 
 _logger = get_logger(__name__)
 
@@ -248,11 +253,14 @@ def _check_dense_bin_sizes(exprs, used_vtracks) -> None:
     for e in exprs:
         _, expr_tracks, _, _ = _parse_expr_vars(str(e), track_names, set(_shared._VTRACKS))
         sources.update(expr_tracks)
+    sizes = set()
     for vt in used_vtracks or ():
-        src = (_shared._VTRACKS.get(vt) or {}).get("src")
+        cfg = _shared._VTRACKS.get(vt) or {}
+        src = cfg.get("src")
         if isinstance(src, str):
             sources.add(src)
-    sizes = set()
+        elif cfg.get("kind") == "model":
+            sizes.add(int(cfg["src"].bin_size))
     for src in sources:
         if not gtrack_exists(src):
             continue
@@ -495,6 +503,9 @@ def _can_vtracks_use_cpp(vtrack_names: set[str] | list[str]) -> bool:
         cfg = _shared._VTRACKS.get(name)
         if cfg is None:
             return False
+        # a model or function entry with no in-memory source (overlapping frames): Python
+        if cfg.get("kind") in ("model", "function"):
+            return False
         # Array-slice vtracks evaluate in C++: the source array track is read by
         # the scanner with the configured column slice + reduction, and the
         # vtrack's own function as any other.
@@ -539,7 +550,7 @@ def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str], sparse: boo
     (iterate its rects). Returns:
 
     - an ``int`` bin size when every vtrack is a value vtrack over a dense 1D
-      track sharing one bin size,
+      track (or a model, by its ``bin_size``) sharing one bin size,
     - the source track **name** (``str``) when a single array-source or
       2D-source vtrack drives the expression - the caller resolves it to the
       array's bins / the 2D track's rects; with *sparse* (for expressions
@@ -557,6 +568,9 @@ def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str], sparse: boo
         if cfg is None:
             return None
         src = cfg.get("src")
+        if cfg.get("kind") == "model":     # iterates the model's bins
+            bin_sizes.add(int(cfg["src"].bin_size))
+            continue
         if not isinstance(src, str) or not gtrack_exists(src):
             return None
         info = gtrack_info(src)
@@ -593,11 +607,16 @@ def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str], sparse: boo
     return None
 
 
-def _build_vtracks_dict(vtrack_names: set[str] | list[str]) -> dict[str, dict[str, Any]]:
+def _build_vtracks_dict(vtrack_names: set[str] | list[str], row_edits: dict[str, pd.DataFrame] | None = None,
+                        rows: Any = None) -> dict[str, dict[str, Any]]:
     """Build a Python dict of vtrack specs to pass to C++.
 
     The dict maps vtrack_name -> spec dict.  PSSM DataFrames are converted
     to numpy arrays so the C++ side can parse them.
+
+    *row_edits* (gextract) holds, by name, the literal edits of the virtual tracks whose edits
+    address rows of the iterator, and *rows* the iterator row (0-based) of each interval of the
+    scope that is scanned. Without them such a virtual track is an error.
     """
     result = {}
     for name in vtrack_names:
@@ -611,6 +630,7 @@ def _build_vtracks_dict(vtrack_names: set[str] | list[str]) -> dict[str, dict[st
         # (configure_array_slice); the vtrack's func, shifts and params as any other
         if spec.pop("kind", None) == "array_slice":
             spec.update(_array_slice_spec(cfg))
+        _edits_spec(name, spec, (row_edits or {}).get(name), rows)
         # Ensure pssm is a numpy array
         pssm = spec.get("pssm")
         if pssm is not None and isinstance(pssm, _pandas.DataFrame):
@@ -626,6 +646,22 @@ def _build_vtracks_dict(vtrack_names: set[str] | list[str]) -> dict[str, dict[st
             spec["src"] = _df2pymisha(src)
         result[name] = spec
     return result
+
+
+def _row_edits(exprs: list[str], intervals: Any, iterator: Any) -> dict[str, pd.DataFrame]:
+    """By name, the literal edits (``_vt_edits.query_rows``) of the sequence virtual tracks of
+    *exprs* whose edits address rows of the iterator, for a query over *intervals* with
+    *iterator*. A model's are made where its windows are planned (``_model_vt.prepared``)."""
+    if not _shared._VTRACKS:
+        return {}
+    from .expr import _find_vtracks_in_expr
+
+    out = {}
+    for name in dict.fromkeys(vt for e in exprs for vt in _find_vtracks_in_expr(e)):
+        cfg = _shared._VTRACKS.get(name) or {}
+        if _vt_edits.by_row(cfg) and cfg.get("kind") not in ("model", "function"):
+            out[name] = _vt_edits.query_rows(name, cfg, intervals, iterator)
+    return out
 
 
 def _is_2d_intervals(intervals: pd.DataFrame | Any) -> bool:
@@ -3235,6 +3271,10 @@ def gextract(
     if isinstance(colnames, str):
         colnames = [colnames]
     _check_colnames(colnames)
+    if device is None and _model_vt.needs_prepare(exprs):
+        with _model_vt.prepared(exprs, intervals, iterator, row_tables=True) as iterator:
+            return gextract(exprs, intervals, iterator, colnames, band, vars=caller_ns,
+                            intervals_join=intervals_join, **kwargs)
 
     if intervals_join not in ("id", "intervals", "none"):
         raise ValueError(
@@ -3322,8 +3362,14 @@ def gextract(
         return _apply_extract_output(df, intervals_set_out, intervals_join=intervals_join,
                                      input_intervals=input_intervals_for_join)
 
+    # Virtual tracks whose edits address rows of the iterator: their literal edits for this query
+    row_edits = _row_edits(exprs, intervals, iterator)
+    n_rows = len(iterator) if row_edits and isinstance(iterator, pd.DataFrame) else 0
+
     # Handle DataFrame-as-iterator: intersect scope with iterator intervals
     intervals, iterator, _itr_id_map = _preprocess_intervals_iterator(intervals, iterator)
+    if row_edits and (_itr_id_map is None or len(_itr_id_map) != n_rows):
+        raise _vt_edits.rows_unsupported(next(iter(row_edits)))     # the scan must give each row once
 
     # Route to 2D extraction if intervals are 2D
     if _is_2d_intervals(intervals):
@@ -3426,7 +3472,10 @@ def gextract(
             if len(scope) == 0 and (iterator is None or (isinstance(iterator, numbers.Real)
                                                          and not isinstance(iterator, bool))):
                 return None     # the C++ scan has no row and reads nothing
-            vtracks_dict =_build_vtracks_dict(used_vtracks) if cpp_vtracks_extract else None
+            vtracks_dict = None
+            if cpp_vtracks_extract:
+                vtracks_dict = _build_vtracks_dict(used_vtracks, row_edits,
+                                                   None if id_map is None else _numpy.asarray(id_map) - 1)
             # The track-parallel strategy forks Python workers, each extracting some of the
             # expressions; otherwise (the tiles strategy) the C++ scan forks, as R misha's,
             # whatever the iterator: its kids return the rows of one process, intervalIDs included.
@@ -3566,7 +3615,9 @@ def gextract(
         if used_vtracks:
             all_intervals = iter_df[["chrom", "start", "end"]]
             for vt in used_vtracks:
-                precomputed_vtracks[vt] = _compute_vtrack_values(vt, all_intervals)
+                precomputed_vtracks[vt] = _compute_vtrack_values(
+                    vt, all_intervals, row_edits=row_edits.get(vt),
+                    rows=iter_df["intervalID"].to_numpy(dtype=_numpy.int64) - 1)
 
         with _progress_context(prog, total=n_rows, desc=progress_desc) as progress_cb:
             for start_idx, end_idx in _chunk_slices(n_rows, chunk_size):
@@ -3711,6 +3762,8 @@ def gextract_matrix(
     >>> pm.gextract_matrix("dense_track", unaligned, iterator=32).shape
     (2, 3)
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _checkroot()
     return _gextract_matrix(expr, intervals, iterator, colnames, {} if device is not None else
                             _caller_namespace(depth=1), device)
@@ -3798,6 +3851,49 @@ def _gextract_matrix(
 _EXTRACT_COPIES = 3
 
 
+def _check_npy_expressions(exprs: list[str], caller_ns: dict[str, Any]) -> None:
+    """Require expressions whose value for a bin is independent of the other bins in a scan."""
+    from ._safe_eval import _normalize_logical_precedence
+
+    tracks, vtracks = _track_names_set(), set(_shared._VTRACKS)
+    numpy_functions = {"around", "clip", "isneginf", "isposinf", "nan_to_num", "round", "where"}
+    for expr in exprs:
+        parsed, _, used_vtracks, _ = _parse_expr_vars(expr, tracks, vtracks)
+        for name in sorted(used_vtracks):
+            if _shared._VTRACKS[name].get("func") in {"sample", "sample.pos.abs", "sample.pos.relative"}:
+                raise ValueError(f"gextract_to_npy does not support stochastic virtual track {name!r}. "
+                                 "Use gextract to evaluate sampling virtual tracks.")
+        tree = ast.parse(_normalize_logical_precedence(parsed).strip(), mode="eval")
+        for node in ast.walk(tree):
+            allowed = isinstance(node, (ast.Expression, ast.Name, ast.Constant, ast.Load, ast.operator,
+                                        ast.unaryop, ast.cmpop, ast.BinOp, ast.UnaryOp, ast.Compare, ast.keyword))
+            if isinstance(node, (ast.MatMult, ast.Not, ast.In, ast.NotIn, ast.Is, ast.IsNot)):
+                allowed = False
+            elif isinstance(node, ast.Compare):
+                allowed = len(node.ops) == 1
+            elif isinstance(node, ast.keyword):
+                allowed = node.arg not in (None, "out")
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.value, ast.Name) and node.value.id in ("np", "numpy"):
+                    attr = getattr(_numpy, node.attr, None)
+                    allowed = (node.attr in numpy_functions or isinstance(attr, numbers.Number)
+                               or isinstance(attr, _numpy.ufunc) and attr.signature is None
+                               or isinstance(attr, type) and issubclass(attr, _numpy.number))
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name):
+                    allowed = fn.id in ("abs", "round", "float", "int")
+                elif isinstance(fn, ast.Attribute):
+                    allowed = fn.attr != "where" or len(node.args) == 3
+            if not allowed:
+                raise ValueError(f"gextract_to_npy requires element-wise expressions, got {expr!r}. "
+                                 "Use gextract for expressions that depend on multiple bins.")
+        for name, value in _resolve_user_vars(parsed, caller_ns).items():
+            if not (isinstance(value, (numbers.Real, _numpy.bool_))
+                    or isinstance(value, _numpy.ndarray) and value.ndim == 0 and value.dtype.kind in "biuf"):
+                raise ValueError(f"gextract_to_npy requires a numeric scalar for expression variable {name!r}")
+
+
 def gextract_to_npy(
     expr: str | list[str],
     binsize: int,
@@ -3849,7 +3945,10 @@ def gextract_to_npy(
     Parameters
     ----------
     expr : str or list of str
-        One or more track expressions, as in :func:`gextract`.
+        Element-wise track expressions, as in :func:`gextract`. Each expression
+        must evaluate each bin independently. Use :func:`gextract` for reductions
+        such as ``np.nanmean(track)``, other operations across bins, and
+        stochastic virtual tracks such as ``sample.pos.abs``.
     binsize : int
         Bin size in bp.
     path : str or path-like
@@ -3858,8 +3957,8 @@ def gextract_to_npy(
         1D intervals, or the name of an intervals set. Only chromosomes with
         an interval are written, each as a whole chromosome in which the bins
         outside the intervals are NaN; a bin that an interval covers in part
-        has the value gextract returns for that part. Default: the whole
-        genome.
+        has the value gextract returns for that part. Each bin can intersect
+        at most one interval. Default: the whole genome.
     colnames : str or list of str, optional
         Names of the columns in ``metadata.json``. Default: the expressions.
     dtype : numpy floating dtype, default "float32"
@@ -3882,9 +3981,12 @@ def gextract_to_npy(
     ------
     FileExistsError
         If *path* exists, is not an empty directory, and *overwrite* is False.
+    BlockingIOError
+        If another export is writing to *path*.
     ValueError
         If *binsize* is not a positive integer, *dtype* is not a floating
-        type, or *intervals* are not 1D.
+        type, an interval is invalid, multiple intervals intersect a bin,
+        or an expression is not element-wise.
 
     See Also
     --------
@@ -3907,9 +4009,11 @@ def gextract_to_npy(
     >>> meta["track_names"], meta["bin_size"]
     (['dense_track', 'sparse_track'], 100)
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _checkroot()
     from . import __version__
-    from .intervals import _normalize_chroms, gintervals_all, gintervals_load
+    from .intervals import _normalize_chroms, _valid_coord, gintervals_all, gintervals_load
 
     caller_ns = _caller_namespace(depth=1)
     exprs = [expr] if isinstance(expr, str) else list(expr)
@@ -3924,6 +4028,7 @@ def gextract_to_npy(
         raise ValueError(f"dtype must be a floating type (NaN marks missing values), not {dtype}")
     if not max_memory_gb > 0:
         raise ValueError("max_memory_gb must be positive")
+    _check_npy_expressions(exprs, caller_ns)
 
     genome = gintervals_all()
     sizes = dict(zip(genome["chrom"].astype(str), genome["end"].astype(int), strict=True))
@@ -3933,13 +4038,31 @@ def gextract_to_npy(
             intervals = gintervals_load(intervals)
         if not isinstance(intervals, pd.DataFrame) or list(intervals.columns[:3]) != ["chrom", "start", "end"]:
             raise ValueError("intervals must be 1D intervals")
+        starts = pd.to_numeric(intervals["start"], errors="coerce").to_numpy(dtype=float, na_value=_numpy.nan)
+        ends = pd.to_numeric(intervals["end"], errors="coerce").to_numpy(dtype=float, na_value=_numpy.nan)
+        invalid = ~(_valid_coord(starts) & _valid_coord(ends))
+        if invalid.any():
+            raise _pymisha.error(f"Invalid format of interval at index {int(_numpy.argmax(invalid)) + 1}")
         scope = pd.DataFrame({
             "chrom": _normalize_chroms(intervals["chrom"].astype(str).tolist()),
-            "start": intervals["start"].to_numpy(dtype=_numpy.int64),
-            "end": intervals["end"].to_numpy(dtype=_numpy.int64),
+            "start": starts.astype(_numpy.int64),
+            "end": ends.astype(_numpy.int64),
         })
+        _check_iterator_intervals(scope)
         in_scope = set(scope["chrom"])
         sizes = {c: n for c, n in sizes.items() if c in in_scope}
+        for chrom, rows in scope.groupby("chrom", sort=False):
+            first_bins = rows["start"].to_numpy() // binsize
+            last_bins = (rows["end"].to_numpy() - 1) // binsize
+            order = _numpy.argsort(first_bins)
+            collisions = first_bins[order[1:]] <= _numpy.maximum.accumulate(last_bins[order[:-1]])
+            if collisions.any():
+                start = int(first_bins[order[1:][collisions][0]]) * binsize
+                raise ValueError(f"Multiple intervals intersect the same bin on {chrom} at {start}. "
+                                 "Use intervals that intersect distinct bins.")
+    for chrom in sizes:
+        if not chrom or chrom in (".", "..") or any(sep in chrom for sep in ("/", "\\", "\0")):
+            raise ValueError(f"Chromosome name {chrom!r} cannot be used as an export filename")
     n_bins = {c: -(-n // binsize) for c, n in sizes.items()}
     meta = {
         "format": "npy-dir-v1",
@@ -3955,65 +4078,107 @@ def gextract_to_npy(
     }
 
     path = os.fspath(path)
-    if not overwrite and os.path.lexists(path) and not (os.path.isdir(path) and not os.listdir(path)):
-        raise FileExistsError(f"{path} already exists. Use overwrite=True to replace it.")
-    root = None
-    manifest = os.path.join(path, "metadata.json")
+    open_zarr_group = None
     if path.rstrip("/").endswith(".zarr"):
         import zarr
 
-        root = zarr.open_group(path, mode="w")
-    else:
-        os.makedirs(path, exist_ok=True)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(manifest)
-
-    # a gextract call holds its values as float64 next to three coordinate columns
-    # and intervalID, in a few copies while the DataFrame is built
-    row_bytes = _EXTRACT_COPIES * 8 * (len(exprs) + 5)
-    chunk_bins = int(max(1, min(max_memory_gb * 2**30 / row_bytes, _shared._config_limit("max_data_size"))))
-
-    for chrom, size in sizes.items():
-        shape = (n_bins[chrom], len(exprs))
-        tmp = os.path.join(path, f"{chrom}.npy.tmp")
-        if root is not None:
-            arr = root.create_array(chrom, shape=shape, dtype=dtype)
-        else:
-            arr = _numpy.lib.format.open_memmap(tmp, mode="w+", dtype=dtype, shape=shape)
-        try:
-            chrom_scope = None if scope is None else scope[scope["chrom"] == chrom]
-            for first in range(0, shape[0], chunk_bins):
-                last = min(first + chunk_bins, shape[0])
-                start, end = first * binsize, min(last * binsize, size)
-                if chrom_scope is None:
-                    part = pd.DataFrame({"chrom": [chrom], "start": [start], "end": [end]})
+        if Path(path).is_symlink():
+            raise ValueError("The Zarr export path must be a directory, not a symbolic link")
+        open_zarr_group = zarr.open_group
+    destination = Path(path).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    lock = destination / ".pymisha-export.lock"
+    with _publication_locks([lock], remove_on_exit=True):
+        existing = [entry for entry in destination.iterdir() if entry != lock]
+        if not overwrite and existing:
+            raise FileExistsError(f"{path} already exists. Use overwrite=True to replace it.")
+        root = None
+        manifest = os.fspath(destination / "metadata.json")
+        if open_zarr_group is not None:
+            # Zarr's mode="w" removes the store directory, including its live lock.
+            for entry in existing:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
                 else:
-                    part = chrom_scope[(chrom_scope["start"] < end) & (chrom_scope["end"] > start)]
-                    part = part.assign(start=part["start"].clip(lower=start), end=part["end"].clip(upper=end))
-                block = _numpy.full((last - first, shape[1]), _numpy.nan, dtype=dtype)
-                vals = gextract(exprs, part, iterator=binsize, vars=caller_ns, progress=False) if len(part) else None
-                if vals is not None and len(vals):
-                    # rows of vals map to bins by their start, not by their order
-                    block[vals["start"].to_numpy() // binsize - first] = vals.iloc[:, 3 : 3 + shape[1]].to_numpy()
-                arr[first:last] = block
-                del vals, block
-            if root is None:
-                arr.flush()
-                del arr
-                os.replace(tmp, os.path.join(path, f"{chrom}.npy"))
-        except BaseException:
-            # BaseException: an interrupt must not leave the temporary file behind either
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+                    entry.unlink()
+            root = open_zarr_group(str(destination), mode="a")
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(manifest)
 
-    if root is not None:
-        root.attrs.update(meta)
-    else:
-        with open(manifest + ".tmp", "w") as f:
-            json.dump(meta, f, indent=1)
-        os.replace(manifest + ".tmp", manifest)
+        # a gextract call holds its values as float64 next to three coordinate columns
+        # and intervalID, in a few copies while the DataFrame is built
+        row_bytes = _EXTRACT_COPIES * 8 * (len(exprs) + 5)
+        chunk_bins = int(max(1, min(max_memory_gb * 2**30 / row_bytes, _shared._config_limit("max_data_size"))))
+
+        for chrom, size in sizes.items():
+            shape = (n_bins[chrom], len(exprs))
+            tmp = destination / f"{chrom}.npy.tmp"
+            if root is not None:
+                arr = root.create_array(chrom, shape=shape, dtype=dtype)
+            else:
+                arr = _numpy.lib.format.open_memmap(tmp, mode="w+", dtype=dtype, shape=shape)
+            try:
+                chrom_scope = None if scope is None else scope[scope["chrom"] == chrom]
+                for first in range(0, shape[0], chunk_bins):
+                    last = min(first + chunk_bins, shape[0])
+                    start, end = first * binsize, min(last * binsize, size)
+                    if chrom_scope is None:
+                        part = pd.DataFrame({"chrom": [chrom], "start": [start], "end": [end]})
+                    else:
+                        part = chrom_scope[(chrom_scope["start"] < end) & (chrom_scope["end"] > start)]
+                        part = part.assign(start=part["start"].clip(lower=start), end=part["end"].clip(upper=end))
+                    block = _numpy.full((last - first, shape[1]), _numpy.nan, dtype=dtype)
+                    vals = None
+                    if len(part):
+                        vals = gextract(exprs, part, iterator=binsize, vars=caller_ns, progress=False)
+                    if vals is not None and len(vals):
+                        # rows of vals map to bins by their start, not by their order
+                        block[vals["start"].to_numpy() // binsize - first] = vals.iloc[:, 3 : 3 + shape[1]].to_numpy()
+                    arr[first:last] = block
+                    del vals, block
+                if root is None:
+                    arr.flush()
+                    del arr
+                    os.replace(tmp, destination / f"{chrom}.npy")
+            except BaseException:
+                # BaseException: an interrupt must not leave the temporary file behind either
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+
+        if root is not None:
+            root.attrs.update(meta)
+        else:
+            with open(manifest + ".tmp", "w") as f:
+                json.dump(meta, f, indent=1)
+            os.replace(manifest + ".tmp", manifest)
     return path
+
+
+def _gscreen_pieces(expr: str, caller_ns: dict[str, Any], kwargs: dict[str, Any],
+                    pieces: list[pd.DataFrame], iterator: Any) -> pd.DataFrame | None:
+    """gscreen over the scope in pieces (see _model_vt.scope_pieces), as one gscreen: a run
+    of True bins that goes on in the next piece is one interval."""
+    parts = []
+    with _model_vt.in_pieces():
+        for piece in pieces:
+            # the piece's own values: gscreen does not plan pieces again
+            with _model_vt.prepared([expr], piece, piece if iterator == -1 else iterator,
+                                    canonic_scope=True) as it:
+                df = gscreen(expr, piece, vars=caller_ns, **{**kwargs, "iterator": it})
+            if df is not None and len(df):
+                parts.append(df)
+    if not parts:
+        return None
+    res = pd.concat(parts, ignore_index=True)
+    c, s, e = res["chrom"].to_numpy(), res["start"].to_numpy(), res["end"].to_numpy()
+    first = _numpy.r_[True, (c[1:] != c[:-1]) | (s[1:] != e[:-1])]
+    last = _numpy.r_[first[1:], True]
+    res = res.loc[first].reset_index(drop=True)
+    res["end"] = e[last]
+    _check_result_size(len(res))
+    return res
 
 
 def gscreen(
@@ -4075,6 +4240,8 @@ def gscreen(
     >>> "chrom" in result.columns
     True
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _check_kwargs("gscreen", kwargs, ("progress", "progress_desc", "band", "intervals_set_out", "iterator"))
     intervals = _check_scope_arg(intervals)
     _checkroot()
@@ -4096,6 +4263,13 @@ def gscreen(
         _save_intervals_set_out(df, set_out, ["chrom1", "start1", "end1", "chrom2", "start2", "end2"] if is_2d
                                 else ["chrom", "start", "end"])
         return None
+
+    if device is None and _model_vt.needs_prepare([expr]):
+        parts = _model_vt.scope_pieces([expr], intervals, kwargs.get("iterator"), canonic_scope=True)
+        if parts is not None:
+            return _gscreen_pieces(expr, caller_ns, kwargs, *parts)
+        with _model_vt.prepared([expr], intervals, kwargs.get("iterator"), canonic_scope=True) as it:
+            return gscreen(expr, intervals, vars=caller_ns, **{**kwargs, "iterator": it})
 
     from .tracks import _check_computed_tracks
 

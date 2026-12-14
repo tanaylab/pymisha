@@ -5,20 +5,21 @@ Port of R misha's ``R/compute-variants.R``.
 
 from __future__ import annotations
 
+import inspect
 import warnings
 from typing import Any
 
 import numpy as _numpy
 import pandas as _pandas
 
-from . import _shared
+from . import _model_vt, _shared
 from ._safe_eval import _EVAL_BUILTINS, compile_safe_expression
 from ._shared import CONFIG, _checkroot, _coerce_score_thresh, _df2pymisha, _pymisha, _seq_upper
 from .expr import _expr_safe_name, _parse_expr_vars
-from .extract import _build_vtracks_dict, _can_vtracks_use_cpp, gextract
+from .extract import _build_vtracks_dict, _can_vtracks_use_cpp, _implicit_iterator, gextract
 from .intervals import _normalize_chroms, gintervals_all
 from .sequence import gseq_extract
-from .vtracks import _compute_vtrack_values
+from .vtracks import _compute_vtrack_values, _substitution_spec
 
 _BASES = ("A", "C", "G", "T")
 # The three alternative bases of each reference base, in _BASES order.
@@ -30,6 +31,133 @@ def _expr_vtracks(expr: str) -> set[str]:
         expr, _shared._track_names_set(), set(_shared._VTRACKS)
     )
     return used_vtracks
+
+
+def _takes_variants(func) -> bool:
+    """Whether *func* has a parameter named ``variants``, passable by keyword, with a default
+    (``**kwargs`` alone does not count): ``.ref`` calls it without one."""
+    try:
+        p = inspect.signature(func).parameters.get("variants")
+    except (TypeError, ValueError):
+        return False
+    return p is not None and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) and p.default is not p.empty
+
+
+def _gvariants_sources(expr: str) -> tuple[list[str], list[str]]:
+    """The model and the function virtual tracks of *expr*; raises for a function that has no
+    parameter named ``variants``."""
+    models, funcs = [], []
+    for vt in sorted(_expr_vtracks(expr)):
+        cfg = _shared._VTRACKS[vt]
+        if cfg.get("kind") == "function":
+            if not _takes_variants(cfg["src"]):
+                raise ValueError(
+                    f"Virtual track {vt}: a function source in gextract_variants needs a "
+                    "parameter named variants with a default, which takes the substitutions"
+                )
+            funcs.append(vt)
+        elif cfg.get("kind") == "model":
+            models.append(vt)
+    return models, funcs
+
+
+def _gvariants_model_keys(models: list[str], runs: dict) -> dict[str, tuple[tuple, tuple]]:
+    """Per model virtual track, its run key (model, stride, shifts, as frame_values keys its
+    runs) and the model's geometry, cached in *runs*."""
+    out = {}
+    for vt in models:
+        cfg = _shared._VTRACKS[vt]
+        model = cfg["src"]
+        geometry = runs.get(("geometry", id(model)))
+        if geometry is None:
+            geometry = runs["geometry", id(model)] = _model_vt.model_geometry(model, vt)
+        stride = _model_vt.resolve_stride(cfg, geometry[3], geometry[1], vt)
+        out[vt] = ((id(model), stride, int(cfg.get("sshift") or 0), int(cfg.get("eshift") or 0)), geometry)
+    return out
+
+
+def _gvariants_model_heads(models: list[str], runs: dict) -> dict[tuple, list[int]]:
+    """Per run key, the heads its model virtual tracks read."""
+    heads: dict[tuple, set[int]] = {}
+    for vt, (key, _) in _gvariants_model_keys(models, runs).items():
+        heads.setdefault(key, set()).add(_model_vt.head_index(_shared._VTRACKS[vt], vt))
+    return {k: sorted(v) for k, v in heads.items()}
+
+
+def _gvariants_frames(b: _pandas.DataFrame, ss: int, es: int):
+    """Chromosome index, chromosome sizes, and the frames (rows shifted, cut to the chromosome)."""
+    genome = gintervals_all()
+    chrom_size = genome["end"].to_numpy(dtype=_numpy.int64)
+    c = _pandas.Index(genome["chrom"].astype(str)).get_indexer(b["chrom"].astype(str)).astype(_numpy.int64)
+    fs = _numpy.maximum(b["start"].to_numpy(dtype=_numpy.int64) + ss, 0)
+    fe = _numpy.minimum(b["end"].to_numpy(dtype=_numpy.int64) + es, chrom_size[c])
+    return c, chrom_size, fs, fe
+
+
+def _gvariants_model_cost(b: _pandas.DataFrame, models: list[str], runs: dict) -> _numpy.ndarray:
+    """Per bin, the planned model output of one evaluation of it: over the runs, windows of its
+    frame x bins x heads read."""
+    keys = _gvariants_model_keys(models, runs)
+    cost = _numpy.zeros(len(b))
+    for key, heads in _gvariants_model_heads(models, runs).items():
+        geometry = next(g for k, g in keys.values() if k == key)
+        _, stride, ss, es = key
+        _, _, fs, fe = _gvariants_frames(b, ss, es)
+        n = fe - fs
+        m = _numpy.maximum(-_numpy.floor_divide(-(n - stride), 2 * stride), 0)     # as plan_frames
+        cost += _numpy.where(n > 0, 2 * m + 1, 0) * geometry[2] * len(heads)
+    return cost
+
+
+def _gvariants_groups(cost: _numpy.ndarray, limit: int) -> _numpy.ndarray:
+    """Group of each item, in order: a new group starts when the next item would take the
+    group's total cost over *limit*."""
+    group = _numpy.empty(len(cost), dtype=_numpy.int64)
+    g, total = 0, 0.0
+    for i, c in enumerate(cost.tolist()):
+        if total and total + c > limit:
+            g, total = g + 1, 0.0
+        group[i] = g
+        total += c
+    return group
+
+
+def _gvariants_model_reach(
+    bins: _pandas.DataFrame, models: list[str], runs: dict
+) -> tuple[_numpy.ndarray, _numpy.ndarray]:
+    """Per bin, the [lo, hi) the input windows of the model virtual tracks cover (their
+    union's hull, cut to the chromosome); lo = hi for a bin with no window."""
+    c, chrom_size, _, _ = _gvariants_frames(bins, 0, 0)
+    lo = _numpy.full(len(bins), _numpy.iinfo(_numpy.int64).max)
+    hi = _numpy.full(len(bins), _numpy.iinfo(_numpy.int64).min)
+    for key, geometry in set(_gvariants_model_keys(models, runs).values()):
+        seq_len, bin_size, _, span = geometry
+        _, stride, ss, es = key
+        _, _, fs, fe = _gvariants_frames(bins, ss, es)
+        ok = _numpy.flatnonzero(fe > fs)
+        w, frame = _model_vt.plan_frames(c[ok], fs[ok], fe[ok], chrom_size, seq_len, span, stride, bin_size)
+        ws = _numpy.asarray(w.seq_start, dtype=_numpy.int64)
+        _numpy.minimum.at(lo, ok[frame], ws)
+        _numpy.maximum.at(hi, ok[frame], ws + seq_len)
+    none = lo > hi
+    lo, hi = _numpy.maximum(lo, 0), _numpy.minimum(hi, chrom_size[c])
+    lo[none] = hi[none] = 0
+    return lo, _numpy.maximum(hi, lo)
+
+
+def _gvariants_range_pairs(b: _pandas.DataFrame, lo: _numpy.ndarray, hi: _numpy.ndarray,
+                           variants: _pandas.DataFrame, chrom_rank: dict) -> _pandas.DataFrame:
+    """bin, pos, ref, alt, ok: each variant paired with every bin whose [lo, hi) contains it,
+    sorted by bin, pos and alt. *variants* is sorted by chromosome rank and position."""
+    vkey = _numpy.array([chrom_rank[c] for c in variants["chrom"]], dtype=_numpy.int64) << 40
+    vkey += variants["pos"].to_numpy(dtype=_numpy.int64)
+    bkey = _numpy.array([chrom_rank[c] for c in b["chrom"].astype(str)], dtype=_numpy.int64) << 40
+    first = _numpy.searchsorted(vkey, bkey + lo)
+    last = _numpy.searchsorted(vkey, bkey + hi)
+    rbin, vi = _model_vt._ranges(first, last - first)
+    r = variants.iloc[vi][["pos", "ref", "alt", "ok"]].reset_index(drop=True)
+    r.insert(0, "bin", rbin)
+    return r.sort_values(["bin", "pos", "alt"], kind="mergesort").reset_index(drop=True)
 
 
 def _gvariants_reach(expr: str) -> _numpy.ndarray:
@@ -51,10 +179,17 @@ def _gvariants_eval(
     ends: Any,
     pos: Any,
     base: Any,
+    runs: dict | None = None,
 ) -> _numpy.ndarray:
     """The value of *expr* on each row, with base *base* (0..3 = A, C, G, T;
-    -1 = none) at position *pos* while the row is computed. Rows sorted by
-    chromosome and start.
+    ``_model_vt.NO_SUB`` = none) at position *pos* while the row is computed. Rows sorted by
+    chromosome and start. *runs* caches the model runs and geometry of model
+    virtual tracks (see :func:`_model_vt.frame_values`).
+
+    A substitution is a one-base edit of its row: a sequence virtual track reads each row with
+    its row's edit, as a library's rows are read, and a model scores on edited sequence only
+    the windows of a row that hold its substitution, taking the others from the run on the
+    reference.
 
     Evaluated the way gextract() evaluates *expr*: in the C++ scanner, or, when
     a virtual track needs pymisha's Python path (a filter, or a source other
@@ -66,17 +201,43 @@ def _gvariants_eval(
     expr_eval, tracks, vtracks, _ = _parse_expr_vars(
         expr, _shared._track_names_set(), set(_shared._VTRACKS)
     )
-    if not vtracks or _can_vtracks_use_cpp(vtracks):
-        out: _numpy.ndarray = _pymisha.pm_gextract_variants(
-            expr, _df2pymisha(rows), pos, base, _build_vtracks_dict(vtracks) if vtracks else None
-        )
+    models = {vt for vt in vtracks if _shared._VTRACKS[vt].get("kind") == "model"}
+    if not models and (not vtracks or _can_vtracks_use_cpp(vtracks)):
+        specs = _build_vtracks_dict(vtracks) if vtracks else None
+        if specs:
+            sub_spec = _substitution_spec(pos, base)
+            for vt, spec in specs.items():
+                if _shared._VTRACKS[vt].get("src") is None:     # a sequence virtual track
+                    spec.update(sub_spec)
+        out: _numpy.ndarray = _pymisha.pm_gextract_variants(expr, _df2pymisha(rows), specs)
         return out
 
     ns: dict[str, Any] = {}
-    no_sub = _numpy.full(len(rows), -1, dtype=_numpy.int64)
     for t in tracks:
-        ns[_expr_safe_name(t)] = _pymisha.pm_gextract_variants(t, _df2pymisha(rows), pos, no_sub, None)
+        ns[_expr_safe_name(t)] = _pymisha.pm_gextract_variants(t, _df2pymisha(rows), None)
+    runs = {} if runs is None else runs
+    keys = _gvariants_model_keys(sorted(models), runs)
+    users: dict[tuple, dict[str, tuple]] = {}
+    if models:
+        # the substitutions as literal edits of their rows, for the per-frame path of a model
+        at = _numpy.flatnonzero(base >= 0)
+        literal = _pandas.DataFrame({
+            "row": at, "chrom": rows["chrom"].to_numpy(dtype=object)[at], "start": pos[at], "end": pos[at] + 1,
+            "seq": _numpy.array(list(_BASES), dtype=object)[base[at]]})
+        edits = (literal, True, None) if len(at) else None
+        # every model virtual track of the call shares one run per model, stride and shifts,
+        # which keeps only the heads the expression reads
+        for vt in sorted(models):
+            users.setdefault(keys[vt][0], {})[vt] = (_model_vt.head_index(_shared._VTRACKS[vt], vt), edits)
+    row_ids = _numpy.arange(len(rows), dtype=_numpy.int64)
     for vt in vtracks:
+        if vt in models:
+            cfg = {**_shared._VTRACKS[vt], "runs": runs, "users": users[keys[vt][0]], "one_run": True}
+            ns[_expr_safe_name(vt)] = _model_vt.frame_values(vt, cfg, rows, rows=row_ids)
+            continue
+        if _shared._VTRACKS[vt].get("kind") == "function":
+            ns[_expr_safe_name(vt)] = _model_vt.frame_values(vt, _shared._VTRACKS[vt], rows, subs=(pos, base))
+            continue
         ns[_expr_safe_name(vt)] = _numpy.asarray(
             _compute_vtrack_values(vt, rows, subs=(pos, base)), dtype=float
         )
@@ -123,6 +284,37 @@ def gextract_variants(
     the case of the reference base, so ``masked.*`` tracks see the same mask.
     Only single-base substitutions are supported.
 
+    A model virtual track (a sequence model as source, see
+    :func:`gvtrack_create`) is scored by a row on the windows its interval
+    (after the shifts) gets as an intervals iterator, one window centred on
+    it when it is no longer than the stride: ``.ref`` on the unedited
+    windows, ``.alt`` with the substitution applied, so the difference is the
+    variant's effect alone. A function source (a function of intervals as
+    source) is called as ``f(rows)`` for ``.ref`` and as
+    ``f(rows, variants=df)`` for ``.alt``, ``df`` aligned row by row with
+    ``rows`` (same order and index), with columns ``chrom``, ``start`` (the
+    0-based position of the substitution), ``ref`` and ``alt``; the function
+    must have a parameter named ``variants`` with a default.
+
+    Models and function sources do not add to the reach of the other
+    sequence virtual tracks. Without any other sequence virtual track, a
+    model pairs a row with the variants inside its input windows, and with
+    ``variants=None`` with every alternative base at every base of the
+    row's interval after the shifts (bases that are N skipped, cut to the
+    chromosome). Function sources alone pair a row with the substitutions
+    inside its interval after the shifts, from *variants* or all of them.
+
+    A model scores each substitution on the windows of the row whose input
+    holds it; the row's other windows are taken from the reference run. With
+    ``variants=None`` that is at most ``3 x L x L / stride`` window
+    evaluations for a row of ``L`` bp (in a row much shorter than the
+    model's input every window holds every substitution). Use rows about one
+    stride long (for example ``iterator=<stride>``). With a ``cache_key``
+    on the model (see :func:`gvtrack_create`) windows already scored in the
+    session, the reference ones among them, are not scored again.
+
+    A virtual track created with ``edits=`` is refused.
+
     The substituted values are computed in one process. For genome-scale runs,
     split *intervals* by chromosome and run the pieces in parallel.
 
@@ -134,11 +326,13 @@ def gextract_variants(
     Parameters
     ----------
     expr : str
-        A track expression with at least one sequence virtual track.
+        A track expression with at least one sequence virtual track (a
+        sequence, model or function source).
     intervals : DataFrame or str
         Genomic scope, as in :func:`gextract`.
     variants : DataFrame, optional
-        None for every substitution in reach, or a DataFrame with columns
+        None for every substitution in reach (for a model or function
+        source alone, in the row itself), or a DataFrame with columns
         ``chrom``, ``start`` (0-based), ``ref`` and ``alt``, such as the output
         of :func:`gintervals_import_vcf`. A variant whose ``ref`` does not
         match the genome gets a warning and NaN in ``<name>.alt``;
@@ -198,7 +392,21 @@ def _gextract_variants_impl(
         raise ValueError("colnames must be a single string")
     if score_thresh is not None:
         score_thresh = _coerce_score_thresh(score_thresh)
-    reach = _gvariants_reach(expr)
+    for vt in sorted(_expr_vtracks(expr)):
+        if _shared._VTRACKS[vt].get("edits") is not None:
+            raise ValueError(f"gextract_variants: virtual track {vt} has edits of its own")
+    models, funcs = _gvariants_sources(expr)
+    # Models and function sources do not join the reach of the sequence virtual tracks. Without
+    # one, a bin pairs with the variants in a model's input windows, or, with variants=None or
+    # function sources alone, with the bases of the bin itself after the shifts.
+    has_seq = any(_shared._VTRACKS[vt].get("src") is None for vt in _expr_vtracks(expr))
+    if has_seq or not (models or funcs):
+        reach = _gvariants_reach(expr)
+    elif models and variants is not None:
+        reach = None
+    else:
+        reach = _numpy.array([[int(_shared._VTRACKS[vt].get(k) or 0) for k in ("sshift", "eshift")]
+                              for vt in models or funcs], dtype=_numpy.int64)
     if variants is not None:
         variants = _gvariants_check(variants)
         # Checked once, against the genome, whether or not any bin reads them.
@@ -219,26 +427,53 @@ def _gextract_variants_impl(
 
     # vars={}: the expression must not pick up this function's locals. No
     # progress bar: this is the short part of the run.
-    bins = gextract(expr, intervals, iterator=iterator, colnames=["value"], vars={}, progress=False)
+    # A model's .ref is scored on the row's own windows, not read from gextract: gextract("0")
+    # gives the rows only.
+    if models:
+        it = _implicit_iterator([expr]) if iterator is None else iterator
+        bins = gextract("0", intervals, iterator=it, colnames=["value"], vars={}, progress=False)
+    else:
+        bins = gextract(expr, intervals, iterator=iterator, colnames=["value"], vars={}, progress=False)
     if bins is None or not len(bins):
         return None
     bins = bins.reset_index(drop=True)
-    if chunk is None:
-        # About 3e6 (bin, substitution) rows per chunk, whatever the reach.
-        span = int(reach[:, 1].max() - reach[:, 0].min() + (bins["end"] - bins["start"]).max())
-        span = max(1, span)
-        chunk = max(1, 3_000_000 // (3 * span))
     chrom_rank = {c: i for i, c in enumerate(gintervals_all()["chrom"].astype(str))}
+    runs: dict = {}     # model geometry and runs, shared by the chunks' evaluations
+    pairs = None
+    if reach is None:
+        # model only: every pair is known up front, in one chunk; its evaluation is split by
+        # _model_vt.MAX_BINS below
+        assert variants is not None
+        v = variants.assign(rank=variants["chrom"].map(chrom_rank)).sort_values(["rank", "pos"], kind="mergesort")
+        lo, hi = _gvariants_model_reach(bins, models, runs)
+        pairs = _gvariants_range_pairs(bins, lo, hi, v, chrom_rank)
+        if not len(pairs):
+            return None
+        starts = _numpy.zeros(1, dtype=_numpy.int64)
+    else:
+        if chunk is None:
+            # About 3e6 (bin, substitution) rows per chunk, whatever the reach.
+            span = int(reach[:, 1].max() - reach[:, 0].min() + (bins["end"] - bins["start"]).max())
+            span = max(1, span)
+            chunk = max(1, 3_000_000 // (3 * span))
+        starts = _numpy.arange(0, len(bins), chunk)
+    ends = _numpy.r_[starts[1:], len(bins)]
 
     out = []
-    for frm in range(0, len(bins), chunk):
-        b = bins.iloc[frm:frm + chunk].reset_index(drop=True)
+    for frm, to in zip(starts.tolist(), ends.tolist(), strict=True):
+        b = bins.iloc[frm:to].reset_index(drop=True)
         b_chrom = b["chrom"].astype(str).to_numpy()
-        p = _gvariants_bin_positions(b, reach, with_ref=variants is None)
-        if variants is None:
-            r = _gvariants_saturate(p)
+        if pairs is not None:
+            pb = pairs["bin"].to_numpy()
+            r = pairs.iloc[_numpy.searchsorted(pb, frm):_numpy.searchsorted(pb, to)].reset_index(drop=True)
+            r["bin"] -= frm
+        elif variants is None:
+            assert reach is not None
+            r = _gvariants_saturate(_gvariants_bin_positions(b, reach))
             r["ok"] = True
         else:
+            assert reach is not None
+            p = _gvariants_bin_positions(b, reach, with_ref=False)
             if not len(p):
                 continue
             # Only the variants this chunk can reach go into the join.
@@ -259,19 +494,39 @@ def _gextract_variants_impl(
         rbin = r["bin"].to_numpy()
         alt_value = _numpy.full(len(r), _numpy.nan)
         e = _numpy.flatnonzero(r["ok"].to_numpy(dtype=bool))
-        if len(e):
+        # With a model, each bin's unedited value is evaluated too, in the same call: rows
+        # [0, len(ub)) are the bins with no substitution, the rest the substituted ones.
+        ub = _numpy.unique(rbin) if models else _numpy.zeros(0, dtype=_numpy.int64)
+        b_start = b["start"].to_numpy(dtype=_numpy.int64)
+        eb = _numpy.r_[ub, rbin[e]]
+        ev = _numpy.empty(len(eb))
+        if len(eb):
+            alt_codes = _pandas.Series(r["alt"].to_numpy()[e]).map({x: i for i, x in enumerate(_BASES)})
+            ev_pos = _numpy.r_[b_start[ub], r["pos"].to_numpy(dtype=_numpy.int64)[e]]
+            ev_base = _numpy.r_[_numpy.full(len(ub), _model_vt.NO_SUB), alt_codes.to_numpy(dtype=_numpy.int64)]
             # The engine needs rows sorted by chromosome and start; gextract's
             # bins need not be (overlapping intervals repeat a stretch).
-            eb = rbin[e]
             ranks = _numpy.array([chrom_rank[c] for c in b_chrom], dtype=_numpy.int64)
-            e = e[_numpy.lexsort((b["start"].to_numpy()[eb], ranks[eb]))]
-            eb = rbin[e]
-            alt_codes = _pandas.Series(r["alt"].to_numpy()[e]).map({x: i for i, x in enumerate(_BASES)})
-            alt_value[e] = _gvariants_eval(
-                expr, b_chrom[eb], b["start"].to_numpy()[eb], b["end"].to_numpy()[eb],
-                r["pos"].to_numpy()[e], alt_codes.to_numpy(),
-            )
+            # With a model, rows are evaluated in groups of at most _model_vt.MAX_BINS planned
+            # output bins x heads read (a row larger than that is refused): bin by bin, its
+            # unedited row first.
+            group = _numpy.zeros(len(eb), dtype=_numpy.int64)
+            if models:
+                cost = _gvariants_model_cost(b, models, runs)[eb]
+                _model_vt._check_bins(models[0], int(cost.max()))
+                by_bin = _numpy.lexsort((_numpy.arange(len(eb)) >= len(ub), eb))
+                group[by_bin] = _gvariants_groups(cost[by_bin], _model_vt.MAX_BINS)
+            for g in _numpy.unique(group):
+                rows = _numpy.flatnonzero(group == g)
+                order = rows[_numpy.lexsort((b_start[eb[rows]], ranks[eb[rows]]))]
+                ev[order] = _gvariants_eval(
+                    expr, b_chrom[eb[order]], b_start[eb[order]], b["end"].to_numpy()[eb[order]],
+                    ev_pos[order], ev_base[order], runs,
+                )
+            alt_value[e] = ev[len(ub):]
         sel = b.iloc[rbin].reset_index(drop=True)
+        if models:
+            sel["value"] = ev[_numpy.searchsorted(ub, rbin)]
         res = _pandas.DataFrame({
             "chrom": sel["chrom"],
             "start": sel["start"],

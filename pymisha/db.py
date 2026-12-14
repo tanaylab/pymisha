@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import atexit
 import contextlib
-import copy
 import os
 import re
 import shutil
@@ -86,7 +85,7 @@ def gdb_init(path: str, userpath: str | None = None):
     _shared._GWD = str(db_path / "tracks")
     _shared._GDATASETS = []
     _shared._GDATASET_CHROMS = {}
-    _shared._VTRACKS = {}
+    _shared._VTRACKS = _shared._VtrackRegistry()
     _shared._GVTRACKS = {}
 
     # Clear interval scan cache from previous session
@@ -245,7 +244,7 @@ def gdb_unload():
     _shared._GWD = None
     _shared._GDATASETS = []
     _shared._GDATASET_CHROMS = {}
-    _shared._VTRACKS = {}
+    _shared._VTRACKS = _shared._VtrackRegistry()
     _shared._GVTRACKS = {}
 
     from .dataset import _clear_dataset_scan_cache
@@ -884,8 +883,8 @@ def _temporary_db_root(groot):
     old_gwd = _shared._GWD
     old_datasets = list(_shared._GDATASETS)
     old_dataset_chroms = dict(_shared._GDATASET_CHROMS)
-    old_vtracks = copy.deepcopy(_shared._VTRACKS)
-    old_gvtracks = copy.deepcopy(_shared._GVTRACKS)
+    old_vtracks = _shared._copy_vtracks(_shared._VTRACKS)
+    old_gvtracks = _shared._copy_vtracks(_shared._GVTRACKS)
 
     old_root_resolved = (
         str(Path(old_root).expanduser().resolve(strict=False))

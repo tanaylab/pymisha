@@ -153,6 +153,12 @@ CONFIG = {
     # this, and a split of ranges gives each kid at least the larger of this and
     # 500 kb. 0 drops the floor.
     'min_scope4process': 10_000,
+    # Bytes of model outputs kept in host memory for the session, for models with a cache_key
+    # attribute (see gvtrack_create): approximately, the bytes of the arrays held plus a fixed
+    # estimate per entry for its key and bookkeeping. Least recently used first out. A whole
+    # number, also as a float (1e9). 0 switches the cache off and empties it;
+    # gvtrack_cache_clear() empties it.
+    'model_cache_size': 1 << 30,
     'eval_buf_size': 1000,          # Batch size for expression eval
     'debug': False,                 # Debug prints
     'progress': True,              # False, True, 'tqdm', 'rich', 'text', or callable
@@ -383,7 +389,45 @@ _GDATASETS: list[str] = []  # Loaded dataset roots (in load order)
 # The chromosome names by chrom id of each loaded dataset that numbers them differently
 # from the working database (R's GDATASET_CHROMS), by its root; see gdataset_load.
 _GDATASET_CHROMS: dict[str, list[str]] = {}
-_VTRACKS: dict[str, dict[str, Any]] = {}    # Virtual tracks of the working directory
+# The in-memory value sources that stand in for model and function virtual tracks during a
+# query, by name, in the thread that runs it (_model_vt.prepared)
+_VT_OVERLAY = _threading.local()
+
+
+class _VtrackRegistry(dict):
+    """The virtual tracks by name; a lookup returns the calling thread's in-memory value source
+    for a name that has one (_VT_OVERLAY), else the registered virtual track."""
+
+    @staticmethod
+    def _overlay() -> dict[str, Any]:
+        return getattr(_VT_OVERLAY, "entries", None) or {}
+
+    def __getitem__(self, name):
+        o = self._overlay()
+        return o[name] if name in o else dict.__getitem__(self, name)
+
+    def get(self, name, default=None):
+        o = self._overlay()
+        return o[name] if name in o else dict.get(self, name, default)
+
+    def __contains__(self, name):
+        return name in self._overlay() or dict.__contains__(self, name)
+
+
+_VTRACKS: dict[str, dict[str, Any]] = _VtrackRegistry()    # Virtual tracks of the working directory
+_VTRACK_GEN = 0  # Invalidate cached query batches when virtual-track definitions change.
+_TRACK_GEN = 0   # Invalidate cached query batches when physical track contents change.
+
+
+def _copy_vtracks(vtracks):
+    """A deep copy of vtracks (a registry, or a dict of registries by directory) that shares
+    the model and function sources: a model is not copied."""
+    import copy
+
+    regs = vtracks.values() if not isinstance(vtracks, _VtrackRegistry) else [vtracks]
+    memo = {id(cfg["src"]): cfg["src"] for reg in regs for cfg in dict.values(reg)
+            if cfg.get("kind") in ("model", "function")}
+    return copy.deepcopy(vtracks, memo)
 # The virtual tracks of the other working directories they were created in, by directory
 # (R's GVTRACKS keeps them by GWD): gdir_cd puts them back on return
 _GVTRACKS: dict[str, dict[str, dict[str, Any]]] = {}
@@ -626,6 +670,8 @@ def _clear_track_content_caches() -> None:
     gtrack_rm + gtrack_create round trip) otherwise keeps serving values derived from the
     old data (global.percentile ranks, the 2D reader's mmap of a deleted track.dat), and the
     computed-track types."""
+    global _TRACK_GEN
+    _TRACK_GEN += 1
     from ._quadtree import clear_indexed_2d_cache
     from .tracks import _clear_computed_track_cache
     from .vtracks import _GLOBAL_PERCENTILE_CACHE, _PV_TABLE_CACHE
@@ -755,6 +801,8 @@ def _invalidate_dir_cache(*paths: object) -> None:
     args = [str(p) for p in paths if p]
     if not args:
         return
+    global _TRACK_GEN
+    _TRACK_GEN += 1
     with _contextlib.suppress(Exception):
         _pymisha.pm_invalidate_dir_cache(args)
 

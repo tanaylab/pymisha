@@ -244,7 +244,7 @@ def test_failed_gintervals_update_keeps_the_set(write_db):
     pm.gintervals_save(old, "sm")
     with pytest.raises(OSError, match="File too large"), file_size_limit(500):
         pm.gintervals_update("sm", pm.gintervals("chr1", np.arange(300), np.arange(1, 301)), chrom="chr1")
-    assert sorted(p.name for p in (root / "tracks").iterdir()) == ["sm.interv"]
+    assert sorted(p.name for p in (root / "tracks").iterdir() if p.name != ".pymisha-publish.lock") == ["sm.interv"]
     pm.gdb_reload()
     assert pm.gintervals_ls() == ["sm"]
     got = pm.gintervals_load("sm")

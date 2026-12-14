@@ -7,7 +7,50 @@ on:
     branches: [main, dev]
 
 jobs:
+  # The private development repository (aviezerl/pymisha) runs its tests on the lab's own runners,
+  # not on GitHub's, whose minutes are metered for a private repository: user tgseq, one SGE job of
+  # 8 slots on all8.q of n100 and one on n102, restarted by cron. Each runner's .env caps
+  # pytest -n auto at 8 workers. Python comes from uv. The runners are registered to that
+  # repository only, so no job of the public repository can reach them.
+  test-selfhosted:
+    if: github.repository == 'aviezerl/pymisha'
+    runs-on: [self-hosted, Linux, X64]
+    # A hung test must not hold a runner for the default 6 h.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: |
+          uv venv -p ${{ matrix.python-version }} .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install package
+        run: |
+          uv pip install -p .venv/bin/python numpy setuptools
+          .venv/bin/python setup.py build_ext --inplace -j 8
+          uv pip install -p .venv/bin/python -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check pymisha/
+
+      - name: Type check with mypy
+        run: python -m mypy pymisha/
+
+      - name: Run tests
+        run: pytest tests/ -q --override-ini="addopts=" -n auto --dist loadscope -p no:cacheprovider
+
+      - name: Run doctests
+        run: pytest pymisha/ -q --doctest-modules -p no:cacheprovider
+
   test-linux:
+    if: github.repository == 'tanaylab/pymisha'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -86,9 +129,40 @@ jobs:
           done
           exit $fail
 
+  # C++ coverage of the private repository's dev branch, on the lab's own runners (see
+  # test-selfhosted). gcovr stands in for lcov, which the nodes do not have.
+  cpp-coverage-selfhosted:
+    if: github.repository == 'aviezerl/pymisha' && (github.ref == 'refs/heads/dev' || github.event_name == 'pull_request')
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        run: |
+          uv venv -p 3.12 .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          uv pip install -p .venv/bin/python setuptools wheel numpy pandas pyyaml pytest pytest-xdist pyreadr pyarrow gcovr
+
+      - name: Build with coverage instrumentation
+        run: PYMISHA_COVERAGE=1 python setup.py build_ext --inplace -j 8
+
+      - name: Run tests
+        env:
+          PYTHONPATH: "."
+        run: pytest tests/ -q --override-ini="addopts=" --tb=line -n auto --dist loadscope -p no:cacheprovider
+
+      - name: Collect C++ coverage
+        run: |
+          echo "### C++ Coverage" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          gcovr --root . --filter src/ --gcov-executable gcov --print-summary build/ 2>&1 | tail -4 >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
   cpp-coverage:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/dev' || github.event_name == 'pull_request'
+    if: github.repository == 'tanaylab/pymisha' && github.event_name == 'pull_request'
     steps:
       - name: Checkout
         uses: actions/checkout@v6

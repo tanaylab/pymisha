@@ -229,6 +229,29 @@ ed = pd.concat([pm.gseq_edit_implant(1, 10_000_500, "TGACTCA"),      # row 1: a 
 x = pm.gseq_extract_edited(window.iloc[[0, 0, 0]], ed, onehot=True, device="cuda")   # (3, 4, 1024); row 0 unedited
 ```
 
+The same functions (all but `gseq_edit_ism`) take intervals in place of `row, start, end`: one edit per interval, so `gseq_edit_shuffle(spans, k=2)`, `gseq_edit_implant(spans, seqs)` (each sequence as long as its interval), `gseq_edit_insert(spans, seqs)` (before each start) and `gseq_edit_transplant(spans, source)`. The result names the chromosome of each edit in a `chrom` column instead of a row, and keeps the other columns of the intervals (a `strand` column is kept and not read: sequences are written on the plus strand). With `row=` the edits name output rows, as `gseq_extract_edited` needs. `gintervals_repeat` makes the repeated windows and records in `window` which window each row copies:
+
+```python
+lib = pm.gintervals_repeat(peaks, 20)                                  # 20 rows per peak
+spans = lib.assign(start=lib.start + 100, end=lib.start + 120)         # the span to shuffle in each row
+ed = pm.gseq_edit_shuffle(spans, row=lib.index, seed=60427)            # ed["window"]: the peak of each row
+x = pm.gseq_extract_edited(lib, ed, onehot=True, device="cuda")
+```
+
+**Edits under a virtual track.** The same tables go to `gvtrack_create(..., edits=)`, for a sequence virtual track (`src=None`) or a model: the virtual track then reads the genome with the edits applied, and one `gextract` returns a value, the value on the edited genome and their difference. A table with `chrom` edits the genome; a table with `row` gives each row of the iterator its own edits (`row` is 0-based, `intervalID` in the result is `row + 1`), with the same DataFrame as the intervals and the iterator of the query.
+
+```python
+ko = pm.gseq_edit_shuffle(sites, k=2, seed=60427)
+pm.gvtrack_create("pred", model, head="atac")
+pm.gvtrack_create("pred_ko", model, head="atac", edits=ko)
+pm.gextract(["atac", "pred", "pred_ko", "pred_ko - pred"], peaks, iterator=peaks)
+
+pm.gvtrack_create("pred_lib", model, head="atac", edits=ed)           # the library above
+pm.gextract(["pred", "pred_lib", "pred_lib - pred"], lib, iterator=lib)
+```
+
+Only the windows that touch an edit are scored again, and a model with a `cache_key` attribute has its outputs kept for the session, so further queries over the same loci score only new sequence. For edits that change the length, `gvtrack_create` defaults to `anchor="center"` (`gseq_extract_edited` to `"left"`), and the anchor is applied to each window or interval the virtual track reads. See [`gvtrack_create`](../api/vtracks.md).
+
 The result is `(n, L)` uint8 codes (A=0, C=1, G=2, T=3, other 4), or with `onehot=True` a float32 `(n, 4, L)` as `gseq_onehot`; `x.transpose(1, 2)` gives `(n, L, 4)`. The genome is read into the device's memory once, the copy `gextract_torch` and `GpuWindows(seq="uint8")` keep there; that first call took 28 s for hg38 on an L40S node. Positions are chromosome coordinates on the plus strand, and the windows must lie inside their chromosomes (`pad=True` allows windows past the ends, with N there). `mask=` takes intervals whose genome bases read as N, for held-out regions a model must not see; it also covers transplant sources and revcomp and shuffle spans, and `gseq_edit_ism` takes the same `mask=`; for windows given as strings or as an array of codes (sequences that are not in the genome) they are offsets. Edits of one row must not overlap.
 
 **Length changes.** Every row keeps the window's length. After an insertion, a deletion, or a transplant of another length, `anchor` says which position stays in place (`"left"`, `"right"`, `"center"`, or positions; the names are genomic, also on strand -1 rows); sequence on the other side moves and the far edge of the window takes in or drops bases. `maps=True` also returns `ref_pos` (the reference position of every output base, -1 for edited bases) and `edit_id` (the edit that wrote it, as its 0-based position in the edits DataFrame), to align model outputs with reference coordinates.

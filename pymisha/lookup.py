@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from . import _shared
+from . import _shared, _vt_edits
 from ._shared import (
     CONFIG,
     _check_breaks,
@@ -117,6 +117,8 @@ def glookup(
     >>> "value" in result.columns
     True
     """
+    _vt_edits.refuse_rows(*args)    # a row table is applied by gextract only
+
     _check_kwargs("glookup", kwargs, ("progress", "progress_desc", "intervals_set_out"))
     intervals = _check_scope_arg(intervals)
     if lookup_table is None:
@@ -405,6 +407,8 @@ def gtrack_lookup(
     ...     "dense_track", [0, 0.05, 0.1, 0.15, 0.2],
     ...     iterator=100)
     """
+    _vt_edits.refuse_rows(*args)    # a row table is applied by gextract only
+
     if lookup_table is None:
         raise ValueError("lookup_table cannot be None")
 

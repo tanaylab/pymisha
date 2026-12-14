@@ -33,7 +33,7 @@ def _values(track, chrom, binsize):
 
 def _hidden(root):
     return [f for _, dirs, files in os.walk(root / "tracks") for f in dirs + files
-            if f.startswith(".") and f != ".attributes"]
+            if f.startswith(".") and f not in (".attributes", ".pymisha-publish.lock")]
 
 
 def test_writes_tracks_bin_for_bin(db):
@@ -178,6 +178,131 @@ def test_existing_track_needs_overwrite(db):
     assert (_values("t", "chr1", 20) == 3).all()
     assert pm.gtrack_attr_get("t", "description") == "second"
     assert _hidden(db) == []
+
+
+def test_overlapping_writers_respect_overwrite_false(db):
+    with pytest.raises(ValueError, match="Track 'same' already exists"):
+        with pm.gtrack_writer(["other", "same"], binsize=10) as first:
+            first.write("chr1", [0], [10], [[1, 1]])
+            with pm.gtrack_writer("same", binsize=10) as second:
+                second.write("chr1", [0], [10], [2])
+    assert _values("same", "chr1", 10)[0] == 2
+    assert not pm.gtrack_exists("other")
+
+
+def test_publication_collision_rolls_back_only_its_own_tracks(db, monkeypatch):
+    rename = os.rename
+
+    def publish_competitor(source, dest, *args, **kwargs):
+        if os.path.basename(dest) == "same.track":
+            monkeypatch.setattr(os, "rename", rename)
+            with pytest.raises(BlockingIOError, match="publication is already in progress"):
+                with pm.gtrack_writer("same", binsize=10):
+                    pytest.fail("competing writer acquired publication lock")
+            raise OSError("publication interrupted")
+        return rename(source, dest, *args, **kwargs)
+
+    with pytest.raises(OSError, match="publication interrupted"):
+        with pm.gtrack_writer(["first", "same"], binsize=10) as writer:
+            writer.write("chr1", [0], [10], [[1, 1]])
+            monkeypatch.setattr(os, "rename", publish_competitor)
+    assert not pm.gtrack_exists("same")
+    assert not pm.gtrack_exists("first")
+
+
+def test_failed_writer_locks_rollback_against_a_competitor(db, monkeypatch):
+    import pymisha.tracks as tracks
+
+    final = db / "tracks" / "same.track"
+    fsync_dir = tracks._fsync_dir
+    trash = tracks._gdb_trash
+
+    def fail_after_publish(path):
+        if path != final.parent:
+            return fsync_dir(path)
+        monkeypatch.setattr(tracks, "_fsync_dir", fsync_dir)
+        raise OSError("commit interrupted")
+
+    def try_competing_write(path, **kwargs):
+        if path == final:
+            monkeypatch.setattr(tracks, "_gdb_trash", trash)
+            with pytest.raises(BlockingIOError, match="publication is already in progress"):
+                with pm.gtrack_writer("same", binsize=10, overwrite=True):
+                    pytest.fail("competing writer acquired rollback lock")
+        return trash(path, **kwargs)
+
+    with pm.gtrack_writer("same", binsize=10) as writer:
+        writer.write("chr1", [0], [10], [2])
+    with pytest.raises(OSError, match="commit interrupted"):
+        with pm.gtrack_writer("same", binsize=10, overwrite=True) as writer:
+            writer.write("chr1", [0], [10], [1])
+            monkeypatch.setattr(tracks, "_fsync_dir", fail_after_publish)
+            monkeypatch.setattr(tracks, "_gdb_trash", try_competing_write)
+    pm.gdb_init(str(db))
+    assert _values("same", "chr1", 10)[0] == 2
+
+
+def test_interval_set_created_during_write_blocks_publication(db):
+    with pytest.raises(ValueError, match="Interval same already exists"):
+        with pm.gtrack_writer("same", binsize=10) as writer:
+            writer.write("chr1", [0], [10], [1])
+            pm.gintervals_save(pm.gintervals("chr1", 10, 20), "same")
+    assert pm.gintervals_exists("same")
+    assert not pm.gtrack_exists("same")
+
+
+def test_intervals_cannot_publish_between_track_check_and_rename(db, monkeypatch):
+    rename = os.rename
+    intervals = pm.gintervals("chr1", 10, 20)
+
+    def save_intervals(source, dest, *args, **kwargs):
+        if os.path.basename(dest) == "same.track":
+            with pytest.raises(BlockingIOError, match="publication is already in progress"):
+                pm.gintervals_save(intervals, "same")
+        return rename(source, dest, *args, **kwargs)
+
+    with pm.gtrack_writer("same", binsize=10) as writer:
+        writer.write("chr1", [0], [10], [1])
+        monkeypatch.setattr(os, "rename", save_intervals)
+    with pytest.raises(ValueError, match="Track 'same' already exists"):
+        pm.gintervals_save(intervals, "same")
+    assert not pm.gintervals_exists("same")
+
+
+def test_overlay_writer_reserves_name_in_base_namespace(db, tmp_path, monkeypatch):
+    overlay = tmp_path / "overlay"
+    (overlay / "tracks").mkdir(parents=True)
+    pm.gdb_init(str(db), userpath=str(overlay))
+    rename = os.rename
+    intervals = pm.gintervals("chr1", 10, 20)
+
+    def save_intervals(source, dest, *args, **kwargs):
+        if dest == overlay / "tracks" / "same.track":
+            with pytest.raises(BlockingIOError, match="publication is already in progress"):
+                pm.gintervals_save(intervals, "same")
+        return rename(source, dest, *args, **kwargs)
+
+    with pm.gtrack_writer("same", binsize=10) as writer:
+        writer.write("chr1", [0], [10], [1])
+        monkeypatch.setattr(os, "rename", save_intervals)
+    assert pm.gtrack_exists("same")
+    assert not pm.gintervals_exists("same")
+
+
+def test_publication_does_not_require_a_writable_tracks_root(db):
+    tracks = db / "tracks"
+    (tracks / "delegated").mkdir()
+    pm.gdir_cd("delegated")
+    original_mode = tracks.stat().st_mode
+    tracks.chmod(0o555)
+    try:
+        with pm.gtrack_writer("signal", binsize=10) as writer:
+            writer.write("chr1", [0], [10], [1])
+        pm.gintervals_save(pm.gintervals("chr1", 0, 10), "windows")
+        assert pm.gtrack_exists("signal") and pm.gintervals_exists("windows")
+    finally:
+        tracks.chmod(original_mode)
+        pm.gdir_cd("..")
 
 
 def test_old_copy_of_a_killed_overwrite_is_put_back(db):

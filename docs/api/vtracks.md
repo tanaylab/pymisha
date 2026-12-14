@@ -42,6 +42,11 @@ Functions for creating and managing virtual tracks, which define computed views 
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gvtrack_cache_clear
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gwith_vtracks
     options:
       show_root_heading: true

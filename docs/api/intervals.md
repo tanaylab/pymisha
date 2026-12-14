@@ -87,6 +87,11 @@ Functions for creating, manipulating, and querying genomic intervals, including 
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gintervals_repeat
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gintervals_expand
     options:
       show_root_heading: true

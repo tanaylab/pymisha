@@ -12,6 +12,8 @@ Specialized recipes that aren't part of the everyday flow. Read [`pymisha-core.m
 - [6. Training data for sequence models (`pymisha.ml`)](#6-training-data-for-sequence-models-pymishaml)
 - [6b. Values and batches on a GPU (torch)](#6b-values-and-batches-on-a-gpu-torch)
 - [6c. Edited sequences for model interpretation (torch)](#6c-edited-sequences-for-model-interpretation-torch)
+- [6d. Models and functions as virtual tracks](#6d-models-and-functions-as-virtual-tracks)
+- [6e. Virtual tracks on edited sequence (`edits=`)](#6e-virtual-tracks-on-edited-sequence-edits)
 - [7. Side topics (pointers)](#7-side-topics-pointers)
 
 ## 1. Meta-profile around peak centers
@@ -543,6 +545,133 @@ x = pm.gseq_extract_edited(windows.iloc[ism["window"]], ism, device="cuda")
 - Batches of a long table: slice the DataFrame and renumber `row` from 0 (`e.assign(row=e["row"] - lo)`).
 - For whole-genome FASTA edits use `ggenome_implant` / `ggenome_transplant`.
 - Score the codes on the device: `pm.gseq_pwm(x, pssm, mode=...)`, `pm.gseq_kmer(x, kmer)`, `pm.gseq_potts(x, model)` take an `(n, L)` tensor of codes (not the one-hot) and return tensors on its device, equal to the same call on the decoded strings (code 4 = N). `mode="scores"` gives an `(n, L)` float32 tensor; `return_strand=True` gives `(pos, strand)` tensors. Strings with `device=` are scored on the device too (gaps with `skip_gaps` raise).
+
+## 6d. Models and functions as virtual tracks
+
+`gvtrack_create` takes a sequence model or a plain function as `src`. A model is run on the windows the query needs, at query time, so its predictions sit next to stored tracks in one `gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gtrack_create` or `gextract_variants`, with no prediction track written first. pymisha imports no model code and no torch; it reads a few attributes and calls `score`.
+
+A model is any object with:
+
+| Attribute | Meaning |
+|---|---|
+| `seq_len` | input window in bp |
+| `bin_size` | bp per output bin |
+| `track_names` | head names, the last axis of the output |
+| `score(codes)` | `(n, seq_len)` int8 numpy codes (0..3 = A, C, G, T; 4 = N or past a chromosome end, as `gseq_extract_edited`) to `(n, bins, len(track_names))` floats for the central `bins * bin_size` bp; or a dict by head name, `(n, bins)` for a profile head and `(n,)` for a head with one value per window (every output bin of the window carries it) |
+| `stride` | optional: bp between the output spans of successive windows; default the whole output span |
+| `batch_size` | optional: most windows per `score` call; default 64 |
+| `cache_key` | optional: any hashable value; with it the outputs are kept in memory for the session (see the cache, below) |
+
+If `score` has a parameter named `heads` that can be passed by keyword (not positional-only, and `**kwargs` alone does not count), it gets the names of the heads the query reads: an array return must hold exactly those, in that order; a dict must hold them and may hold others, which are ignored. The one call that learns the bin count (on an all-N window, once per model object) asks for every head. Reverse-complement averaging, and anything else inference does per window, is the model's job inside `score`: pymisha scores each window once.
+
+```python
+class Scorer:                         # wraps a trained network
+    seq_len, bin_size = 524_288, 32
+    track_names = ["CTCF_ES", "ATAC_ES"]
+    stride = 32_768
+    batch_size = 8
+
+    def score(self, codes, heads):
+        ...                           # codes -> network (fwd + rc averaged) -> (n, bins, len(heads))
+
+model = Scorer()
+pm.gvtrack_create("ctcf_obs", "chip.ctcf.es", func="sum")
+pm.gvtrack_create("ctcf_pred", model, func="sum", head="CTCF_ES")
+pm.gvtrack_create("atac_pred", model, func="sum", head="ATAC_ES")
+res = pm.gextract(["ctcf_obs", "ctcf_pred", "atac_pred"], peaks, iterator=peaks)  # the same windows serve both heads
+
+# Centre-two-bins readout at the summits (64 bp centred on a 1 bp interval); other shifts,
+# so its windows are not those of ctcf_pred
+pm.gvtrack_create("ctcf_summit", model, func="avg", head="CTCF_ES", sshift=-32, eshift=31)
+pm.gextract("ctcf_summit", summits, iterator=summits)
+
+# Genome-wide prediction track: the values whole-genome inference would write
+pm.gtrack_create("seq.IQ.borzoi.mm10.rf524k_CTCF_ES", "Borzoi CTCF ES prediction", "ctcf_pred", iterator=32)
+
+# Variant effects from a VCF (single-base substitutions only)
+snv = pm.gintervals_import_vcf("eqtl.vcf")
+acgt = ["A", "C", "G", "T"]
+snv = snv[snv["ref"].str.upper().isin(acgt) & snv["alt"].str.upper().isin(acgt)]   # N, "." and multi-allelic rows are refused
+eff = pm.gextract_variants("ctcf_pred", peaks, variants=snv, iterator=peaks)    # None when no variant falls in a peak's windows
+if eff is not None:
+    eff["delta"] = eff["ctcf_pred.alt"] - eff["ctcf_pred.ref"]
+```
+
+Where the windows go:
+
+- **Fixed-bin iterator (or none; a model alone iterates its `bin_size`).** Output spans start at the chromosome origin and step by `stride`, as whole-genome inference places them, so a bin gets the same value whatever the query's scope. With `stride` smaller than the span, a bin covered by several windows takes the one whose centre is nearest. Only the windows the scope needs are run.
+- **Intervals iterator.** Each interval (after the shifts) gets one window centred on it if it is no longer than `stride`, else several stepping by `stride` symmetrically about its centre. Bins are counted from the centre.
+- `func` and `sshift` / `eshift` then read the bins as for any value source: `sum` over a peak, `avg` over the centre bins. `avg` of a log head is the mean of the logs (the model's `value_scale` is not read).
+- `head=` picks one name of `track_names` (required with more than one head); `stride=` overrides the model's stride for one virtual track (a multiple of `bin_size`, no larger than the output span).
+- Virtual tracks on the same model object, with the same stride and shifts, share its windows in a query: each window is scored once (in batches of `batch_size`) for all their heads. Create one virtual track per head, not one model per head. A row longer than `stride` gets several windows.
+
+Things to know:
+
+- **N is 4**, as in `gseq_extract_edited`, so one `score` serves both. `np.eye(4)[codes]` fails on it; `np.eye(5)[codes][..., :4]` gives N an all-zero column.
+- **Size.** A query that needs more than 20,000,000 output bins of one head is refused, except in `gtrack_create` and `gscreen`, which then run in pieces. Not in pieces (refused instead): with `device=`, a virtual track with a filter, iterator intervals that overlap after the shifts, and one iterator interval (or one bin of the iterator) that alone needs more than the cap. Genome-wide `gextract` of a 32 bp model at its bin size (about 97 million bins on hg38) is over the cap: write a track with `gtrack_create` once and read that when the values are read many times or shared.
+- **Overlapping iterator intervals** (after the shifts) are evaluated in Python in one process; a model's `func` is then one of avg, mean, sum, min, max, nearest, stddev, std, first, last, exists and size, and a model takes no filter there (a function source does).
+- **Statistics over rows in an expression** (`np.mean(START)`, `np.max(m)`) are over the batch of rows evaluated at once, not the query (A14f); a query in pieces starts new batches at each piece.
+- **`device=`** and `gextract_torch` take model sources. Codes still reach `score` as numpy; a torch tensor that `score` returns on the query's device is used there without a copy.
+- **The cache of model outputs.** A model with a `cache_key` attribute has its outputs kept in host memory for the session, per window and head, by the window's base codes. A later query scores only windows whose sequence was not scored before for the heads it reads: another `func`, shifts or iterator, or one more `edits=` table over the same loci, costs forward passes only for what is new. Only the heads a query reads are stored, so the first query of another head scores the windows again. With a `cache_key` the outputs go to host memory (and with `device=` back to the device), so a model that returns CUDA tensors keeps them on the device only without one. Give every wrapped network one: `cache_key = (checkpoint_path, rc_average, precision)`. It must change whenever the output for given codes would change, including weights changed in place (fine-tuning the same object); otherwise stale values come back with no error. Models with equal `cache_key`, `seq_len` and `bin_size` share entries. A model without `cache_key` is not cached. `pm.CONFIG["model_cache_size"]` is approximately the memory it may take, in bytes: the arrays held plus an estimate of 450 bytes per window and head for keys and bookkeeping (default 1 GB; a whole number, `1e9` is accepted; least recently used first out; a lower value applies from the next query of a model; 0 switches it off and empties it). `pm.gvtrack_cache_clear()` empties it. Runs in pieces (`gtrack_create`, `gscreen` over the bin cap) neither read nor fill it.
+- **Function sources**: `f(intervals)` gets `chrom`, `start`, `end` (after the shifts) and returns one float per row, in row order (1D array, Series or one-column DataFrame); `func` must be omitted or `"avg"`. It may be called several times per query on subsets of the rows, so a row's value must not depend on the other rows.
+
+`gextract_variants` with a model source:
+
+- **Explicit `variants=`** (`chrom`, 0-based `start`, `ref`, `alt`, each one of A, C, G, T; `gintervals_import_vcf` output after keeping those rows): each row is scored on the windows its interval gets as an intervals iterator, `.ref` unedited and `.alt` with the substitution, so the difference is the variant's effect alone. Unless the expression has other sequence virtual tracks, a row pairs with the variants inside its input windows.
+- **`variants=None`** is in-silico saturation mutagenesis of the row itself: every alternative base at every base of the row's interval after the shifts. With a sequence virtual track (a PWM, a k-mer count) in the same expression, the bases are those that track reaches instead, which can lie past the model's row. Each substitution is scored on all the row's windows, about `3 x L x L / stride` window evaluations for a row of `L` bp, so keep rows about one stride long (`iterator=<stride>`).
+- A function source needs a parameter named `variants` with a default that can be passed by keyword: it is called as `f(rows)` for `.ref` and `f(rows, variants=df)` for `.alt`, `df` row-aligned with `rows` and holding `chrom`, `start`, `ref`, `alt`.
+- A row's windows that do not hold the substitution are taken from the reference run, and with a `cache_key` the windows scored earlier in the session are not scored again.
+- A virtual track created with `edits=` (§6e) is refused by `gextract_variants`.
+
+## 6e. Virtual tracks on edited sequence (`edits=`)
+
+`gvtrack_create(..., edits=table, anchor="center")` makes a virtual track read the genome with edits applied. It works for the sequence virtual tracks (`src=None`: the pwm, edit distance, kmer, masked and potts functions) and for models (§6d), so one `gextract` holds observed signal, a prediction, the prediction on an edited genome and their difference. No torch is needed except for shuffle edits.
+
+```python
+ko = pm.gseq_edit_shuffle(sites, k=2, seed=60427)         # intervals in, a table with chrom out
+
+pm.gvtrack_create("pred",    model, func="sum", head="ATAC_ES")
+pm.gvtrack_create("pred_ko", model, func="sum", head="ATAC_ES", edits=ko)
+pm.gvtrack_create("ctcf_ko", None, "pwm.max", pssm=ctcf, edits=ko)
+res = pm.gextract(["atac", "pred", "pred_ko", "pred_ko - pred", "ctcf_ko"], peaks, iterator=peaks)
+```
+
+The table comes from the `gseq_edit_*` functions (§6c), joined with `pd.concat`. Called with intervals (`gseq_edit_implant(sites, seqs)`, `gseq_edit_insert(sites, seqs)`, `gseq_edit_delete(sites)`, `gseq_edit_transplant(sites, source)`, `gseq_edit_revcomp(sites)`, `gseq_edit_shuffle(sites, k=2)`) they return a table with `chrom`: edits of the genome.
+
+- Positions are chromosome coordinates on the plus strand. Edits of one chromosome must not overlap (an insertion at the start of another edit is allowed).
+- The bases an edit writes are A, C, G, T or N (either case); anything else is a `ValueError`.
+- The table is turned into bases when the virtual track is created: transplant sources are read and shuffles are drawn once, so every window and every query sees the same bases. To redraw, create the virtual track again. A shuffle without a seed is drawn anew by each `gvtrack_create` (with a warning): two virtual tracks made from one unseeded table, such as two heads of the knock-out, read different bases. Give `seed=` whenever a table goes to more than one virtual track. A seeded shuffle equals the one `gseq_extract_edited` makes from the same table only with `device="cpu"`.
+- An edit that keeps the length writes each base in the case of the reference base it replaces (so `masked.*` see the same mask); bases of a length-changing edit are upper case.
+- **Cost.** Only what touches an edit is computed again. For a model, `pred_ko` next to `pred` costs the reference windows plus about `(seq_len + edit length) / stride` windows per isolated edit. A sequence virtual track is scanned as without edits.
+- **Function sources** (§6d) apply the edits themselves, because pymisha cannot know what a function reads. The function needs a parameter named `edits` with a default (else `ValueError` at `gvtrack_create`) and is called as `f(intervals, edits=df)`: `df` has `row`, `chrom`, `start`, `end`, `op` (`"seq"`), `seq`: for each interval of that call (`row` is its 0-based position) the edits that meet or touch it (and, for an interval that meets a deletion, the edits within reach of the bases removed, which the deletion brings into it), as the bases written in place of `[start, end)` (transplants read and shuffles drawn already); an edit that meets several intervals appears once per interval. `anchor=` is passed only if the function has an `anchor` parameter. The table is what `gseq_extract_edited` takes: `pm.gseq_extract_edited(intervals, edits, anchor=anchor)` gives the edited codes when the intervals have one length (its windows must); a function called on intervals of several lengths makes its own windows and sets `row` itself. Without `edits=` the function is called as before. With a `row` table (below) each interval of a call gets the edits of its iterator row; `row` in `df` is still the position in that call.
+- **Refused:** `edits=` on a function without an `edits` parameter or on a source that does not read sequence (track, intervals, value table); `anchor=` without `edits=`; `gextract_variants` over a virtual track with edits; `device=` / `gextract_torch` with a sequence virtual track with edits (`NotImplementedError`). A model virtual track with edits works with `device=`.
+
+**Edits that change the length (`anchor`).** `anchor` is `"center"` (default), `"left"`, `"right"` or `None`. Note that `gseq_extract_edited` defaults to `"left"`. With a name, the rule of `gseq_extract_edited` is applied to each piece of sequence the virtual track reads: one input window for a model; for the other sequence virtual tracks the iterator interval after the shifts plus what the function reads past its ends. The anchor is that piece's left end, right end or middle. So:
+
+- A piece that touches no edit reads the reference, wherever the edits are. An insertion upstream does not shift it.
+- Values are reported by position in the piece: a model bin or a `pwm.max.pos` is at the coordinates the same column has without edits. On the anchor's side of the edit those are reference positions; beyond it the bases have moved by the length change.
+- Neighbouring pieces each anchor on themselves, so on a bin-size iterator the values near a length-changing edit do not come from one coordinate system. For one consistent picture of a locus, read it as one interval (one window for a model).
+- `anchor=None`: nothing moves. An edit replacing `[s, e)` by `m` bases writes over `[s, s + max(e - s, m))`: an insertion of `k` bases overwrites the `k` bases after it, a deletion of `k` bases is filled by the `k` bases that follow. The widened spans must not overlap.
+
+**Libraries (a table with `row`).** For many edited versions of each locus, repeat the iterator rows and give each row its own edits:
+
+```python
+lib = pm.gintervals_repeat(peaks, 20)                              # 20 rows per peak; lib["window"] is the peak
+spans = lib.assign(start=lib.start + 100, end=lib.start + 120)     # the span to shuffle in each row
+ed = pm.gseq_edit_shuffle(spans, row=lib.index, k=2)               # a table with row, no chrom
+pm.gvtrack_create("pred_lib", model, func="sum", head="ATAC_ES", edits=ed)
+res = pm.gextract(["pred", "pred_lib", "pred_lib - pred"], lib, iterator=lib)
+```
+
+- `row` is the 0-based position of a row of the iterator, as the builders number rows. `intervalID` in the result is 1-based: the edits of row `r` are in the rows with `intervalID == r + 1`.
+- A row is read with its own edits only; positions are coordinates on the row's chromosome.
+- Guards, checked at each query: the iterator must be an intervals DataFrame and the query's intervals must be that same DataFrame (`gextract(expr, lib, iterator=lib)`) or one with the same rows in the same order; every `row` must index it. Only `gextract` applies a row table, and not with `device=`: every other function raises `ValueError` (`gsummary`, `gquantiles`, `gdist`, `gscreen`, `gextract_matrix`, `gtrack_create`, ...).
+- The table is turned into bases at each query (a row's chromosome is known only then), so bad bases and overlapping edits of a row are reported at the query. The seed of an unseeded shuffle is fixed when the virtual track is created and the bases are drawn from it at each query, so the same iterator always gives the same bases; another virtual track made from the same unseeded table gets another seed.
+- A model virtual track with a row table is evaluated per row in Python in one process, also when the rows do not overlap, with the `func` list and the no-filter rule of overlapping iterator intervals (§6d). The windows of repeated rows that touch no edit are scored once, with or without a `cache_key`.
+- Edits far from the row they address give a warning (they usually mean rows numbered wrongly): check the row numbering. A row with a deletion gets no such warning, as the deletion can bring far edits into what the row reads.
+- A file written with `file=` has no `intervalID`; its rows are in the order of the result returned without `file=`.
+
+**All bins of windows you place (`gseq_model_score`).** A model virtual track centres its windows on what the query reads and gives one value per row. When the window itself is the unit (a library of edited sequences for training a student model, or reading a bin that is not at the centre), use `out = pm.gseq_model_score(model, windows, edits=None, anchor="center", heads=None)`: `windows` are intervals exactly `model.seq_len` long (past a chromosome end they read as N; strand -1 is refused), and `out` is a host numpy array `(len(windows), bins, len(heads))` with every output bin of every head (`heads=None`: all of `model.track_names`, else the names given, in that order). `edits` is a `gseq_edit_*` table: with `row` (`pm.gseq_edit_implant(sites, seqs, row=...)`) row `r` edits `windows.iloc[r]`, so repeat a window (`pm.gintervals_repeat`) for several versions of it; with `chrom` it edits the genome under every window. Overlap, case, shuffle and `anchor` rules are those above, with the anchor taken on each window. Windows are scored in batches of `model.batch_size`, and a model with a `cache_key` reads windows scored before from the cache (§6d).
 
 ## 7. Side topics (pointers)
 

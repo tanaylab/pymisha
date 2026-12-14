@@ -1,5 +1,7 @@
 """Edge case tests for gextract (1D extraction)."""
 
+import os
+
 import numpy as np
 import pandas as pd
 
@@ -282,12 +284,17 @@ class TestGextractIntervalsPositionTrackName:
         pymisha's pre-existing ``_maybe_load_intervals_set`` precedent)."""
         collision_name = "dense_track"
         assert pm.gtrack_exists(collision_name)
-        pm.gintervals_save(pm.gintervals("1", 0, 100), collision_name)
+        # gintervals_save refuses a track's name, as R does; a set copied in by hand still collides
+        tracks = os.path.join(pm._shared._GROOT, "tracks")
+        pm.gintervals_save(pm.gintervals("1", 0, 100), "collision_tmp")
+        os.rename(os.path.join(tracks, "collision_tmp.interv"), os.path.join(tracks, f"{collision_name}.interv"))
+        pm.gdb_reload()
         try:
             result = pm.gextract("sparse_track", collision_name)
             assert result is not None
         finally:
-            pm.gintervals_rm(collision_name, force=True)
+            os.unlink(os.path.join(tracks, f"{collision_name}.interv"))
+            pm.gdb_reload()
 
 
 def test_vtrack_on_sparse_track_iterates_its_intervals():

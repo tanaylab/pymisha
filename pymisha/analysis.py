@@ -9,6 +9,7 @@ from typing import Any
 import numpy as _numpy
 import pandas as pd
 
+from . import _vt_edits
 from ._shared import (
     CONFIG,
     _check_breaks,
@@ -86,6 +87,8 @@ def gsegment(
     >>> result.columns.tolist()
     ['chrom', 'start', 'end']
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _checkroot()
     _check_flag(onetailed, "onetailed")
 
@@ -172,6 +175,8 @@ def gwilcox(expr: str, winsize1: int, winsize2: int, maxpval: float = 0.05, onet
     >>> result is None or "chrom" in result.columns
     True
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _checkroot()
     _check_flag(onetailed, "onetailed")
 

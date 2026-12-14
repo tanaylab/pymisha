@@ -195,6 +195,17 @@ def test_matched_warns_when_candidates_run_out():
     assert len(neg) < 200
 
 
+@pytest.mark.parametrize("use_cpp", [False, True])
+def test_matched_returns_empty_when_no_window_fits(monkeypatch, use_cpp):
+    from pymisha import intervals
+
+    monkeypatch.setattr(intervals, "_GINTERVALS_RANDOM_CPP_MIN_BP", 0 if use_cpp else 10_000_000)
+    peaks = pm.gintervals("chr1", 1000, 1100)
+    with pytest.warns(UserWarning, match="1 of 1 background windows could not be found"):
+        neg = ml.gsample_matched(peaks, chroms=["chr1"], exclude=pm.gintervals("chr1", 0, 500000))
+    assert neg.empty and list(neg.columns) == ["chrom", "start", "end", "gc"]
+
+
 # ----------------------------------------------------------------------------- dataset
 
 
@@ -289,6 +300,73 @@ def test_dataset_strand_is_reverse_complemented():
     np.testing.assert_array_equal(y, w.y)
     plus = pm.gseq_onehot(meta[["chrom", "start", "end"]])
     np.testing.assert_array_equal(x[1], plus[1, ::-1, ::-1])
+
+
+@pytest.mark.parametrize("strand", [-1, "-"])
+def test_dataset_preserves_strand_when_another_set_has_no_strand(strand):
+    background, peak = [loci(2).iloc[[i]].copy() for i in range(2)]
+    peak["strand"] = strand
+    ds = make_ds(intervals={"background": background, "peak": peak})
+    x, y, meta = ds[0]
+    assert meta["strand"].tolist() == [0, strand]
+    for actual, expected in zip((x[1:], y[1:]), make_ds(intervals=peak)[0][:2], strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_dataset_rejects_cached_and_uncached_reads_on_another_root(tmp_path):
+    ds = make_ds(prefetch=1)
+    before = ds[0][0].copy()
+    other_root = pm.gdb_subset(str(tmp_path / "subset"), verbose=False)
+    with pm.gwith_db(other_root):
+        for batch in (0, 1):
+            with pytest.raises(RuntimeError, match="WindowDataset requires the database"):
+                ds[batch]
+    np.testing.assert_array_equal(ds[0][0], before)
+
+
+def test_dataset_rejects_reads_in_a_different_track_directory():
+    pm.gdb_init_examples()
+    with pm.gtrack_writer(["signal", "subdir.signal"], binsize=100) as writer:
+        writer.write("chr1", [0], [500000], [[1, 2]])
+    iv = pm.gintervals(["chr1", "chr1"], [1000, 3000], [1001, 3001])
+    ds = ml.WindowDataset(iv, "signal", width=100, binsize=100, batch_size=1, prefetch=1)
+    assert ds[0][1].item() == 1
+    original_dir = pm.gdir_cwd()
+    pm.gdir_cd("subdir")
+    try:
+        for batch in (0, 1):
+            with pytest.raises(RuntimeError, match="working directory it was created with"):
+                ds[batch]
+    finally:
+        pm.gdir_cd(original_dir)
+    assert ds[1][1].item() == 1
+
+
+def test_dataset_refreshes_cache_when_vtracks_change_and_restore():
+    pm.gdb_init_examples()
+    with pm.gtrack_writer(["low", "high"], binsize=100) as writer:
+        writer.write("chr1", [0], [500000], [[1, 2]])
+    iv = pm.gintervals(["chr1", "chr1"], [1000, 3000], [1001, 3001])
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("signal", "low", "avg")
+        ds = ml.WindowDataset(iv, "signal", width=100, binsize=100, batch_size=1, prefetch=1)
+        assert ds[0][1].item() == 1
+        with pm.gwith_vtracks():
+            pm.gvtrack_create("signal", "high", "avg")
+            assert ds[0][1].item() == 2
+        assert ds[0][1].item() == 1
+
+
+def test_dataset_refreshes_cache_when_a_physical_track_is_replaced():
+    pm.gdb_init_examples()
+    with pm.gtrack_writer("signal", binsize=100) as writer:
+        writer.write("chr1", [0], [500000], [1])
+    iv = pm.gintervals(["chr1", "chr1"], [1000, 3000], [1001, 3001])
+    ds = ml.WindowDataset(iv, "signal", width=100, binsize=100, batch_size=1, prefetch=1)
+    assert ds[0][1].item() == 1
+    with pm.gtrack_writer("signal", binsize=100, overwrite=True) as writer:
+        writer.write("chr1", [0], [500000], [2])
+    assert ds[0][1].item() == ds[1][1].item() == 2
 
 
 def test_dataset_drop_last():

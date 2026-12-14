@@ -109,8 +109,8 @@ def gtrack_import_fragments(
     the group), of the fragments themselves, or of their midpoints (*signal*). With
     *length_breaks* each group gets one track per class of fragment length. The
     tracks are named ``<prefix>.<group><suffix>``, or
-    ``<prefix>.<group><suffix>_<class>`` with length classes, and appear together at
-    the end, or not at all if the import fails.
+    ``<prefix>.<group><suffix>_<class>`` with length classes. Publication starts
+    after import, and a failure rolls back the tracks written by the import.
 
     Parameters
     ----------
@@ -119,7 +119,8 @@ def gtrack_import_fragments(
     file : str
         Fragments file: tab-delimited ``chrom, start, end, barcode`` (further columns
         are ignored), plain, gzipped or bgzipped; lines starting with ``#`` are
-        skipped. It must be sorted by chromosome (any order of chromosomes, any order
+        skipped. Each fragment must have ``start < end``. The file must be sorted
+        by chromosome (any order of chromosomes, any order
         inside one); no index is needed.
     cells : pandas.DataFrame, dict or pandas.Series
         The group of each cell: a DataFrame whose first column is the barcode and
@@ -360,10 +361,15 @@ def gtrack_import_fragments(
                 )
             except (ValueError, pd.errors.ParserError) as e:
                 raise ValueError(f"{file} is not a fragments file (chrom, start, end, barcode): {e}") from e
+            starts, ends = frags["start"].to_numpy(), frags["end"].to_numpy()
+            invalid = starts >= ends
+            if invalid.any():
+                row = int(np.argmax(invalid))
+                raise ValueError(f"{file}: fragment record {n_read + row + 1} has start {starts[row]} "
+                                 f"and end {ends[row]}; start must be less than end")
             n_read += len(frags)
             if first_barcode is None:
                 first_barcode = str(frags["barcode"].iloc[0])
-            starts, ends = frags["start"].to_numpy(), frags["end"].to_numpy()
 
             in_table = barcodes.get_indexer(frags["barcode"].cat.categories)
             found[in_table[in_table >= 0]] = True

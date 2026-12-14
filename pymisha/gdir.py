@@ -112,7 +112,7 @@ def gdir_cd(dir: str) -> None:
     old_vtracks, old_gvtracks = _shared._VTRACKS, dict(_shared._GVTRACKS)
     # (by resolved path: gdb_init keeps the path it was given, gdir_cd resolves its target)
     _shared._GVTRACKS[str(Path(old_gwd).resolve())] = old_vtracks
-    _shared._VTRACKS = _shared._GVTRACKS.pop(str(target), {})
+    _shared._VTRACKS = _shared._GVTRACKS.pop(str(target), _shared._VtrackRegistry())
     try:
         _set_gwd(str(target))
     except BaseException:

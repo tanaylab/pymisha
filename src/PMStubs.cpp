@@ -1518,6 +1518,7 @@ static void run_extract_kids(PMDirectAccumulator &acc,
         std::vector<int32_t> chromids;
         std::vector<std::vector<double>> values(num_exprs);
 
+        scanner.set_scope_rows(&ids);
         scanner.start(sub);
         const uint64_t max_rows = g_pymisha->max_data_size();
 

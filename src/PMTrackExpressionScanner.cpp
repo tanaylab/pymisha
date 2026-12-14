@@ -959,8 +959,9 @@ void PMTrackExprScanner::fill_slot(unsigned idx, bool set_vars)
 
     // Set track variable values
     if (set_vars) {
-        if (m_row_subs)
-            m_expr_vars.set_substitution((*m_row_subs)[m_itr->idx()]);
+        const uint64_t id = m_expr_itr_interval_ids[idx];   // 1-based
+        m_expr_vars.set_edit_row(m_scope_rows && id >= 1 && id <= m_scope_rows->size() ? (int64_t)(*m_scope_rows)[id - 1]
+                                                                                         : (int64_t)id - 1);
         m_expr_vars.set_vars(interval, idx);
     }
 
@@ -997,8 +998,6 @@ void PMTrackExprScanner::set_coord_arrays(unsigned idx, const GInterval &interva
 // turns this off, so that tests can compare the two.
 bool PMTrackExprScanner::can_fill_bins_bulk() const
 {
-    if (m_row_subs)
-        return false;
     const PMFixedBinIterator *itr = dynamic_cast<const PMFixedBinIterator *>(m_itr.get());
     if (!itr || itr->is_interval_relative() || !m_expr_vars.dense_tracks_only())
         return false;
@@ -1011,7 +1010,7 @@ bool PMTrackExprScanner::can_fill_bins_bulk() const
 // not set_vars() per interval. The same environment variable turns this off.
 bool PMTrackExprScanner::can_fill_intervals_bulk() const
 {
-    if (m_row_subs || !dynamic_cast<const PMIntervalsIterator *>(m_itr.get()) || !m_expr_vars.dense_tracks_only())
+    if (!dynamic_cast<const PMIntervalsIterator *>(m_itr.get()) || !m_expr_vars.dense_tracks_only())
         return false;
     const char *disable = std::getenv("MISHA_DISABLE_DENSE_BULK_READ");
     return !disable || strcmp(disable, "1");

@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.31.0 (2026-12-14)
+
+### Features
+
+* `gvtrack_create` takes a model or a function as `src`. A model (an object with `seq_len`, `bin_size`, `track_names` and `score(codes)`, codes 0..3 = A, C, G, T and 4 = N or past a chromosome end, as in `gseq_extract_edited`) is run on the windows the query needs, placed as whole-genome inference places them; a function gets the iterator intervals and returns one value per row. Both work in `gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gtrack_create`, `gtrack_smooth` and `gextract_variants`.
+    * `head=` picks one of the model's outputs by name.
+    * `stride=` sets the step between the model's windows for one virtual track.
+    * A model may have an odd number of output bins, and `score` may return a dict by head name with heads of one value per window next to profile heads. If `score` has a parameter named `heads`, it gets the heads the query reads.
+    * `gextract_variants` with `variants=None` and a model scores every substitution in the row itself; a function source takes the substitutions through a `variants` parameter.
+    * `gtrack_create` and `gscreen` over a model or function source run in pieces, so genome-wide tracks can be written (not with `device=`, a filter, or iterator intervals that overlap after the shifts).
+    * `device=` and `gextract_torch` take model and function sources; a model's output already on the device is used there without a copy.
+* The `gseq_edit_*` builders take intervals as their first argument (`gseq_edit_shuffle(sites, k=2)`), one edit per interval, other columns kept; `row=` addresses edits by output row. `gintervals_repeat(intervals, n)` repeats each interval `n` times. The old `row, start, ...` form still works.
+* `gvtrack_create(edits=, anchor=)`: sequence (pwm, edit distance, kmer, masked, potts) and model virtual tracks read the genome with edits applied, so `gextract(["pred", "pred_ko"], ...)` compares a prediction with and without a knockout.
+    * A table with `chrom` edits the genome; a table with `row` gives each iterator row its own edits (`gextract` only, without `device=`).
+    * `anchor` (`"center"`, `"left"`, `"right"`, or `None` to keep lengths) says what stays in place when an edit changes the length.
+    * Shuffles need torch; give `seed=` when one table goes to several virtual tracks.
+    * A function source with an `edits` parameter receives the edits that meet its intervals.
+    * Not in `gextract_variants`; not with `device=` for sequence virtual tracks.
+* A model with a `cache_key` attribute has its outputs cached for the session, so later queries score only new windows. `CONFIG["model_cache_size"]` sets the size (about 1 GB by default, 0 to disable); `gvtrack_cache_clear()` empties it.
+* `gseq_model_score(model, windows, edits=None, anchor="center", heads=None)` scores windows you place yourself and returns a `(windows, bins, heads)` array.
+
+### Changes
+
+* `gtrack_writer`, `gintervals_save` and replacing an interval set lock the tracks directory while they publish: a second publication in the same session is refused, another process waits up to 60 s. `gtrack_writer` rolls back only the tracks it published.
+* `gintervals_save` refuses the name of an existing track, as in R.
+* `gextract_to_npy` refuses expressions that are not element-wise and sampling virtual tracks, and checks scope coordinates and chromosome names.
+* `WindowDataset` drops its cache when virtual tracks or track contents change.
+
+### Fixes
+
+* `MemQuadTree.h` builds with GCC 11 (a missing include).
+* `gsample_matched` returns an empty table when no window fits; `gtrack_import_fragments` refuses fragments with start >= end.
+
 ## v0.30.2 (2026-12-13)
 
 ### Fixes
@@ -191,7 +224,7 @@
 
 * Training data for sequence models: `gsplit_chroms()` holds out whole chromosomes, by name or in folds balanced by length; `gsample_tiles()`, `gsample_random()` and `gsample_matched()` (GC-matched background) return windows as intervals; and in the submodule `pymisha.ml` (`from pymisha import ml`), `WindowDataset` serves batches of one-hot sequence and track signals `(x, y, meta)`, the same for a given seed and epoch in any process, and `torch_loader()` wraps it in a PyTorch `DataLoader`. torch is needed only for `torch_loader()`.
 * `gtrack_import_fragments()`: creates one Dense ATAC track per group of cells (cell type, metacell) from a 10x-style fragments file and a barcode -> group table, in one pass over the file. The values match the lab's mcATAC recipe; the per-group totals are returned and stored as track attributes. Tracks count cut sites by default; `signal="fragment"` makes fragment coverage (or, with `fragment_value="count"`, the number of fragments per bin) and `signal="midpoint"` counts fragment midpoints; `length_breaks` splits each group into one track per class of fragment length.
-* `gtrack_writer()`: creates Dense tracks one chromosome at a time, for values computed per chromosome such as the predictions of a sequence model with one column per output. The tracks appear together when the `with` block ends, or not at all if it fails; `overwrite=True` replaces existing tracks and keeps the old ones if the write fails.
+* `gtrack_writer()` creates Dense tracks one chromosome at a time, for values computed per chromosome such as the predictions of a sequence model with one column per output. Publication starts when the `with` block ends. Other sessions can observe individual track renames during publication. A failed write rolls back tracks published by the writer and restores the tracks it replaced.
 * `gdb_subset()`: writes a self-contained database with chosen tracks, interval sets and chromosomes (and their sequence) of the current one, to copy to a machine that cannot see the source. Tracks are picked by name or shell-style pattern; with `chroms`, Dense, Sparse and Array tracks are cut to the kept chromosomes. The result opens in pymisha and in R misha.
 * `gextract_to_npy()`: writes track expression values in fixed bins, genome-wide, to one `.npy` file per chromosome of shape `(n_bins, n_tracks)` plus a `metadata.json`, for training code to memory-map. Values are extracted in pieces, so memory stays bounded however many tracks or chromosomes are written. A path ending in `.zarr` writes a zarr group instead.
 * `gtrack_import_set()` imports its files in several processes (up to `CONFIG['max_processes']`, when `CONFIG['multitasking']` is on): 24 bigWig files of a 260 Mb genome in 1.5 s with 8 processes, 11.2 s with one. The tracks are those of a one-process import.

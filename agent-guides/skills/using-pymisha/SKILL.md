@@ -22,6 +22,8 @@ Mandatory on every pymisha task:
 Load on demand:
 
 - `pymisha-advanced.md` - 2D / Hi-C, PWM, import and export, new genomes, gsynth.
+- `pymisha-advanced.md` §6d - a sequence model or a Python function as a virtual track source, the session cache of model outputs (`cache_key`), and variant effects with `gextract_variants`.
+- `pymisha-advanced.md` §6e - virtual tracks on an edited genome (`gvtrack_create(edits=, anchor=)`): knock-outs and libraries next to the reference.
 - the `importing-tracks` skill - choosing a track import function.
 
 ## Installing pymisha and a genome

@@ -22,6 +22,7 @@
 #include "GenomeTrackArray.h"
 #include "GenomeSeqScorer.h"
 #include "PMIntervalsVtrack.h"
+#include "PMSeqEdited.h"
 
 class PMTrackExpressionVars {
 public:
@@ -199,9 +200,9 @@ public:
     // Pad tail slots with NaN to prevent stale data in partial batches
     void pad_tail_with_nan(unsigned start_idx, unsigned end_idx);
 
-    // Apply `sub` to every sequence vtrack's reads until the next call
-    // (gextract_variants). A default SeqSubstitution means none.
-    void set_substitution(const SeqSubstitution &sub);
+    // The row of the scope (0-based) of the interval that set_vars() is given next: a sequence
+    // vtrack with edits by iterator row reads that row's edits.
+    void set_edit_row(int64_t row) { m_edit_row = row; }
 
     // Per sequence vtrack, (lo, hi) such that a bin [s, e) reads [s + lo, e + hi):
     // its iterator shifts plus the scorer's read_extension(). Used by gextract_variants.
@@ -219,7 +220,8 @@ private:
     GenomeTrack::Type m_common_track_type{GenomeTrack::NUM_TYPES};
     bool m_common_track_type_valid{false};
     bool m_mixed_track_types{false};  // dense + sparse mixed in one expression
-    SeqSubstitution m_substitution;
+    int64_t m_edit_row{-1};
+    PMSharedRowEdits m_shared_row_edits;   // the row edits the sequence vtracks have in common
 
     // Bins read by set_vars_bins
     std::vector<float> m_bin_vals;

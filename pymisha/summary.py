@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from . import _shared
+from . import _model_vt, _shared, _vt_edits
 from ._log import get_logger
 from ._safe_eval import UnsafeExpressionError, _eval_values, compile_safe_expression
 from ._shared import (
@@ -220,6 +220,8 @@ def gdist(
     --------
     gsummary, gquantiles, gpartition
     """
+    _vt_edits.refuse_rows(*args)    # a row table is applied by gextract only
+
     _check_kwargs("gdist", kwargs, ("progress", "progress_desc"))
     intervals = _check_scope_arg(intervals)
     # Parse arguments: (expr1, breaks1, expr2, breaks2, ...)
@@ -238,6 +240,11 @@ def gdist(
     caller_ns = _device_vars(device, vars, band, "gdist")
     if caller_ns is None:
         caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    _str_args = [a for a in args[::2] if isinstance(a, str)]
+    if device is None and _model_vt.needs_prepare(_str_args):
+        with _model_vt.prepared(_str_args, intervals, iterator, canonic_scope=True) as it:
+            return gdist(*args, intervals=intervals, include_lowest=include_lowest, iterator=it, band=band,
+                         dataframe=dataframe, names=names, vars=caller_ns, **kwargs)
 
     if intervals is None and device is None:
         from .expr import _expr_is_2d
@@ -998,6 +1005,8 @@ def gsummary(
     >>> _ = pm.gdb_init_examples()
     >>> pm.gsummary("dense_track")  # doctest: +SKIP
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _check_kwargs("gsummary", kwargs, ("progress", "progress_desc", "band"))
     intervals = _check_scope_arg(intervals)
     if expr is None:
@@ -1011,6 +1020,9 @@ def gsummary(
     caller_ns = _device_vars(device, vars, band, "gsummary")
     if caller_ns is None:
         caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    if device is None and _model_vt.needs_prepare([expr]):
+        with _model_vt.prepared([expr], intervals, iterator, canonic_scope=True) as it:
+            return gsummary(expr, intervals, it, vars=caller_ns, **kwargs)
 
     from .tracks import _check_computed_tracks
 
@@ -1166,6 +1178,8 @@ def gquantiles(
     >>> _ = pm.gdb_init_examples()
     >>> pm.gquantiles("dense_track", [0.25, 0.5, 0.75])  # doctest: +SKIP
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _check_kwargs("gquantiles", kwargs, ("progress", "progress_desc", "band", "percentile"))
     intervals = _check_scope_arg(intervals)
     if expr is None:
@@ -1182,6 +1196,10 @@ def gquantiles(
     caller_ns = _device_vars(device, vars, band, "gquantiles")
     if caller_ns is None:
         caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
+    if device is None and _model_vt.needs_prepare([expr]):
+        with _model_vt.prepared([expr], intervals, iterator, canonic_scope=True) as it:
+            return gquantiles(expr, percentiles, intervals, it, vars=caller_ns,
+                              **{k: v for k, v in kwargs.items() if k != "percentile"})
 
     from .tracks import _check_computed_tracks
 
@@ -1303,6 +1321,8 @@ def gintervals_summary(
     --------
     gsummary, gbins_summary
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _check_kwargs("gintervals_summary", kwargs, ("progress", "progress_desc", "band", "intervals_set_out"))
     intervals = _check_scope_arg(intervals)
     if expr is None:
@@ -1485,6 +1505,8 @@ def gintervals_quantiles(
     --------
     gquantiles, gbins_quantiles
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _check_kwargs("gintervals_quantiles", kwargs,
                   ("progress", "progress_desc", "band", "intervals_set_out", "percentile"))
     intervals = _check_scope_arg(intervals)
@@ -1669,6 +1691,8 @@ def gpartition(
     Values outside the break range are excluded from the result.
     NaN values are also excluded.
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _check_kwargs("gpartition", kwargs, ("band", "intervals_set_out"))
     intervals = _check_scope_arg(intervals)
     from .intervals import gintervals_all
@@ -1849,6 +1873,8 @@ def gsample(
     --------
     gextract, gsummary, gquantiles
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     _checkroot()
 
     if intervals is None:
@@ -1992,6 +2018,8 @@ def gcor(
     --------
     gsummary, gextract
     """
+    _vt_edits.refuse_rows(*exprs)    # a row table is applied by gextract only
+
     _checkroot()
     if isinstance(names, str):
         names = [names]
@@ -2380,6 +2408,8 @@ def gbins_summary(
     --------
     gsummary, gintervals_summary, gdist
     """
+    _vt_edits.refuse_rows(*args, expr)    # a row table is applied by gextract only
+
     _check_kwargs("gbins_summary", kwargs, ())
     intervals = _check_scope_arg(intervals)
     _checkroot()
@@ -2565,6 +2595,8 @@ def gbins_quantiles(
     --------
     gquantiles, gintervals_quantiles, gdist
     """
+    _vt_edits.refuse_rows(*args, expr)    # a row table is applied by gextract only
+
     _check_kwargs("gbins_quantiles", kwargs, ())
     intervals = _check_scope_arg(intervals)
     _checkroot()

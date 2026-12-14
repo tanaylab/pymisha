@@ -1,5 +1,5 @@
 // gextract_variants: which bases each sequence vtrack in an expression reads,
-// and the expression's value with one base substituted per row. The pymisha
+// and the expression's value on rows that each read their own edits. The pymisha
 // counterpart of misha's GenomeTrackExtractVariants.cpp.
 
 #include <cstdint>
@@ -48,11 +48,12 @@ PyObject *pm_gvariants_reach(PyObject *self, PyObject *args)
 }
 
 /*
- * pm_gextract_variants(expr, rows, sub_pos, sub_base, vtracks)
+ * pm_gextract_variants(expr, rows, vtracks)
  *
- * The value of `expr` on each row [start, end) of `rows`, with base
- * sub_base[i] (0..3 = A, C, G, T; -1 = none) at sub_pos[i] while row i is
- * computed. Rows must be sorted by chromosome and start.
+ * The value of `expr` on each row [start, end) of `rows`, repeats included. A
+ * sequence vtrack whose spec has edits by row (edit_row: the position of a row)
+ * reads each row with that row's edits; gextract_variants gives a row its
+ * substituted base this way. Rows must be sorted by chromosome and start.
  */
 PyObject *pm_gextract_variants(PyObject *self, PyObject *args)
 {
@@ -61,42 +62,17 @@ PyObject *pm_gextract_variants(PyObject *self, PyObject *args)
 
         const char *expr = nullptr;
         PyObject *py_rows = nullptr;
-        PyObject *py_pos = nullptr;
-        PyObject *py_base = nullptr;
         PyObject *py_vtracks = nullptr;
-        if (!PyArg_ParseTuple(args, "sOOO|O", &expr, &py_rows, &py_pos, &py_base, &py_vtracks))
+        if (!PyArg_ParseTuple(args, "sO|O", &expr, &py_rows, &py_vtracks))
             verror("Invalid arguments to pm_gextract_variants");
 
         std::vector<GInterval> rows;
         convert_py_intervals(py_rows, rows);
         const size_t n = rows.size();
-
-        PMPY pos_arr(PyArray_FROM_OTF(py_pos, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
-        PMPY base_arr(PyArray_FROM_OTF(py_base, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
-        if (!pos_arr || !base_arr || PyArray_NDIM((PyArrayObject *)*pos_arr) != 1 ||
-            PyArray_NDIM((PyArrayObject *)*base_arr) != 1 ||
-            (size_t)PyArray_DIM((PyArrayObject *)*pos_arr, 0) != n ||
-            (size_t)PyArray_DIM((PyArrayObject *)*base_arr, 0) != n) {
-            PyErr_Clear();
-            verror("Invalid rows: chroms, starts, ends, positions and bases must have the same length");
-        }
-        const int64_t *pos = (const int64_t *)PyArray_DATA((PyArrayObject *)*pos_arr);
-        const int64_t *base = (const int64_t *)PyArray_DATA((PyArrayObject *)*base_arr);
-
-        static const char BASES[4] = {'A', 'C', 'G', 'T'};
-        std::vector<SeqSubstitution> subs(n);
-        for (size_t i = 0; i < n; ++i) {
-            if (i && (rows[i].chromid < rows[i - 1].chromid ||
-                      (rows[i].chromid == rows[i - 1].chromid && rows[i].start < rows[i - 1].start)))
+        for (size_t i = 1; i < n; ++i) {
+            if (rows[i].chromid < rows[i - 1].chromid ||
+                (rows[i].chromid == rows[i - 1].chromid && rows[i].start < rows[i - 1].start))
                 verror("Rows must be sorted by chromosome and start");
-            const int64_t b = base[i];
-            if (b < -1 || b > 3)
-                verror("Invalid substituted base code %lld", (long long)b);
-            if (b >= 0) {
-                subs[i].chromid = rows[i].chromid;
-                subs[i].pos = pos[i];
-                subs[i].base = BASES[b];
-            }
         }
 
         npy_intp dims[1] = {(npy_intp)n};
@@ -107,7 +83,6 @@ PyObject *pm_gextract_variants(PyObject *self, PyObject *args)
             // Iterator policy -1 walks the rows as given, repeats included.
             PMTrackExprScanner scanner;
             scanner.report_progress(false);
-            scanner.set_row_substitutions(&subs);
             for (scanner.begin(std::vector<std::string>(1, expr), PMTrackExprScanner::REAL_T, rows, -1, py_vtracks);
                  !scanner.isend(); scanner.next()) {
                 if (i >= n)

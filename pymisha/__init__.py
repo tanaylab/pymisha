@@ -30,6 +30,7 @@ from ._gpu_edit import (
 )
 from ._iterator_policy import CartesianGridSpec, FixedRectPolicy, IntervalsPolicy, TrackRectsPolicy
 from ._log import PymishaWarning
+from ._model_score import gseq_model_score
 from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
     CONFIG,
     _checkroot,
@@ -144,6 +145,7 @@ from .intervals import (
     gintervals_random,
     gintervals_rbind,
     gintervals_remove_overlaps,
+    gintervals_repeat,
     gintervals_rm,
     gintervals_save,
     gintervals_union,
@@ -245,6 +247,7 @@ from .tracks import (
 from .variants import gextract_variants
 from .vtracks import (
     gvtrack_array_slice,
+    gvtrack_cache_clear,
     gvtrack_clear,
     gvtrack_create,
     gvtrack_filter,
@@ -483,6 +486,7 @@ __all__ = [
     'gintervals_expand',
     'gintervals_promoters',
     'gintervals_random',
+    'gintervals_repeat',
     'gintervals_to_mat',
     'gintervals_from_mat',
 
@@ -496,10 +500,12 @@ __all__ = [
     'gvtrack_filter',
     'gvtrack_rm',
     'gvtrack_clear',
+    'gvtrack_cache_clear',
 
     # Sequence functions
     'grevcomp',
     'gseq_extract',
+    'gseq_model_score',
     'gseq_onehot',
     'gseq_rev',
     'gseq_comp',

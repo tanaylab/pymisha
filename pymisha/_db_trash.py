@@ -10,13 +10,82 @@ sweeps stale trash entries on `gdb_init` to bound on-disk garbage.
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import os
 import re
 import secrets
 import shutil
 import subprocess
 import time
+from collections.abc import Iterable
 from pathlib import Path
+
+_PUBLISH_LOCK = ".pymisha-publish.lock"
+_ACTIVE_PUBLICATIONS: dict[tuple[int, Path], object] = {}
+_PUBLISH_WAIT = 60.0  # seconds another process waits for a publication to end
+
+
+def _namespace_publication_lock(path: Path) -> Path:
+    """Use the highest writable namespace, including a delegated subdirectory."""
+    path = path.parent.resolve() / path.name
+    tracks = next((parent for parent in path.parents if parent.name == "tracks"), path.parent)
+    for parent in (tracks, *(p for p in reversed(path.parents) if tracks in p.parents)):
+        if parent.is_dir() and os.access(parent, os.W_OK):
+            return parent / _PUBLISH_LOCK
+    return path.parent / _PUBLISH_LOCK
+
+
+def _unlink_publication_lock(path: Path, descriptor: int) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        if os.path.samestat(path.stat(), os.fstat(descriptor)):
+            path.unlink()
+
+
+@contextlib.contextmanager
+def _publication_locks(paths: Iterable[Path], *, remove_on_exit: bool = False):
+    """Reserve publications until completion or rollback, including across processes.
+
+    Keep lock files by default. Exports remove theirs after the last write so they
+    leave only data files. Another process waits for the lock; a publication inside
+    this process is refused at once, so a reentrant call cannot deadlock its own writer.
+    """
+    with contextlib.ExitStack() as stack:
+        for path in sorted({path.resolve() for path in paths}):
+            key = (os.getpid(), path)
+            owner = object()
+            if _ACTIVE_PUBLICATIONS.setdefault(key, owner) is not owner:
+                raise BlockingIOError(errno.EAGAIN, f"A publication is already in progress at {path.parent}")
+            stack.callback(_ACTIVE_PUBLICATIONS.pop, key)
+            fh = stack.enter_context(_acquire_publication_lock(path))
+            if remove_on_exit:
+                stack.callback(_unlink_publication_lock, path, fh.fileno())
+        yield
+
+
+@contextlib.contextmanager
+def _acquire_publication_lock(path: Path):
+    """Wait up to _PUBLISH_WAIT seconds for another process's publication to end."""
+    deadline = time.monotonic() + _PUBLISH_WAIT
+    while True:
+        fh = path.open("ab")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                # an export removes its lock file when done: a lock taken on a removed file is no lock
+                if os.path.samestat(path.stat(), os.fstat(fh.fileno())):
+                    break
+            except FileNotFoundError:
+                pass
+        except BlockingIOError as exc:
+            if time.monotonic() > deadline:
+                fh.close()
+                raise BlockingIOError(exc.errno, f"A publication is already in progress at {path.parent}") from exc
+        fh.close()
+        time.sleep(0.1)
+    with fh:
+        yield fh
 
 
 def _gdb_trash(path: str | os.PathLike[str], async_unlink: bool = True) -> bool:

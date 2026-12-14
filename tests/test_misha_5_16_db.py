@@ -108,6 +108,44 @@ def test_update_takes_a_character_chrom_column_and_aliases(tmp_path):  # R :57
     assert len(res) == 4
 
 
+def test_big_interval_update_reserves_its_destination(tmp_path, monkeypatch):
+    db = review_db(tmp_path)
+    add_fixture_set(db, "u3", "same")
+    pm.gdb_reload()
+    dest = Path(db) / "tracks" / "same.interv"
+    replace = os.replace
+
+    def try_competitor(src, target, *args, **kwargs):
+        if target == dest:
+            with pytest.raises(BlockingIOError, match="publication is already in progress"):
+                with pm.gtrack_writer("same", binsize=100):
+                    pytest.fail("track writer acquired the reservation of a live interval update")
+        return replace(src, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", try_competitor)
+    pm.gintervals_update("same", pm.gintervals("chr1", 100, 200), chrom="chr1")
+    assert pm.gintervals_exists("same") and not pm.gtrack_exists("same")
+
+
+def test_save_waits_for_another_process_publishing(tmp_path):
+    db = review_db(tmp_path)
+    pm.gdb_reload()
+    lock = Path(db) / "tracks" / ".pymisha-publish.lock"
+    holder = subprocess.Popen([sys.executable, "-c", textwrap.dedent(f"""
+        import fcntl, sys, time
+        fh = open({str(lock)!r}, "ab")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        print("held", flush=True)
+        time.sleep(1)
+    """)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        pm.gintervals_save(pm.gintervals("chr1", 0, 100), "waited")
+    finally:
+        holder.wait()
+    assert pm.gintervals_exists("waited")
+
+
 def test_update_refuses_an_interval_set_of_a_loaded_dataset(tmp_path):  # R :76
     ds = review_db(tmp_path, "ds")
     pm.gintervals_save(pm.gintervals("chrX", 300, 400), "dsmall")

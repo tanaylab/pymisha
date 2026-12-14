@@ -1252,6 +1252,8 @@ class Resident:
         self._seq_state: _SeqState | None = None   # the genome's files when _seq was read
         self._seq_seen: set[int] | None = None     # chromosomes whose file this call stat'ed (None: all)
         self._masks: dict = {}
+        self._model_runs: dict = {}     # model runs of the current query (_gpu_vt._model_run)
+        self._model_grid: bool | None = None    # whether its iterator is a bin size
         self.gen = torch.Generator(device=self.device).manual_seed(seed)
 
     # ---------------------------------------------------------------- loading
@@ -1259,6 +1261,8 @@ class Resident:
         """Start a call: each loaded track's files are stat'ed again, once, at its next use."""
         self.check_db()
         self._checked.clear()
+        self._model_runs.clear()
+        self._model_grid = None
 
     def check_db(self) -> None:
         """Raise if the current database is not the one this object was made on (another root,
@@ -1729,7 +1733,12 @@ class Resident:
         if (not seqf and {"mean": "avg", "std": "stddev"}.get(func, func) not in _ITEM_FUNCS
                 and func not in _gpu_vt.FUNCS):
             raise NotImplementedError(f"vtrack {name}: function {func} is not supported on torch")
+        if seqf and cfg.get("edits") is not None:
+            raise NotImplementedError(f"vtrack {name}: edits of a sequence virtual track are not supported on torch")
+        computed = cfg.get("kind") in ("model", "function")
         known = _VT_KEYS | (_gpu_seq.KEYS[_gpu_seq.family(func)] if seqf else _gpu_vt.ARRAY_KEYS)
+        if computed:
+            known = known | _gpu_vt.MODEL_KEYS
         for k, v in cfg.items():
             if k not in known and v is not None and not k.startswith("_gpu"):
                 raise NotImplementedError(f"vtrack {name}: {k} is not supported on torch")
@@ -1745,6 +1754,8 @@ class Resident:
             if key not in self._masks:
                 self._masks[key] = self._mask(flt)
             mask = self._masks[key]
+        if computed:
+            return _gpu_vt.model_vtrack(self, name, cfg, func, c, s, e, s2, e2, mask)
         if seqf:
             if mask is not None:
                 raise NotImplementedError(f"vtrack {name}: a filter with {func} is not supported on torch")
@@ -2058,7 +2069,7 @@ def gpu_clear() -> None:
 _MAX_BINS = 1 << 24   # iterator intervals evaluated at once by gextract_torch
 
 
-def _scope(r: Resident, intervals) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _scope(r: Resident, intervals, *, canonic: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The scope intervals in genome order (chrom, start; ties in input order), checked as
     gextract checks them (with its error), and the input row of each."""
     from ._shared import _pymisha
@@ -2083,6 +2094,11 @@ def _scope(r: Resident, intervals) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
         if bad.any():
             j = int(np.flatnonzero(bad)[0])
             raise _pymisha.error(f"Interval ({names.iloc[j]}, {s[j]}, {e[j]}): {msg}")
+    if canonic and len(intervals) > 1:
+        from ._shared import _canonic_scope
+
+        # Validate the original rows before merging can discard invalid coordinates.
+        return _scope(r, _canonic_scope(intervals))
     order = np.lexsort((s, c))
     return c[order], s[order], e[order], order
 
@@ -2159,19 +2175,32 @@ def _iterator_arg(iterator: Any) -> Any:
     return iterator
 
 
-def _rows(r: Resident, exprs: list[str], intervals, iterator):
+def _rows(r: Resident, exprs: list[str], intervals, iterator, *, canonic: bool = False):
     """Iterator intervals in gextract's order, in pieces of at most _MAX_BINS: yields numpy
-    (chrom, start, end, intervalID) per piece."""
-    scope = _scope(r, intervals)
+    (chrom, start, end, intervalID) per piece. The model runs of the query are released at
+    the end."""
+    try:
+        yield from _row_pieces(r, exprs, intervals, iterator, canonic=canonic)
+    finally:
+        r._model_runs.clear()
+
+
+def _row_pieces(r: Resident, exprs: list[str], intervals, iterator, *, canonic: bool = False):
+    from . import _gpu_vt
+
+    scope = _scope(r, intervals, canonic=canonic)
     spec = _iterator_spec(r, exprs, iterator)
     c, s, e, order = scope
+    r._model_grid = isinstance(spec, int)
     if isinstance(spec, str):     # "scope"
+        _gpu_vt.model_check(r, exprs, c, s, e, False)
         t = r.torch
         for a in range(0, max(len(c), 1), _MAX_BINS):
             sl = slice(a, a + _MAX_BINS)
             yield tuple(t.as_tensor(x[sl], device=r.device) for x in (c, s, e, order + 1))
         return
     if isinstance(spec, int):
+        _gpu_vt.model_check(r, exprs, c, s, e, True)
         b = spec
         # long intervals cut on the bin grid, so a piece never holds more than _MAX_BINS bins
         span = _MAX_BINS * b
@@ -2191,6 +2220,7 @@ def _rows(r: Resident, exprs: list[str], intervals, iterator):
         return
     ic, is_, ie = spec
     xc, xs, xe, xrow = _intersect(r, scope, ic, is_, ie)
+    _gpu_vt.model_check(r, exprs, xc, xs, xe, False)
     t = r.torch
     for a in range(0, max(len(xc), 1), _MAX_BINS):
         sl = slice(a, a + _MAX_BINS)
@@ -2213,7 +2243,9 @@ def gextract_torch(expr: str | list[str], intervals: pd.DataFrame | str | None =
     intervals set) with distance, distance.center, distance.edge, coverage and neighbor.count;
     the sequence functions pwm, pwm.max, pwm.max.pos, pwm.count (with spatial weights
     ``spat_factor``/``spat_bin``/``spat_min``/``spat_max``), kmer.count, kmer.frac,
-    masked.count, masked.frac, potts, potts.max, potts.max.pos and potts.count;
+    masked.count, masked.frac, potts, potts.max, potts.max.pos and potts.count; virtual tracks
+    on a model or a function (``src`` of :func:`gvtrack_create`), a model's output kept on the
+    device when its ``score`` returns a tensor there;
     ``sshift``/``eshift`` and filters (for every function above but the sequence functions);
     and expressions with the numpy functions of misha expressions. Anything else (2D tracks, an
     intervals source with a value column, the pwm edit-distance functions, potts.max with
@@ -2427,20 +2459,28 @@ class GpuWindows:
         self._boff = torch.as_tensor(np.r_[0, np.cumsum(nb)], device=r.device)
         y = torch.empty((int(nb.sum()), len(exprs)), dtype=self.dtype, device=r.device)
         r.new_call()
-        for a in range(len(sizes) if exprs else 0):
-            # the bins of the chromosome, _MAX_BINS at a time
-            for p in range(0, int(nb[a]), _MAX_BINS):
-                q = min(int(nb[a]), p + _MAX_BINS)
-                c, s, e, _ = r.bins(torch.full((1,), a, dtype=torch.int64, device=r.device),
-                                    torch.full((1,), p * self.binsize, dtype=torch.int64, device=r.device),
-                                    torch.full((1,), min(int(sizes[a]), q * self.binsize), dtype=torch.int64,
-                                               device=r.device), self.binsize)
-                for j, x in enumerate(exprs):
-                    v = r.eval(x, c, s, e)
-                    if self.dtype == torch.float16 and bool((v[v.isfinite()].abs() > 65504).any()):
-                        raise ValueError(f"target {self.names[j]} has values past float16's 65504; "
-                                         'use dtype="float32" or "bfloat16"')
-                    y[int(self._boff[a]) + p:int(self._boff[a]) + q, j] = v.to(self.dtype)
+        from . import _gpu_vt
+
+        r._model_grid = True
+        try:
+            _gpu_vt.model_check(r, exprs, np.arange(len(sizes)), np.zeros(len(sizes), dtype=np.int64),
+                                sizes.astype(np.int64), True)
+            for a in range(len(sizes) if exprs else 0):
+                # the bins of the chromosome, _MAX_BINS at a time
+                for p in range(0, int(nb[a]), _MAX_BINS):
+                    q = min(int(nb[a]), p + _MAX_BINS)
+                    c, s, e, _ = r.bins(torch.full((1,), a, dtype=torch.int64, device=r.device),
+                                        torch.full((1,), p * self.binsize, dtype=torch.int64, device=r.device),
+                                        torch.full((1,), min(int(sizes[a]), q * self.binsize), dtype=torch.int64,
+                                                   device=r.device), self.binsize)
+                    for j, x in enumerate(exprs):
+                        v = r.eval(x, c, s, e)
+                        if self.dtype == torch.float16 and bool((v[v.isfinite()].abs() > 65504).any()):
+                            raise ValueError(f"target {self.names[j]} has values past float16's 65504; "
+                                             'use dtype="float32" or "bfloat16"')
+                        y[int(self._boff[a]) + p:int(self._boff[a]) + q, j] = v.to(self.dtype)
+        finally:
+            r._model_runs.clear()
         self._y = y
         # what the targets were computed from is not needed for batches: the source tracks, the
         # one-byte genome a sequence target read (kept below if seq="uint8"), filters, masks

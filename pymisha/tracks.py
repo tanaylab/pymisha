@@ -33,8 +33,14 @@ from urllib.parse import urlparse
 import numpy as np
 import pandas as pd
 
-from . import _shared
-from ._db_trash import _gdb_staging_name, _gdb_trash, _gdb_trash_sweep_old
+from . import _shared, _vt_edits
+from ._db_trash import (
+    _gdb_staging_name,
+    _gdb_trash,
+    _gdb_trash_sweep_old,
+    _namespace_publication_lock,
+    _publication_locks,
+)
 from ._log import PymishaWarning, get_logger, user_stacklevel
 from ._name_validation import validate_dotted_name
 from ._safe_pickle import restricted_load, restricted_loads
@@ -320,6 +326,13 @@ def _resolve_vtracks_for_cpp_expr(expr: str, caller: str) -> dict | None:
     if not used_vtracks:
         return None
 
+    computed = sorted(vt for vt in used_vtracks if _shared._VTRACKS[vt].get("kind") in ("model", "function"))
+    if computed:     # left for the Python path by _model_vt.prepared
+        raise NotImplementedError(
+            f"{caller}: virtual track(s) {computed} on a model or function source cannot be "
+            "written where the shifted iterator intervals overlap. Workaround: materialise the "
+            "values with gextract and write them via gtrack_create_sparse / gtrack_create_dense."
+        )
     if not _can_vtracks_use_cpp(used_vtracks):
         bad = sorted(used_vtracks)
         raise NotImplementedError(
@@ -2375,6 +2388,25 @@ def _at_gwd(gwd: str | None):
         _set_gwd(cur)
 
 
+def _recover_writer_backups(names: list[str], finals: list[Path], root: str | None) -> list[Path]:
+    # Old tracks a writer killed during its swap left under their hidden names: back in
+    # place if the track is missing, removed at the end of this write otherwise
+    stale: list[Path] = []
+    put_back = []
+    for name, final in zip(names, finals, strict=True):
+        pattern = glob.escape(str(final.parent / f".{final.name}.replaced.")) + "*"
+        for aside in map(Path, glob.glob(pattern)):
+            if os.path.lexists(final):
+                stale.append(aside)
+            else:
+                os.rename(aside, final)
+                _shared._invalidate_dir_cache(final)
+                put_back.append(name)
+    if put_back:
+        _pm_dbreload(root, tracks=put_back)
+    return stale
+
+
 @contextlib.contextmanager
 def gtrack_writer(
     tracks: str | list[str],
@@ -2388,9 +2420,10 @@ def gtrack_writer(
 
     For values that are computed chromosome by chromosome, such as the predictions of a
     sequence model with one column per output: the block calls ``write`` once per
-    chromosome and only that chromosome is held in memory. The tracks appear together
-    when the block ends. If the block raises, no track is created and tracks that
-    were to be overwritten are left as they were.
+    chromosome and only that chromosome is held in memory. Publication starts
+    when the block ends. Each track is published by its own rename, so a reader
+    in another session can see a subset while publication is in progress.
+    A failed block or publication rolls back tracks written by this writer.
 
     The track names are relative to the directory (:func:`gdir_cd`) the writer was
     created in, wherever the block ends. ``write`` and the end of the block need the
@@ -2427,6 +2460,8 @@ def gtrack_writer(
     ValueError
         If a track exists and *overwrite* is False, a name is given twice, or
         *binsize* is not positive.
+    BlockingIOError
+        If another writer is publishing in the same tracks namespace.
 
     See Also
     --------
@@ -2465,91 +2500,120 @@ def gtrack_writer(
     root = _target_root()
     groot, gwd = _shared._GROOT, _shared._GWD     # the names are relative to the directory gwd
     finals = [_track_dir_for_create(t) for t in names]
-    # Old tracks a writer killed during its swap left under their hidden names: back in
-    # place if the track is missing, removed at the end of this write otherwise
-    stale: list[Path] = []
-    put_back = []
-    for name, final in zip(names, finals, strict=True):
-        pattern = glob.escape(str(final.parent / f".{final.name}.replaced.")) + "*"
-        for aside in map(Path, glob.glob(pattern)):
-            if os.path.lexists(final):
-                stale.append(aside)
-            else:
-                os.rename(aside, final)
-                _shared._invalidate_dir_cache(final)
-                put_back.append(name)
-    if put_back:
-        _pm_dbreload(root, tracks=put_back)
-    for name, final in zip(names, finals, strict=True):
-        if not (overwrite and os.path.lexists(final)):
-            _ensure_track_absent(name)
+    interval_paths = [Path(_shared._names_dir()) / f"{name.replace('.', '/')}.interv" for name in names]
+    parents = {f.parent for f in finals}
+    locks = [_namespace_publication_lock(final) for final in finals]
+    for interval_path in interval_paths:
+        lock = _namespace_publication_lock(interval_path)
+        if os.access(lock.parent, os.W_OK):
+            locks.append(lock)
+    with _shared._with_umask():
+        for parent in parents:
+            parent.mkdir(parents=True, exist_ok=True)
+        with _publication_locks(locks):
+            _recover_writer_backups(names, finals, root)
+            for name, final in zip(names, finals, strict=True):
+                if not (overwrite and os.path.lexists(final)):
+                    _ensure_track_absent(name)
 
     staging = [f.parent / _gdb_staging_name(f.name) for f in finals]
-    asides = [f.parent / f".{f.name}.replaced.{os.getpid()}" for f in finals]
-    swapped: list[int] = []   # the tracks whose old directory is out of the way
-    try:
-        with _shared._with_umask():   # database writes carry misha's permissions
-            for parent in dict.fromkeys(f.parent for f in finals):
-                parent.mkdir(parents=True, exist_ok=True)
-            for stage_dir in staging:
-                stage_dir.mkdir()
-        writer = _TrackWriter(names, staging, binsize, groot)
-        yield writer
-        if groot != _shared._GROOT:
-            names_shown = ", ".join(names)
-            raise ValueError(f"the gtrack_writer block ended while the working database is "
-                             f'{_shared._GROOT or "not set"}, not the writer\'s database {groot}: the '
-                             f"track{'s' if len(names) > 1 else ''} {names_shown} "
-                             f"{'were' if len(names) > 1 else 'was'} not created. End the block while "
-                             f"{groot} is the working database")
-        # read here, so that the block can fill in values it computes while writing
-        track_attrs: list[dict[str, str]] = []
-        for t in names:
-            of_track = {a: (v.get(t) if isinstance(v, dict) else v) for a, v in (attrs or {}).items()}
-            track_attrs.append({a: str(v) for a, v in of_track.items() if v is not None})
-        with _shared._with_umask():
-            writer._fill_unwritten()
-            for i, (name, stage_dir) in enumerate(zip(names, staging, strict=True)):
-                created_by = f'gtrack_writer("{name}", binsize={binsize})'
-                _write_created_attrs_at_path(stage_dir, description, created_by, track_attrs[i])
-                _fsync_tree(stage_dir)
-            for i, (stage_dir, final) in enumerate(zip(staging, finals, strict=True)):
-                if os.path.lexists(final):
-                    os.rename(final, asides[i])
-                swapped.append(i)
-                os.rename(stage_dir, final)
-                _fsync_dir(final.parent)
-                _shared._invalidate_dir_cache(final)
-            with _at_gwd(gwd):
-                _pm_dbreload(root, tracks=names)
-                if _db_is_indexed(root):
-                    for name in names:
-                        _index_created_track(name, remove_old=True)
-                    _pm_dbreload(root, tracks=names)
-    except BaseException:
-        # BaseException: an interrupt must not leave part of the tracks behind either
-        for stage_dir in staging:
-            if stage_dir.exists():
-                _gdb_trash(stage_dir, async_unlink=True)
-        for i in swapped:
-            if os.path.lexists(finals[i]):
-                _gdb_trash(finals[i], async_unlink=True)
-            if os.path.lexists(asides[i]):
-                os.rename(asides[i], finals[i])
-            _shared._invalidate_dir_cache(finals[i])
-        if swapped and groot == _shared._GROOT:
-            try:
+    asides = [f.parent / f".{f.name}.replaced.{os.getpid()}.{secrets.token_hex(4)}" for f in finals]
+    publishing: dict[int, os.stat_result] = {}
+    with contextlib.ExitStack() as publication:
+        try:
+            with _shared._with_umask():   # database writes carry misha's permissions
+                for stage_dir in staging:
+                    stage_dir.mkdir()
+            writer = _TrackWriter(names, staging, binsize, groot)
+            yield writer
+            if groot != _shared._GROOT:
+                names_shown = ", ".join(names)
+                raise ValueError(f"the gtrack_writer block ended while the working database is "
+                                 f'{_shared._GROOT or "not set"}, not the writer\'s database {groot}: the '
+                                 f"track{'s' if len(names) > 1 else ''} {names_shown} "
+                                 f"{'were' if len(names) > 1 else 'was'} not created. End the block while "
+                                 f"{groot} is the working database")
+            # read here, so that the block can fill in values it computes while writing
+            track_attrs: list[dict[str, str]] = []
+            for t in names:
+                of_track = {a: (v.get(t) if isinstance(v, dict) else v) for a, v in (attrs or {}).items()}
+                track_attrs.append({a: str(v) for a, v in of_track.items() if v is not None})
+            with _shared._with_umask():
+                writer._fill_unwritten()
+                for i, (name, stage_dir) in enumerate(zip(names, staging, strict=True)):
+                    created_by = f'gtrack_writer("{name}", binsize={binsize})'
+                    _write_created_attrs_at_path(stage_dir, description, created_by, track_attrs[i])
+                    _fsync_tree(stage_dir)
+                publication.enter_context(_publication_locks(locks))
                 with _at_gwd(gwd):
-                    _pm_dbreload(root, tracks=[names[i] for i in swapped])
-            except Exception:
-                _logger.warning("could not reload the database after a failed write of %s",
-                                names, exc_info=True)
-        raise
-    for aside in [a for a in asides if os.path.lexists(a)] + stale:
-        if aside.is_symlink():   # a track that is a link is replaced as the link itself
-            aside.unlink()
-        else:
-            _gdb_trash(aside, async_unlink=True)
+                    stale = _recover_writer_backups(names, finals, root)
+                    intervals = set(_pymisha.pm_interv_names())
+                    for name, final, interval_path in zip(names, finals, interval_paths, strict=True):
+                        if (name in intervals or os.path.lexists(interval_path)
+                                or os.path.lexists(final.with_suffix(".interv"))):
+                            raise ValueError(f"Interval {name} already exists")
+                        if not overwrite and os.path.lexists(final):
+                            raise ValueError(f"Track '{name}' already exists")
+                for i, (stage_dir, final) in enumerate(zip(staging, finals, strict=True)):
+                    publishing[i] = stage_dir.lstat()
+                    if overwrite and os.path.lexists(final):
+                        os.rename(final, asides[i])
+                    try:
+                        os.rename(stage_dir, final)
+                    except OSError as exc:
+                        if not overwrite and exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+                            raise ValueError(f"Track '{names[i]}' already exists") from exc
+                        raise
+                    _fsync_dir(final.parent)
+                    _shared._invalidate_dir_cache(final)
+                with _at_gwd(gwd):
+                    _pm_dbreload(root, tracks=names)
+                    if _db_is_indexed(root):
+                        for name in names:
+                            _index_created_track(name, remove_old=True)
+                        _pm_dbreload(root, tracks=names)
+        except BaseException:
+            # BaseException: an interrupt must not leave part of the tracks behind either
+            swapped = []
+            for i, staged_stat in publishing.items():
+                final, aside = finals[i], asides[i]
+                # Another writer can publish at the same path after this rename succeeds.
+                owns_final = False
+                removed = False
+                with contextlib.suppress(FileNotFoundError):
+                    owns_final = os.path.samestat(staged_stat, final.lstat())
+                    if owns_final:
+                        removed = _gdb_trash(final, async_unlink=True)
+                restored = False
+                if os.path.lexists(aside) and (removed or not owns_final):
+                    if not os.path.lexists(final):
+                        try:
+                            os.rename(aside, final)
+                            restored = True
+                        except OSError as exc:
+                            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
+                                raise
+                    if not restored:
+                        _gdb_trash(aside, async_unlink=True)
+                if removed or restored:
+                    swapped.append(i)
+                    _shared._invalidate_dir_cache(final)
+            for stage_dir in staging:
+                if stage_dir.exists():
+                    _gdb_trash(stage_dir, async_unlink=True)
+            if swapped and groot == _shared._GROOT:
+                try:
+                    with _at_gwd(gwd):
+                        _pm_dbreload(root, tracks=[names[i] for i in swapped])
+                except Exception:
+                    _logger.warning("could not reload the database after a failed write of %s",
+                                    names, exc_info=True)
+            raise
+        for aside in [a for a in asides if os.path.lexists(a)] + stale:
+            if aside.is_symlink():   # a track that is a link is replaced as the link itself
+                aside.unlink()
+            else:
+                _gdb_trash(aside, async_unlink=True)
 
 
 def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> None:
@@ -2593,6 +2657,8 @@ def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> 
     >>> pm.gtrack_modify("dense_track", "dense_track * 2")  # doctest: +SKIP
     >>> pm.gtrack_modify("dense_track", "dense_track / 2")  # doctest: +SKIP
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     from .intervals import gintervals_all
 
     _checkroot()
@@ -2735,6 +2801,8 @@ def gtrack_smooth(
     >>> pm.gtrack_smooth("smoothed", "Test", "dense_track", 500)  # doctest: +SKIP
     >>> pm.gtrack_rm("smoothed", force=True)  # doctest: +SKIP
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     from .intervals import gintervals_all
 
     _checkroot()
@@ -2768,14 +2836,16 @@ def gtrack_smooth(
         if iter_val is None:
             iter_val = 0
 
-    vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_smooth")
+    from . import _model_vt
 
-    with _atomic_track_create(track):
-        _pymisha.pm_smooth(
-            track, str(expr), _df2pymisha(all_intervs),
-            iter_val, float(winsize), float(weight_thr),
-            int(bool(smooth_nans)), alg, vtracks_dict,
-        )
+    with _model_vt.prepared([str(expr)], all_intervs, iter_val) as iter_val:
+        vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_smooth")
+        with _atomic_track_create(track):
+            _pymisha.pm_smooth(
+                track, str(expr), _df2pymisha(all_intervs),
+                iter_val, float(winsize), float(weight_thr),
+                int(bool(smooth_nans)), alg, vtracks_dict,
+            )
 
     try:
         _pm_dbreload(_target_root(), tracks=[track])
@@ -2902,6 +2972,8 @@ def gtrack_create(
     >>> pm.gtrack_info("mixed")  # doctest: +SKIP
     >>> pm.gtrack_rm("mixed", force=True)  # doctest: +SKIP
     """
+    _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
+
     from .intervals import gintervals_all
 
     _checkroot()
@@ -2962,13 +3034,46 @@ def gtrack_create(
                 if iterator is None:
                     _check_df_vtrack_iterator([str(expr)], vts)
 
-    vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
+    from . import _model_vt
 
-    with _atomic_track_create(track):
-        _pymisha.pm_track_create_expr(
-            track, str(expr), _df2pymisha(all_intervs), iterator, _shared.CONFIG, vtracks_dict
-        )
+    parts = _model_vt.scope_pieces([str(expr)], all_intervs, iterator)
+    if parts is not None:
+        _track_create_pieces(track, str(expr), *parts)
+    else:
+        with _model_vt.prepared([str(expr)], all_intervs, iterator) as iterator:
+            vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
+            with _atomic_track_create(track):
+                _pymisha.pm_track_create_expr(
+                    track, str(expr), _df2pymisha(all_intervs), iterator, _shared.CONFIG, vtracks_dict
+                )
     _gtrack_create_finish(track, description, created_by)
+
+
+def _track_create_pieces(track: str, expr: str, pieces: list[pd.DataFrame], iterator: Any) -> None:
+    """gtrack_create's files over the scope in pieces (see _model_vt.scope_pieces): the C++
+    writer makes the files of each piece in a directory of its own, and each file is appended to
+    the track's file of its chromosome without its 4-byte header (the bin size of a Dense file,
+    -1 for a Sparse one): the file one scan of the whole scope writes."""
+    from . import _model_vt
+
+    with _atomic_track_create(track) as tmp_dir, _model_vt.in_pieces():
+        with _shared._with_umask():     # as the C++ writer makes it in a whole run
+            tmp_dir.mkdir()
+        for i, piece in enumerate(pieces):
+            piece_dir = tmp_dir / f".piece{i}"
+            with _model_vt.prepared([expr], piece, iterator) as it:
+                vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
+                _pymisha.pm_set_create_dir_override(str(piece_dir))
+                _pymisha.pm_track_create_expr(track, expr, _df2pymisha(piece), it, _shared.CONFIG, vtracks_dict)
+            for f in piece_dir.iterdir():
+                if not (tmp_dir / f.name).exists():
+                    os.rename(f, tmp_dir / f.name)
+                    continue
+                with open(f, "rb") as src, open(tmp_dir / f.name, "ab") as out:
+                    src.seek(4)
+                    shutil.copyfileobj(src, out)
+            shutil.rmtree(piece_dir)
+        _pymisha.pm_set_create_dir_override(str(tmp_dir))
 
 
 def _gtrack_create_finish(track: str, description: str, created_by: str) -> None:

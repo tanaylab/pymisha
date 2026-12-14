@@ -409,9 +409,12 @@ def _r_vtrack_checks(name: str, src: Any, func_lc: str, params: Any) -> None:
 
     is_df = isinstance(src, _pandas.DataFrame)
     is_set = isinstance(src, str) and gintervals_exists(src)
-    if not (is_df or is_set):
+    from . import _model_vt
+
+    is_computed = _model_vt.is_model(src) or callable(src)  # checked as a value source
+    if not (is_df or is_set or is_computed):
         return
-    has_values = is_df and any(c not in _NON_VALUE_COLS for c in src.columns)
+    has_values = is_computed or (is_df and any(c not in _NON_VALUE_COLS for c in src.columns))
     if func_lc in _DF_INTERVAL_FUNCS or not has_values:
         if func_lc not in _DF_INTERVAL_FUNCS:
             raise ValueError(f"Virtual track {name}: invalid function {func_lc} used with intervals")
@@ -612,6 +615,81 @@ def _vtrack_source(vtrack_name: str, cfg: dict) -> Any:
     if _is_set_source(src):
         return _load_set_source(vtrack_name, src, str(cfg.get("func", "avg")).lower())
     return src
+
+
+def _model_source_config(name: str, src: Any, func_lc: str, head: str | None,
+                         stride: int | None) -> dict[str, Any]:
+    """The registry fields of a model or function source; {} for any other source.
+
+    Checks the model's attributes, ``func``, ``head`` and ``stride``; whether ``stride`` fits the
+    output span is checked at the first ``score``, when the span is known.
+    """
+    from . import _model_vt
+
+    if not _model_vt.is_model(src):
+        if head is not None or stride is not None:
+            raise ValueError(f"Virtual track {name}: head and stride apply only to a model source")
+        if _model_vt.is_function_source(src):
+            if callable(getattr(src, "forward", None)) and callable(getattr(src, "parameters", None)):
+                raise ValueError(
+                    f"Virtual track {name}: the source is a network ({type(src).__name__}) without a "
+                    f"score method, which would be called as a function of intervals; wrap it in an "
+                    f"object with seq_len, bin_size, track_names and score(codes)")
+            if func_lc != "avg":
+                raise ValueError(f"Virtual track {name}: a function source gives one value per "
+                                 f"interval, so func must be 'avg', not '{func_lc}'")
+            return {"kind": "function"}
+        return {}
+
+    from .extract import _CPP_VALUE_FUNCS
+
+    _model_vt.check_model(src, name)
+    if func_lc not in _CPP_VALUE_FUNCS:
+        raise ValueError(f"Virtual track {name}: function {func_lc} is not supported for a model "
+                         f"source; use one of {', '.join(sorted(_CPP_VALUE_FUNCS))}")
+    heads = [str(h) for h in src.track_names]
+    if head is None:
+        if len(heads) != 1:
+            raise ValueError(f"Virtual track {name}: the model has {len(heads)} heads, pass head= "
+                             f"one of {', '.join(heads)}")
+        head = heads[0]
+    elif head not in heads:
+        raise ValueError(f"Virtual track {name}: head {head!r} is not a head of the model; "
+                         f"heads are {', '.join(heads)}")
+    if stride is None:
+        stride = getattr(src, "stride", None)
+    if stride is not None:
+        bin_size = int(src.bin_size)
+        if (isinstance(stride, (bool, _numpy.bool_)) or not isinstance(stride, numbers.Integral)
+                or stride <= 0 or stride % bin_size):
+            raise ValueError(f"Virtual track {name}: stride must be a positive multiple of the "
+                             f"model's bin_size ({bin_size}), got {stride!r}")
+        stride = int(stride)
+    return {"kind": "model", "head": head, "stride": stride}
+
+
+def _check_edits_source(name: str, src: Any, func_lc: str, kind: str | None, edits: Any,
+                        anchor: Any) -> None:
+    """Refuse ``edits`` for a source that does not read sequence, for a function that has no
+    ``edits`` parameter, and ``anchor`` without ``edits``."""
+    if edits is None:
+        if anchor != "center":
+            raise ValueError(f"Virtual track {name}: anchor applies only with edits")
+        return
+    if kind == "model":
+        return
+    if kind == "function":
+        from . import _model_vt
+
+        if not _model_vt.takes_parameter(src, "edits", default=True):
+            raise ValueError(f"Virtual track {name}: a function source with edits needs a parameter "
+                             f"named edits with a default, which takes the edits")
+        return
+    from .extract import _CPP_SEQ_FUNCS
+
+    if src is not None or func_lc not in _CPP_SEQ_FUNCS:
+        raise ValueError(f"Virtual track {name}: edits apply only to a virtual track that reads "
+                         f"sequence (src=None with a pwm, kmer, masked or potts function) or a model")
 
 
 def _infer_default_vtrack_func(src: pd.DataFrame | str | None) -> str:
@@ -841,6 +919,7 @@ def _build_unmasked_segments(
             "orig_idx": idx,
             "seg_len": v_lens,
             "base_start": v_starts,
+            "base_end": v_ends,
         })
 
     # --- With a mask: each interval minus the mask. The mask is canonic (sorted, disjoint,
@@ -892,6 +971,7 @@ def _build_unmasked_segments(
         "orig_idx": keep[row],
         "seg_len": p_end - p_start,
         "base_start": starts[row],
+        "base_end": ends[row],
     })
 
 
@@ -1434,7 +1514,7 @@ def _compute_filtered_edit_distance(
     seg_df = _build_unmasked_segments(intervals, payload_eval, filter_df)
     if seg_df is None or len(seg_df) == 0:
         return out
-    payload_eval = _with_row_subs(payload_eval, seg_df)
+    payload_eval = _with_row_edits(payload_eval, seg_df)
     payload_eval["sshift"] = 0
     payload_eval["eshift"] = 0
     segs = _df2pymisha(seg_df[["chrom", "start", "end"]])
@@ -1576,21 +1656,96 @@ def _compute_filtered_lse(
     return out
 
 
-def _with_row_subs(payload: dict[str, Any], seg_df: pd.DataFrame) -> dict[str, Any]:
+_ANCHOR_CODES = {"left": 0, "right": 1, "center": 2}
+
+
+def _edits_spec(vtrack_name: str, spec: dict[str, Any], row_edits: pd.DataFrame | None = None,
+                rows: Any = None) -> None:
+    """Replace the ``edits``, ``edits_by`` and ``anchor`` of a sequence vtrack's spec by the keys
+    the C++ sequence fetcher reads (pm_set_spec_edits): ``edit_chrom`` or ``edit_row``,
+    ``edit_start``, ``edit_end``, ``edit_seq`` and ``edit_anchor``. The literal edits of a
+    ``chrom`` table were made against the genome of ``gvtrack_create``; they are checked against
+    the current one.
+
+    A ``row`` table needs ``row_edits``, its literal edits for the query
+    (``_vt_edits.query_rows``), and ``rows``, the iterator row (0-based) of each interval that
+    is computed: C++ knows an interval by its position, so ``edit_row`` is the position in
+    ``rows`` of each edit's row, and the edits of rows that are not computed are left out.
+    Without them the query cannot apply a ``row`` table, which is an error.
+    """
+    edits = spec.pop("edits", None)
+    edits_by = spec.pop("edits_by", None)
+    anchor = spec.pop("anchor", None)
+    if edits is None or len(edits) == 0:
+        return
+    if edits_by == "row":
+        if row_edits is None or rows is None:
+            from . import _vt_edits
+
+            raise _vt_edits.rows_unsupported(vtrack_name)
+        pos = _pandas.Index(_numpy.asarray(rows, dtype=_numpy.int64)).get_indexer(
+            row_edits["row"].to_numpy(dtype=_numpy.int64))
+        at = pos >= 0
+        if at.any():
+            spec.update(edit_row=pos[at].astype(_numpy.int64),
+                        edit_start=row_edits["start"].to_numpy(dtype=_numpy.int64)[at],
+                        edit_end=row_edits["end"].to_numpy(dtype=_numpy.int64)[at],
+                        edit_seq=row_edits["seq"].astype(str)[at].tolist(),
+                        edit_anchor=_ANCHOR_CODES.get(anchor, 0))
+        return
+    from .intervals import gintervals_all
+
+    genome = gintervals_all()
+    sizes = dict(zip(genome["chrom"].astype(str), genome["end"].astype(int), strict=True))
+    chroms = edits["chrom"].astype(str).to_numpy()
+    starts = edits["start"].to_numpy(dtype=_numpy.int64)
+    ends = edits["end"].to_numpy(dtype=_numpy.int64)
+    missing = sorted(set(chroms) - sizes.keys())
+    if missing:
+        raise ValueError(
+            f"Virtual track {vtrack_name}: edits on chromosomes that are not in the genome: {', '.join(missing[:5])}")
+    size = _numpy.array([sizes[c] for c in chroms], dtype=_numpy.int64)
+    if (starts < 0).any() or (ends > size).any():
+        raise ValueError(f"Virtual track {vtrack_name}: an edit is not inside its chromosome in the current genome")
+    spec.update(edit_chrom=chroms.tolist(), edit_start=starts, edit_end=ends,
+                edit_seq=edits["seq"].astype(str).tolist(), edit_anchor=_ANCHOR_CODES.get(anchor, 0))
+
+
+def _with_row_edits(payload: dict[str, Any], seg_df: pd.DataFrame) -> dict[str, Any]:
     """*payload* for scoring the parts in *seg_df*.
 
-    gextract_variants hands a sequence vtrack one substitution per iterator
-    interval (``row_subs``: positions and base codes); each unmasked part is
-    scored with its interval's substitution.
+    With edits by row (a library, or the substitutions of gextract_variants) each unmasked
+    part is scored with the edits of its interval's row. A vtrack with edits anchors a
+    length-changing edit on the piece its iterator interval reads, so each part is given its
+    interval (after the shifts) too.
     """
-    row_subs = payload.get("row_subs")
-    if row_subs is None:
+    by_row = payload.get("edit_row") is not None
+    if not by_row and payload.get("edit_chrom") is None:
         return payload
-    out = {k: v for k, v in payload.items() if k != "row_subs"}
-    idx = seg_df["orig_idx"].to_numpy(dtype=_numpy.int64)
-    out["sub_pos"] = row_subs[0][idx]
-    out["sub_base"] = row_subs[1][idx]
+    out = dict(payload)
+    if by_row:
+        out["edit_row_of"] = seg_df["orig_idx"].to_numpy(dtype=_numpy.int64)
+    # a part is read in the piece of its iterator interval
+    out["piece_start"] = seg_df["base_start"].to_numpy(dtype=_numpy.int64)
+    out["piece_end"] = seg_df["base_end"].to_numpy(dtype=_numpy.int64)
     return out
+
+
+def _substitution_spec(pos: Any, base: Any) -> dict[str, Any]:
+    """The spec keys (as :func:`_edits_spec` writes them) that give interval i the base
+    ``base[i]`` (0..3 = A, C, G, T; negative for none) at position ``pos[i]``: one edit of one
+    base per such interval, addressed by the interval's position, which takes the case of the
+    base it replaces. Empty when no interval has one."""
+    pos = _numpy.asarray(pos, dtype=_numpy.int64)
+    base = _numpy.asarray(base, dtype=_numpy.int64)
+    if (base > 3).any():
+        raise ValueError(f"Invalid substituted base code {int(base.max())}")
+    at = _numpy.flatnonzero(base >= 0)
+    if not len(at):
+        return {}
+    return {"edit_row": at, "edit_start": pos[at], "edit_end": pos[at] + 1,
+            "edit_seq": _numpy.array(list("ACGT"), dtype=object)[base[at]].tolist(), "edit_anchor": 0,
+            "edit_ref_case": True}
 
 
 def _compute_filtered_segment_logsumexp(
@@ -1604,7 +1759,7 @@ def _compute_filtered_segment_logsumexp(
     if seg_df is None or len(seg_df) == 0:
         return out
 
-    payload_seg = _with_row_subs(dict(payload_eval), seg_df)
+    payload_seg = _with_row_edits(dict(payload_eval), seg_df)
     payload_seg["sshift"] = 0
     payload_seg["eshift"] = 0
     seg_vals = _numpy.asarray(
@@ -1674,7 +1829,7 @@ def _compute_filtered_max_pos_by_score(
     if seg_df is None or len(seg_df) == 0:
         return out
 
-    payload_pos = _with_row_subs(dict(payload_eval), seg_df)
+    payload_pos = _with_row_edits(dict(payload_eval), seg_df)
     payload_pos["sshift"] = 0
     payload_pos["eshift"] = 0
     seg_intervals = _df2pymisha(seg_df[["chrom", "start", "end"]])
@@ -1949,6 +2104,8 @@ def _compute_vtrack_values(
     vtrack_name: str,
     intervals: pd.DataFrame,
     subs: tuple[np.ndarray, np.ndarray] | None = None,
+    row_edits: pd.DataFrame | None = None,
+    rows: Any = None,
 ) -> Any:
     """
     Compute values for a virtual track.
@@ -1960,15 +2117,23 @@ def _compute_vtrack_values(
     4. Mapping results back to original intervals
 
     *subs* (gextract_variants) gives one substitution per interval, as
-    positions and base codes (0..3 = A, C, G, T; -1 = none), applied to the
-    sequence while a sequence vtrack scores that interval. Other vtracks do
-    not read the sequence and ignore it.
+    positions and base codes (0..3 = A, C, G, T; ``_model_vt.NO_SUB`` = none): a sequence
+    vtrack scores each interval with that one-base edit (:func:`_substitution_spec`). Other
+    vtracks do not read the sequence and ignore it.
+
+    *row_edits* and *rows* (gextract) are for a virtual track whose edits address rows of the
+    iterator: the literal edits of the query (``_vt_edits.query_rows``) and the iterator row
+    (0-based) of each interval.
 
     Returns numpy array of computed values (one per interval).
     """
     vtrack_config = _shared._VTRACKS.get(vtrack_name)
     if vtrack_config is None:
         return None
+    if vtrack_config.get("kind") in ("model", "function"):
+        from ._model_vt import frame_values
+
+        return frame_values(vtrack_name, vtrack_config, intervals, rows=rows)
 
     # Handle dim parameter: project 2D intervals to 1D
     dim = vtrack_config.get("dim")
@@ -2000,9 +2165,9 @@ def _compute_vtrack_values(
         payload['pssm'] = payload['pssm'].to_numpy(dtype=float, copy=False)
 
     func = str(payload.get("func", "avg")).lower()
-    row_subs = None
+    _edits_spec(vtrack_name, payload, row_edits, rows)
     if subs is not None and payload.get("src") is None:
-        row_subs = (_numpy.asarray(subs[0], dtype=_numpy.int64), _numpy.asarray(subs[1], dtype=_numpy.int64))
+        payload.update(_substitution_spec(*subs))
 
     filter_df = payload.get("filter")
     if filter_df is None or (isinstance(filter_df, _pandas.DataFrame) and len(filter_df) == 0):
@@ -2013,8 +2178,6 @@ def _compute_vtrack_values(
             payload_eval.pop("filter_key", None)
             payload_eval.pop("filter_stats", None)
             return _compute_global_percentile_unfiltered(intervals, payload_eval, func)
-        if row_subs is not None:
-            payload["sub_pos"], payload["sub_base"] = row_subs
         return _pymisha.pm_vtrack_compute(
             payload,
             _df2pymisha(intervals),
@@ -2025,8 +2188,6 @@ def _compute_vtrack_values(
     payload_eval.pop("filter", None)
     payload_eval.pop("filter_key", None)
     payload_eval.pop("filter_stats", None)
-    if row_subs is not None:
-        payload_eval["row_subs"] = row_subs
 
     if payload.get("src_df") is not None and (func in _VALUE_DF_PY_FUNCS or func == "neighbor.count"):
         return _compute_value_df_vtrack(intervals, payload_eval, filter_df)
@@ -2097,7 +2258,7 @@ def _compute_vtrack_values(
     if seg_df is None or len(seg_df) == 0:
         return out
 
-    payload_eval = _with_row_subs(payload_eval, seg_df)
+    payload_eval = _with_row_edits(payload_eval, seg_df)
     payload_eval["sshift"] = 0
     payload_eval["eshift"] = 0
     seg_vals = _numpy.asarray(
@@ -2188,11 +2349,16 @@ def _compute_vtrack_values(
 
 def gvtrack_create(
     vtrack_name: str,
-    src: pd.DataFrame | str | None,
+    src: Any,
     func: str | None = None,
     params: float | str | dict[str, Any] | None = None,
     sshift: int = 0,
     eshift: int = 0,
+    *,
+    head: str | None = None,
+    stride: int | None = None,
+    edits: pd.DataFrame | None = None,
+    anchor: str | None = "center",
     **kwargs: Any,
 ) -> None:
     """
@@ -2209,7 +2375,7 @@ def gvtrack_create(
     vtrack_name : str
         Name for the virtual track. If a virtual track with this name
         already exists, it is silently overwritten.
-    src : str, pandas.DataFrame, or None
+    src : str, pandas.DataFrame, model, callable, or None
         Source for the virtual track. Can be:
 
         - A track name (str) -- any track in the database (dense, sparse,
@@ -2225,6 +2391,65 @@ def gvtrack_create(
           ``'pwm.count'``, ``'potts'``, ``'potts.max'``, ``'potts.count'``,
           ``'kmer.count'``, ``'kmer.frac'``, ``'masked.count'``,
           ``'masked.frac'``).
+        - A sequence model -- an object with ``seq_len`` (input window in
+          bp), ``bin_size`` (bp per output bin), ``track_names`` (the head
+          names) and ``score(codes)``, which takes ``(n, seq_len)`` int8 base
+          codes (0..3 = A, C, G, T; 4 = any other base or past a chromosome
+          end, as ``gseq_extract_edited`` writes them) and
+          returns ``(n, bins, len(track_names))`` floats for the central
+          ``bins * bin_size`` bp, starting ``(seq_len - bins * bin_size) // 2``
+          bp into the window. With an even ``bins`` the window's centre is a
+          bin boundary; with an odd one the middle bin starts at the centre
+          minus ``bin_size // 2``. ``score`` must handle 4 itself: a
+          lookup such as ``np.eye(4)[codes]`` fails on it, ``np.eye(5)[codes][..., :4]``
+          gives N an all-zero column. ``score``
+          may instead return a dict by head name: ``(n, bins)`` for a
+          profile head, ``(n,)`` for a head with one value per window,
+          which every output bin of the window carries (a model whose heads
+          all have one value has one output bin of ``bin_size`` bp). If
+          ``score`` has a parameter named ``heads`` that can be passed by
+          keyword (``**kwargs`` alone does not count), it is given the names of the heads the query
+          reads, in ``track_names`` order: an array must hold exactly those
+          heads, in that order; a dict must hold them and any other keys are
+          ignored. To learn the bin count, ``score`` is called on one all-N
+          window, with every head (and ``heads=`` listing all of them when
+          ``score`` takes it), once per model object that can be weakly
+          referenced (others: on every query; two first queries running at
+          once may both call it); the call is repeated when ``seq_len``,
+          ``bin_size`` or ``track_names`` change. The head is kept by name,
+          and ``stride`` is checked against ``bin_size`` on every query. Optional attributes: ``stride`` (bp),
+          ``batch_size`` (most windows per ``score`` call, default 64) and
+          ``cache_key`` (any hashable value; with it the model's outputs
+          are kept for the session, see Notes). The
+          model's output bins act as a value source; ``func`` is one of the
+          value-source functions and reduces the values as ``score``
+          returned them (``value_scale`` is not read, so ``avg`` of a log
+          head is the mean of the logs, the log of the geometric mean).
+          With no iterator a query iterates the model's ``bin_size``. A
+          query that needs more than 20,000,000 output bins of one head is
+          refused, except in ``gtrack_create`` and ``gscreen`` without
+          ``device=``, which then run in pieces; not for a virtual track
+          with a filter or iterator intervals that overlap after the shifts,
+          and each iterator interval (or bin of a bin-size iterator) must
+          fit under the cap alone. A statistic over rows in the expression,
+          such as ``np.mean(START)``, is over the batch of rows evaluated at
+          once (``CONFIG['eval_buf_size']``), never the whole query, and a
+          query in pieces starts new batches at each piece.
+        - A function ``f(intervals)`` returning one float per row of
+          ``intervals`` (``chrom``, ``start``, ``end``, after ``sshift`` and
+          ``eshift``), as a 1D array, a Series or a one-column DataFrame, in
+          row order. It may be called several times per query, each time
+          on a subset of the rows, so the value of each interval must not
+          depend on the other rows. ``func`` must be omitted or ``'avg'``.
+          In :func:`gextract_variants` the function also needs a parameter
+          named ``variants`` with a default (see there).
+
+        When iterator intervals overlap after ``sshift`` and ``eshift``,
+        each one gets its own windows (a model) or its own row (a function)
+        and the query is evaluated in Python, in one process; a model's
+        ``func`` is then one of avg, mean, sum, min, max, nearest, stddev,
+        std, first, last, exists and size, and a filter is not supported
+        for a model.
     func : str, optional
         Aggregation function to apply. When omitted, defaults to ``'avg'``
         for a track or value-bearing source and to ``'distance'`` for an
@@ -2291,6 +2516,36 @@ def gvtrack_create(
     eshift : int, default 0
         Shift added to the end coordinate of each iterator interval
         before the virtual track function is evaluated.
+    head : str, optional
+        Model source only: the name of the head (from the model's
+        ``track_names``) the virtual track reads. Required when the model
+        has more than one head.
+    stride : int, optional
+        Model source only: the step in bp between the output spans of
+        successive windows; a positive multiple of the model's ``bin_size``
+        and no larger than its output span. Defaults to the model's
+        ``stride`` attribute, else the whole output span.
+    edits : pandas.DataFrame, optional
+        Edits of the genome, applied to the sequence the virtual track
+        reads: a table made by the ``gseq_edit_*`` functions (several joined
+        with ``pandas.concat``). For a sequence virtual track (``src=None``
+        with a pwm, edit distance, kmer, masked or potts function), a
+        model, or a function source that has an ``edits`` parameter (it
+        applies them itself; see Notes). The table has one of two forms:
+
+        - with a ``chrom`` column, edits of the genome, as the builders
+          return for intervals (``pm.gseq_edit_shuffle(sites, k=2)``);
+        - with a ``row`` column and no ``chrom``, a library: each edit
+          belongs to one row of the query's iterator, as the builders
+          return with ``row=``.
+
+        See Notes.
+    anchor : {"center", "left", "right"} or None, default "center"
+        Only with ``edits``. For edits that change the length (insertions,
+        deletions, transplants of another length): the position of each
+        piece of sequence the virtual track reads that stays in place, as
+        in :func:`gseq_extract_edited` (whose default is ``"left"``).
+        ``None`` makes every edit keep the length instead. See Notes.
     **kwargs
         Additional keyword arguments, depending on ``func``:
 
@@ -2403,6 +2658,165 @@ def gvtrack_create(
     ``'potts.max.pos'`` can select **different anchors**. This matches the pwm
     family exactly and is inherited on purpose rather than fixed on one side.
 
+    **Edits.** With ``edits``, the virtual track reads the genome with the
+    edits applied, so one :func:`gextract` puts a value next to the same
+    value on an edited genome (``["pred", "pred_ko", "pred_ko - pred"]``).
+    Positions are chromosome coordinates on the plus strand; a ``strand``
+    column of the table is not interpreted. Edits of one chromosome (or one
+    row) must not overlap, by the rule of :func:`gseq_extract_edited`: an
+    insertion at the start of another edit is allowed and comes first, and
+    insertions at one position keep the order of the table. The bases an
+    edit writes are A, C, G, T or N, in either case; any other character is
+    a ``ValueError``.
+
+    A ``chrom`` table is turned into the bases it writes when the virtual
+    track is created, against the genome of that moment: transplant sources
+    and reverse complements are read, and shuffles are drawn once, so every
+    window and every query of the virtual track sees the same bases. Shuffle
+    edits need torch. A seeded shuffle writes the bases
+    :func:`gseq_extract_edited` writes for the same table with
+    ``device="cpu"`` (on another device its draws differ). A shuffle
+    without a seed is drawn anew by each ``gvtrack_create``, so two virtual
+    tracks made from one such table read different bases; a warning says
+    so. Give ``seed=`` to :func:`gseq_edit_shuffle` when several virtual
+    tracks should read the same edited genome.
+
+    An edit that keeps the length (as many bases written as replaced) writes
+    each base in the case of the reference base it replaces, so
+    ``'masked.count'`` and ``'masked.frac'`` see the same mask. The bases of
+    an edit that changes the length are upper case.
+
+    A function source applies the edits itself: pymisha cannot know what a
+    function reads. The function must have a parameter named ``edits`` with
+    a default (``ValueError`` otherwise) and is called as
+    ``f(intervals, edits=df)``. ``df`` holds, for each of the intervals of
+    that call, the edits whose span (an insertion: its position) meets or
+    touches it, and for an interval that meets a deletion also the edits
+    within reach of the bases removed (a deletion brings bases from past
+    the interval's far end into it), as bases: the columns ``row`` (the 0-based position of the
+    interval in ``intervals``), ``chrom``, ``start``, ``end``, ``op``
+    (``"seq"``) and ``seq`` (``seq`` in place of ``[start, end)``; an
+    insertion has ``start == end`` and a deletion an empty ``seq``). An edit
+    that meets several intervals is there once for each. This is a table
+    :func:`gseq_extract_edited` takes with ``intervals`` as its windows
+    (``pm.gseq_extract_edited(intervals, edits, anchor=anchor)``); its
+    windows must have one length, so a function called on intervals of
+    several lengths makes its own windows and gives the edits their rows.
+    ``anchor`` is passed as ``anchor=`` only to a function that has a
+    parameter of that name; with ``anchor=None`` the edits in ``df`` already
+    keep the length (and :func:`gseq_extract_edited` does not take None).
+    Without ``edits`` the function is called as ``f(intervals)``. With a row
+    table (below) each interval of a call gets the edits of its iterator
+    row that meet or touch it; ``row`` is still the interval's position in
+    that call, not the iterator row.
+
+    ``edits`` are refused for every source that
+    does not read sequence (tracks, intervals, value tables), and ``anchor``
+    is refused without ``edits``. :func:`gextract_variants` refuses an
+    expression with a virtual track that has edits. With ``device=`` (and in
+    :func:`gextract_torch`) a sequence virtual track with edits raises
+    ``NotImplementedError``; a model virtual track with edits works there.
+
+    Only what touches an edit is computed again. A sequence virtual track is
+    scanned as without edits. For a model, the windows that touch no edit
+    are those of the model without edits (scored once for all the virtual
+    tracks of a call that share the model, ``stride`` and shifts), and only
+    the windows that touch an edit are scored on the edited sequence: about
+    ``(seq_len + edit length) / stride`` windows per isolated edit.
+
+    **Edits that change the length.** The sequence a virtual track reads
+    keeps its length, so after an insertion or a deletion something has to
+    move. With ``anchor`` ``"left"``, ``"right"`` or ``"center"`` the rule of
+    :func:`gseq_extract_edited` is applied to each piece of sequence the
+    virtual track reads, and the anchor is the left end, the right end or
+    the middle of that piece. For a model a piece is one input window. For
+    the other sequence virtual tracks it is the iterator interval after
+    ``sshift`` and ``eshift``, plus what the function reads past its ends
+    (as a motif does with ``extend=True``). It follows that:
+
+    - A piece that touches no edit reads the reference, wherever the edits
+      are: an insertion upstream does not shift it.
+    - Values are reported by position in the piece. A model bin, a
+      ``'pwm.max.pos'`` or a filter is at the coordinates the same column of
+      the piece has without edits. On the anchor's side of the edit these
+      are the reference positions; beyond the edit the bases have moved by
+      the length change.
+    - Neighbouring pieces each anchor on themselves. On a bin-size iterator
+      the values near a length-changing edit therefore do not come from one
+      coordinate system; for a single picture of the locus use one interval
+      (or, for a model, one window) that holds it.
+
+    With ``anchor=None`` nothing moves: an edit that replaces ``[s, e)`` by
+    ``m`` bases writes over ``[s, s + max(e - s, m))``. An insertion of
+    ``k`` bases overwrites the ``k`` bases after it, and a deletion of ``k``
+    bases is filled by the ``k`` bases that follow it (N past the chromosome
+    end). These widened spans must not overlap.
+
+    **Row tables (libraries).** In a table with ``row`` and no ``chrom``,
+    ``row`` is the 0-based position of a row of the query's iterator
+    intervals, as the ``gseq_edit_*`` functions number rows, and positions
+    are coordinates on that row's chromosome. Each iterator row is read with
+    its own edits only, so repeated rows (``pm.gintervals_repeat(peaks, 20)``)
+    carry many edited versions of one locus. The ``intervalID`` of
+    :func:`gextract` is 1-based: the edits of row ``r`` are in the rows
+    with ``intervalID == r + 1``.
+
+    A model virtual track with a row table is evaluated row by row in
+    Python in one process, also when the rows do not overlap: its ``func``
+    is then one of avg, mean, sum, min, max, nearest, stddev, std, first,
+    last, exists and size, and a ``filter`` on it raises
+    ``NotImplementedError``. The other sequence virtual tracks keep all
+    their functions and filters.
+
+    A row table is checked at each query. The iterator must be an intervals
+    DataFrame and the query's intervals must be that DataFrame itself
+    (``pm.gextract(expr, lib, iterator=lib)``) or one with the same rows in
+    the same order, so that the scan visits exactly the iterator's rows;
+    every ``row`` must be one of them. Only :func:`gextract` applies a row
+    table, and not with ``device=``: every other function raises
+    ``ValueError`` (the functions that merge their scope such as
+    :func:`gsummary`, :func:`gquantiles`, :func:`gdist` and :func:`gscreen`,
+    the functions built on :func:`gextract` such as :func:`gextract_matrix`,
+    and :func:`gtrack_create`). A row's chromosome is known only at the query,
+    so the table is turned into bases then: bases that are not A, C, G, T
+    or N and overlapping edits of a row are reported at the query. The seed
+    of a shuffle without one is fixed when the virtual track is created;
+    the bases are drawn at each query from that seed, so the same iterator
+    always gives the same bases (and another virtual track made from the
+    same unseeded table gives others). Edits that lie far from the row they
+    address give a warning, as they usually mean rows numbered wrongly; a
+    row with a deletion gets none, as the deletion can bring far edits into
+    what the row reads. A file written with ``file=`` has no ``intervalID``
+    column; its rows are in the order of the result returned without
+    ``file=``.
+
+    **The cache of model outputs.** A model with a ``cache_key`` attribute
+    has its outputs kept in host memory for the session, per window and
+    head, by the window's base codes (edited or not). A later query scores
+    only the windows whose sequence was not scored before for the heads it
+    reads: another ``func``, shifts or iterator over the same windows, or
+    one more edited genome over the same loci, costs forward passes only
+    for what is new. Only the heads a query reads are stored, so a query
+    of another head scores the windows again, once. With a ``cache_key``
+    the outputs are moved to host memory, and with ``device=`` back to the
+    device: a model that returns tensors on a GPU saves that round trip
+    only without a ``cache_key``.
+    ``cache_key`` is any hashable value and is read at every query. It must
+    change whenever the output for given codes would change: another
+    checkpoint, reverse-complement averaging switched on or off, another
+    precision, and also weights changed in place (fine-tuning the same
+    object). Two models with equal ``cache_key``, ``seq_len`` and
+    ``bin_size`` share entries. A model without ``cache_key`` is not cached.
+
+    ``CONFIG["model_cache_size"]`` is approximately the memory the cache
+    may take, in bytes: the arrays held plus an estimate of 450 bytes per
+    window and head for the keys and the bookkeeping. 1 GB by default; a
+    whole number, also as a float (``1e9``). The least recently used
+    entries go first. A lower value takes effect at the next query of a
+    model; 0 switches the cache off and empties it then. :func:`gvtrack_cache_clear` empties it. Queries run in pieces
+    (:func:`gtrack_create` and :func:`gscreen` over 20,000,000 output bins)
+    neither read nor fill it.
+
     Returns
     -------
     None
@@ -2411,10 +2825,17 @@ def gvtrack_create(
     ------
     ValueError
         If the filter source is invalid or refers to a non-intervals-type
-        track.
+        track, or if ``head``, ``stride`` or ``func`` does not fit a model or
+        function source, or if ``edits`` or ``anchor`` is not accepted (see
+        Notes).
+    ImportError
+        For shuffle edits without torch.
 
     See Also
     --------
+    gvtrack_cache_clear : Empty the session cache of model outputs.
+    gseq_extract_edited : The edited sequence itself, as a tensor.
+    gseq_edit_shuffle, gseq_edit_implant, gintervals_repeat : Make edits and library rows.
     gvtrack_info : Retrieve the configuration of a virtual track.
     gvtrack_iterator : Override iterator shifts for a virtual track.
     gvtrack_iterator_2d : Set 2D iterator shifts for a virtual track.
@@ -2454,6 +2875,57 @@ def gvtrack_create(
 
     >>> pm.gvtrack_create("cg_count", None, func="kmer.count",
     ...                   kmer="CG", strand=1)
+
+    A model as the source, here a toy one that returns the GC content of
+    each 16 bp bin, and the same model on a genome where two sites are
+    replaced by A's. One query gives the prediction, the prediction on the
+    edited genome and the effect of the edits:
+
+    >>> class GcModel:
+    ...     seq_len, bin_size, track_names = 64, 16, ["gc"]
+    ...     cache_key = "gc-example"     # outputs are kept for the session
+    ...     def score(self, codes):      # (n, 64) codes -> (n, 2 bins, 1 head)
+    ...         gc = (codes == 1) | (codes == 2)
+    ...         return gc[:, 16:48].reshape(len(codes), 2, 16).mean(axis=2)[:, :, None]
+    >>> model = GcModel()
+    >>> sites = pm.gintervals("1", [1008, 5008], [1024, 5024])
+    >>> ko = pm.gseq_edit_implant(sites, "A" * 16)     # a table with chrom: edits of the genome
+    >>> pm.gvtrack_create("pred", model)
+    >>> pm.gvtrack_create("pred_ko", model, edits=ko)
+    >>> peaks = pm.gintervals("1", [992, 4992, 8000], [1040, 5040, 8048])
+    >>> res = pm.gextract(["pred", "pred_ko", "pred_ko - pred"], peaks, iterator=peaks)
+    >>> res[["start", "pred", "pred_ko", "pred_ko - pred"]]
+       start      pred   pred_ko  pred_ko - pred
+    0    992  0.609375  0.468750       -0.140625
+    1   4992  0.609375  0.484375       -0.125000
+    2   8000  0.593750  0.593750        0.000000
+
+    The same edits under a sequence virtual track:
+
+    >>> pm.gvtrack_create("cg_ko", None, func="kmer.count", kmer="CG", strand=1, edits=ko)
+    >>> pm.gextract(["cg_count", "cg_ko"], peaks, iterator=peaks)[["cg_count", "cg_ko"]]
+       cg_count  cg_ko
+    0       4.0    2.0
+    1       1.0    1.0
+    2       1.0    1.0
+
+    Shuffled sites (torch is needed for shuffle edits):
+
+    >>> ko = pm.gseq_edit_shuffle(sites, k=2, seed=60427)                # doctest: +SKIP
+    >>> pm.gvtrack_create("pred_ko", model, edits=ko)                    # doctest: +SKIP
+
+    A library: 20 rows per peak, each with its own shuffle of 16 bp, as a
+    table with ``row``. Row ``r`` of ``lib`` has ``intervalID == r + 1`` in
+    the result:
+
+    >>> lib = pm.gintervals_repeat(peaks, 20)                            # doctest: +SKIP
+    >>> spans = lib.assign(start=lib.start + 16, end=lib.start + 32)     # doctest: +SKIP
+    >>> ed = pm.gseq_edit_shuffle(spans, row=lib.index, k=2)             # doctest: +SKIP
+    >>> pm.gvtrack_create("pred_lib", model, edits=ed)                   # doctest: +SKIP
+    >>> pm.gextract(["pred", "pred_lib", "pred_lib - pred"], lib, iterator=lib)  # doctest: +SKIP
+
+    >>> pm.gvtrack_clear()
+    >>> pm.gvtrack_cache_clear()
     """
     _checkroot()
     from .intervals import gintervals_exists
@@ -2471,7 +2943,9 @@ def gvtrack_create(
     if (isinstance(params, (tuple, _numpy.ndarray)) and len(params) == 1
             and isinstance(params[0], (int, float, _numpy.integer, _numpy.floating))):
         params = float(params[0])  # the C++ reads a number or a list, not a tuple or an array
+    model_cfg = _model_source_config(vtrack_name, src, func_lc, head, stride)
     _r_vtrack_checks(vtrack_name, src, func_lc, params)
+    _check_edits_source(vtrack_name, src, func_lc, model_cfg.get("kind"), edits, anchor)
     if func_lc in _EDIT_DISTANCE_FUNCS_MAX_EDITS or func_lc == "pwm.n_mutations":
         from .sequence import _check_max_edits
 
@@ -2494,6 +2968,7 @@ def gvtrack_create(
         'params': params,
         'sshift': sshift,
         'eshift': eshift,
+        **model_cfg,
     }
 
     # The potts family takes its whole model through `params`, the way R misha
@@ -2689,7 +3164,14 @@ def gvtrack_create(
         config["filter_key"] = None
         config["filter_stats"] = None
 
+    if edits is not None:
+        from . import _vt_edits
+
+        config.update(_vt_edits.prepare(edits, anchor, vtrack_name))
+        _vt_edits.warn_unseeded(edits, vtrack_name)
+
     _shared._VTRACKS[vtrack_name] = config
+    _shared._VTRACK_GEN += 1
 
 
 def gvtrack_ls() -> list[str]:
@@ -2757,7 +3239,11 @@ def gvtrack_info(vtrack_name: str) -> dict[str, Any]:
         ``'filter_stats'``. Additional keys (e.g., ``'pssm'``,
         ``'bidirect'``, ``'kmer'``, ``'dim'``) are present when supplied
         at creation time or via ``gvtrack_iterator`` /
-        ``gvtrack_iterator_2d``.
+        ``gvtrack_iterator_2d``. A virtual track created with ``edits=``
+        has ``'anchor'`` and ``'edits'``, a copy of its table: for edits
+        of the genome (a ``chrom`` table) the bases written, as ``chrom``,
+        ``start``, ``end`` and ``seq``; for a ``row`` table the table
+        given, with the seed drawn for its unseeded shuffles.
 
     Raises
     ------
@@ -2785,7 +3271,11 @@ def gvtrack_info(vtrack_name: str) -> dict[str, Any]:
     """
     if vtrack_name not in _shared._VTRACKS:
         raise KeyError(f"Virtual track not found: {vtrack_name}")
-    return dict(_shared._VTRACKS[vtrack_name])
+    info = dict(_shared._VTRACKS[vtrack_name])
+    info.pop("edits_by", None)      # internal: whether the edits table has chrom or row
+    if info.get("edits") is not None:
+        info["edits"] = info["edits"].copy()
+    return info
 
 
 def _shift_arg(vtrack_name: str, name: str, value: Any) -> int:
@@ -2871,6 +3361,8 @@ def gvtrack_iterator(vtrack_name: str, dim: int | None = None, sshift: int = 0, 
     if _vtrack_src_is_2d(cfg):
         raise ValueError(f"Virtual track {vtrack_name}: 1D iterator modifier cannot be used with source "
                          "that supports only 2D iterators")
+    if dim is not None and cfg.get("kind") in ("model", "function"):
+        raise ValueError(f"Virtual track {vtrack_name}: dim cannot be used with a {cfg['kind']} source")
     sshift = _shift_arg(vtrack_name, "sshift", sshift)
     eshift = _shift_arg(vtrack_name, "eshift", eshift)
     if dim is not None:
@@ -2878,6 +3370,7 @@ def gvtrack_iterator(vtrack_name: str, dim: int | None = None, sshift: int = 0, 
     cfg['sshift'] = sshift
     cfg['eshift'] = eshift
     _shared._VTRACKS[vtrack_name] = cfg
+    _shared._VTRACK_GEN += 1
 
 
 def _vtrack_src_is_2d(cfg: dict) -> bool:
@@ -2956,6 +3449,7 @@ def gvtrack_iterator_2d(
     cfg['itr_type'] = '2d'
     cfg.update(shifts)
     _shared._VTRACKS[vtrack_name] = cfg
+    _shared._VTRACK_GEN += 1
 
 
 def gvtrack_filter(vtrack_name: str, mask: pd.DataFrame | str | list[Any] | None = None, **kwargs: Any) -> None:
@@ -3078,6 +3572,7 @@ def gvtrack_filter(vtrack_name: str, mask: pd.DataFrame | str | list[Any] | None
         cfg["filter_key"] = None
         cfg["filter_stats"] = None
         _shared._VTRACKS[vtrack_name] = cfg
+        _shared._VTRACK_GEN += 1
         return
 
     filter_df = _resolve_filter_sources(mask)
@@ -3085,6 +3580,7 @@ def gvtrack_filter(vtrack_name: str, mask: pd.DataFrame | str | list[Any] | None
     cfg["filter_key"] = _filter_key(filter_df)
     cfg["filter_stats"] = _filter_stats(filter_df)
     _shared._VTRACKS[vtrack_name] = cfg
+    _shared._VTRACK_GEN += 1
     return
 
 
@@ -3130,6 +3626,7 @@ def gvtrack_rm(vtrack_name: str) -> None:
     """
     if vtrack_name in _shared._VTRACKS:
         del _shared._VTRACKS[vtrack_name]
+        _shared._VTRACK_GEN += 1
 
 
 def gvtrack_clear() -> None:
@@ -3164,6 +3661,42 @@ def gvtrack_clear() -> None:
     []
     """
     _shared._VTRACKS.clear()
+    _shared._VTRACK_GEN += 1
+
+
+def gvtrack_cache_clear() -> None:
+    """
+    Empty the session cache of model outputs.
+
+    Model virtual tracks whose model has a ``cache_key`` attribute keep the
+    model's output for each window they score in host memory, so that later
+    queries score only windows whose sequence was not scored before. This
+    call drops all of it; the virtual tracks are kept.
+
+    The cache holds approximately ``CONFIG["model_cache_size"]`` bytes at
+    most (1 GB by default; the least recently used entries go first), and
+    setting that to 0 switches it off and empties it. A model's ``cache_key`` must
+    change whenever its output for given base codes would change, also when
+    its weights are changed in place; where it did not, call this function.
+    See the Notes of :func:`gvtrack_create`.
+
+    Returns
+    -------
+    None
+
+    See Also
+    --------
+    gvtrack_create : Create a virtual track, on a model among other sources.
+    gvtrack_clear : Remove all virtual tracks.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> pm.gvtrack_cache_clear()
+    """
+    from . import _model_vt
+
+    _model_vt._CACHE.clear()
 
 
 @contextmanager
@@ -3203,6 +3736,7 @@ def gwith_vtracks() -> Iterator[None]:
     finally:
         vtracks.clear()
         vtracks.update(saved)
+        _shared._VTRACK_GEN += 1
 
 
 def gvtrack_array_slice(
@@ -3357,3 +3891,4 @@ def gvtrack_array_slice(
     cfg["kind"] = "array_slice"
     cfg["slice"] = {"slice": slice_cols, "func": func_lc, "params": params}
     _shared._VTRACKS[vtrack] = cfg
+    _shared._VTRACK_GEN += 1

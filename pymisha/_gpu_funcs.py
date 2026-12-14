@@ -72,11 +72,9 @@ def user_vars(exprs: list[str], vars: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def _scope(intervals: Any, canonic: bool) -> pd.DataFrame:
-    """The scope as a DataFrame (the whole genome for None), its strand column checked as R
-    checks it; with canonic, sorted and with overlapping and touching intervals merged, as
-    misha's aggregating functions take it."""
-    from ._shared import _canonic_scope, _check_intervals_strand
+def _scope(intervals: Any) -> pd.DataFrame:
+    """The scope as a DataFrame (the whole genome for None), with its strand column checked."""
+    from ._shared import _check_intervals_strand
     from .intervals import gintervals_all, gintervals_load
 
     if intervals is None:
@@ -86,8 +84,6 @@ def _scope(intervals: Any, canonic: bool) -> pd.DataFrame:
     if not isinstance(intervals, pd.DataFrame) or "chrom1" in intervals.columns:
         raise NotImplementedError("only 1D intervals are supported with device=")
     _check_intervals_strand(intervals)
-    if canonic and len(intervals) > 1:
-        intervals = _canonic_scope(intervals)
     return intervals
 
 
@@ -129,7 +125,7 @@ def pieces(r, exprs: list[str], intervals: Any, iterator: Any, *, canonic: bool,
     """Yield (chrom, start, end, intervalID, [values per expression]) tensors over the iterator
     intervals, in gextract's order, about _gpu._MAX_BINS intervals at a time. scanner: the
     implicit iterator of the C++ scan (see _scanner_iterator), else gextract's."""
-    scope = _scope(intervals, canonic)
+    scope = _scope(intervals)
     iterator = _iterator_arg(iterator)
     if scanner:
         iterator = _scanner_iterator(exprs, iterator)
@@ -139,7 +135,7 @@ def pieces(r, exprs: list[str], intervals: Any, iterator: Any, *, canonic: bool,
 
         _implicit_iterator(exprs)
         return
-    for c, s, e, iid in _rows(r, exprs, scope, iterator):
+    for c, s, e, iid in _rows(r, exprs, scope, iterator, canonic=canonic):
         if len(c) == 0:
             continue
         yield c, s, e, iid, [r.eval(x, c, s, e, raw=raw, user_vars=uvars) for x in exprs]

@@ -699,3 +699,180 @@ def is_intervals_source(src: Any) -> bool:
     from .vtracks import _is_set_source
 
     return isinstance(src, pd.DataFrame) or _is_set_source(src)
+
+
+# --------------------------------------------------------------------------- model and function sources
+
+# registry keys of a model or function vtrack (vtracks._model_source_config), and of a model's
+# edits (_vt_edits.prepare)
+MODEL_KEYS = {"kind", "head", "head_name", "stride", "edits", "edits_by", "anchor"}
+
+
+def _model_comps(r, grid: bool, c, s, e, ss: int, es: int):
+    """The pieces a model's bins are laid out on, from the rows (numpy chrom, start, end) and the
+    shifts: the shifted rows cut to the chromosome, merged (touching ones joined) on a bin-size
+    iterator, each its own frame on an intervals iterator; rows outside the chromosome are left
+    out. Returns (chrom, start, end, piece of each row or -1)."""
+    size = r.np_sizes[c]
+    fs, fe = s + ss, e + es
+    lo, hi = np.maximum(fs, 0), np.minimum(fe, size)
+    ok = hi > lo
+    if not grid:
+        piece = np.where(ok, np.cumsum(ok) - 1, -1)
+        return c[ok], lo[ok], hi[ok], piece
+    base = r.base.cpu().numpy()
+    gs, ge = base[c] + lo, base[c] + hi
+    order = np.argsort(gs, kind="stable")
+    order = order[ok[order]]
+    a, b, oc = gs[order], ge[order], c[order]
+    new = np.r_[True, (a[1:] > np.maximum.accumulate(b)[:-1]) | (oc[1:] != oc[:-1])] if len(a) else \
+        np.zeros(0, dtype=bool)
+    first = np.flatnonzero(new)
+    pc = oc[first]
+    ps = a[first] - base[pc]
+    pe = np.maximum.reduceat(b, first) - base[pc] if len(first) else ps
+    piece = np.full(len(c), -1, dtype=np.int64)
+    piece[order] = np.cumsum(new) - 1
+    return pc, ps, pe, piece
+
+
+def _model_plan(r, name: str, grid: bool, geometry, stride: int, pc, ps, pe):
+    """Windows of the model over the pieces (as _model_vt.prepared plans them) and where each of
+    their kept bins goes: a dense layout with each piece as its own row of bins starting at x0
+    (on the bins' grid, at or before the piece's start). Returns (windows, x0, bins per piece,
+    flat index of each kept bin, its window, its output bin)."""
+    from . import _model_vt
+
+    seq_len, bin_size, _, span = geometry
+    size = r.np_sizes[pc]
+    if grid:
+        w = _model_vt.plan_grid(pc, ps, pe, r.np_sizes, seq_len, span, stride, bin_size)
+        bc, bs, _, win, ob, _ = _model_vt.bins_of(w, span, bin_size, r.np_sizes)
+        _model_vt._check_bins(name, len(bc))
+        x0 = ps // bin_size * bin_size
+        nb = np.maximum(-(-np.minimum(pe, size // bin_size * bin_size) // bin_size) - ps // bin_size, 0)
+        # every bin of a piece inside the chromosome's whole bins is a planned bin
+        base = r.base.cpu().numpy()
+        owner, j = _model_vt._ranges(np.zeros_like(nb), nb)
+        k = np.searchsorted(base[bc] + bs, base[pc[owner]] + x0[owner] + j * bin_size)
+        return w, x0, nb, np.arange(len(k)), win[k], ob[k]
+    w, frame, b = _model_vt._frame_bins(pc, ps, pe, r.np_sizes, geometry, stride)
+    _model_vt._check_bins(name, len(b[0]))
+    _, bs, _, win, ob, g = b
+    # a frame's windows share one bin grid: that of its first window
+    first = np.searchsorted(frame, np.arange(len(pc)))
+    p0 = np.asarray(w.pred_start)[first] if len(frame) else np.zeros(len(pc), dtype=np.int64)
+    lo, hi = ps, pe      # cut to the chromosome by _model_comps
+    x0 = lo - (lo - p0) % bin_size
+    nb = -(-(hi - x0) // bin_size)
+    off = np.cumsum(nb) - nb
+    return w, x0, nb, off[g] + (bs - x0[g]) // bin_size, win, ob
+
+
+def model_check(r, exprs: list[str], c, s, e, grid: bool) -> None:
+    """Plan the model virtual tracks of exprs over all rows of a query (numpy chrom, start, end),
+    so a query over _model_vt.MAX_BINS bins is refused before the model runs, and note the virtual
+    tracks of each run (their head and edits). The plans are kept for the rows' first piece."""
+    from . import _model_vt, _shared
+
+    if not _model_vt.needs_prepare(exprs):
+        return
+    for name in _model_vt._computed_vtracks(exprs):
+        cfg = _shared._VTRACKS[name]
+        if cfg["kind"] == "model":
+            _model_run(r, name, cfg, grid, c, s, e, run=False)
+
+
+def _model_run(r, name: str, cfg: dict, grid: bool, c, s, e, run: bool = True):
+    """The plan, pieces and output of a model vtrack's model over the rows, kept in r._model_runs
+    for the query: one run per model, stride and shifts, shared by the vtracks model_check noted
+    (_model_vt.run_plan: the windows that touch an edit of a vtrack are scored again on edited
+    sequence). The output holds per vtrack the values of the planned bins, on the device.
+    Returns the run [rows, plan, output], the piece of each row and the bin size."""
+    from . import _model_vt
+
+    runs = r._model_runs
+    model = cfg["src"]
+    geometry = runs.get(("geometry", id(model)))
+    if geometry is None:
+        geometry = runs["geometry", id(model)] = _model_vt.model_geometry(model, name)
+    stride = _model_vt.resolve_stride(cfg, geometry[3], geometry[1], name)
+    ss, es = int(cfg.get("sshift") or 0), int(cfg.get("eshift") or 0)
+    key = (id(model), stride, ss, es, grid)
+    if not run:
+        runs.setdefault(("users", key), {})[name] = (
+            _model_vt.head_index(cfg, name), _model_vt.vtrack_edits(name, cfg, r.names, r.np_sizes))
+    pc, ps, pe, piece = _model_comps(r, grid, c, s, e, ss, es)
+    hit = runs.get(key)
+    if hit is None or not all(np.array_equal(a, b) for a, b in zip(hit[0], (pc, ps, pe), strict=True)):
+        runs.pop(key, None)     # release the previous piece's output first
+        hit = runs[key] = [(pc, ps, pe), _model_plan(r, name, grid, geometry, stride, pc, ps, pe), None]
+    if run and (hit[2] is None or name not in hit[2]):
+        torch = r.torch
+        plan = hit[1]
+        users = runs.get(("users", key), {})
+        if name not in users:   # not noted by model_check: scored for this vtrack alone
+            users = {name: (_model_vt.head_index(cfg, name),
+                            _model_vt.vtrack_edits(name, cfg, r.names, r.np_sizes))}
+
+        def on_device(out):
+            # a tensor stays where it is if on the device; a numpy array is copied there once
+            out = torch.from_numpy(np.ascontiguousarray(out)) if isinstance(out, np.ndarray) else out
+            return out.to(r.device)
+        hit[2] = {**(hit[2] or {}), **_model_vt.run_plan(model, plan[0], (plan[4], plan[5]), r.names,
+                                                        geometry[2], users, r.device, conv=on_device)}
+    return hit, piece, geometry[1]
+
+
+def model_vtrack(r, name: str, cfg: dict, func: str, c, s, e, s2, e2, mask):
+    """A vtrack on a model or a function (_model_vt). A function is called on the host for the
+    rows (shifted and cut) and its values copied to the device. A model's bins are reduced by
+    Resident.reduce as a dense track whose chromosomes are the pieces the bins are laid out on
+    (_model_plan), so func, shifts and partial bins follow the dense rules."""
+    import copy
+
+    from . import _model_vt
+
+    torch = r.torch
+    nan = float("nan")
+    if cfg["kind"] == "function":
+        out = torch.full((len(s),), nan, dtype=torch.float64, device=r.device)
+        idx = (s2 < e2).nonzero()[:, 0]
+        if len(idx):
+            rows = pd.DataFrame({"chrom": np.asarray(r.names, dtype=object)[c[idx].cpu().numpy()],
+                                 "start": s2[idx].cpu().numpy(), "end": e2[idx].cpu().numpy()})
+            v = _model_vt.function_values(name, _model_vt.source_function(name, cfg, rows), rows)
+            out[idx] = torch.as_tensor(v.astype(np.float32).astype(np.float64), device=r.device)
+        if mask is not None:
+            out = torch.where(r._masked(c, s2[:, None], e2[:, None], mask)[:, 0], nan, out)
+        return out
+    if func in GLOBAL_PERCENTILE_FUNCS:
+        raise NotImplementedError(f"vtrack {name}: {func} is not supported for a model source")
+    grid = getattr(r, "_model_grid", None)
+    if grid is None:
+        raise NotImplementedError(f"vtrack {name}: a model source is evaluated only over an iterator "
+                                  "of gextract_torch or GpuWindows")
+    cn, sn, en = (x.cpu().numpy() for x in (c, s, e))
+    hit, piece, bin_size = _model_run(r, name, cfg, grid, cn, sn, en)
+    (pc, _, _), (_, x0, nb, flat, _, _), res = hit
+    if not len(pc):
+        return torch.full((len(s),), nan, dtype=torch.float64, device=r.device)
+    dev = r.device
+    v = torch.full((int(nb.sum()),), nan, dtype=torch.float32, device=dev)
+
+    def ti(a):
+        return torch.as_tensor(a, device=dev)
+    v[ti(flat)] = res[name].float()
+    t = {"kind": "dense", "binsize": bin_size, "v": v, "n": ti(nb),
+         "off": ti(np.r_[0, np.cumsum(nb)])}
+    rp = copy.copy(r)       # the pieces as chromosomes: their size and genome offset from x0
+    rp.sizes = ti(r.np_sizes[pc] - x0)
+    rp.base = r.base[ti(pc)] + ti(x0)
+    k = ti(piece)
+    has = k >= 0
+    kk = k.clamp(min=0)
+    o = rp.base[kk] - r.base[c]     # x0 of each row's piece
+    s3 = torch.where(has, s2 - o, 0)
+    e3 = torch.where(has, e2 - o, 0)
+    out = rp.reduce(t, kk, s3, e3, func, _scalar(cfg.get("params")), mask, vtrack=True)
+    return out + o if func.endswith(".abs") else out     # positions back on the chromosome

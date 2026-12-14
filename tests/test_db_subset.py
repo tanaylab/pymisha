@@ -52,7 +52,7 @@ def _check(sub, before, tracks, chroms):
         pd.testing.assert_frame_equal(after[t], before[t])
     assert after["seq"] == before["seq"]
     hidden = [f for _, dirs, files in os.walk(sub) for f in dirs + files
-              if f.startswith(".") and f not in (".attributes", ".ro_attributes")]
+              if f.startswith(".") and f not in (".attributes", ".ro_attributes", ".pymisha-publish.lock")]
     assert hidden == []
 
 

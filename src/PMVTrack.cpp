@@ -23,7 +23,10 @@
 #include "GenomeTrackInMemory.h"
 #include "PMIntervalsVtrack.h"
 #include "PMTrackExpressionVars.h"
+#include <numeric>
+
 #include "GenomeSeqFetch.h"
+#include "PMSeqEdited.h"
 #include "PWMScorer.h"
 #include "PottsScorer.h"
 #include "PMPottsParams.h"
@@ -161,57 +164,80 @@ struct LastMaxScore {
 template <class Scorer>
 inline void invalidate_scorer_cache(LastMaxScore<Scorer> &s) { s.scorer.invalidate_cache(); }
 
-// Per-interval substitutions for gextract_variants, from the spec's optional
-// sub_pos / sub_base arrays (aligned to `intervals`; base 0..3 = A, C, G, T,
-// -1 = none). Empty when the spec has none.
-std::vector<SeqSubstitution> parse_substitutions(PyObject *spec, const std::vector<GInterval> &intervals) {
-    std::vector<SeqSubstitution> subs;
-    PyObject *py_pos = PyDict_GetItemString(spec, "sub_pos");
-    PyObject *py_base = PyDict_GetItemString(spec, "sub_base");
-    if (!py_pos || !py_base || py_pos == Py_None || py_base == Py_None)
-        return subs;
-    PMPY pos_arr(PyArray_FROM_OTF(py_pos, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
-    PMPY base_arr(PyArray_FROM_OTF(py_base, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
-    if (!pos_arr || !base_arr || PyArray_NDIM((PyArrayObject *)*pos_arr) != 1 ||
-        PyArray_NDIM((PyArrayObject *)*base_arr) != 1 ||
-        (size_t)PyArray_DIM((PyArrayObject *)*pos_arr, 0) != intervals.size() ||
-        (size_t)PyArray_DIM((PyArrayObject *)*base_arr, 0) != intervals.size()) {
-        PyErr_Clear();
-        TGLError("sub_pos and sub_base must be integer arrays with one entry per interval");
-    }
-    const int64_t *pos = (const int64_t *)PyArray_DATA((PyArrayObject *)*pos_arr);
-    const int64_t *base = (const int64_t *)PyArray_DATA((PyArrayObject *)*base_arr);
-    static const char BASES[4] = {'A', 'C', 'G', 'T'};
-    subs.resize(intervals.size());
-    for (size_t i = 0; i < intervals.size(); ++i) {
-        if (base[i] < -1 || base[i] > 3)
-            TGLError("Invalid substituted base code %lld", (long long)base[i]);
-        if (base[i] >= 0) {
-            subs[i].chromid = intervals[i].chromid;
-            subs[i].pos = pos[i];
-            subs[i].base = BASES[base[i]];
-        }
-    }
-    return subs;
-}
+// The bases a scorer reads past the end of its interval
+inline int64_t read_extension_of(const GenomeSeqScorer &s) { return s.read_extension(); }
+template <class Scorer>
+inline int64_t read_extension_of(const LastMaxScore<Scorer> &s) { return s.scorer.read_extension(); }
 
-// Score every interval, shifted, with subs[i] applied to the sequence while
-// interval i is scored (when subs is not empty).
+// What the reads of each interval depend on beside the genome, for a virtual track with edits
+// (the edit_* keys of the spec): the piece it is read in. The piece is the interval after its shifts plus the
+// scorer's reach, unless the spec gives piece_start / piece_end, one per interval: then the
+// intervals are the unmasked parts of iterator intervals, and these are the iterator interval
+// of each, after its shifts. Edits by row (edit_row) are those of row edit_row_of[i] for
+// interval i, or of row i without edit_row_of.
+struct RowReads {
+    PyObject *spec;
+    std::vector<int64_t> piece_start, piece_end, row_of;
+
+    RowReads(PyObject *spec, const std::vector<GInterval> &intervals)
+        : spec(spec) {
+        PyObject *py_row = PyDict_GetItemString(spec, "edit_row");
+        if (py_row && py_row != Py_None) {
+            row_of.resize(intervals.size());
+            std::iota(row_of.begin(), row_of.end(), 0);
+            PyObject *py_row_of = PyDict_GetItemString(spec, "edit_row_of");
+            if (py_row_of && py_row_of != Py_None) {
+                PMPY rows(PyArray_FROM_OTF(py_row_of, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+                if (!rows || (size_t)PyArray_SIZE((PyArrayObject *)*rows) != intervals.size()) {
+                    PyErr_Clear();
+                    TGLError("edit_row_of must be an integer array with one entry per interval");
+                }
+                const int64_t *row = (const int64_t *)PyArray_DATA((PyArrayObject *)*rows);
+                row_of.assign(row, row + intervals.size());
+            }
+        }
+        PyObject *py_start = PyDict_GetItemString(spec, "piece_start");
+        PyObject *py_end = PyDict_GetItemString(spec, "piece_end");
+        if (!py_start || !py_end || py_start == Py_None || py_end == Py_None)
+            return;
+        PMPY start_arr(PyArray_FROM_OTF(py_start, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+        PMPY end_arr(PyArray_FROM_OTF(py_end, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+        if (!start_arr || !end_arr || (size_t)PyArray_SIZE((PyArrayObject *)*start_arr) != intervals.size() ||
+            (size_t)PyArray_SIZE((PyArrayObject *)*end_arr) != intervals.size()) {
+            PyErr_Clear();
+            TGLError("piece_start and piece_end must be integer arrays with one entry per interval");
+        }
+        const int64_t *start = (const int64_t *)PyArray_DATA((PyArrayObject *)*start_arr);
+        const int64_t *end = (const int64_t *)PyArray_DATA((PyArrayObject *)*end_arr);
+        piece_start.assign(start, start + intervals.size());
+        piece_end.assign(end, end + intervals.size());
+    }
+};
+
+// Score every interval, shifted, with the edits of the spec.
 template <class Scorer>
 void score_intervals(Scorer &scorer, GenomeSeqFetch &seq, const std::vector<GInterval> &intervals,
-                     const std::vector<SeqSubstitution> &subs, int64_t sshift, int64_t eshift,
+                     const RowReads &rows, int64_t sshift, int64_t eshift,
                      const GenomeChromKey &chromkey, double *out) {
-    SeqSubstitution cur;
+    // ponytail: the edits table is parsed on every call, once per virtual track per query on
+    // this path (a few times under a filter). Keep the parsed edits between calls if a large
+    // table makes that show up.
+    pm_set_spec_edits(rows.spec, chromkey, seq);
+    const int64_t reach = read_extension_of(scorer);
     for (size_t i = 0; i < intervals.size(); ++i) {
-        if (!subs.empty() && !(subs[i] == cur)) {
-            cur = subs[i];
-            seq.set_substitution(cur);
-            invalidate_scorer_cache(scorer);
-        }
         GInterval eval;
         if (!apply_shift(intervals[i], sshift, eshift, chromkey, eval)) {
             out[i] = std::numeric_limits<double>::quiet_NaN();
             continue;
+        }
+        if (seq.has_row_edits() && seq.set_row(rows.row_of[i], eval.chromid))
+            invalidate_scorer_cache(scorer);
+        if (seq.has_edits()) {
+            const bool given = !rows.piece_start.empty();
+            const int64_t piece_end = std::min<int64_t>((given ? rows.piece_end[i] : eval.end) + reach,
+                                                        (int64_t)chromkey.get_chrom_size(eval.chromid));
+            if (seq.set_piece(eval.chromid, given ? rows.piece_start[i] : eval.start, piece_end, chromkey))
+                invalidate_scorer_cache(scorer);
         }
         out[i] = scorer.score_interval(eval, chromkey);
     }
@@ -1097,7 +1123,7 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
             if (py_src && py_src != Py_None) {
                 TGLError("Virtual track function %s expects src=None (sequence-based)", func.c_str());
             }
-            const std::vector<SeqSubstitution> subs = parse_substitutions(py_spec, intervals);
+            const RowReads rows(py_spec, intervals);
 
             if (func.rfind("pwm", 0) == 0) {
                 PyObject *py_pssm = dict_get(py_spec, "pssm");
@@ -1155,7 +1181,7 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                                                      below ? PWMEditDistanceScorer::Direction::BELOW
                                                            : PWMEditDistanceScorer::Direction::ABOVE);
 
-                        score_intervals(scorer, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                        score_intervals(scorer, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                     } else {
                         PWMLseEditDistanceScorer::Mode mode = PWMLseEditDistanceScorer::Mode::LSE_EDIT_DISTANCE;
                         if (func == "pwm.edit_distance.lse.pos") mode = PWMLseEditDistanceScorer::Mode::LSE_EDIT_DISTANCE_POS;
@@ -1166,7 +1192,7 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                                                         below ? PWMLseEditDistanceScorer::Direction::BELOW
                                                               : PWMLseEditDistanceScorer::Direction::ABOVE);
 
-                        score_intervals(scorer, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                        score_intervals(scorer, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                     }
                     return_py(py_vals);
                 }
@@ -1206,9 +1232,9 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                 if (pwm_mode == PWMScorer::MAX_LIKELIHOOD_POS &&
                     obj_to_int64(dict_get(py_spec, "last_max_score"), 0)) {
                     LastMaxScore<PWMScorer> last_max{scorer};
-                    score_intervals(last_max, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                    score_intervals(last_max, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                 } else {
-                    score_intervals(scorer, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                    score_intervals(scorer, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                 }
                 return_py(py_vals);
             }
@@ -1233,9 +1259,9 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                 if (potts_mode == PottsScorer::MAX_LIKELIHOOD_POS &&
                     obj_to_int64(dict_get(py_spec, "last_max_score"), 0)) {
                     LastMaxScore<PottsScorer> last_max{scorer};
-                    score_intervals(last_max, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                    score_intervals(last_max, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                 } else {
-                    score_intervals(scorer, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                    score_intervals(scorer, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                 }
                 return_py(py_vals);
             }
@@ -1255,7 +1281,7 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                 GenomeSeqFetch shared_seq;
                 shared_seq.set_seqdir(g_pmdb->groot() + "/seq");
                 KmerCounter counter(kmer, &shared_seq, mode, extend, strand);
-                score_intervals(counter, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                score_intervals(counter, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                 return_py(py_vals);
             }
 
@@ -1264,7 +1290,7 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                 GenomeSeqFetch shared_seq;
                 shared_seq.set_seqdir(g_pmdb->groot() + "/seq");
                 MaskedBpCounter counter(&shared_seq, mode);
-                score_intervals(counter, shared_seq, intervals, subs, sshift, eshift, chromkey, out);
+                score_intervals(counter, shared_seq, intervals, rows, sshift, eshift, chromkey, out);
                 return_py(py_vals);
             }
         }

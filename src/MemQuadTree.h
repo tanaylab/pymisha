@@ -18,6 +18,7 @@
 #define MEMQUADTREE_H_
 
 #include <cstdint>
+#include <cstddef>
 #include <queue>
 #include <vector>
 

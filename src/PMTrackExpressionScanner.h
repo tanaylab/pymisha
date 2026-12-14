@@ -52,10 +52,10 @@ public:
     // The bin size of a fixed-bin iterator, 0 for any other (after prepare())
     int64_t fixed_bin_size() const { return m_fixed_bin_size; }
 
-    // Apply (*subs)[i] to the sequence while the i-th iterator interval is
-    // computed (gextract_variants). Call before begin() with iterator policy
-    // -1, which walks the intervals as given.
-    void set_row_substitutions(const std::vector<SeqSubstitution> *subs) { m_row_subs = subs; }
+    // The rows in the caller's scope (0-based) of the intervals that start() is given next, when
+    // they are a part of it (a kid's share); nullptr when they are the scope. A sequence vtrack
+    // with edits by iterator row reads the edits of the scope row of each interval.
+    void set_scope_rows(const std::vector<uint64_t> *rows) { m_scope_rows = rows; }
 
     // Whether an expression sees the variables of the user's calling frame (gcor's do not, as in
     // R misha). Call before prepare().
@@ -128,7 +128,7 @@ public:
 private:
     std::vector<std::string> m_track_exprs;
     PMTrackExpressionVars m_expr_vars;
-    const std::vector<SeqSubstitution> *m_row_subs{nullptr};
+    const std::vector<uint64_t> *m_scope_rows{nullptr};
     std::unique_ptr<PMTrackExpressionIterator> m_itr;
     ValType m_valtype;
 

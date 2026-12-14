@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import fnmatch
 import gzip
 import hashlib
@@ -763,8 +762,8 @@ def _db_conversion_context(
     old_gwd = _shared._GWD
     old_datasets = list(_shared._GDATASETS)
     old_dataset_chroms = dict(_shared._GDATASET_CHROMS)
-    old_vtracks = copy.deepcopy(_shared._VTRACKS)
-    old_gvtracks = copy.deepcopy(_shared._GVTRACKS)
+    old_vtracks = _shared._copy_vtracks(_shared._VTRACKS)
+    old_gvtracks = _shared._copy_vtracks(_shared._GVTRACKS)
 
     # loaded afresh even when it is the session's database, as the workers load it: its
     # names counted from its tracks/, whatever the working directory, and no datasets (R's

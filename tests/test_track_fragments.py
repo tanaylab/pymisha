@@ -369,6 +369,14 @@ def test_fragment_coverage_matches_mappedseq_paired(db, tmp_path):
                                        _values_at(f"ms{binsize}", chrom, binsize), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("end", [100, 200])
+def test_malformed_fragment_length_is_rejected(db, tmp_path, end):
+    path = _write(tmp_path / "bad.tsv", [("chr1", 0, 100, "bc0-1", 1), ("chr2", 200, end, "bc0-1", 1)])
+    with pytest.raises(ValueError, match="fragment record 2.*start must be less than end"):
+        pm.gtrack_import_fragments("bad", path, GROUPS)
+    assert not pm.gtrack_ls()
+
+
 def test_signal_argument_errors(db, tmp_path):
     path = _write(tmp_path / "f.tsv", [("chr1", 10, 50, "a", 1)])
     cells = {"a": "g"}

@@ -310,7 +310,7 @@ def _enclosing_names(code: CodeType, globals_: dict[str, Any]) -> frozenset[str]
         def walk(c: CodeType) -> bool:
             if c is code:
                 return True
-            if not qualname.startswith(c.co_qualname + "."):
+            if not qualname.startswith(getattr(c, "co_qualname", "") + "."):
                 return False
             for k in c.co_consts:
                 if isinstance(k, CodeType) and walk(k):

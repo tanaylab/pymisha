@@ -422,6 +422,21 @@ def pm_seq_onehot(
     C++ signature: ``PyArg_ParseTuple(args, "OOOOOp", ...)``
     """
 
+def pm_seq_edited(
+    chrom_names: list[str], chrom_idx: Any, starts: Any, length: int, e_chrom_idx: Any, e_start: Any,
+    e_end: Any, e_seq: list[str], e_owner: Any, anchor: int, /
+) -> Any:
+    """Codes of genomic windows with edits applied, an (n, length) int8 array.
+
+    Window i is ``[starts[i], starts[i] + length)`` of ``chrom_names[chrom_idx[i]]`` with the
+    edits whose ``e_owner`` is i: ``e_seq`` replaces ``[e_start, e_end)``. ``anchor`` (0 left,
+    1 right, 2 center) is the position that stays in place when the length changes, as in
+    ``gseq_extract_edited``. Codes: A 0, C 1, G 2, T 3, other bases and positions outside the
+    chromosome 4.
+
+    C++ signature: ``PyArg_ParseTuple(args, "OOOLOOOOOi", ...)``
+    """
+
 def pm_seq_onehot_strings(seqs: list[Any], revcomp: bool, out: Any, /) -> None:
     """One-hot encode equal-length strings into ``out`` (C-contiguous, shape (N, 4, L)).
 

@@ -60,6 +60,8 @@ pm.gvtrack_create("k27_flank", src="epi.k27me3.es", func="sum",
 
 Common aggregators (`func=`): `"sum"`, `"area"`, `"avg"`, `"max"`, `"min"`, `"lse"` (log-sum-exp), `"stdev"`, `"quantile"`, `"global.percentile.max"`, `"weighted.sum"`. Non-track sources: `"distance"` / `"distance.center"` / `"distance.edge"` (three distance-to-nearest-interval flavors - see [§4.3](#43-distance-flavors)), `"pwm"` / `"pwm.max"` / `"pwm.edit_distance"` (PSSM energies - see [pymisha-advanced.md](pymisha-advanced.md)), `"kmer.frac"` (sequence content).
 
+The source can also be a sequence model or a Python function of intervals: predictions read at query time next to stored tracks. See [pymisha-advanced.md §6d](pymisha-advanced.md#6d-models-and-functions-as-virtual-tracks). A sequence or model virtual track can read an edited genome (`edits=`), for a knock-out next to the reference in one `gextract`: [§6e](pymisha-advanced.md#6e-virtual-tracks-on-edited-sequence-edits).
+
 For 2D: window args go through a paired call: `pm.gvtrack_iterator_2d(name, sshift1=..., eshift1=..., sshift2=..., eshift2=...)`. To bind a 1D vtrack to one axis of a 2D iteration: `pm.gvtrack_iterator(name, dim=1)` or `dim=2`.
 
 Re-creating a vtrack name silently overwrites - no `gvtrack_rm` needed first. To remove a function's own vtracks when it returns, create them inside `with pm.gwith_vtracks():`.

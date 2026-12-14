@@ -14,6 +14,7 @@ from typing import Any
 import numpy as _numpy
 import pandas as _pandas
 
+from . import _shared
 from ._shared import CONFIG, _checkroot, gwith_config
 from .windows import (
     _chrom_codes,
@@ -499,13 +500,22 @@ def gsample_matched(
         return b
 
     need = n_per * _numpy.bincount(bin_of(gc), minlength=last + 1)
+    from .intervals import _NoRandomPositionsError
+
     rng = _numpy.random.default_rng(seed)
     taken: list[_pandas.DataFrame] = []
     for _ in range(20):
         missing = int(need.sum())
         if not missing:
             break
-        cand = _random_intervals(width, max(10 * missing, 1000), names, mask, int(rng.integers(2**31)))
+        try:
+            cand = _random_intervals(width, max(10 * missing, 1000), names, mask, int(rng.integers(2**31)))
+        except _NoRandomPositionsError:
+            break
+        except (RuntimeError, _shared._pymisha.error) as exc:
+            if not str(exc).startswith("No valid genomic positions for intervals of size "):
+                raise
+            break
         cand = cand.iloc[rng.permutation(len(cand))].reset_index(drop=True)
         _, cand_gc = _base_fractions(cand)
         b = bin_of(cand_gc)
@@ -521,6 +531,9 @@ def gsample_matched(
             f"gsample_matched: {int(need.sum())} of {n_per * len(gc)} background windows could not be found",
             stacklevel=2,
         )
+    if not taken:
+        return _pandas.DataFrame({"chrom": _pandas.Series(dtype=str), "start": _pandas.Series(dtype="int64"),
+                                  "end": _pandas.Series(dtype="int64"), "gc": _pandas.Series(dtype=float)})
     out = _pandas.concat(taken, ignore_index=True)
     return out.iloc[rng.permutation(len(out))].reset_index(drop=True)
 
@@ -582,6 +595,8 @@ class WindowDataset:
     augmentation (random reverse complement, shifts, variants): apply it to
     the batch in the training loop. Rows with strand -1 are reverse
     complemented, as in :func:`gextract_windows`.
+    Read batches with the same database and user root used to create the dataset.
+    When reading tracks, use the original working directory too.
 
     Parameters
     ----------
@@ -666,6 +681,8 @@ class WindowDataset:
         if intervals is None or width is None:
             raise ValueError("Usage: WindowDataset(intervals, tracks, width=..., binsize=..., ...)")
         _checkroot()
+        self._db = (_shared._GROOT, _shared._UROOT)
+        self._gwd = _shared._GWD
         self.width = _whole(width, "width", 1)
         self.binsize = _whole(binsize, "binsize", 1)
         self.batch_size = _whole(batch_size, "batch_size", 1)
@@ -689,10 +706,14 @@ class WindowDataset:
 
         set_labels = None
         if isinstance(intervals, dict):
+            if not intervals:
+                raise ValueError("intervals is empty")
             frames = {k: _load_1d(v) for k, v in intervals.items()}
             cols = [c for c in next(iter(frames.values())).columns if all(c in f.columns for f in frames.values())]
+            if "strand" not in cols and any("strand" in f.columns for f in frames.values()):
+                cols.append("strand")
             set_labels = _numpy.repeat(_numpy.array(list(frames), dtype=object), [len(f) for f in frames.values()])
-            iv = _pandas.concat([f[cols] for f in frames.values()], ignore_index=True)
+            iv = _pandas.concat([f.reindex(columns=cols, fill_value=0) for f in frames.values()], ignore_index=True)
         else:
             iv = _load_1d(intervals).reset_index(drop=True)
         if not len(iv):
@@ -746,7 +767,15 @@ class WindowDataset:
         if split is not None and not isinstance(split, ChromSplit):
             raise ValueError("split must be a ChromSplit")
         self.split = split
-        self._cache: tuple[tuple[int, int], list] | None = None
+        self._cache: tuple[tuple[int, int, int, int, int], list] | None = None
+
+    def _check_db(self) -> None:
+        if self._db != (_shared._GROOT, _shared._UROOT):
+            raise RuntimeError("WindowDataset requires the database and user root it was created with. "
+                               "Restore them or create a new WindowDataset.")
+        if self.tracks is not None and self._gwd != _shared._GWD:
+            raise RuntimeError("WindowDataset requires the working directory it was created with. "
+                               "Restore it or create a new WindowDataset.")
 
     def __len__(self) -> int:
         n = len(self.intervals)
@@ -805,19 +834,27 @@ class WindowDataset:
         return w.x, w.y, back
 
     def __getitem__(self, i: int) -> tuple[_numpy.ndarray, _numpy.ndarray | None, _pandas.DataFrame]:
+        db_generation = _shared._DB_GEN
+        track_generations = (_shared._VTRACK_GEN, _shared._TRACK_GEN) if self.tracks is not None else (0, 0)
+        self._check_db()
         n_batches = len(self)
         i = int(i)
         if i < 0:
             i += n_batches
         if not 0 <= i < n_batches:
             raise IndexError("batch index out of range")
-        key = (self.epoch, i // self.prefetch)
+        key = (self.epoch, i // self.prefetch, db_generation, *track_generations)
         if self._cache is None or self._cache[0] != key:
             first = key[1] * self.prefetch
             last = min(first + self.prefetch, n_batches)
             b = self.batch_size
             rows = self._order()[first * b:last * b]
             x, y, back = self._extract(rows)
+            self._check_db()
+            if db_generation != _shared._DB_GEN:
+                raise RuntimeError("The database changed while reading a WindowDataset batch. Retry the read.")
+            if self.tracks is not None and track_generations != (_shared._VTRACK_GEN, _shared._TRACK_GEN):
+                raise RuntimeError("Tracks changed while reading a WindowDataset batch. Retry the read.")
             batches = []
             for k in range(last - first):
                 sel = back[k * b:(k + 1) * b]
@@ -842,6 +879,7 @@ def _worker_init(worker_id: int = 0) -> None:
 def _touch_tracks(ds: WindowDataset) -> None:
     """Read one window of every track, so that the database is open and the track directories
     are known before worker processes are forked."""
+    ds._check_db()
     if ds.tracks is None:
         return
     loc = _pandas.DataFrame({"chrom": [ds.intervals["chrom"].iloc[0]], "start": ds._mids[:1], "end": ds._mids[:1] + 1})

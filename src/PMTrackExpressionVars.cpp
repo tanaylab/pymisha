@@ -25,6 +25,7 @@
 #include "KmerCounter.h"
 #include "MaskedBpCounter.h"
 #include "GenomeSeqFetch.h"
+#include "PMSeqEdited.h"
 #include "BufferedFile.h"
 #include "PMDb.h"
 #include "TrackIndex.h"
@@ -661,6 +662,29 @@ void PMTrackExpressionVars::set_vars(const GInterval &interval, unsigned idx)
             vvar.scorer_chromid = eval.chromid;
         }
 
+        // Edits by iterator row: those of this interval's row
+        if (vvar.scorer && vvar.seqfetch->has_row_edits() && vvar.seqfetch->set_row(m_edit_row, eval.chromid)) {
+            if (auto *pwm = dynamic_cast<PWMScorer *>(vvar.scorer.get()))
+                pwm->invalidate_cache();
+            else if (auto *potts = dynamic_cast<PottsScorer *>(vvar.scorer.get()))
+                potts->invalidate_cache();
+        }
+
+        // The piece this interval reads: the interval after its shifts plus the scorer's reach
+        // (the unmasked parts of a filter lie inside it). Where an edit changes its length the
+        // reads come from the piece's edited sequence, which the scores kept from other reads
+        // do not describe.
+        if (vvar.scorer && vvar.seqfetch->has_edits()) {
+            const int64_t piece_end = std::min<int64_t>(eval.end + vvar.scorer->read_extension(),
+                                                        (int64_t)chromkey.get_chrom_size(eval.chromid));
+            if (vvar.seqfetch->set_piece(eval.chromid, eval.start, piece_end, chromkey)) {
+                if (auto *pwm = dynamic_cast<PWMScorer *>(vvar.scorer.get()))
+                    pwm->invalidate_cache();
+                else if (auto *potts = dynamic_cast<PottsScorer *>(vvar.scorer.get()))
+                    potts->invalidate_cache();
+            }
+        }
+
         if (vvar.filter)
             vvar.values[idx] = eval_filtered_vtrack(vvar, eval);
         else if (vvar.scorer)
@@ -1054,6 +1078,7 @@ void PMTrackExpressionVars::build_vtrack_scorer(VTrackVar &vvar, PyObject *spec)
     // Create per-vtrack sequence fetcher
     vvar.seqfetch = std::make_unique<GenomeSeqFetch>();
     vvar.seqfetch->set_seqdir(g_pmdb->groot() + "/seq");
+    pm_set_spec_edits(spec, g_pmdb->chromkey(), *vvar.seqfetch, &m_shared_row_edits);
 
     if (func.rfind("pwm", 0) == 0) {
         PyObject *py_pssm = vt_dict_get(spec, "pssm");
@@ -1741,24 +1766,6 @@ double PMTrackExpressionVars::eval_filtered_seq(VTrackVar &vvar, const GInterval
     if (!any)
         return nan;
     return max_pos ? best_pos : is_max ? best : count ? total : lse;
-}
-
-void PMTrackExpressionVars::set_substitution(const SeqSubstitution &sub)
-{
-    if (sub == m_substitution)
-        return;
-    m_substitution = sub;
-    // Each sequence vtrack reads through its own fetcher, so each gets it. The
-    // pwm and potts scorers also keep scores of earlier reads between calls.
-    for (auto &vvar : m_vtrack_vars) {
-        if (!vvar.scorer)
-            continue;
-        vvar.seqfetch->set_substitution(sub);
-        if (auto *pwm = dynamic_cast<PWMScorer *>(vvar.scorer.get()))
-            pwm->invalidate_cache();
-        else if (auto *potts = dynamic_cast<PottsScorer *>(vvar.scorer.get()))
-            potts->invalidate_cache();
-    }
 }
 
 std::vector<std::pair<int64_t, int64_t>> PMTrackExpressionVars::seq_read_offsets() const
