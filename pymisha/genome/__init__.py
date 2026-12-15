@@ -459,13 +459,11 @@ def gdb_install_gc_track(groot: str, track: str = "seq.G_or_C", *, overwrite: bo
     else:
         pm.gdb_init(str(groot))
     _shared._check_writable("install a track")
-    if overwrite and pm.gtrack_exists(track):
-        pm.gtrack_rm(track, force=True)
     chroms = pm.gintervals_all()
     step = 1 << 24  # bases read at a time
     total = 0
-    with _tracks._atomic_track_create(track) as stage_dir, _shared._with_umask():
-        stage_dir.mkdir()
+    with _tracks._stage_tracks([track], overwrite) as staging, _shared._with_umask():
+        stage_dir = staging[0]
         for chrom, size in zip(chroms["chrom"], chroms["end"], strict=True):
             with open(stage_dir / str(chrom), "wb") as fh:
                 fh.write(_SPARSE_SIGNATURE)
@@ -477,16 +475,11 @@ def gdb_install_gc_track(groot: str, track: str = "seq.G_or_C", *, overwrite: bo
                     rec["start"], rec["end"], rec["value"] = pos, pos + 1, 1
                     rec.tofile(fh)
                     total += len(pos)
-    root = _tracks._target_root()
-    _tracks._write_created_attrs_at_path(
-        _tracks._track_dir_for_create(track),
-        "contains 1 for when sequence (on strand 1) starts with [GC]",
-        f'gdb_install_gc_track(groot, "{track}")',
-    )
-    _tracks._pm_dbreload(root, tracks=[track])
-    if _tracks._db_is_indexed(root):
-        _tracks._index_created_track(track, remove_old=True)
-        _tracks._pm_dbreload(root, tracks=[track])
+        _tracks._write_created_attrs_at_path(
+            stage_dir,
+            "contains 1 for when sequence (on strand 1) starts with [GC]",
+            f'gdb_install_gc_track(groot, "{track}")',
+        )
     return total
 
 

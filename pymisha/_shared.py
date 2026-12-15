@@ -2503,3 +2503,22 @@ def _potts_params(
         "strand": strand,
         "score_thresh": score_thresh,
     }
+
+
+def _checked_int64(values: Any, name: str) -> _numpy.ndarray:
+    """Convert coordinates only after checking integrality and signed 64-bit bounds."""
+    a = _numpy.asarray(values)
+    if a.dtype.kind == "i":
+        return a.astype(_numpy.int64, copy=False)
+    if a.dtype.kind == "u":
+        valid = not a.size or int(a.max()) < 2**63
+    elif a.dtype.kind == "f":
+        valid = bool((_numpy.isfinite(a) & (a >= -(2.0**63)) & (a < 2.0**63) & (a == _numpy.trunc(a))).all())
+    else:
+        # Pandas nullable integers can arrive as object arrays.
+        valid = all(isinstance(x, (int, float, _numpy.integer, _numpy.floating))
+                    and not isinstance(x, (bool, _numpy.bool_))
+                    and -(2**63) <= x < 2**63 and int(x) == x for x in a.flat)
+    if not valid:
+        raise ValueError(f"{name} must contain whole numbers in the int64 range")
+    return a.astype(_numpy.int64)

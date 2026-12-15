@@ -234,3 +234,57 @@ def test_edit_across_the_end_of_a_short_sequence_file(short_seq_db, anchor):
     _kmer("v", ed, anchor=anchor)
     row = pd.DataFrame({"chrom": ["chr1"], "start": [last - 10], "end": [last + 1]})
     assert len(pm.gextract("v", row, iterator=row)) == 1
+
+
+@pytest.mark.parametrize("col", ["start", "end"])
+def test_fractional_transplant_source(col):
+    source = _site()
+    source[col] = source[col] + 0.5
+    with pytest.raises(ValueError, match="whole numbers"):
+        pm.gseq_edit_transplant(_site(), source)
+
+    edits = pm.gseq_edit_transplant(_site(), _site())
+    edits[col + "_src"] = source[col]
+    with pytest.raises(ValueError, match="whole numbers"):
+        _kmer("badcopy", edits)
+
+
+def test_deletion_ending_at_short_file_eof_pads_with_n(short_seq_db):
+    from pymisha import _pymisha
+
+    last = short_seq_db
+    # Replace the last two bases with A. The next reference read begins at EOF.
+    codes = _pymisha.pm_seq_edited(["chr1"], [0], [last - 1], 4, [0],
+                                   np.array([last - 1]), np.array([last + 1]), ["A"], [0], 0)
+    assert codes.tolist() == [[0, 4, 4, 4]]
+
+
+def test_unanchored_row_insertion_at_chromosome_end_warns():
+    rows = pd.DataFrame({"chrom": ["chr1"], "start": [499990], "end": [500000]})
+    ed = pm.gseq_edit_insert(0, 500000, "AC")
+    with pytest.warns(UserWarning, match="anchor=None.*insertion.*chromosome end"):
+        assert _vt_edits.literal_rows(ed, rows, None, "v").empty
+
+
+@pytest.mark.parametrize("by_row", [False, True])
+def test_substitution_over_short_file_eof(short_seq_db, by_row):
+    row = pm.gintervals("chr1", short_seq_db - 1, short_seq_db + 3)
+    ed = pm.gseq_edit_implant(row, "AAAA", row=0 if by_row else None)
+    _kmer("v", ed)
+    assert pm.gextract("v", row, iterator=row)["v"].tolist() == [4]
+
+
+@pytest.mark.parametrize("field", ["row", "start", "end", "start_src", "end_src"])
+def test_edited_tensor_rejects_fractional_coordinates(field):
+    pytest.importorskip("torch")
+    edits = pm.gseq_edit_transplant(_site(), _site(), row=0)
+    edits[field] = edits[field] + 0.5
+    with pytest.raises(ValueError, match="whole numbers"):
+        pm.gseq_extract_edited(_site(), edits, device="cpu")
+
+
+def test_edit_builders_reject_fractional_positions():
+    with pytest.raises(ValueError, match="whole numbers"):
+        pm.gseq_edit_delete(0.5, 100, 101)
+    with pytest.raises(ValueError, match="whole numbers"):
+        pm.gseq_edit_insert(_site().assign(start=100.5), "A")

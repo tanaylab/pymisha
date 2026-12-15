@@ -49,6 +49,7 @@ import numpy as np
 import pandas as pd
 
 from ._gpu import _CODE_LUT, _torch
+from ._shared import _checked_int64
 
 _BASES = np.frombuffer(b"ACGTN", dtype=np.uint8)
 _FIELDS = ("row", "start", "end", "buf", "src", "length", "rc")
@@ -550,17 +551,19 @@ def _edit_spans(fn: str, intervals, row, start, end, need_end: bool = True):
         if row is None:
             r = np.arange(n, dtype=np.int64)
         else:
-            r = np.asarray(row, dtype=np.int64)
+            r = _checked_int64(row, "row")
             if r.ndim > 1 or (r.ndim == 1 and len(r) != n):
                 raise ValueError(f"{fn}: {r.size} rows for {n} intervals")
             r = np.broadcast_to(r, (n,))
-        return intervals, r, intervals["start"].to_numpy(np.int64), intervals["end"].to_numpy(np.int64)
+        return intervals, r, _checked_int64(intervals["start"], "start"), _checked_int64(intervals["end"], "end")
     if intervals is not None and row is not None:
         raise TypeError(f"{fn}: row was given twice")
     row = intervals if row is None else row
     if row is None or start is None or (need_end and end is None):
         raise TypeError(f"{fn} needs intervals, or row with the positions of the edits")
-    return None, row, start, end
+    return None, _checked_int64(row, "row"), _checked_int64(start, "start"), (
+        None if end is None else _checked_int64(end, "end")
+    )
 
 
 def _edit_table(f: pd.DataFrame, intervals: pd.DataFrame | None, by_row: bool) -> pd.DataFrame:
@@ -877,6 +880,11 @@ def gseq_edit_transplant(  # type: ignore[misc]
     if len(source) not in (1, len(f)):
         raise ValueError(f"{len(source)} source intervals for {len(f)} edits")
     pick = np.zeros(len(f), dtype=np.int64) if len(source) == 1 else np.arange(len(f))
+    from ._vt_edits import _whole
+
+    for col in ("start", "end"):
+        if not _whole(source[col]).all():
+            raise ValueError(f"Transplant source {col} must contain whole numbers in the int64 range")
     f["chrom_src"] = source["chrom"].astype(str).to_numpy()[pick]
     f["start_src"] = source["start"].to_numpy(np.int64)[pick]
     f["end_src"] = source["end"].to_numpy(np.int64)[pick]
@@ -1058,15 +1066,15 @@ def gseq_edit_ism(intervals, start: Any = None, end: Any = None, *, mask: pd.Dat
             codes = np.asarray(intervals.cpu() if hasattr(intervals, "cpu") else intervals)
             intervals = [""] * len(codes)
     n = len(intervals)
-    w0 = intervals["start"].to_numpy(np.int64) if is_df else np.zeros(n, dtype=np.int64)
+    w0 = _checked_int64(intervals["start"], "start") if is_df else np.zeros(n, dtype=np.int64)
     if is_df:
-        width = intervals["end"].to_numpy(np.int64) - w0
+        width = _checked_int64(intervals["end"], "end") - w0
     elif codes is not None:
         width = np.full(n, codes.shape[1], dtype=np.int64)
     else:
         width = np.fromiter(map(len, intervals), np.int64, n)
-    a = np.broadcast_to(np.asarray(0 if start is None else start, dtype=np.int64), (n,))
-    b = np.broadcast_to(np.asarray(width if end is None else end, dtype=np.int64), (n,))
+    a = np.broadcast_to(_checked_int64(0 if start is None else start, "start"), (n,))
+    b = np.broadcast_to(_checked_int64(width if end is None else end, "end"), (n,))
     m = int((b - a)[0]) if n else 0
     if n and (((b - a) != m).any() or m <= 0 or (a < 0).any() or (b > width).any()):
         raise ValueError("start and end must give a region of one positive length inside every window")
@@ -1146,11 +1154,11 @@ def _edits_from_frame(ed: pd.DataFrame, sq: Seqs, chrom, cid: dict | None, B: in
     for c in ("row", "start", "end", "op"):
         if c not in ed.columns:
             raise ValueError(f"edits need a '{c}' column (make them with the gseq_edit_* functions)")
-    row = ed["row"].to_numpy(np.int64)
+    row = _checked_int64(ed["row"], "row")
     if len(row) and (row.min() < 0 or row.max() >= B):
         raise ValueError(f"edit rows must be between 0 and {B - 1}, the rows of the windows")
     op = ed["op"].to_numpy()
-    s, e = ed["start"].to_numpy(np.int64), ed["end"].to_numpy(np.int64)
+    s, e = _checked_int64(ed["start"], "start"), _checked_int64(ed["end"], "end")
     parts, origin = [], []
     for name in pd.unique(op):
         at = np.flatnonzero(op == name)
@@ -1162,7 +1170,8 @@ def _edits_from_frame(ed: pd.DataFrame, sq: Seqs, chrom, cid: dict | None, B: in
                 raise ValueError("transplants need windows given as intervals of the genome")
             c = ed["chrom_src"].to_numpy()[at]
             ci = np.array([cid.get(str(x), -1) for x in c], dtype=np.int64)
-            a2, b2 = ed["start_src"].to_numpy()[at].astype(np.int64), ed["end_src"].to_numpy()[at].astype(np.int64)
+            a2 = _checked_int64(ed["start_src"].to_numpy()[at], "start_src")
+            b2 = _checked_int64(ed["end_src"].to_numpy()[at], "end_src")
             size = sq.sizes.cpu().numpy()[ci]
             if (ci < 0).any() or (a2 < 0).any() or (b2 > size).any() or (b2 < a2).any():
                 raise ValueError("a transplant source is not an interval inside a chromosome of the genome")
@@ -1308,6 +1317,8 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
         unknown = sorted(wnames - cid.keys())
         if unknown:
             raise ValueError(f"windows on chromosomes that are not in the genome: {', '.join(unknown[:5])}")
+        for col in ("start", "end"):
+            _checked_int64(intervals[col], col)
         chrom, start, end = r.intervals(intervals)
         if len(start) and bool(((end - start) != (end - start)[0]).any()):
             raise ValueError("the windows must have one length")

@@ -182,6 +182,9 @@ def _bases(ed: pd.DataFrame, chrom: np.ndarray, s: np.ndarray, e: np.ndarray, si
         put(at, seqs)
     at = np.flatnonzero(op == "copy")
     if len(at):
+        for col in ("start_src", "end_src"):
+            if not _whole(ed[col].iloc[at]).all():
+                raise ValueError(f"Virtual track {name}: {col} must contain whole numbers in the int64 range")
         src = _canonical(ed["chrom_src"].to_numpy()[at], sizes, name, "a transplant source")
         a = ed["start_src"].to_numpy()[at].astype(np.int64)
         b = ed["end_src"].to_numpy()[at].astype(np.int64)
@@ -229,6 +232,14 @@ def _literal(ed: pd.DataFrame, chrom: np.ndarray, group: np.ndarray, sizes: dict
         # every edit keeps the length: (bases + reference after the edit) over the wider of the
         # replaced span and the bases. Past the chromosome end the reference reads as N, and the
         # part of a span that would lie there is not written.
+        dropped = np.count_nonzero((s == size) & (m > 0))
+        if dropped:
+            warnings.warn(
+                f"Virtual track {name}: anchor=None dropped {dropped} insertion{'s' if dropped > 1 else ''} "
+                "at the chromosome end "
+                "because there are no following bases to overwrite",
+                UserWarning, stacklevel=3,
+            )
         fill = np.maximum(e - s - m, 0)
         after = _read(chrom, e, np.minimum(e + fill, size))
         e = np.minimum(s + np.maximum(e - s, m), size)

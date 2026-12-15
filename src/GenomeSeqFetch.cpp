@@ -540,7 +540,8 @@ void GenomeSeqFetch::read_reference(int chromid, int64_t pos, int64_t n, const G
 		return;
 	read_raw(GInterval(chromid, from, to, 0), chromkey, m_ref_buf);
 	// a per-chromosome sequence file shorter than its chromosome gives fewer bases
-	memcpy(dst + (from - pos), m_ref_buf.data(), std::min<int64_t>((int64_t)m_ref_buf.size(), to - from));
+	if (!m_ref_buf.empty())
+		memcpy(dst + (from - pos), m_ref_buf.data(), std::min<int64_t>((int64_t)m_ref_buf.size(), to - from));
 }
 
 void GenomeSeqFetch::read_interval(const GInterval &interval, const GenomeChromKey &chromkey, vector<char> &result)
@@ -564,13 +565,18 @@ void GenomeSeqFetch::read_interval(const GInterval &interval, const GenomeChromK
 	    interval.end > interval.start && interval.end <= m_piece_start + (int64_t)m_piece.size()) {
 		result.assign(m_piece.begin() + (interval.start - m_piece_start), m_piece.begin() + (interval.end - m_piece_start));
 	} else {
+		// A short .seq file supplies N beyond EOF. Literal edits can replace those bases.
+		const SeqEdits *edits = edits_of(interval.chromid);
+		const bool row_edits = row_has_edits() && interval.chromid == m_row_chromid;
 		read_raw(interval, chromkey, result);
+		if ((edits || row_edits) && interval.end - interval.start > (int64_t)result.size())
+			result.resize(interval.end - interval.start, 'N');
 
 		// Edits that keep the length, in genome coordinates, before the reverse complement.
 		// Their bases carry their case, or take that of the bases they replace (ref_case).
-		if (const SeqEdits *edits = edits_of(interval.chromid))
+		if (edits)
 			edits->overwrite(interval.start, result.data(), (int64_t)result.size());
-		else if (row_has_edits() && interval.chromid == m_row_chromid)
+		else if (row_edits)
 			m_row_edits->overwrite(m_row_idx, interval.start, result.data(), (int64_t)result.size());
 	}
 
@@ -677,7 +683,7 @@ void GenomeSeqFetch::read_raw(const GInterval &interval, const GenomeChromKey &c
 
 		int64_t size = min(interval.end, m_bfile.file_size()) - interval.start;
 
-		if (size < 0)
+		if (size < 0 || (size == 0 && interval.end > interval.start))
 			return;
 
 		if (!size)

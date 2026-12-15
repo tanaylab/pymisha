@@ -451,7 +451,7 @@ pm.gextract(["np.where(np.isnan(epi.atac.es), 0, epi.atac.es)",
             colnames=["atac", "meth"])
 ```
 
-Treat this as a default, not an edge case. Expressions are Python, not R: each track or vtrack name is bound to a NumPy array of bin values, functions come from `np.` (`np.where`, `np.isnan`, `np.log2`, `np.minimum`) plus `abs`, `min`, `max` and `round`, and R's `ifelse`, `is.na`, `pmin` or `log2` are refused. `&`, `|` and `~` work element-wise, and comparisons bind tighter than them as in R, so `"a > 5 & b < 3"` needs no parentheses.
+Treat this as a default, not an edge case. Expressions are Python, not R: each track or vtrack name is bound to a NumPy array of bin values, functions come from `np.` (`np.where`, `np.isnan`, `np.log2`, `np.minimum`) plus `abs`, `min`, `max` and `round`, and R's `is.na` or `log2` are refused. R's `ifelse`, `plogis`, `pmax` and `pmin` (with `na.rm`) are accepted and keep R's missing-value rules: `ifelse` gives NaN where its condition is NaN, which a bare `np.where` does not. `&`, `|` and `~` work element-wise, and comparisons bind tighter than them as in R, so `"a > 5 & b < 3"` needs no parentheses.
 
 **Expression functions must be vectorized.** The engine passes track *arrays* to your expression and expects a same-length array back. Arithmetic, comparisons, `abs` and NumPy's element-wise functions all work (`np.where`, `np.minimum`, `np.maximum`, `np.fmin` / `np.fmax`, `np.log`, `np.log2`, `np.exp`). The pitfall is functions that reduce the array, like `min(track)`, `max(track)` or `np.mean(track)`: those collapse the evaluation buffer to one number, which NumPy then broadcasts across every bin of the buffer (A14f). There's no `pmean`; for per-element averaging across two tracks, spell out the NaN cases: `"np.where(np.isnan(a), b, np.where(np.isnan(b), a, (a + b) / 2))"`. (`(a + b) / 2` alone is wrong: it propagates NaN whenever *either* input is NaN, so any position where one track has data and the other doesn't comes out as NaN instead of the value you have.)
 
@@ -544,7 +544,7 @@ Pass `labels=False` to skip MultiIndex construction (faster on million-row input
 **Avoid:**
 - Looping `gextract` over a list of tracks. Always one call with `["track1", "track2", ...]`.
 - Post-extract `prof.fillna(0)` when you can write `"np.where(np.isnan(track), 0, track)"` inside the expression.
-- R functions in an expression (`ifelse`, `is.na`, `pmin`, `log2`) - pymisha refuses them; use the `np.` equivalents.
+- R functions in an expression other than `ifelse`, `plogis`, `pmax`, `pmin` (`is.na`, `log2`, ...) - pymisha refuses them; use the `np.` equivalents.
 - Reducing functions (`min(track)`, `max(track)`, `np.mean(track)`) inside an expression - they collapse the per-bin array to one value (A14f).
 - `iterator=peaks` when you want sub-region resolution. Use `iterator=20`.
 - Forgetting that `iterator=20` is chromosome-relative, not interval-relative.

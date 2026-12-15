@@ -39,7 +39,7 @@ def _namespace_publication_lock(path: Path) -> Path:
 
 def _unlink_publication_lock(path: Path, descriptor: int) -> None:
     with contextlib.suppress(FileNotFoundError):
-        if os.path.samestat(path.stat(), os.fstat(descriptor)):
+        if os.path.samestat(path.lstat(), os.fstat(descriptor)):
             path.unlink()
 
 
@@ -52,7 +52,7 @@ def _publication_locks(paths: Iterable[Path], *, remove_on_exit: bool = False):
     this process is refused at once, so a reentrant call cannot deadlock its own writer.
     """
     with contextlib.ExitStack() as stack:
-        for path in sorted({path.resolve() for path in paths}):
+        for path in sorted({path.parent.resolve() / path.name for path in paths}):
             key = (os.getpid(), path)
             owner = object()
             if _ACTIVE_PUBLICATIONS.setdefault(key, owner) is not owner:
@@ -69,23 +69,23 @@ def _acquire_publication_lock(path: Path):
     """Wait up to _PUBLISH_WAIT seconds for another process's publication to end."""
     deadline = time.monotonic() + _PUBLISH_WAIT
     while True:
-        fh = path.open("ab")
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Never follow the last component, including during cleanup.
+        with open(path, "ab", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as fh:
             try:
-                # an export removes its lock file when done: a lock taken on a removed file is no lock
-                if os.path.samestat(path.stat(), os.fstat(fh.fileno())):
-                    break
-            except FileNotFoundError:
-                pass
-        except BlockingIOError as exc:
-            if time.monotonic() > deadline:
-                fh.close()
-                raise BlockingIOError(exc.errno, f"A publication is already in progress at {path.parent}") from exc
-        fh.close()
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                if time.monotonic() > deadline:
+                    raise BlockingIOError(exc.errno, f"A publication is already in progress at {path.parent}") from exc
+            else:
+                # An export may have removed the file while we waited.
+                try:
+                    current = os.path.samestat(path.lstat(), os.fstat(fh.fileno()))
+                except FileNotFoundError:
+                    current = False
+                if current:
+                    yield fh
+                    return
         time.sleep(0.1)
-    with fh:
-        yield fh
 
 
 def _gdb_trash(path: str | os.PathLike[str], async_unlink: bool = True) -> bool:

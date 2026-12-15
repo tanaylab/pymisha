@@ -376,3 +376,12 @@ def test_torch_tensors_written_as_arrays(db, dtype):
         np.testing.assert_array_equal(_values("ts", "chr1", 10), host[:, 0])
         for t in ("tt.a", "tt.b", "tn.a", "tn.b", "td", "ts"):
             pm.gtrack_rm(t, force=True)
+
+
+def test_writer_rejects_fractional_bins_and_positions(db):
+    with pytest.raises(ValueError, match="binsize"), pm.gtrack_writer("invalid", 10.9):
+        pass
+    for start, end in [(-0.5, 1), (0, 1.5), (0, 2**63)]:
+        with pytest.raises(ValueError, match="whole numbers"), pm.gtrack_writer("invalid", 10) as w:
+            w.write("chr1", [start], [end], [1])
+    assert not pm.gtrack_exists("invalid")

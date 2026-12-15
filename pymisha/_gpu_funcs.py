@@ -179,10 +179,12 @@ def extract_frames(exprs: list[str], intervals: Any, iterator: Any, names: list[
         n += len(c)
         if limit:
             _check_size(n, unit="rows")
-        cols = [_names(r)[c.cpu().numpy()], s.cpu().numpy(), e.cpu().numpy(),
+        # Infer the chromosome dtype once per chromosome, not once per base.
+        chrom = pd.Series(_names(r)).array.take(c.cpu().numpy())
+        cols = [chrom, s.cpu().numpy(), e.cpu().numpy(),
                 *(v.cpu().numpy() for v in vals), iid.cpu().numpy()]
         # by position: a value column may repeat a name, as on the CPU
-        out = pd.DataFrame(dict(enumerate(cols)))
+        out = pd.DataFrame(dict(enumerate(cols)), copy=c.device.type == "cpu")
         out.columns = pd.Index(["chrom", "start", "end", *names, "intervalID"])
         yield out
 

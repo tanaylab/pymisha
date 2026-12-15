@@ -18,7 +18,7 @@ import pandas as pd
 from ._log import user_stacklevel
 from ._shared import _checkroot, _import_chrom_lines, _pymisha
 from .intervals import gintervals_all
-from .tracks import gtrack_writer
+from .tracks import _writer_binsize, gtrack_writer
 
 _BLOCK_BYTES = 32 << 20
 
@@ -253,7 +253,7 @@ def gtrack_import_fragments(
     if suffix is None:
         suffix = f"_{signal}"
     file = os.path.expanduser(str(file))
-    binsize = int(binsize)
+    binsize = _writer_binsize(binsize)
     barcodes, group_of, labels, given = _cell_groups(cells)
     if pooled:
         if "pooled" in labels:
@@ -355,7 +355,7 @@ def gtrack_import_fragments(
             try:
                 frags = pd.read_csv(
                     io.BytesIO(_import_chrom_lines(block)), sep="\t", header=None, usecols=[0, 1, 2, 3],
-                    encoding_errors="backslashreplace",
+                    encoding_errors="backslashreplace", keep_default_na=False,
                     names=["chrom", "start", "end", "barcode"],
                     dtype={"chrom": "category", "start": np.int64, "end": np.int64, "barcode": "category"},
                 )

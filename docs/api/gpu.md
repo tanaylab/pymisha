@@ -5,7 +5,7 @@
 
 Track expressions and virtual tracks evaluated with torch, on a GPU or on the CPU. Needs torch, which pymisha imports only when one of these is called. See [Values on a GPU](../guides/ml.md#values-on-a-gpu) in the Machine Learning guide.
 
-`gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gtrack_create`, `gextract_matrix` and `gextract_windows` take `device=` to compute their expression values on the device and return their usual result; see each function.
+`gextract`, `gextract_variants`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gtrack_create`, `gextract_matrix` and `gextract_windows` take `device=` to compute their expression values on the device and return their usual result; see each function.
 
 ::: pymisha.gextract_torch
     options:

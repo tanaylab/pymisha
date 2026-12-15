@@ -265,3 +265,24 @@ def test_past_chromosome_ends():
     seen.clear()
     pm.gseq_model_score(m, w, ed, anchor="left")
     assert (seen[0][0, 960:1000] == 2).all() and (seen[0][0, 1000:] == 4).all()
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_model_can_reuse_output_buffer(backend):
+    class Reusing:
+        seq_len = bin_size = 4
+        batch_size = 1
+        track_names = ["first"]
+        buf = np.empty((1, 1, 1)) if backend == "numpy" else pytest.importorskip("torch").empty(1, 1, 1)
+
+        def score(self, codes):
+            self.buf[0, 0, 0] = int(codes[0, 0])
+            return self.buf
+
+    iv = pm.gintervals("chr1", [100, 110], [104, 114])
+    edits = pm.gseq_edit_implant([0, 1], [100, 110], ["A", "C"])
+    model = Reusing()
+    assert pm.gseq_model_score(model, iv, edits).ravel().tolist() == [0, 1]
+    first = pm.gseq_model_score(model, iv.iloc[:1], edits.iloc[:1])
+    model.buf[:] = 3
+    assert first.item() == 0

@@ -170,6 +170,21 @@ df = pm.gextract("vt", intervals, iterator=32, device="cuda")
 
 Dense, Sparse and Array tracks are supported, with the vtrack functions avg, sum, min, max, nearest, stddev, quantile, exists, size, first, last, lse, sample, weighted.sum, the positions max.pos.\*, min.pos.\*, first.pos.\*, last.pos.\* and sample.pos.\*, global.percentile (and .min, .max) on Dense tracks, array slices (`gvtrack_array_slice`), the intervals-source functions distance, distance.center, distance.edge, coverage and neighbor.count, and the sequence functions pwm, pwm.max, pwm.max.pos, pwm.count (with `spat_factor`, `spat_bin`, `spat_min`, `spat_max`), kmer.count, kmer.frac, masked.count, masked.frac, potts, potts.max, potts.max.pos and potts.count, with shifts and filters (no filters on the sequence functions); anything else (2D tracks, an intervals source with a value column, the pwm edit-distance functions) raises `NotImplementedError`. `gextract(device=)` also writes `file=` and `intervals_set_out=` and joins with `intervals_join=`, as without `device`.
 
+For a single-substitution screen, register a second `potts.max` track with
+`max_edits=1` to get the best score within one edit, including the unedited
+sequence. Use `pm.gextract_variants(score, candidates, iterator=1, device="cuda")`
+to score individual substitutions. PyMisha pairs variants with intervals
+and assembles the result on the CPU. Torch scores the substituted rows.
+Model and user-function vtracks require native variant evaluation.
+
+`gextract`, `gscreen`, `gextract_torch` and `gextract_variants` accept numeric
+expressions such as `plogis(ifelse(signal > 0, signal, 0))`.
+A missing operand in the comparison gives a missing result. Use a numeric test
+or a single comparison. `plogis` takes one argument. `pmax` and `pmin` propagate
+missing values by default and accept `na.rm=TRUE` to skip them. These aliases
+use array broadcasting and do not implement R vector recycling.
+
+
 A track is loaded on the device whole (all chromosomes, whatever the scope) and stays there between calls: a 1 bp Dense track of hg38 takes 12 GB in float32. When a new track does not fit, the tracks kept from earlier calls are dropped first; `pm.gpu_clear()` frees them all.
 
 The other functions that evaluate track expressions take the same `device=` and return what they return on the CPU, with the values computed and reduced on the device: `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gtrack_create` (the track is written as usual), `gextract_matrix` and `gextract_windows` (the signals). The iterator is evaluated a piece of about 16M intervals at a time, so a genome-wide call at a small bin size fits in device memory:

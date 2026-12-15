@@ -295,6 +295,7 @@ PyObject *pm_split_by_range_shares(PyObject *self, PyObject *args);
 PyObject *pm_test_track_rects_iterator(PyObject *self, PyObject *args);
 PyObject *pm_test_cartesian_grid_iterator(PyObject *self, PyObject *args);
 PyObject *pm_extract_2d(PyObject *self, PyObject *args);
+PyObject *pm_pileup(PyObject *self, PyObject *args);
 PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args);
 PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args);
 PyObject *pm_liftover_aggregate(PyObject *self, PyObject *args);
@@ -440,6 +441,7 @@ static PyMethodDef module_methods[] = {
     {"pm_test_cartesian_grid_iterator", gcall<pm_test_cartesian_grid_iterator>, METH_VARARGS, "Walk a CartesianGrid 2D iterator. Args: intervals1, expansion1, intervals2|None, expansion2|None, band_idx|None, scope, band|None."},
     {"pm_cartesian_grid_intervals", gcall<pm_test_cartesian_grid_iterator>, METH_VARARGS, "Enumerate the cells of a CartesianGrid 2D iterator over a 2D scope (used by giterator_intervals). Same args as pm_test_cartesian_grid_iterator."},
     {"pm_extract_2d", gcall<pm_extract_2d>, METH_VARARGS, "Extract objects from a 2D RECTS/POINTS track for 2D intervals"},
+    {"pm_pileup", gcall<pm_pileup>, METH_VARARGS, "Accumulate cis point weights around anchors"},
     {"pm_extract_2d_objects", gcall<pm_extract_2d_objects>, METH_VARARGS, "Reduce a 2D RECTS/POINTS track to a per-interval scalar via exists/size/first/last/sample"},
     {"pm_extract_2d_scanner", gcall<pm_extract_2d_scanner>, METH_VARARGS,
      "Run the 2D scanner with an iterator policy. Args: policy_dict, intervals_dict, vars_list, colnames_list, band|None. Returns dict of per-colname value arrays plus _chrom1/_start1/_end1/_chrom2/_start2/_end2 coord arrays."},

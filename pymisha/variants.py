@@ -264,6 +264,7 @@ def gextract_variants(
     iterator: Any = None,
     score_thresh: float | None = None,
     colnames: str | None = None,
+    device: Any = None,
 ) -> _pandas.DataFrame | None:
     """Evaluate a track expression under single-base substitutions.
 
@@ -345,6 +346,11 @@ def gextract_variants(
     colnames : str, optional
         Name used for the value columns, ``<name>.ref`` and ``<name>.alt``;
         the expression itself by default.
+    device : optional
+        None evaluates natively. A torch device (for example ``"cuda"``)
+        evaluates the reference and every substituted row with
+        :func:`gextract_torch`; values agree with it, within float rounding
+        of the native ones. Model and function sources are refused.
 
     Returns
     -------
@@ -373,7 +379,12 @@ def gextract_variants(
     >>> pm.gvtrack_rm("motif")
     """
     _checkroot()
-    return _gextract_variants_impl(expr, intervals, variants, iterator, score_thresh, colnames)
+    from ._r_expr import translate
+
+    if isinstance(expr, str):
+        colnames = expr if colnames is None else colnames
+        expr = translate(expr)
+    return _gextract_variants_impl(expr, intervals, variants, iterator, score_thresh, colnames, device=device)
 
 
 def _gextract_variants_impl(
@@ -384,6 +395,7 @@ def _gextract_variants_impl(
     score_thresh: Any,
     colnames: Any,
     chunk: int | None = None,
+    device: Any = None,
 ) -> _pandas.DataFrame | None:
     if not isinstance(expr, str):
         raise ValueError("gextract_variants takes a single track expression")
@@ -396,6 +408,8 @@ def _gextract_variants_impl(
         if _shared._VTRACKS[vt].get("edits") is not None:
             raise ValueError(f"gextract_variants: virtual track {vt} has edits of its own")
     models, funcs = _gvariants_sources(expr)
+    if device is not None and (models or funcs):
+        raise NotImplementedError("gextract_variants: model and function sources are not supported on torch")
     # Models and function sources do not join the reach of the sequence virtual tracks. Without
     # one, a bin pairs with the variants in a model's input windows, or, with variants=None or
     # function sources alone, with the bases of the bin itself after the shifts.
@@ -433,7 +447,8 @@ def _gextract_variants_impl(
         it = _implicit_iterator([expr]) if iterator is None else iterator
         bins = gextract("0", intervals, iterator=it, colnames=["value"], vars={}, progress=False)
     else:
-        bins = gextract(expr, intervals, iterator=iterator, colnames=["value"], vars={}, progress=False)
+        bins = gextract(expr, intervals, iterator=iterator, colnames=["value"], vars={}, progress=False,
+                        device=device)
     if bins is None or not len(bins):
         return None
     bins = bins.reset_index(drop=True)
@@ -519,10 +534,14 @@ def _gextract_variants_impl(
             for g in _numpy.unique(group):
                 rows = _numpy.flatnonzero(group == g)
                 order = rows[_numpy.lexsort((b_start[eb[rows]], ranks[eb[rows]]))]
-                ev[order] = _gvariants_eval(
-                    expr, b_chrom[eb[order]], b_start[eb[order]], b["end"].to_numpy()[eb[order]],
-                    ev_pos[order], ev_base[order], runs,
-                )
+                rows_args = (expr, b_chrom[eb[order]], b_start[eb[order]], b["end"].to_numpy()[eb[order]],
+                             ev_pos[order], ev_base[order])
+                if device is None:
+                    ev[order] = _gvariants_eval(*rows_args, runs)
+                else:
+                    from ._gpu import variants_eval
+
+                    ev[order] = variants_eval(device, *rows_args)
             alt_value[e] = ev[len(ub):]
         sel = b.iloc[rbin].reset_index(drop=True)
         if models:
@@ -647,7 +666,7 @@ def _gvariants_check(variants: Any) -> _pandas.DataFrame:
         or (start != _numpy.floor(start)).any()
     ):
         raise ValueError("variants: start must be a non-negative whole number (0-based)")
-    start_v = start.to_numpy(dtype=_numpy.int64)
+    start_v = _shared._checked_int64(start, "variants: start")
     chrom = _numpy.asarray(_normalize_chroms(variants["chrom"].tolist()), dtype=object)
     sizes = gintervals_all()
     size_of = dict(zip(sizes["chrom"].astype(str), sizes["end"].astype(_numpy.int64), strict=True))

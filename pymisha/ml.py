@@ -862,7 +862,9 @@ class WindowDataset:
                 meta = self.intervals.iloc[rows[k * b:(k + 1) * b]].reset_index(drop=True)
                 batches.append((x[sel], None if y is None else y[sel], meta))
             self._cache = (key, batches)
-        return self._cache[1][i - key[1] * self.prefetch]
+        # In-place augmentation must not mutate a prefetched batch.
+        bx, by, metadata = self._cache[1][i - key[1] * self.prefetch]
+        return bx.copy(), None if by is None else by.copy(), metadata.copy()
 
     def __iter__(self):
         return (self[i] for i in range(len(self)))

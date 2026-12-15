@@ -171,6 +171,7 @@ from .lookup import glookup, gtrack_lookup
 from .ml import ChromSplit, gsample_matched, gsample_random, gsample_tiles, gsplit_chroms
 from .motif_export import gseq_write_homer, gseq_write_jaspar, gseq_write_meme
 from .motif_import import gseq_read_homer, gseq_read_jaspar, gseq_read_meme
+from .pileup import gpileup
 from .sequence import (
     gintervals_pwm_hits,
     grevcomp,
@@ -346,6 +347,7 @@ __all__ = [
     'gextract',
     'gextract_matrix',
     'gextract_to_npy',
+    'gpileup',
     'gextract_windows',
     'gextract_torch',
     'gseq_extract_edited',

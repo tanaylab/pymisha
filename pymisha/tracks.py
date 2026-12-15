@@ -2318,8 +2318,8 @@ class _TrackWriter:
         if name in self._written:
             raise ValueError(f"chromosome {name} was already written")
         size = self._sizes[name]
-        starts = np.asarray(_host(starts), dtype=np.int64)
-        ends = np.asarray(_host(ends), dtype=np.int64)
+        starts = _shared._checked_int64(_host(starts), "starts")
+        ends = _shared._checked_int64(_host(ends), "ends")
         if starts.shape == ends.shape and (starts > ends).any():
             i = int(np.flatnonzero(starts > ends)[0])
             raise ValueError(f"Interval ({name}, {starts[i]}, {ends[i]}): start coordinate must be lesser than "
@@ -2489,14 +2489,32 @@ def gtrack_writer(
     twice = sorted({t for t in names if names.count(t) > 1})
     if twice:
         raise ValueError(f"track named more than once: {', '.join(twice)}")
-    for name in names:
-        _validate_track_name(name)
-    binsize = int(binsize)
-    if binsize <= 0:
-        raise ValueError("binsize must be a positive integer")
+    binsize = _writer_binsize(binsize)
     if attrs is not None and not isinstance(attrs, dict):
         raise ValueError("attrs must be a dict of attribute name -> value")
+    with _stage_tracks(names, overwrite) as staging:
+        writer = _TrackWriter(names, staging, binsize, _shared._GROOT)
+        yield writer
+        with _shared._with_umask():
+            writer._fill_unwritten()
+            for name, stage_dir in zip(names, staging, strict=True):
+                values = {a: (v.get(name) if isinstance(v, dict) else v) for a, v in (attrs or {}).items()}
+                track_attrs = {a: str(v) for a, v in values.items() if v is not None}
+                created_by = f'gtrack_writer("{name}", binsize={binsize})'
+                _write_created_attrs_at_path(stage_dir, description, created_by, track_attrs)
 
+
+def _writer_binsize(binsize: int) -> int:
+    if isinstance(binsize, bool) or not isinstance(binsize, numbers.Integral) or binsize <= 0:
+        raise ValueError("binsize must be a positive integer")
+    return int(binsize)
+
+
+@contextlib.contextmanager
+def _stage_tracks(names: list[str], overwrite: bool):
+    """Stage complete track directories, then publish, index and roll back as a unit."""
+    for name in names:
+        _validate_track_name(name)
     root = _target_root()
     groot, gwd = _shared._GROOT, _shared._GWD     # the names are relative to the directory gwd
     finals = [_track_dir_for_create(t) for t in names]
@@ -2524,8 +2542,7 @@ def gtrack_writer(
             with _shared._with_umask():   # database writes carry misha's permissions
                 for stage_dir in staging:
                     stage_dir.mkdir()
-            writer = _TrackWriter(names, staging, binsize, groot)
-            yield writer
+            yield staging
             if groot != _shared._GROOT:
                 names_shown = ", ".join(names)
                 raise ValueError(f"the gtrack_writer block ended while the working database is "
@@ -2533,16 +2550,8 @@ def gtrack_writer(
                                  f"track{'s' if len(names) > 1 else ''} {names_shown} "
                                  f"{'were' if len(names) > 1 else 'was'} not created. End the block while "
                                  f"{groot} is the working database")
-            # read here, so that the block can fill in values it computes while writing
-            track_attrs: list[dict[str, str]] = []
-            for t in names:
-                of_track = {a: (v.get(t) if isinstance(v, dict) else v) for a, v in (attrs or {}).items()}
-                track_attrs.append({a: str(v) for a, v in of_track.items() if v is not None})
             with _shared._with_umask():
-                writer._fill_unwritten()
-                for i, (name, stage_dir) in enumerate(zip(names, staging, strict=True)):
-                    created_by = f'gtrack_writer("{name}", binsize={binsize})'
-                    _write_created_attrs_at_path(stage_dir, description, created_by, track_attrs[i])
+                for stage_dir in staging:
                     _fsync_tree(stage_dir)
                 publication.enter_context(_publication_locks(locks))
                 with _at_gwd(gwd):

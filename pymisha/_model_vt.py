@@ -632,7 +632,8 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     cache_key = getattr(model, "cache_key", None)
     size = _cache_size()
     _CACHE.trim(size)       # a limit lowered since the last query, also for a model without a key
-    if cache_key is None or size <= 0 or getattr(_IN_PIECES, "on", False):
+    batches_from_model = cache_key is None or size <= 0 or getattr(_IN_PIECES, "on", False)
+    if batches_from_model:
         batches = _scored_batches(model, w, chrom_names, edits, batch, names, asked, keep, bins, who)
     else:
         try:
@@ -648,6 +649,9 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
         if kept is not None:
             j = slice(kcut[lo // batch], kcut[lo // batch + 1])
             out = _take(out, kwin[j] - lo, kob[j])
+        elif batches_from_model and (keep is None or asked is not None):
+            # Without advanced indexing the result may still alias a scorer's reusable buffer.
+            out = out.copy() if isinstance(out, np.ndarray) else out.clone()
         parts.append(out)
     if len(parts) == 1:
         res = parts[0]

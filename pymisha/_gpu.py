@@ -32,6 +32,7 @@ import operator
 import os
 import re
 import struct
+import tempfile
 import types
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -175,16 +176,15 @@ def _cache_key(kind: str, files: list[Path], extra: str = "") -> str:
 
 
 def _remove_stale_tmp(cache_dir: Path) -> None:
-    """Remove the temporary directories that a process killed while writing the cache left behind
-    (``<key>.tmp<pid>`` of a pid that no longer runs; the cache is node-local)."""
+    """Reclaim only private PyMisha staging directories from dead local processes."""
     import shutil
 
-    for p in cache_dir.glob("*.tmp*"):
-        pid = p.name.rpartition(".tmp")[2]
-        if not pid.isdigit():
+    for p in cache_dir.glob(".pymisha-cache-*"):
+        match = re.fullmatch(r"\.pymisha-cache-([1-9][0-9]{0,8})-[a-z0-9_]{8}", p.name)
+        if not match or p.is_symlink() or not (p / ".staging").is_file():
             continue
         try:
-            os.kill(int(pid), 0)
+            os.kill(int(match[1]), 0)
         except ProcessLookupError:
             shutil.rmtree(p, ignore_errors=True)
         except PermissionError:
@@ -204,17 +204,19 @@ def _cached(cache_dir: str | None, key_fn, build):
     if done.exists():
         return {p.stem: np.load(p, mmap_mode="r") for p in d.glob("*.npy")}
     arrs = build()
-    tmp = Path(cache_dir) / f"{key}.tmp{os.getpid()}"
-    tmp.mkdir(parents=True, exist_ok=True)
-    for k, v in arrs.items():
-        np.save(tmp / f"{k}.npy", v)
-    (tmp / "done").touch()
-    try:
-        os.rename(tmp, d)
-    except OSError:  # another process won the race
-        import shutil
-
-        shutil.rmtree(tmp, ignore_errors=True)
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir, prefix=f".pymisha-cache-{os.getpid()}-") as stage:
+        (Path(stage) / ".staging").touch()
+        tmp = Path(stage) / "data"
+        tmp.mkdir()
+        for k, v in arrs.items():
+            np.save(tmp / f"{k}.npy", v)
+        (tmp / "done").touch()
+        try:
+            os.rename(tmp, d)
+        except OSError:
+            if not done.exists():
+                raise
     return arrs
 
 
@@ -1252,6 +1254,7 @@ class Resident:
         self._seq_state: _SeqState | None = None   # the genome's files when _seq was read
         self._seq_seen: set[int] | None = None     # chromosomes whose file this call stat'ed (None: all)
         self._masks: dict = {}
+        self._potts_runs: dict = {}
         self._model_runs: dict = {}     # model runs of the current query (_gpu_vt._model_run)
         self._model_grid: bool | None = None    # whether its iterator is a bin size
         self.gen = torch.Generator(device=self.device).manual_seed(seed)
@@ -1261,6 +1264,7 @@ class Resident:
         """Start a call: each loaded track's files are stat'ed again, once, at its next use."""
         self.check_db()
         self._checked.clear()
+        self._potts_runs.clear()
         self._model_runs.clear()
         self._model_grid = None
 
@@ -1719,7 +1723,7 @@ class Resident:
         return out
 
     # ---------------------------------------------------------------- vtracks and expressions
-    def vtrack(self, name: str, c, s, e):
+    def vtrack(self, name: str, c, s, e, sub=None, run=None):
         from . import _gpu_seq, _gpu_vt, _shared
 
         cfg = _shared._VTRACKS[name]
@@ -1743,6 +1747,9 @@ class Resident:
             if k not in known and v is not None and not k.startswith("_gpu"):
                 raise NotImplementedError(f"vtrack {name}: {k} is not supported on torch")
         ss, es = int(cfg.get("sshift") or 0), int(cfg.get("eshift") or 0)
+        if (run is not None and func == "potts.max" and ss == es and cfg.get("filter") is None
+                and (cfg.get("extend") is None or cfg.get("extend"))):
+            return _gpu_seq.potts_run(self, cfg, run, ss, len(c))
         s2 = (s + ss).clamp(min=0)
         e2 = self.torch.minimum(e + es, self.sizes[c])
         flt = cfg.get("filter")
@@ -1755,12 +1762,15 @@ class Resident:
                 self._masks[key] = self._mask(flt)
             mask = self._masks[key]
         if computed:
+            if sub is not None:
+                raise NotImplementedError(
+                    f"vtrack {name}: substitutions in a model or function source are not supported on torch")
             return _gpu_vt.model_vtrack(self, name, cfg, func, c, s, e, s2, e2, mask)
         if seqf:
             if mask is not None:
                 raise NotImplementedError(f"vtrack {name}: a filter with {func} is not supported on torch")
             # a window shifted off the chromosome is scored as an empty one at its end
-            return self.torch.where(s2 < e2, _gpu_seq.vtrack(self, cfg, func, c, self.torch.minimum(s2, e2), e2),
+            return self.torch.where(s2 < e2, _gpu_seq.vtrack(self, cfg, func, c, self.torch.minimum(s2, e2), e2, sub),
                                     float("nan"))
         if _gpu_vt.is_intervals_source(src):
             return _gpu_vt.interval_vtrack(self, name, cfg, func, c, s, e, s2, e2, mask)
@@ -1783,18 +1793,25 @@ class Resident:
         return t.as_tensor(gs, device=self.device), t.as_tensor(ge, device=self.device)
 
     def eval(self, expr: str, c, s, e, float64: bool = True, raw: bool = False,
-             user_vars: dict | None = None):
+             user_vars: dict | None = None, sub=None):
         """The value of a track expression over each interval (c, s, e): float64 tensor (Q,).
         raw: the tensor as the expression gives it (a comparison stays bool). user_vars: numbers
-        the expression may name, as gextract's vars."""
+        the expression may name, as gextract's vars. sub: (global position, base code) per row, a
+        substitution the row's sequence virtual tracks read (see _gpu_seq.vtrack)."""
         from ._safe_eval import UnsafeExpressionError, compile_safe_expression
         from .expr import _parse_expr_vars
 
         tracks, vtracks = _expr_names(expr)
         new, _, _, var_map = _parse_expr_vars(expr, tracks, vtracks)
         vals = {}
+        run = None
+        if sub is None and len(c) >= 4096 and vtracks:
+            from . import _gpu_seq, _shared
+
+            if any(_shared._VTRACKS.get(nm, {}).get("func") == "potts.max" for nm in var_map.values()):
+                run = _gpu_seq.unit_run(self, c, s, e)
         for safe, nm in var_map.items():
-            v = self.vtrack(nm, c, s, e) if nm in vtracks else self.reduce(nm, c, s, e, "avg")
+            v = self.vtrack(nm, c, s, e, sub, run) if nm in vtracks else self.reduce(nm, c, s, e, "avg")
             vals[safe] = v if float64 else v.float()
         if len(var_map) == 1 and new.strip() == next(iter(var_map)):
             return next(iter(vals.values())).double()
@@ -2182,6 +2199,7 @@ def _rows(r: Resident, exprs: list[str], intervals, iterator, *, canonic: bool =
     try:
         yield from _row_pieces(r, exprs, intervals, iterator, canonic=canonic)
     finally:
+        r._potts_runs.clear()
         r._model_runs.clear()
 
 
@@ -2214,6 +2232,12 @@ def _row_pieces(r: Resident, exprs: list[str], intervals, iterator, *, canonic: 
         cut = np.flatnonzero(np.r_[True, group[1:] != group[:-1], True])
         t = r.torch
         for a, z in zip(cut[:-1], cut[1:], strict=True):
+            if b == 1 and z == a + 1 and pe[a] > ps[a]:
+                # A single fixed run needs no repeat_interleave or row lookups.
+                starts = t.arange(int(ps[a]), int(pe[a]), device=r.device)
+                yield (t.full_like(starts, int(c[row[a]])), starts, starts + 1,
+                       t.full_like(starts, int(order[row[a]]) + 1))
+                continue
             tc, ts, te = (t.as_tensor(x[a:z], device=r.device) for x in (c[row], ps, pe))
             bc, bs, be, brow = r.bins(tc, ts, te, b)
             yield bc, bs, be, t.as_tensor(order[row[a:z]], device=r.device)[brow] + 1
@@ -2248,8 +2272,9 @@ def gextract_torch(expr: str | list[str], intervals: pd.DataFrame | str | None =
     device when its ``score`` returns a tensor there;
     ``sshift``/``eshift`` and filters (for every function above but the sequence functions);
     and expressions with the numpy functions of misha expressions. Anything else (2D tracks, an
-    intervals source with a value column, the pwm edit-distance functions, potts.max with
-    ``max_edits``, a filter on a sequence function) raises ``NotImplementedError``.
+    intervals source with a value column, the pwm edit-distance functions, potts vtracks with
+    ``max_edits`` other than ``potts.max`` with ``max_edits=1``, a filter on a sequence function)
+    raises ``NotImplementedError``.
 
     Values equal :func:`gextract`'s with ``dtype="float32"``, except: pwm, pwm.max, potts and
     the two-strand potts.max and potts.count agree within float rounding (about 1e-6
@@ -2353,7 +2378,10 @@ def _value_names(exprs: list[str], colnames) -> list[str]:
 def _extract(r: Resident, expr, intervals, iterator, colnames) -> dict[str, Any]:
     t = r.torch
     exprs = [expr] if isinstance(expr, str) else list(expr)
+    from ._r_expr import translate
+
     names = _value_names(exprs, colnames)
+    exprs = [translate(e) for e in exprs]
     iterator = _iterator_arg(iterator)
     r.new_call()
     parts: dict[str, list] = {k: [] for k in ("chrom", "start", "end", "intervalID", *names)}
@@ -2363,6 +2391,18 @@ def _extract(r: Resident, expr, intervals, iterator, colnames) -> dict[str, Any]
         for n, x in zip(names, exprs, strict=True):
             parts[n].append(r.eval(x, c, s, e))
     return {k: t.cat(v) if v else t.empty(0, device=r.device) for k, v in parts.items()}
+
+
+def variants_eval(device, expr: str, chroms, starts, ends, pos, base) -> np.ndarray:
+    """gextract_variants' values of *expr* on rows (chroms, starts, ends), each read with base
+    *base* (0..3 = A, C, G, T) at genomic position *pos*."""
+    r = resident(device)
+    t = r.torch
+    r.new_call()
+    c = t.as_tensor(r.chrom_ids(chroms), device=r.device)
+    s, e, p, b = (t.as_tensor(np.asarray(x, dtype=np.int64), device=r.device) for x in (starts, ends, pos, base))
+    sub = (r.seq(c)["off"][c] + p, b.to(t.uint8))
+    return np.asarray(r.eval(expr, c, s, e, sub=sub).cpu().numpy())
 
 
 def _gextract_frame(expr, intervals, iterator, colnames, device, res: Resident | None = None) -> pd.DataFrame | None:
@@ -2480,6 +2520,7 @@ class GpuWindows:
                                              'use dtype="float32" or "bfloat16"')
                         y[int(self._boff[a]) + p:int(self._boff[a]) + q, j] = v.to(self.dtype)
         finally:
+            r._potts_runs.clear()
             r._model_runs.clear()
         self._y = y
         # what the targets were computed from is not needed for batches: the source tracks, the

@@ -16,6 +16,9 @@ users share the kernels:
   log, which torch rounds differently from the C library in the last bit) and potts (log-sum-exp
   in another order) agree within float rounding.
 
+An extended potts.max on adjacent 1 bp bins reads the overlapping windows as one slice of
+genome per block, including the W-1 bases beyond the last anchor. max_edits=1 considers the
+original bases and every single substitution, combining both orientations for the same edit.
 Every window of a row is anchored at its first base on either strand. torch is imported on first
 use.
 """
@@ -381,12 +384,14 @@ def _bad_windows(codes, W: int, P: int):
 
 # --------------------------------------------------------------------------- virtual tracks
 
-def vtrack(r, cfg: dict, func: str, c, s, e):
+def vtrack(r, cfg: dict, func: str, c, s, e, sub=None):
     """The value of a sequence vtrack over each interval [s, e) of chromosome c, shifts applied
     and cut to the chromosome (s < e; others are NaN), as float64 holding gextract's float.
 
     Rows of up to r.chunk bases are scored in blocks of rows (r._count_chunks); a longer row is
-    scored in pieces of at most r.chunk bases, whose reductions are combined (see _long_row)."""
+    scored in pieces of at most r.chunk bases, whose reductions are combined (see _long_row).
+    sub: (global position, base code) per row, read in place of the genome's base; the case of
+    the genome's base is kept, so masked.* is unchanged."""
     torch = r.torch
     out = torch.full((len(s),), NAN, dtype=torch.float64, device=r.device)
     if len(s) == 0:
@@ -403,6 +408,12 @@ def vtrack(r, cfg: dict, func: str, c, s, e):
         sc = _PottsVt(r, cfg, func)
     W = sc.W
     sq = r.seq(c)
+    if (sub is not None and isinstance(sc, _PottsVt) and sc.mode == "max" and sc.extend
+            and _potts_substitutions(sc, sq, c, s, e, sub, out)):
+        return out
+    if (sub is None and isinstance(sc, _PottsVt) and sc.mode == "max" and sc.extend
+            and _potts_contiguous(sc, sq, c, s, e, out, r.chunk)):
+        return out
     # pwm and potts score the windows of what the CPU reads, which stops at the end of a
     # sequence file shorter than the chromosome; kmer.frac counts the positions of the chromosome
     L = r.sizes[c] if fam == "kmer" else torch.minimum(r.sizes[c], sq["held"][c])
@@ -427,6 +438,8 @@ def vtrack(r, cfg: dict, func: str, c, s, e):
         k = torch.arange(Tc, device=r.device)
         idx = off[cs][:, None] + ss[:, None] + k
         codes = torch.where(k < Ts[:, None], codes_all[idx.clamp(max=len(codes_all) - 1)], 4).long()
+        if sub is not None:
+            codes = torch.where((idx == sub[0][sl, None]) & (k < Ts[:, None]), sub[1][sl, None].long(), codes)
         P = Tc - W + 1
         a = torch.arange(P, device=r.device)
         valid = (a >= lo[sl][:, None]) & (a <= hi[sl][:, None]) & (a < (Ts - W + 1)[:, None])
@@ -434,11 +447,12 @@ def vtrack(r, cfg: dict, func: str, c, s, e):
         out[sl] = torch.where(has[sl], v, out[sl])
     for i in torch.nonzero(long)[:, 0].tolist():
         g = int(off[c[i]]) + int(s[i])
-        out[i] = _long_row(sc, codes_all, g, int(lo[i]), int(hi[i]), cap - W + 1)[0]
+        si = None if sub is None else (int(sub[0][i]), int(sub[1][i]))
+        out[i] = _long_row(sc, codes_all, g, int(lo[i]), int(hi[i]), cap - W + 1, si)[0]
     return out
 
 
-def _long_row(sc, codes_all, g: int, lo: int, hi: int, step: int):
+def _long_row(sc, codes_all, g: int, lo: int, hi: int, step: int, sub=None):
     """sc's value of the row whose window at anchor a starts at codes_all[g + a], over anchors
     lo..hi, scored in pieces of at most step anchors: per piece the scorer's stats (log-sum-exp,
     maximum, best value with its position, or count), merged in anchor order."""
@@ -447,6 +461,9 @@ def _long_row(sc, codes_all, g: int, lo: int, hi: int, step: int):
     for a0 in range(lo, hi + 1, step):
         P = min(step, hi + 1 - a0)
         codes = codes_all[g + a0:g + a0 + P + sc.W - 1].long()[None, :]
+        if sub is not None and 0 <= sub[0] - g - a0 < codes.shape[1]:
+            codes = codes.clone()
+            codes[0, sub[0] - g - a0] = sub[1]
         valid = torch.ones((1, P), dtype=torch.bool, device=codes.device)
         x = sc.stats(codes, P, valid, a0)
         st = x if st is None else sc.merge(st, x)
@@ -609,21 +626,25 @@ class _PottsVt:
 
     def __init__(self, r, cfg: dict, func: str):
         me = cfg.get("max_edits")
-        if me is not None and float(me) != 0:
-            raise NotImplementedError("potts vtracks with max_edits are not supported on torch")
+        if me and (func != "potts.max" or me != 1):
+            raise NotImplementedError("torch supports max_edits=1 only on potts.max")
         self.model = _potts_model(cfg, r.device)
-        self.rc = _potts_rc(*self.model)
         self.icpt = float(cfg.get("intercept") or 0.0)
         self.W = self.model[0].shape[0]
         self.bidirect = bool(cfg.get("bidirect", True) if cfg.get("bidirect") is not None else True)
         self.extend = bool(cfg.get("extend", True) if cfg.get("extend") is not None else True)
         self.strand = int(cfg.get("strand") or 1)
+        # Strand-locked virtual tracks reverse the input, so only the original model is used.
+        self.rc = _potts_rc(*self.model) if self.bidirect else self.model
         self.thresh = float(cfg.get("score_thresh") or 0.0)
+        self.edits = None
+        if me:
+            self.edits = (_delta_tables(self.model), _delta_tables(self.rc) if self.bidirect else None)
         self.mode = {"potts": "lse", "potts.max": "max", "potts.max.pos": "pos", "potts.count": "count"}[func]
 
     def stats(self, codes, P, valid, a0: int):
         return potts_stats(codes, P, valid, self.model, self.rc, self.icpt, self.bidirect, self.strand,
-                           self.mode, self.thresh, vtrack=True, a0=a0)
+                           self.mode, self.thresh, vtrack=True, a0=a0, edits=self.edits)
 
     def merge(self, x, y):
         return potts_merge(x, y, self.mode)
@@ -639,19 +660,209 @@ def potts_reduce(codes, P, valid, model, rc, icpt, bidirect, strand, mode, thres
     return potts_finish(st, mode, vtrack)
 
 
-def potts_stats(codes, P, valid, model, rc, icpt, bidirect, strand, mode, thresh, vtrack, a0: int = 0):
-    """(value, any scorable window) per row over the valid anchors a0..a0+P-1: the log-sum-exp,
-    maximum or count of the scores, or for pos (best value, signed 1-based position). On a vtrack
-    with strand -1 the C++ scores the reverse-complemented target: the windows are summed so."""
+def _delta_tables(model):
+    """Field and incident-pair differences indexed by reference bases, in PottsModel pair order.
+
+    Each lookup returns four values, one per alternative including the reference. For an
+    incident pair the row is 4 * other_base + old_base, whichever end is being edited.
+    """
+    torch = _torch()
+    e, J, p1, p2, _ = model
+    field = e[:, None, :] - e[:, :, None]
+    coupling = J.reshape(-1, 4, 4)     # p2, p1
+    both = torch.cat((coupling, coupling.transpose(1, 2)))
+    table = (both[:, :, None, :] - both[:, :, :, None]).reshape(-1, 16, 4)
+    links: list[list[tuple[int, int]]] = [[] for _ in range(len(e))]
+    for k, (i, j) in enumerate(zip(p1, p2, strict=True)):
+        links[i].append((j, k))
+        links[j].append((i, k + len(p1)))
+    return field, table, links
+
+
+def _site_deltas(x, tables, i):
+    field, table, links = tables
+    old = x[..., i]
+    delta = field[i][old]
+    for j, k in links[i]:
+        delta += table[k][4 * x[..., j] + old]
+    return delta
+
+
+def potts_deltas(codes, model):
+    """(batch, width, 4) energy changes for valid windows in the given model's orientation."""
+    x = codes.long()
+    torch = _torch()
+    field, table, links = tables = _delta_tables(model)
+    width = x.shape[-1]
+    degree = max(map(len, links))
+    # Gather all incident couplings at once on a GPU. Pad unused slots with
+    # a zero table. For highly irregular graphs use the sparse order instead.
+    if not x.is_cuda or not degree or width * degree > 4 * len(table):
+        return torch.stack([_site_deltas(x, tables, i) for i in range(width)], dim=-2)
+    index = np.zeros((width, degree, 2), dtype=np.int64)
+    index[:, :, 1] = len(table)
+    for i, pairs in enumerate(links):
+        if pairs:
+            index[i, :len(pairs)] = pairs
+    other, lookup = torch.as_tensor(index, device=x.device).unbind(-1)
+    table = torch.cat((table, table.new_zeros((1, 16, 4))))
+    result = field[torch.arange(width, device=x.device), x]
+    step = max(1, (1 << 21) // (width * degree))
+    for start in range(0, len(x), step):
+        part = x[start:start + step]
+        key = 4 * part[:, other] + part[:, :, None]
+        result[start:start + step] += table[lookup, key].sum(-2)
+    return result
+
+
+def _one_edit(windows, f, r, edits):
+    """Best energy per anchor. Keep one site's four deltas live at a time.
+
+    f is the score of the original model on the oriented windows, r its twin's score if
+    bidirectional. Invalid and padded windows are masked out by the caller.
+    """
+    torch = _torch()
+    rows, n, width = windows.shape
+    result = torch.empty_like(f)
+    # Bound alternative scores even for a single very long interval. Keep windows as
+    # an overlapping view throughout, so adjacent anchors share their W-1 common bases.
+    limit = 1 << 20
+    row_step = max(1, limit // n)
+    for a in range(0, rows, row_step):
+        for b in range(0, n, limit):
+            sl = (slice(a, a + row_step), slice(b, b + limit))
+            x = windows[sl]
+            best = result[sl]
+            best.fill_(-INF)
+            for i in range(width):
+                v = f[sl].unsqueeze(-1) + _site_deltas(x, edits[0], i)
+                if r is not None:
+                    v = torch.logaddexp(v, r[sl].unsqueeze(-1) + _site_deltas(x, edits[1], i))
+                torch.maximum(best, v.amax(-1), out=best)
+    return result
+
+
+def unit_run(r, c, s, e):
+    """Recognize a single unit-spaced chromosome run once for all shifted tracks."""
+    torch = _torch()
+    if not bool(((c == c[0]) & (e == s + 1) &
+                 (s == s[0] + torch.arange(len(s), device=s.device))).all()):
+        return None
+    chrom = int(c[0])
+    sq = r.seq([chrom])
+    return sq["codes"], int(sq["off"][chrom]), int(sq["held"][chrom]), int(s[0])
+
+
+def potts_run(r, cfg, run, shift, count):
+    """Score a verified run without building per-track index or boundary tensors."""
+    # Reuse the compiled tables across pieces of this iterator only.
+    key = id(cfg)
+    if key not in r._potts_runs:
+        r._potts_runs[key] = _PottsVt(r, cfg, "potts.max")
+    sc = r._potts_runs[key]
+    codes, offset, length, start = run
+    start += shift
+    out = _torch().full((count,), NAN, dtype=_torch().float64, device=r.device)
+    first, stop = max(0, -start), min(count, length - start - sc.W + 1)
+    _fill_run(sc, codes, out, first, stop, offset + start + first, r.chunk)
+    return out
+
+
+def _fill_run(sc, sequence, out, a, z, pos, chunk):
+    step = max(1, min(1 << 21, chunk - sc.W + 1))
+    for i in range(a, z, step):
+        n = min(step, z - i)
+        p = pos + i - a
+        codes = sequence[p:p + n + sc.W - 1].long()[None, :]
+        scores, _ = _potts_scores(codes, n, sc.model, sc.rc, sc.icpt, sc.bidirect,
+                                  sc.strand, sc.mode, True, sc.edits)
+        out[i:i + n] = scores[0].float().masked_fill(_bad_windows(codes, sc.W, n)[0], NAN)
+
+
+def _potts_substitutions(sc, sq, c, s, e, sub, out):
+    """Reuse one energy and all incident-pair deltas per repeated unit window."""
+    torch = _torch()
+    if sc.bidirect or sc.edits is not None or len(s) < 256 or sc.W > 64:
+        return False
+    if not bool(((e == s + 1) & (s + sc.W <= sq["held"][c])).all()):
+        return False
+    starts = sq["off"][c] + s
+    unique, inv = torch.unique_consecutive(starts, return_inverse=True)
+    if len(unique) * sc.W > len(s) or len(unique) * sc.W > 1 << 22:
+        return False
+    x = sq["codes"][unique[:, None] + torch.arange(sc.W, device=c.device)].long()
+    if bool((x > 3).any()):
+        return False  # a substitution can repair an ambiguous window
+    site = sub[0] - starts
+    alt = sub[1].long()
+    if sc.strand == -1:
+        x = 3 - x.flip(1)
+        site, alt = sc.W - 1 - site, 3 - alt
+    base = potts_windows(x, sc.model, sc.icpt, 1)[:, 0]
+    delta = potts_deltas(x, sc.model)
+    change = delta[inv, site.clamp(0, sc.W - 1), alt]
+    inside = (site >= 0) & (site < sc.W)
+    value = base[inv] + torch.where(inside, change, 0.)
+    # The native scorer rounds a complete double-precision sum to float.
+    # Recompute ambiguous rows in that order if arithmetic on differences
+    # could cross a float rounding boundary (including severe cancellation).
+    fields, pairs = sc.model[:2]
+    scale = abs(sc.icpt) + fields.abs().amax(1).sum() + pairs.abs().amax(1).sum()
+    tolerance = scale * (8 * np.finfo(np.float64).eps * (1 + sc.W + len(pairs)))
+    ambiguous = inside & (((value - tolerance).float() != (value + tolerance).float())
+                          | ~torch.isfinite(value) | ~torch.isfinite(tolerance))
+    rows = torch.nonzero(ambiguous).flatten()
+    if len(rows) * sc.W > 1 << 22:
+        return False
+    if len(rows):
+        edited = x[inv[rows]]
+        edited[torch.arange(len(rows), device=c.device), site[rows]] = alt[rows]
+        value[rows] = potts_windows(edited, sc.model, sc.icpt, 1)[:, 0]
+    out[:] = value.float()
+    return True
+
+
+def _potts_contiguous(sc, sq, c, s, e, out, chunk):
+    """Fill unit bins in long runs. Leave clipped and incomplete windows NaN.
+
+    Detect runs after shifting so this also works on explicit, gapped and mixed-chromosome
+    iterators. Return False for fragmented inputs better served by the regular batch path.
+    """
+    torch = _torch()
+    if len(s) < 64 or bool(((e - s) > 1).any()):
+        return False
+    width = sc.W
+    valid = (e > s) & (s + width <= sq["held"][c])
+    joined = valid[1:] & valid[:-1] & (c[1:] == c[:-1]) & (s[1:] == e[:-1])
+    starts = torch.nonzero(valid & ~torch.nn.functional.pad(joined, (1, 0))).flatten()
+    if len(starts) * 64 > len(s):
+        return False
+    ends = torch.nonzero(valid & ~torch.nn.functional.pad(joined, (0, 1))).flatten() + 1
+    offsets = sq["off"][c[starts]] + s[starts]
+    for a, z, pos in torch.stack((starts, ends, offsets), dim=1).tolist():
+        _fill_run(sc, sq["codes"], out, a, z, pos, chunk)
+    return True
+
+
+def _potts_scores(codes, P, model, rc, icpt, bidirect, strand, mode, vtrack, edits):
+    """Per-anchor score and optional strand before masking and reduction."""
     torch = _torch()
     use_f = bidirect or strand != -1
     use_r = bidirect or strand == -1
-    ok = valid & ~_bad_windows(codes, model[0].shape[0], P)
     flip = vtrack and strand == -1
     # on the reverse-complemented target the twin scores the forward strand, and the model the reverse
     mf, mr = (rc, model) if flip else (model, rc)
     f = potts_windows(codes, mf, icpt, P, flip) if use_f else None
     r = potts_windows(codes, mr, icpt, P, flip) if use_r else None
+    if edits is not None:
+        x = codes.clamp(max=3)
+        if flip:
+            # Reverse the target once, rather than reversing every overlapping window.
+            x = 3 - x.flip(1)
+            f, r = r.flip(1), f.flip(1) if bidirect else None
+        windows = x.unfold(1, model[0].shape[0], 1)
+        best = _one_edit(windows, f, r, edits)
+        return (best.flip(1) if flip else best), None
     d = None
     if f is not None and r is not None:
         if mode == "pos":
@@ -663,7 +874,18 @@ def potts_stats(codes, P, valid, model, rc, icpt, bidirect, strand, mode, thresh
         u = f
     else:
         u = r
-        d = torch.full_like(u, -1.0)
+        if mode == "pos":
+            d = torch.full_like(u, -1.0)
+    return u, d
+
+
+def potts_stats(codes, P, valid, model, rc, icpt, bidirect, strand, mode, thresh, vtrack, a0: int = 0, edits=None):
+    """(value, any scorable window) per row over the valid anchors a0..a0+P-1: the log-sum-exp,
+    maximum or count of the scores, or for pos (best value, signed 1-based position). On a vtrack
+    with strand -1 the C++ scores the reverse-complemented target: the windows are summed so."""
+    torch = _torch()
+    ok = valid & ~_bad_windows(codes, model[0].shape[0], P)
+    u, d = _potts_scores(codes, P, model, rc, icpt, bidirect, strand, mode, vtrack, edits)
     anyok = ok.any(1)
     if mode == "count":
         return torch.where(ok, u >= thresh, False).sum(1), anyok

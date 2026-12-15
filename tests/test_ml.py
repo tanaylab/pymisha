@@ -514,3 +514,16 @@ def test_torch_loader(num_workers, monkeypatch):
     assert pm.CONFIG["multitasking"] is True
     with pytest.raises(ValueError, match="belong to the dataset"):
         ml.torch_loader(ds, batch_size=4)
+
+
+def test_mutating_a_batch_does_not_change_prefetched_data():
+    ds = ml.WindowDataset(pm.gintervals("chr1", 100, 200), "dense_track", width=100, binsize=50)
+    x, y, meta = ds[0]
+    original = x.copy(), y.copy(), meta.copy()
+    x[:] = 0
+    y[:] = -99
+    meta["start"] = -1
+    x, y, meta = ds[0]
+    np.testing.assert_array_equal(x, original[0])
+    np.testing.assert_array_equal(y, original[1])
+    pd.testing.assert_frame_equal(meta, original[2])

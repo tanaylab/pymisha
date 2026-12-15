@@ -94,3 +94,31 @@ def test_tgdb_names_in_a_real_database(db, tmp_path, monkeypatch):
         check_dtype=False,
     )
     assert pm.gintervals_load("intervs.global.rmsk_line")["start"].tolist() == [10]
+
+
+def test_failed_gc_overwrite_keeps_original(db, monkeypatch):
+    pm.gdb_install_gc_track(str(db), track="gc")
+
+    def fail_read(*args, **kwargs):
+        raise OSError("read failed")
+
+    monkeypatch.setattr(pm, "gseq_extract", fail_read)
+    with pytest.raises(OSError, match="read failed"):
+        pm.gdb_install_gc_track(str(db), track="gc", overwrite=True)
+    assert pm.gextract("gc", pm.gintervals("chr1"))["start"].tolist() == _gc_positions("chr1")
+
+
+def test_failed_gc_publication_restores_original(db, monkeypatch):
+    from pymisha import tracks
+
+    pm.gdb_init(str(db))
+    with pm.gtrack_writer("gc", 10) as writer:
+        writer.write("chr1", [0], [10], [42])
+
+    def fail_sync(*args):
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(tracks, "_fsync_dir", fail_sync)
+    with pytest.raises(OSError, match="publication failed"):
+        pm.gdb_install_gc_track(str(db), track="gc", overwrite=True)
+    assert pm.gextract("gc", pm.gintervals("chr1", 0, 10))["gc"].tolist() == [42]

@@ -715,3 +715,8 @@ def __read_df(df: Any, name: str = ..., /) -> None:
 
     C++ signature: ``PyArg_ParseTuple(args, "O|s", &py_df, &df_name)``
     """
+
+def pm_pileup(
+    tracks: list[list[str]], chroms: np.ndarray, centers: np.ndarray,
+    binsize: int, radius: int, upper: bool, pooled: bool, /
+) -> np.ndarray: ...

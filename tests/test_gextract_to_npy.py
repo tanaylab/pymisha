@@ -251,3 +251,24 @@ def test_zarr(tmp_path, monkeypatch):
     assert not (out / ".pymisha-export.lock").exists()
     root = open_group(str(out), mode="r")
     assert root.attrs["exprs"] == ["1"] and root["chr1"][0, 0] == 1
+
+
+def test_export_refuses_symlink_lock(tmp_path):
+    target = tmp_path / "keep"
+    target.write_text("keep")
+    lock = tmp_path / ".pymisha-export.lock"
+    lock.symlink_to(target)
+    with pytest.raises(OSError):
+        pm.gextract_to_npy("dense_track", 100, tmp_path, overwrite=True)
+    assert target.read_text() == "keep"
+    assert lock.is_symlink()
+
+
+def test_export_ignores_preexisting_temp_symlinks(tmp_path):
+    target = tmp_path / "keep"
+    target.write_text("keep")
+    for name in ("chr1.npy.tmp", "metadata.json.tmp"):
+        (tmp_path / name).symlink_to(target)
+    pm.gextract_to_npy("dense_track", 100, tmp_path, overwrite=True)
+    assert target.read_text() == "keep"
+    assert load(tmp_path)[0]["chr1"].shape == (5000, 1)

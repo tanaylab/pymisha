@@ -453,10 +453,18 @@ def test_no_stat_without_cache_dir_and_stale_tmp_removed(tmp_path):
     def key():
         raise AssertionError("stat'ed without a cache_dir")
     assert _gpu._cached(None, key, lambda: {"a": np.arange(3)})["a"].tolist() == [0, 1, 2]
-    dead = tmp_path / "abc.tmp999999999"
+    unrelated = tmp_path / "abc.tmp999999999"
+    unrelated.mkdir()
+    (unrelated / "keep").write_text("data")
+    unmarked = tmp_path / ".pymisha-cache-999999999-ccccdddd"
+    unmarked.mkdir()
+    dead = tmp_path / ".pymisha-cache-999999999-aaaabbbb"
     dead.mkdir()
+    (dead / ".staging").touch()
     _gpu._cached(str(tmp_path), lambda: "k1", lambda: {"a": np.arange(3)})
     assert not dead.exists() and (tmp_path / "k1" / "done").exists()
+    assert unmarked.is_dir()
+    assert (unrelated / "keep").read_text() == "data"
 
 
 # ------------------------------------------------------------------------------------- public API

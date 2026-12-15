@@ -27,6 +27,8 @@ double MaskedBpCounter::score_interval(const GInterval &interval, const GenomeCh
 
         if (seq.empty())
         {
+            if (m_seqfetch_ptr->starts_at_file_end(interval))
+                return std::numeric_limits<float>::quiet_NaN();
             return 0.0f;
         }
 

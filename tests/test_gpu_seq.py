@@ -180,10 +180,6 @@ def test_unsupported_raise(examples):
         pm.gvtrack_create("ve", None, func=func, pssm=pssm, score_thresh=-5)
         with pytest.raises(NotImplementedError, match="not supported on torch"):
             pm.gextract_torch("ve", iv, iterator=100, device="cpu")
-    m = _potts(np.random.default_rng(SEED))
-    pm.gvtrack_create("ve", None, func="potts.max", **m, max_edits=1)
-    with pytest.raises(NotImplementedError, match="max_edits"):
-        pm.gextract_torch("ve", iv, iterator=100, device="cpu")
     pm.gvtrack_create("ve", None, func="kmer.count", kmer="ACG")
     pm.gvtrack_filter("ve", pm.gintervals("chr1", 100, 200))
     with pytest.raises(NotImplementedError, match="filter"):
@@ -544,3 +540,141 @@ def test_strings_above_latin1(device):
     got = pm.gseq_pwm(seqs, pssm, mode="scores", device=device).cpu().numpy()
     for i, a in enumerate(ref):
         np.testing.assert_array_equal(a, got[i, :len(a)], err_msg=f"row {i}")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("bidirect,strand,shift", [(False, 1, -16), (False, -1, 19), (True, 1, 0), (True, -1, 5)])
+@pytest.mark.parametrize("edits", [0, 1])
+def test_contiguous_potts_max(examples, device, bidirect, strand, shift, edits, monkeypatch):
+    """Exercise the overlapping-window path across gaps, chromosome edges and internal blocks."""
+    from _potts_oracle import potts_ref_model
+
+    model = potts_ref_model(9, "full", SEED)
+    pm.gvtrack_create("vc", None, "potts.max",
+                      params=dict(model, bidirect=bidirect, strand=strand, extend=True, max_edits=edits))
+    pm.gvtrack_iterator("vc", sshift=shift, eshift=shift)
+    iv = pm.gintervals(["chr1", "chr1", "chr2"], [0, 403, 299800], [260, 800, 300000])
+    try:
+        ref = pm.gextract("vc", iv, iterator=1, progress=False)
+        r = _gpu.Resident(device=device, chunk=100)
+        monkeypatch.setattr(r, "_count_chunks", lambda cnt: pytest.fail("used padded windows"))
+        got = _gpu._gextract_frame("vc", iv, 1, ["vc"], None, res=r)
+        pd.testing.assert_frame_equal(got, ref, check_exact=not bidirect)
+    finally:
+        pm.gvtrack_rm("vc")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("pairs", ["full", "sparse", "none"])
+@pytest.mark.parametrize("bidirect,strand", [(False, 1), (False, -1), (True, 1)])
+def test_one_edit_potts_general_intervals(examples, device, pairs, bidirect, strand):
+    from _potts_oracle import potts_ref_model
+
+    model = potts_ref_model(7, pairs, SEED)
+    pm.gvtrack_create("vc", None, "potts.max",
+                      params=dict(model, bidirect=bidirect, strand=strand, extend=False, max_edits=1))
+    iv = pm.gintervals(["chr1", "chr1", "chr2"], [2, 330, 299800], [8, 580, 300000])
+    try:
+        ref = pm.gextract("vc", iv, iterator=iv, progress=False)
+        r = _gpu.Resident(device=device, chunk=40)
+        got = _gpu._gextract_frame("vc", iv, iv, ["vc"], None, res=r)
+        pd.testing.assert_frame_equal(got, ref, check_exact=not bidirect)
+    finally:
+        pm.gvtrack_rm("vc")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("func", ["pwm.max", "kmer.count", "potts.max+", "potts.max-", "potts.max2"])
+def test_gextract_variants_device_matches_native(examples, device, func):
+    """Saturation, a listed variant set and score_thresh give the native rows and values."""
+    from _potts_oracle import potts_ref_model
+
+    rng = np.random.default_rng(SEED)
+    if func == "pwm.max":
+        pm.gvtrack_create("vv", None, func="pwm.max", pssm=_pssm(rng), bidirect=True, extend=True)
+    elif func == "kmer.count":
+        pm.gvtrack_create("vv", None, func="kmer.count", kmer="ACG", extend=True)
+    else:
+        model = potts_ref_model(7, "full", SEED)
+        bidirect, strand = func[-1] == "2", -1 if func[-1] == "-" else 1
+        pm.gvtrack_create("vv", None, "potts.max",
+                          params=dict(model, bidirect=bidirect, strand=strand, extend=True))
+        pm.gvtrack_iterator("vv", sshift=-3, eshift=-3)
+    iv = pm.gintervals(["chr1", "chr2"], [1000, 0], [1040, 30])
+    listed = pm.gseq_extract(pm.gintervals("chr1", 1010, 1016))
+    variants = pd.DataFrame({"chrom": "chr1", "start": np.arange(1010, 1016),
+                             "ref": list(listed[0].upper()), "alt": "T"})
+    variants = variants[variants["ref"] != "T"]
+    try:
+        vals = pm.gextract("vv", iv, iterator=1)["vv"]
+        thresh = float(np.nanmin(vals) + np.nanmax(vals)) / 2
+        for kw in ({}, {"variants": variants}, {"score_thresh": thresh}):
+            ref = pm.gextract_variants("vv", iv, iterator=1, **kw)
+            got = pm.gextract_variants("vv", iv, iterator=1, device=device, **kw)
+            assert ref is not None and len(ref)
+            pd.testing.assert_frame_equal(got, ref, rtol=1e-6)
+    finally:
+        pm.gvtrack_rm("vv")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("strand,shift", [(1, -16), (-1, 19)])
+def test_single_run_potts(examples, device, strand, shift, monkeypatch):
+    from _potts_oracle import potts_ref_model
+
+    from pymisha import _gpu_seq
+
+    model = potts_ref_model(9, "full", SEED)
+    pm.gvtrack_create("single_run", None, "potts.max",
+                      params=dict(model, bidirect=False, strand=strand, extend=True))
+    pm.gvtrack_iterator("single_run", sshift=shift, eshift=shift)
+    try:
+        start = 0 if shift < 0 else 495000
+        iv = pm.gintervals("chr1", start, start + 5000)
+        ref = pm.gextract("single_run", iv, iterator=1)
+        monkeypatch.setattr(_gpu_seq, "_potts_contiguous", lambda *a: pytest.fail("run not recognized"))
+        got = pm.gextract("single_run", iv, iterator=1, device=device)
+        pd.testing.assert_frame_equal(got, ref, check_exact=True)
+    finally:
+        pm.gvtrack_rm("single_run")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("strand", [1, -1])
+def test_substitution_deltas(examples, device, strand):
+    from _potts_oracle import potts_ref_model
+
+    from pymisha import _gpu_seq
+
+    r = _gpu.Resident(device=device)
+    cfg = dict(potts_ref_model(11, "full", SEED), bidirect=False, strand=strand, extend=True)
+    sc = _gpu_seq._PottsVt(r, cfg, "potts.max")
+    t = r.torch
+    codes = t.arange(128, device=device) % 4
+    sq = {"codes": codes, "held": t.tensor([128], device=device), "off": t.tensor([0], device=device)}
+    starts = t.arange(10, 20, device=device).repeat_interleave(52)
+    pos = starts + (t.arange(len(starts), device=device) // 4) % 13 - 1
+    alt = t.arange(len(starts), device=device) % 4
+    got = t.empty_like(starts, dtype=t.float64)
+    assert _gpu_seq._potts_substitutions(sc, sq, starts * 0, starts, starts + 1, (pos, alt), got)
+    idx = starts[:, None] + t.arange(11, device=device)
+    edited = t.where(idx == pos[:, None], alt[:, None], codes[idx])
+    expected = _gpu_seq.potts_windows(edited, sc.model, sc.icpt, 1, strand == -1)
+    t.testing.assert_close(got, expected[:, 0].float().double(), atol=1e-7, rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_delta_cancellation(examples, device):
+    from pymisha import _gpu_seq
+
+    r = _gpu.Resident(device=device)
+    cfg = dict(e=np.array([[1e20, 1., 2., 3.]]), bidirect=False, extend=True)
+    sc = _gpu_seq._PottsVt(r, cfg, "potts.max")
+    t = r.torch
+    sq = {"codes": t.tensor([0], device=device), "held": t.tensor([1], device=device),
+          "off": t.tensor([0], device=device)}
+    starts = t.zeros(256, dtype=t.long, device=device)
+    got = t.empty_like(starts, dtype=t.float64)
+    assert _gpu_seq._potts_substitutions(sc, sq, starts, starts, starts + 1,
+                                         (starts, starts + 1), got)
+    assert (got == 1.).all()

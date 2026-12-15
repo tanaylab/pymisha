@@ -4,6 +4,12 @@
 
 #include "PMGenomeTrack2D.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <vector>
+
 #include <cstring>
 #include <sys/stat.h>
 
@@ -147,6 +153,8 @@ bool PMGenomeTrack2D::try_open_indexed(const Track2DPairEntry &entry)
             return false;
         }
     }
+    m_cur_path = m_track_path + "/track.dat";
+    m_cur_offset = entry.offset;
     if (entry.offset + entry.length > m_mmap.size()) {
         return false;
     }
@@ -173,6 +181,8 @@ int PMGenomeTrack2D::try_open_per_pair(int chromid1, int chromid2)
         m_mmap.close();
         return -1;
     }
+    m_cur_path = path;
+    m_cur_offset = 0;
     return 1;
 }
 
@@ -246,6 +256,23 @@ quadtree::QueryObjects PMGenomeTrack2D::query_objects(
         reinterpret_cast<const char *>(m_cur_buf), m_cur_len,
         m_is_points, m_root_chunk_fpos,
         qx1, qy1, qx2, qy2, band);
+}
+
+void PMGenomeTrack2D::prefetch() const
+{
+    if (m_lookup_state != LOOKUP_FOUND || !m_cur_len)
+        return;
+    int fd = ::open(m_cur_path.c_str(), O_RDONLY);
+    if (fd < 0)
+        return;     // only a hint: the mapping still reads the pages
+    std::vector<char> buf(16 << 20);
+    for (size_t done = 0; done < m_cur_len;) {
+        ssize_t n = pread(fd, buf.data(), std::min(buf.size(), m_cur_len - done), m_cur_offset + done);
+        if (n <= 0)
+            break;
+        done += n;
+    }
+    ::close(fd);
 }
 
 void PMGenomeTrack2D::close_pair()

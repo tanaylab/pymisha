@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 
 import pandas as pd
 
-from . import _model_vt, _shared, _vt_edits
+from . import _model_vt, _r_expr, _shared, _vt_edits
 from ._db_trash import _publication_locks
 from ._log import get_logger
 from ._safe_eval import _EVAL_BUILTINS, UnsafeExpressionError, _eval_values, compile_safe_expression
@@ -3271,6 +3272,13 @@ def gextract(
     if isinstance(colnames, str):
         colnames = [colnames]
     _check_colnames(colnames)
+    translated = [_r_expr.translate(e) for e in exprs]
+    if translated != exprs:
+        if colnames is None:
+            from ._gpu_funcs import colnames as default_names
+
+            colnames = default_names(exprs, None)
+        exprs = translated
     if device is None and _model_vt.needs_prepare(exprs):
         with _model_vt.prepared(exprs, intervals, iterator, row_tables=True) as iterator:
             return gextract(exprs, intervals, iterator, colnames, band, vars=caller_ns,
@@ -4088,12 +4096,13 @@ def gextract_to_npy(
     destination = Path(path).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     lock = destination / ".pymisha-export.lock"
-    with _publication_locks([lock], remove_on_exit=True):
+    with _publication_locks([lock], remove_on_exit=True), contextlib.ExitStack() as stack:
         existing = [entry for entry in destination.iterdir() if entry != lock]
         if not overwrite and existing:
             raise FileExistsError(f"{path} already exists. Use overwrite=True to replace it.")
         root = None
-        manifest = os.fspath(destination / "metadata.json")
+        manifest = destination / "metadata.json"
+        staging = None
         if open_zarr_group is not None:
             # Zarr's mode="w" removes the store directory, including its live lock.
             for entry in existing:
@@ -4103,8 +4112,9 @@ def gextract_to_npy(
                     entry.unlink()
             root = open_zarr_group(str(destination), mode="a")
         else:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(manifest)
+            # open_memmap reopens its path, so give it a private directory on the same filesystem.
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=destination)))
+            manifest.unlink(missing_ok=True)
 
         # a gextract call holds its values as float64 next to three coordinate columns
         # and intervalID, in a few copies while the DataFrame is built
@@ -4113,46 +4123,45 @@ def gextract_to_npy(
 
         for chrom, size in sizes.items():
             shape = (n_bins[chrom], len(exprs))
-            tmp = destination / f"{chrom}.npy.tmp"
+            tmp = None
+
             if root is not None:
                 arr = root.create_array(chrom, shape=shape, dtype=dtype)
             else:
+                assert staging is not None
+                tmp = staging / f"{chrom}.npy"
                 arr = _numpy.lib.format.open_memmap(tmp, mode="w+", dtype=dtype, shape=shape)
-            try:
-                chrom_scope = None if scope is None else scope[scope["chrom"] == chrom]
-                for first in range(0, shape[0], chunk_bins):
-                    last = min(first + chunk_bins, shape[0])
-                    start, end = first * binsize, min(last * binsize, size)
-                    if chrom_scope is None:
-                        part = pd.DataFrame({"chrom": [chrom], "start": [start], "end": [end]})
-                    else:
-                        part = chrom_scope[(chrom_scope["start"] < end) & (chrom_scope["end"] > start)]
-                        part = part.assign(start=part["start"].clip(lower=start), end=part["end"].clip(upper=end))
-                    block = _numpy.full((last - first, shape[1]), _numpy.nan, dtype=dtype)
-                    vals = None
-                    if len(part):
-                        vals = gextract(exprs, part, iterator=binsize, vars=caller_ns, progress=False)
-                    if vals is not None and len(vals):
-                        # rows of vals map to bins by their start, not by their order
-                        block[vals["start"].to_numpy() // binsize - first] = vals.iloc[:, 3 : 3 + shape[1]].to_numpy()
-                    arr[first:last] = block
-                    del vals, block
-                if root is None:
-                    arr.flush()
-                    del arr
-                    os.replace(tmp, destination / f"{chrom}.npy")
-            except BaseException:
-                # BaseException: an interrupt must not leave the temporary file behind either
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
+            chrom_scope = None if scope is None else scope[scope["chrom"] == chrom]
+            for first in range(0, shape[0], chunk_bins):
+                last = min(first + chunk_bins, shape[0])
+                start, end = first * binsize, min(last * binsize, size)
+                if chrom_scope is None:
+                    part = pd.DataFrame({"chrom": [chrom], "start": [start], "end": [end]})
+                else:
+                    part = chrom_scope[(chrom_scope["start"] < end) & (chrom_scope["end"] > start)]
+                    part = part.assign(start=part["start"].clip(lower=start), end=part["end"].clip(upper=end))
+                block = _numpy.full((last - first, shape[1]), _numpy.nan, dtype=dtype)
+                vals = None
+                if len(part):
+                    vals = gextract(exprs, part, iterator=binsize, vars=caller_ns, progress=False)
+                if vals is not None and len(vals):
+                    # rows of vals map to bins by their start, not by their order
+                    block[vals["start"].to_numpy() // binsize - first] = vals.iloc[:, 3 : 3 + shape[1]].to_numpy()
+                arr[first:last] = block
+                del vals, block
+            if root is None:
+                arr.flush()
+                del arr
+                assert tmp is not None
+                os.replace(tmp, destination / f"{chrom}.npy")
 
         if root is not None:
             root.attrs.update(meta)
         else:
-            with open(manifest + ".tmp", "w") as f:
+            assert staging is not None
+            with open(staging / manifest.name, "x") as f:
                 json.dump(meta, f, indent=1)
-            os.replace(manifest + ".tmp", manifest)
+            os.replace(staging / manifest.name, manifest)
     return path
 
 
@@ -4240,6 +4249,7 @@ def gscreen(
     >>> "chrom" in result.columns
     True
     """
+    expr = _r_expr.translate(expr)
     _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
 
     _check_kwargs("gscreen", kwargs, ("progress", "progress_desc", "band", "intervals_set_out", "iterator"))

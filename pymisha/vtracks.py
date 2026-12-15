@@ -2750,7 +2750,8 @@ def gvtrack_create(
     ``m`` bases writes over ``[s, s + max(e - s, m))``. An insertion of
     ``k`` bases overwrites the ``k`` bases after it, and a deletion of ``k``
     bases is filled by the ``k`` bases that follow it (N past the chromosome
-    end). These widened spans must not overlap.
+    end). These widened spans must not overlap. An insertion exactly at the
+    chromosome end is dropped with a warning because no bases follow it.
 
     **Row tables (libraries).** In a table with ``row`` and no ``chrom``,
     ``row`` is the 0-based position of a row of the query's iterator

@@ -515,3 +515,10 @@ def test_python_path_expression_ref_and_alt_equal_the_reference_and_a_really_edi
         edb = make_seq_db(substitute_bases(seq, [int(res["pos"].iloc[r])], [res["alt"].iloc[r]]))
         want_alt = values_on_db(edb, expr, [b], define_python_path_vtracks)[0]
         assert res["s.alt"].iloc[r] == pytest.approx(want_alt, rel=1e-6), r
+
+
+@pytest.mark.parametrize("bad", [np.inf, 2**63, np.uint64(2**64 - 1)])
+def test_variant_start_does_not_wrap_to_negative(bad):
+    variants = pd.DataFrame({"chrom": ["chr1"], "start": [bad], "ref": ["A"], "alt": ["C"]})
+    with pytest.raises(ValueError, match="int64 range"):
+        pymisha.variants._gvariants_check(variants)

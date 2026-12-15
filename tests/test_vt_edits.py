@@ -135,7 +135,8 @@ def test_anchor_none_at_chromosome_end():
     lit = _vt_edits.literal(pm.gseq_edit_insert(0, size - 1, "CGT").assign(chrom="chr2"), None, "v")
     assert lit[["start", "end"]].to_numpy().tolist() == [[size - 1, size]] and lit.seq[0] == "c"
     # an insertion at the very end writes nothing
-    assert len(_vt_edits.literal(pm.gseq_edit_insert(0, size, "CGT").assign(chrom="chr2"), None, "v")) == 0
+    with pytest.warns(UserWarning, match="anchor=None.*insertion.*chromosome end"):
+        assert len(_vt_edits.literal(pm.gseq_edit_insert(0, size, "CGT").assign(chrom="chr2"), None, "v")) == 0
 
 
 def test_overlap_rule():

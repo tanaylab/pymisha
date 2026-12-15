@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+## v0.32.0 (2026-12-15)
+
+### Features
+
+* `gpileup` sums cis contacts of POINTS tracks on a grid centered on each anchor (or over all anchors), reading each track once per strip instead of one rectangle per anchor and cell. Pool replicate tracks and set `workers=` to process chromosomes in parallel.
+* `gextract_variants` takes `device=`. Repeated single-strand Potts windows can reuse the original energy and score substitutions by their field and coupling differences.
+* `potts.max` with `max_edits=1` runs on torch. Extended `potts.max` on 1 bp bins is scored on contiguous sequence there, much faster on long runs.
+* Numeric expressions in `gextract`, `gscreen`, `gextract_torch` and `gextract_variants` accept R's `ifelse`, `plogis`, `pmax` and `pmin`, with R's handling of missing values.
+
+### Fixes
+
+* Length-changing edits near a short sequence file’s end pad missing bases with N. Unanchored insertions at the chromosome end now warn when dropped.
+* GPU cache cleanup only removes abandoned PyMisha staging directories. Existing caches remain readable.
+* `gdb_install_gc_track(overwrite=True)` keeps the previous track if building or publishing its replacement fails.
+* Model predictions stay independent when a scorer reuses an output buffer. Modifying a `WindowDataset` batch in place leaves later reads unchanged.
+* Sequence virtual tracks apply substitutions over missing bases in short sequence files. Unedited masked counts retain their behavior at the file boundary.
+* Edit builders, edited tensor extraction and track writers reject fractional coordinates. Track writers and fragment imports require integer bin sizes. Variant positions outside the signed 64-bit range raise an error.
+* Fragment imports preserve literal barcode names such as `NA` and `NULL`.
+
 ## v0.31.1 (2026-12-14)
 
 ### Fixes

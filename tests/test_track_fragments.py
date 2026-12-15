@@ -404,3 +404,10 @@ def test_default_suffix_per_signal(db, tmp_path):
     pm.gtrack_import_fragments("d", path, {"a": "g"}, signal="midpoint", pooled=False, suffix="_mid",
                                length_breaks=[100])
     assert pm.gtrack_exists("d.g_mid_lt100") and pm.gtrack_exists("d.g_mid_ge100")
+
+
+def test_literal_na_barcodes(db, tmp_path):
+    path = tmp_path / "fragments.tsv"
+    path.write_text("chr1\t10\t15\tNA\nchr1\t20\t25\tNULL\n")
+    stats = pm.gtrack_import_fragments("literal", str(path), {"NA": "one", "NULL": "two"})
+    assert stats["groups"]["n_fragments"].tolist() == [1, 1, 2]

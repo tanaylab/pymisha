@@ -71,6 +71,11 @@ public:
     quadtree::BatchQueryStats query_stats_batch(const int64_t *rects, size_t n,
                                                 const quadtree::DiagonalBand *band) const;
 
+    // Read the currently-open pair's bytes once, sequentially, into the page cache that backs
+    // the mapping. The mapping is MADV_RANDOM (one page per fault), so a sweep over most of a
+    // pair is many times faster on NFS after this.
+    void prefetch() const;
+
     // Query objects intersecting (qx1, qy1, qx2, qy2) on the currently-open pair.
     // Returns an empty QueryObjects if no pair is open or num_objs == 0.
     quadtree::QueryObjects query_objects(int64_t qx1, int64_t qy1,
@@ -94,6 +99,8 @@ private:
     // (or until close_pair() is called). For per-pair format it is a mmap
     // of that one file and gets reopened on each pair switch.
     MmapFile m_mmap;
+    std::string m_cur_path;    // the file behind m_cur_buf
+    size_t      m_cur_offset{0};   // m_cur_buf's offset in it
 
     // Currently-open pair state.
     const uint8_t *m_cur_buf{nullptr};
