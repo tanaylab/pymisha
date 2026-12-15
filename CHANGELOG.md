@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.32.1 (2026-12-15)
+
+* Update the documentation and test NumPy integer overflow behavior across versions.
+
 ## v0.32.0 (2026-12-15)
 
 ### Features

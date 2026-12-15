@@ -12,7 +12,7 @@ import pymisha as pm
 torch = pytest.importorskip("torch")
 
 from pymisha import _gpu  # noqa: E402
-from pymisha._safe_eval import compile_safe_expression  # noqa: E402
+from pymisha._safe_eval import _EVAL_BUILTINS, compile_safe_expression  # noqa: E402
 from pymisha.expr import _parse_expr_vars  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -64,7 +64,7 @@ def ev(request):
         for safe, nm in var_map.items():
             ns[safe] = base[nm].to_numpy(np.float64)
         with np.errstate(all="ignore"):
-            want = np.asarray(eval(code, {"__builtins__": {}}, ns))  # noqa: S307
+            want = np.asarray(eval(code, {"__builtins__": _EVAL_BUILTINS}, ns))  # noqa: S307
         if want.ndim == 0:
             want = np.full(len(start), want)
         r.new_call()
@@ -233,12 +233,29 @@ def test_order_and_arithmetic_with_none_and_strings_raise(ev, expr):
     f"{U32} // np.uint32(3)", f"{U32} % {U16}", f"{U32} * {U16}", f"{U32} > {U16}", f"{U32} - {U16} * 2",
     f"np.fmod({U32}, np.uint32(7))", f"np.clip({U32}, 10, 2**33)", f"{U32} / {U16}", f"np.negative({U32})"])
 def test_unsigned_and_long_double_scalars(ev, expr):
-    _check(ev, expr)
+    try:
+        _check(ev, expr)
+    except OverflowError as exc:
+        # NumPy 2.5 rejects out-of-range integers that older where calls wrapped.
+        if not expr.startswith("np.where("):
+            raise
+        with pytest.raises(pm.error) as caught:
+            ev(expr, numpy=False)
+        assert str(exc) in str(caught.value)
 
 
 @pytest.mark.parametrize("expr", ["(START > 1000) * u", "START + ld", "np.where(dense_track > 0.17, -1, u)",
                                   f"{U16} + u"])
 def test_uint64_and_long_double_results_refused(ev, expr):
+    if expr == "np.where(dense_track > 0.17, -1, u)":
+        # Newer NumPy rejects the scalar before the unsupported dtype check.
+        try:
+            np.where([True], -1, VARS["u"])
+        except OverflowError as exc:
+            with pytest.raises(pm.error) as caught:
+                ev(expr, numpy=False)
+            assert str(exc) in str(caught.value)
+            return
     with pytest.raises(NotImplementedError, match="uint64|longdouble|float128"):
         ev(expr, numpy=False)
 

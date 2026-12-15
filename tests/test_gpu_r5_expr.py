@@ -12,7 +12,7 @@ import pymisha as pm
 torch = pytest.importorskip("torch")
 
 from pymisha import _gpu  # noqa: E402
-from pymisha._safe_eval import compile_safe_expression  # noqa: E402
+from pymisha._safe_eval import _EVAL_BUILTINS, compile_safe_expression  # noqa: E402
 from pymisha.expr import _parse_expr_vars  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -60,7 +60,7 @@ def ev(request):
         for safe, nm in var_map.items():
             ns[safe] = base[nm].to_numpy(np.float64)
         with np.errstate(all="ignore"):
-            want = np.asarray(eval(code, {"__builtins__": {}}, ns))  # noqa: S307
+            want = np.asarray(eval(code, {"__builtins__": _EVAL_BUILTINS}, ns))  # noqa: S307
         if want.ndim == 0:
             want = np.full(len(start), want)
         r.new_call()
