@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.32.4 (2026-12-16)
+
+### Fixes
+
+* `masked.count` and `masked.frac` with `device=` and in `gextract_torch` are 0 at the end of a short sequence file, as on the CPU.
+
 ## v0.32.3 (2026-12-16)
 
 ### Fixes
