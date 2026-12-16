@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.33.0 (2026-12-16)
+
+### Features
+
+* `gextract` runs 2D tracks in several processes, one or more chromosome pairs each.
+
 ## v0.32.4 (2026-12-16)
 
 ### Fixes

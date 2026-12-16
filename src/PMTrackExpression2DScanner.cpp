@@ -127,7 +127,7 @@ void PMTrackExpr2DScanner::run(
     if (m_emitted == 0) return;
 
     PMPY ldict;
-    m_vars.define_py_vars(static_cast<unsigned>(m_emitted), ldict, true);
+    m_vars.define_py_vars(static_cast<unsigned>(m_emitted), ldict, !PyMisha::is_kid());
 
     int config_buf = g_pymisha ? g_pymisha->eval_buf_size() : 1000;
     if (config_buf <= 0) config_buf = 1000;

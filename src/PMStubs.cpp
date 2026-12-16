@@ -28,6 +28,7 @@
 #include "PMTrackExpression2DVars.h"
 #include "pmutils.h"
 #include <new>
+#include <tuple>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -6558,6 +6559,110 @@ static int _parse_1d_intervals_to_centers(
     PyObject *d,
     std::vector<PMTrackExpressionCartesianGridIterator::GridPoint> &out);
 
+// Represent each pair by one chromosome in the whole-chromosome planner.
+// Consecutive runs let the parent concatenate in serial order, even for a
+// missing pair or a band that excludes all of a kid's rows.
+template<class Work>
+static size_t fork_pairs(const std::vector<GInterval> &pairs, size_t row_size, Work work)
+{
+    if (pairs.size() < 2 || PyMisha::is_kid())
+        return 0;
+    auto plan = plan_kids(pairs, 0, -1);
+    if (plan.empty() || !PyMisha::prepare4multitasking(plan.size(), 0, row_size))
+        return 0;
+    fork_kids(plan, nullptr, [&](int, const auto &, const auto &ids) {
+        work(ids.front(), ids.back() + 1);
+    });
+    return plan.size();
+}
+
+static bool can_split_pairs(size_t n)
+{
+    return n > 1 && !PyMisha::is_kid() && g_pymisha->multitasking_avail() && g_pymisha->max_processes() > 1;
+}
+
+static size_t fork_scanner_2d(const PMTrackExpression2DIteratorPolicy &policy,
+                              const std::vector<PMTrackExpr2DScanner::VarSpec> &vars,
+                              const std::vector<GInterval2D> &scope, const quadtree::DiagonalBand *band)
+{
+    using Policy = PMTrackExpression2DIteratorPolicy;
+    // Keep sample's single random stream, including over successive file parts.
+    if (!can_split_pairs(scope.size()) ||
+        std::any_of(vars.begin(), vars.end(), [](const auto &v) { return v.func == "sample"; }))
+        return 0;
+
+    // R's sort is unstable within a pair. Sort the full input once, before
+    // splitting, and translate each kid's scope indices through that permutation.
+    auto order = r_2d_sort_order(scope);
+    if (scope[order.front()].is_same_chrom_pair(scope[order.back()]))
+        return 0;
+    std::vector<size_t> starts;
+    std::vector<GInterval> pairs;
+    double cells = 0;
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto &iv = scope[order[i]];
+        if (!i || !iv.is_same_chrom_pair(scope[order[i - 1]])) {
+            starts.push_back(i);
+            pairs.emplace_back(pairs.size(), 0, 0);
+        }
+        if (band && band->active && iv.chromid1 != iv.chromid2)
+            continue;
+        pairs.back().end += std::max(iv.range1(), iv.range2());
+        if (policy.kind == Policy::K_FIXED_RECT)
+            cells += iv.surface() / policy.width / policy.height;
+    }
+    starts.push_back(order.size());
+    // As for 1D bins, avoid forks for small grids. For a track iterator
+    // the number of objects is unknown, so use the 1D span floor instead.
+    if (g_pymisha->min_scope4process()) {
+        if (policy.kind == Policy::K_INTERVALS)
+            cells = policy.has_intervals ? policy.intervals.size() : scope.size();
+        if (policy.kind == Policy::K_FIXED_RECT || policy.kind == Policy::K_INTERVALS) {
+            if (cells <= 50000) return 0;
+        } else if (total_intervals_scope(pairs) <= 500000)
+            return 0;
+    }
+
+    // Sort the explicit iterator just once as well. Each kid walks only
+    // the pairs in its range, preserving ties from the full permutation.
+    auto iterator_order = r_2d_sort_order(policy.intervals);
+    return fork_pairs(pairs, sizeof(GInterval2D) + sizeof(int64_t) + vars.size() * sizeof(double),
+                      [&](size_t first, size_t last) {
+        const size_t base = starts[first];
+        std::vector<GInterval2D> sub;
+        sub.reserve(starts[last] - base);
+        for (size_t i = base; i < starts[last]; ++i)
+            sub.push_back(scope[order[i]]);
+        PMTrackExpr2DScanner scanner;
+        if (policy.has_intervals) {
+            Policy local;
+            local.kind = Policy::K_INTERVALS;
+            local.has_intervals = true;
+            local.chromkey = policy.chromkey;
+            auto before = [](const GInterval2D &a, const GInterval2D &b) {
+                return std::tie(a.chromid1, a.chromid2) < std::tie(b.chromid1, b.chromid2);
+            };
+            auto it = std::lower_bound(iterator_order.begin(), iterator_order.end(), sub.front(),
+                [&](size_t i, const GInterval2D &iv) { return before(policy.intervals[i], iv); });
+            for (; it != iterator_order.end() && !before(sub.back(), policy.intervals[*it]); ++it)
+                local.intervals.push_back(policy.intervals[*it]);
+            scanner.run(local, vars, sub, band);
+        } else {
+            scanner.run(policy, vars, sub, band);
+        }
+        size_t n = scanner.num_emitted();
+        void *ptr = PyMisha::allocate_res(n);
+        if (!n) return;
+        pack_data(ptr, scanner.emitted_intervals().front(), n);
+        for (auto idx : scanner.emitted_scope_idx()) {
+            int64_t original = order[base + idx];
+            pack_data(ptr, original, 1);
+        }
+        for (size_t i = 0; i < vars.size(); ++i)
+            pack_data(ptr, *scanner.values_for_var(i), n);
+    });
+}
+
 //---------------------------------------------------------------------------
 // pm_extract_2d_scanner
 //
@@ -6864,10 +6969,28 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
     }
 
     try {
+        PyMisha pymisha;
         PMTrackExpr2DScanner scanner;
-        scanner.run(policy, vars, scope, band.get());
+        size_t kids = fork_scanner_2d(policy, vars, scope, band.get());
+        if (!kids)
+            scanner.run(policy, vars, scope, band.get());
 
-        size_t   n      = scanner.num_emitted();
+        size_t n = scanner.num_emitted();
+        for (size_t k = 0; k < kids; ++k)
+            n += PyMisha::get_kid_res_size(k);
+        // Copy each kid's columns straight into the final NumPy arrays.
+        auto each_part = [&](auto copy) {
+            if (!kids) {
+                if (n) copy(0, n, nullptr);
+                return;
+            }
+            size_t offset = 0;
+            for (size_t k = 0; k < kids; ++k) {
+                size_t count = PyMisha::get_kid_res_size(k);
+                if (count) copy(offset, count, static_cast<const char *>(PyMisha::get_kid_res(k)));
+                offset += count;
+            }
+        };
         PyObject *result = PyDict_New();
         if (!result) return nullptr;
 
@@ -6880,22 +7003,16 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
                 Py_DECREF(result);
                 return nullptr;
             }
-            if (n > 0) {
-                const double *src =
-                    scanner.values_for_var(static_cast<unsigned>(i));
-                // values_for_var returns nullptr only when i >= num_vars(), which we've
-                // already validated cannot happen here. Guard is defense-in-depth.
-                if (src) {
-                    std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(arr)),
-                                src, n * sizeof(double));
-                }
-            }
+            each_part([&](size_t offset, size_t count, const char *part) {
+                const void *src = part ? static_cast<const void *>(part + count * (
+                    sizeof(GInterval2D) + sizeof(int64_t) + i * sizeof(double))) : scanner.values_for_var(i);
+                memcpy(PyArray_GETPTR1((PyArrayObject *)arr, offset), src, count * sizeof(double));
+            });
             PyDict_SetItem(result, name, arr);
             Py_DECREF(arr);
         }
 
         // Coord arrays: _chrom1/_start1/_end1/_chrom2/_start2/_end2.
-        const std::vector<GInterval2D> &emitted = scanner.emitted_intervals();
         npy_intp ed[1] = {static_cast<npy_intp>(n)};
         PyObject *c1 = PyArray_SimpleNew(1, ed, NPY_INT32);
         PyObject *s1 = PyArray_SimpleNew(1, ed, NPY_INT64);
@@ -6909,16 +7026,21 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
             Py_DECREF(result);
             return nullptr;
         }
-        for (size_t k = 0; k < n; ++k) {
-            *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c1, k)) =
-                static_cast<int32_t>(emitted[k].chromid1);
-            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s1, k)) = emitted[k].start1;
-            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e1, k)) = emitted[k].end1;
-            *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c2, k)) =
-                static_cast<int32_t>(emitted[k].chromid2);
-            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s2, k)) = emitted[k].start2;
-            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e2, k)) = emitted[k].end2;
-        }
+        each_part([&](size_t offset, size_t count, const char *part) {
+            const auto *emitted = part ? reinterpret_cast<const GInterval2D *>(part)
+                                       : scanner.emitted_intervals().data();
+            for (size_t j = 0; j < count; ++j) {
+                size_t k = offset + j;
+                *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c1, k)) =
+                    static_cast<int32_t>(emitted[j].chromid1);
+                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s1, k)) = emitted[j].start1;
+                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e1, k)) = emitted[j].end1;
+                *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c2, k)) =
+                    static_cast<int32_t>(emitted[j].chromid2);
+                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s2, k)) = emitted[j].start2;
+                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e2, k)) = emitted[j].end2;
+            }
+        });
         PyDict_SetItemString(result, "_chrom1", c1); Py_DECREF(c1);
         PyDict_SetItemString(result, "_start1", s1); Py_DECREF(s1);
         PyDict_SetItemString(result, "_end1",   e1); Py_DECREF(e1);
@@ -6932,9 +7054,11 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
             Py_DECREF(result);
             return nullptr;
         }
-        const std::vector<int64_t> &scope_idx = scanner.emitted_scope_idx();
-        for (size_t k = 0; k < n; ++k)
-            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)sidx, k)) = scope_idx[k];
+        each_part([&](size_t offset, size_t count, const char *part) {
+            const void *src = part ? static_cast<const void *>(part + count * sizeof(GInterval2D))
+                                   : scanner.emitted_scope_idx().data();
+            memcpy(PyArray_GETPTR1((PyArrayObject *)sidx, offset), src, count * sizeof(int64_t));
+        });
         PyDict_SetItemString(result, "_scope_idx", sidx); Py_DECREF(sidx);
 
         return result;
@@ -6944,6 +7068,60 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
         return nullptr;
+    }
+}
+
+// The two object-query bindings already group original row indices by pair.
+// Keep their visit order. For one result per query use the query count,
+// for all intersecting objects use the span as with a track iterator.
+template<class Keys, class Groups>
+static std::vector<GInterval> query_pairs(const Keys &keys, const Groups &groups,
+                                          PyArrayObject *s1 = nullptr, PyArrayObject *e1 = nullptr,
+                                          PyArrayObject *s2 = nullptr, PyArrayObject *e2 = nullptr)
+{
+    std::vector<GInterval> pairs;
+    if (can_split_pairs(keys.size())) {
+        for (const auto &key : keys) {
+            const auto &rows = groups.at(key);
+            int64_t work = rows.size();
+            if (s1) {
+                work = 0;
+                for (auto i : rows)
+                    work += std::max(*(int64_t *)PyArray_GETPTR1(e1, i) - *(int64_t *)PyArray_GETPTR1(s1, i),
+                                     *(int64_t *)PyArray_GETPTR1(e2, i) - *(int64_t *)PyArray_GETPTR1(s2, i));
+            }
+            pairs.emplace_back(pairs.size(), 0, work);
+        }
+        if (g_pymisha->min_scope4process() && total_intervals_scope(pairs) <= (s1 ? 500000 : 50000))
+            pairs.clear();
+    }
+    return pairs;
+}
+
+template<class Scan, class... Columns>
+static void collect_objects_2d(const std::vector<GInterval> &pairs, Scan &&scan, Columns &...cols)
+{
+    size_t kids = fork_pairs(pairs, (sizeof(typename Columns::value_type) + ...),
+                             [&](size_t first, size_t last) {
+        scan(first, last);
+        size_t n = std::get<0>(std::tie(cols...)).size();
+        void *ptr = PyMisha::allocate_res(n);
+        if (n) (pack_data(ptr, cols.front(), n), ...);
+    });
+    if (!kids) {
+        scan(0, pairs.size());
+        return;
+    }
+    for (size_t k = 0; k < kids; ++k) {
+        size_t n = PyMisha::get_kid_res_size(k);
+        if (!n) continue;
+        void *ptr = PyMisha::get_kid_res(k);
+        auto append = [&](auto &column) {
+            size_t offset = column.size();
+            column.resize(offset + n);
+            unpack_data(ptr, column[offset], n);
+        };
+        (append(cols), ...);
     }
 }
 
@@ -7058,49 +7236,60 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
     }
 
     try {
+        PyMisha pymisha;
         PMGenomeTrack2D track;
         track.init(track_name);  // throws on bad / non-2D / non-RECTS-POINTS
 
-        for (auto &kv : by_pair) {
-            const PairKey &key = kv.first;
-            const std::vector<int64_t> &idxs = kv.second;
+        std::vector<PairKey> keys;
+        for (const auto &kv : by_pair)
+            keys.push_back(kv.first);
+        auto scan = [&](size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i) {
+                const auto &key = keys[i];
+                const auto &idxs = by_pair.at(key);
 
-            bool have_data = track.set_chrom_pair(key.c1, key.c2);
-            if (!have_data) continue;
+                bool have_data = track.set_chrom_pair(key.c1, key.c2);
+                if (!have_data) continue;
 
-            const bool is_points = track.is_points();
+                const bool is_points = track.is_points();
 
-            for (int64_t orig_idx : idxs) {
-                int64_t s1 = *(int64_t *)PyArray_GETPTR1(arr_s1, orig_idx);
-                int64_t e1 = *(int64_t *)PyArray_GETPTR1(arr_e1, orig_idx);
-                int64_t s2 = *(int64_t *)PyArray_GETPTR1(arr_s2, orig_idx);
-                int64_t e2 = *(int64_t *)PyArray_GETPTR1(arr_e2, orig_idx);
+                for (int64_t orig_idx : idxs) {
+                    int64_t s1 = *(int64_t *)PyArray_GETPTR1(arr_s1, orig_idx);
+                    int64_t e1 = *(int64_t *)PyArray_GETPTR1(arr_e1, orig_idx);
+                    int64_t s2 = *(int64_t *)PyArray_GETPTR1(arr_s2, orig_idx);
+                    int64_t e2 = *(int64_t *)PyArray_GETPTR1(arr_e2, orig_idx);
 
-                quadtree::QueryObjects qresult =
-                    track.query_objects(s1, s2, e1, e2, band_ptr);
+                    quadtree::QueryObjects qresult =
+                        track.query_objects(s1, s2, e1, e2, band_ptr);
 
-                size_t m = qresult.ids.size();
-                for (size_t j = 0; j < m; ++j) {
-                    out_c1.push_back(static_cast<int32_t>(key.c1));
-                    out_c2.push_back(static_cast<int32_t>(key.c2));
-                    if (is_points) {
-                        // POINTS: x1==x2-1==x, y1==y2-1==y (the Python path
-                        // returns end = x+1 and end = y+1).
-                        out_s1.push_back(qresult.x1s[j]);
-                        out_e1.push_back(qresult.x1s[j] + 1);
-                        out_s2.push_back(qresult.y1s[j]);
-                        out_e2.push_back(qresult.y1s[j] + 1);
-                    } else {
-                        out_s1.push_back(qresult.x1s[j]);
-                        out_e1.push_back(qresult.x2s[j]);
-                        out_s2.push_back(qresult.y1s[j]);
-                        out_e2.push_back(qresult.y2s[j]);
+                    size_t m = qresult.ids.size();
+                    for (size_t j = 0; j < m; ++j) {
+                        out_c1.push_back(static_cast<int32_t>(key.c1));
+                        out_c2.push_back(static_cast<int32_t>(key.c2));
+                        if (is_points) {
+                            // POINTS: x1==x2-1==x, y1==y2-1==y (the Python path
+                            // returns end = x+1 and end = y+1).
+                            out_s1.push_back(qresult.x1s[j]);
+                            out_e1.push_back(qresult.x1s[j] + 1);
+                            out_s2.push_back(qresult.y1s[j]);
+                            out_e2.push_back(qresult.y1s[j] + 1);
+                        } else {
+                            out_s1.push_back(qresult.x1s[j]);
+                            out_e1.push_back(qresult.x2s[j]);
+                            out_s2.push_back(qresult.y1s[j]);
+                            out_e2.push_back(qresult.y2s[j]);
+                        }
+                        out_val.push_back(static_cast<double>(qresult.vals[j]));
+                        out_id.push_back(orig_idx);
                     }
-                    out_val.push_back(static_cast<double>(qresult.vals[j]));
-                    out_id.push_back(orig_idx);
                 }
             }
-        }
+        };
+        auto pairs = query_pairs(keys, by_pair, arr_s1, arr_e1, arr_s2, arr_e2);
+        if (pairs.empty())
+            scan(0, keys.size());
+        else
+            collect_objects_2d(pairs, scan, out_c1, out_c2, out_s1, out_e1, out_s2, out_e2, out_id, out_val);
     } catch (const TGLException &e) {
         PyErr_SetString(PyExc_RuntimeError, e.msg());
         return NULL;
@@ -7302,6 +7491,7 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
     (void)seed;
 
     try {
+        PyMisha pymisha;
         PMGenomeTrack2D track;
         track.init(track_name);
 
@@ -7315,50 +7505,47 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
             return a.c1 != b.c1 ? a.c1 < b.c1 : a.c2 < b.c2;
         });
 
-        for (const PairKey2 &key : keys) {
-            const std::vector<int64_t> &idxs = by_pair[key];
-
-            bool have_data = track.set_chrom_pair(key.c1, key.c2);
-            if (!have_data) continue;
-
-            for (int64_t orig_idx : idxs) {
-                int64_t s1 = *(int64_t *)PyArray_GETPTR1(arr_s1, orig_idx);
-                int64_t e1 = *(int64_t *)PyArray_GETPTR1(arr_e1, orig_idx);
-                int64_t s2 = *(int64_t *)PyArray_GETPTR1(arr_s2, orig_idx);
-                int64_t e2 = *(int64_t *)PyArray_GETPTR1(arr_e2, orig_idx);
-
-                quadtree::QueryObjects qresult =
-                    track.query_objects(s1, s2, e1, e2, band_ptr);
-
-                size_t m = qresult.ids.size();
-
-                switch (func) {
-                case F_EXISTS:
-                    out[orig_idx] = m > 0 ? 1.0 : 0.0;
-                    break;
-                case F_SIZE:
-                    out[orig_idx] = static_cast<double>(m);
-                    break;
-                case F_FIRST:
-                    if (m > 0) {
-                        out[orig_idx] = static_cast<double>(qresult.vals[0]);
-                    }
-                    break;
-                case F_LAST:
-                    if (m > 0) {
-                        out[orig_idx] = static_cast<double>(qresult.vals[m - 1]);
-                    }
-                    break;
-                case F_SAMPLE:
-                    if (m > 0) {
-                        // drawn as every other random draw, so that numpy's seed reproduces
-                        // it and a gextract(file=) of several parts draws one stream
-                        size_t pick = std::min((size_t)(pm::pm_rnd_func() * m), (size_t)m - 1);
-                        out[orig_idx] = static_cast<double>(qresult.vals[pick]);
-                    }
-                    break;
+        auto visit = [&](size_t first, size_t last, auto process) {
+            for (size_t i = first; i < last; ++i)
+                for (auto idx : by_pair.at(keys[i]))
+                    process(keys[i], idx);
+        };
+        auto query = [&](const PairKey2 &key, int64_t orig_idx) {
+            if (!track.set_chrom_pair(key.c1, key.c2)) return default_val;
+            int64_t s1 = *(int64_t *)PyArray_GETPTR1(arr_s1, orig_idx);
+            int64_t e1 = *(int64_t *)PyArray_GETPTR1(arr_e1, orig_idx);
+            int64_t s2 = *(int64_t *)PyArray_GETPTR1(arr_s2, orig_idx);
+            int64_t e2 = *(int64_t *)PyArray_GETPTR1(arr_e2, orig_idx);
+            quadtree::QueryObjects qresult =
+                track.query_objects(s1, s2, e1, e2, band_ptr);
+            size_t m = qresult.ids.size();
+            switch (func) {
+            case F_EXISTS: return m ? 1.0 : 0.0;
+            case F_SIZE: return static_cast<double>(m);
+            case F_FIRST: return m ? qresult.vals.front() : default_val;
+            case F_LAST: return m ? qresult.vals.back() : default_val;
+            case F_SAMPLE:
+                if (m) {
+                    size_t pick = std::min((size_t)(pm::pm_rnd_func() * m), m - 1);
+                    return static_cast<double>(qresult.vals[pick]);
                 }
             }
+            return default_val;
+        };
+        auto pairs = query_pairs(keys, by_pair);
+        if (pairs.empty() || func == F_SAMPLE) {
+            visit(0, keys.size(), [&](const auto &key, auto idx) { out[idx] = query(key, idx); });
+        } else {
+            std::vector<int64_t> ids;
+            std::vector<double> values;
+            collect_objects_2d(pairs, [&](size_t first, size_t last) {
+                visit(first, last, [&](const auto &key, auto idx) {
+                    ids.push_back(idx);
+                    values.push_back(query(key, idx));
+                });
+            }, ids, values);
+            for (size_t i = 0; i < ids.size(); ++i)
+                out[ids[i]] = values[i];
         }
     } catch (const TGLException &e) {
         Py_DECREF(out_arr);
