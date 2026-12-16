@@ -1688,14 +1688,11 @@ def _gextract_2d_via_scanner(
         policy_dict, scope_dict, vars_list, colnames_list, band_arg
     )
 
-    # Convert chromid integers back to chrom name strings.
-    id2name = {v: k for k, v in cmap.items()}
-    c1_arr = _numpy.asarray(result["_chrom1"], dtype=_numpy.int64)
-    c2_arr = _numpy.asarray(result["_chrom2"], dtype=_numpy.int64)
-    c1_series = _pandas.Series(c1_arr).astype("int64")
-    chrom1_names = c1_series.map(id2name).fillna(c1_series.astype(str)).to_numpy()
-    c2_series = _pandas.Series(c2_arr).astype("int64")
-    chrom2_names = c2_series.map(id2name).fillna(c2_series.astype(str)).to_numpy()
+    # Avoid formatting every ID as a string in the parent. The map uses
+    # consecutive IDs in database order, with -1 for unknown chromosomes.
+    names = _numpy.asarray([*cmap, "-1"], dtype=object)
+    chrom1_names = names[result["_chrom1"]]
+    chrom2_names = names[result["_chrom2"]]
 
     out = _pandas.DataFrame({
         "chrom1": chrom1_names,
@@ -2866,9 +2863,10 @@ def _verify_2d_scope_no_overlaps(scope: pd.DataFrame) -> list[Any]:
 
 
 def _extract_2d_to_file(
-    extract: Any, scope: pd.DataFrame, file: Any, value_names: list[str], progress: Any, progress_desc: str
+    extract: Any, scope: pd.DataFrame, file: Any, value_names: list[str], progress: Any, progress_desc: str,
+    exprs: list[str],
 ) -> None:
-    """2D gextract(file=): computes the rows a chromosome pair of the scope at a time with
+    """2D gextract(file=): computes the rows a batch of chromosome pairs at a time with
     extract(part), the 2D extraction of gextract, and appends them to the tab-delimited file as
     they come (see _write_tsv_parts). The pairs, and the intervals of each, are taken in the
     order R misha's scan takes them (r_2d_sort_order), in which the extraction also takes them,
@@ -2881,15 +2879,23 @@ def _extract_2d_to_file(
     order = _numpy.asarray(_pymisha.pm_r_2d_sort_order(cids[0], cids[1]), dtype=_numpy.int64)
     c1, c2 = cids[0][order], cids[1][order]
     bounds = _numpy.r_[0, _numpy.flatnonzero((c1[1:] != c1[:-1]) | (c2[1:] != c2[:-1])) + 1, len(order)]
-    pairs = [order[b0:b1] for b0, b1 in zip(bounds[:-1], bounds[1:], strict=True)]
-    # the pairs draw one random stream, as the extraction of the whole scope does
-    with (_one_random_stream() if len(pairs) > 1 else contextlib.nullcontext()), \
-            _file_extraction(progress, progress_desc, len(pairs)) as cb:
+    num_pairs = len(bounds) - 1
+    # Only batch deterministic scanner expressions. A Python expression can
+    # depend on the length of the part, and sample draws one stream across parts.
+    batch = 1
+    if num_pairs > 1 and _config_multitasking() and _effective_max_procs(CONFIG) > 1:
+        specs = _resolve_exprs_for_scanner(exprs)
+        if specs and all(spec[1] != "sample" for spec in specs):
+            batch = _effective_max_procs(CONFIG)
+    with (_one_random_stream() if batch == 1 and num_pairs > 1 else contextlib.nullcontext()), \
+            _file_extraction(progress, progress_desc, num_pairs) as cb:
         def part_rows():
-            for i, rows in enumerate(pairs):
+            for i in range(0, num_pairs, batch):
+                done = min(i + batch, num_pairs)
+                rows = order[bounds[i]:bounds[done]]
                 df = extract(scope.iloc[rows].reset_index(drop=True))
                 if cb:
-                    cb(i + 1, len(pairs), int((i + 1) * 100 / len(pairs)))
+                    cb(done, num_pairs, int(done * 100 / num_pairs))
                 if df is not None and len(df):
                     yield df
 
@@ -3384,12 +3390,12 @@ def gextract(
         if colnames is not None and len(colnames) != len(exprs):
             raise ValueError(f"colnames length ({len(colnames)}) must match number of expressions ({len(exprs)})")
         if file is not None:
-            # written as the rows come, a chromosome pair of the scope at a time, as R misha writes it
+            # Write successive batches in chromosome-pair order.
             _extract_2d_to_file(
                 lambda part: _gextract_2d(exprs, part, iterator=iterator, colnames=colnames, band=band,
                                           caller_ns=caller_ns),
                 intervals, file, list(colnames) if colnames is not None else exprs, kwargs.get("progress"),
-                kwargs.get("progress_desc", "gextract"),
+                kwargs.get("progress_desc", "gextract"), exprs,
             )
             return None
         df = _gextract_2d(
