@@ -992,13 +992,11 @@ def _masked(r, c, s, e, func):
         g0, g1 = off[cs] + ss, off[cs] + torch.maximum(es, ss)
         n = _lower_before(lw, g1) - _lower_before(lw, g0)
         # the fraction is of the bases read: a sequence file shorter than the chromosome gives
-        # those before its end, none past it (0), and a failed read where the row starts at its
-        # end (NaN), as MaskedBpCounter reads them
+        # those before its end, none from its end on (0), as MaskedBpCounter reads them
         h = held[cs]
         got = torch.minimum(es, h) - ss
         v = n.float() if func == "masked.count" else torch.where(got > 0, n.float() / got.clamp(min=1).float(), 0.0)
-        v = torch.where((ss == h) & (h < r.sizes[cs]), NAN, v.double())
-        out[sl] = torch.where(ss < es, v, NAN)
+        out[sl] = torch.where(ss < es, v.double(), NAN)
     return out
 
 

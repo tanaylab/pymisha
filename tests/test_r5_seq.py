@@ -519,8 +519,7 @@ def test_cpu_seq_vtracks_keep_their_values_for_a_short_seq_file(db_copy):
     got = {k: (float(pm.gextract(k, at_end, iterator=at_end)[k].iloc[0]),
                float(pm.gextract(k, past, iterator=past)[k].iloc[0])) for k in _SEQ_VTRACKS}
     assert got["kc"] == (0.0, 0.0) and got["kf"] == (0.0, 0.0)
-    assert np.isnan(got["mc"][0]) and got["mc"][1] == 0.0
-    assert np.isnan(got["mf"][0]) and got["mf"][1] == 0.0
+    assert got["mc"] == (0.0, 0.0) and got["mf"] == (0.0, 0.0)    # as in R misha
     assert all(np.isnan(x) for k in ("pmax", "psum", "ppos", "pot", "potmax") for x in got[k])
 
 
