@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.32.2 (2026-12-16)
+
+* Fix a test that failed with torch 2.15: its edits did not always change the motif score it checks.
+
 ## v0.32.1 (2026-12-15)
 
 * Update the documentation and test NumPy integer overflow behavior across versions.

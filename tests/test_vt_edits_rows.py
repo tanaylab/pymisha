@@ -75,7 +75,8 @@ def _library(anchor_free: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
         else pm.gseq_edit_implant(spans(shuffled, 10, 40), ["ACTAG" * 8] * len(shuffled), row=shuffled),
         pm.gseq_edit_implant(spans(two, 60, 8), bases(len(two), 8), row=two),
         pm.gseq_edit_implant(spans(three, 20 + three % 7, 12), bases(len(three), 12), row=three),
-        pm.gseq_edit_implant(spans(one, 5, 30), bases(len(one), 30), row=one),
+        # ending in the motif's consensus, so that pwm.max changes whatever the shuffles draw
+        pm.gseq_edit_implant(spans(one, 5, 30), [b + "ACTAG" for b in bases(len(one), 25)], row=one),
     ]
     if not anchor_free:
         parts += [
