@@ -288,3 +288,24 @@ def test_edit_builders_reject_fractional_positions():
         pm.gseq_edit_delete(0.5, 100, 101)
     with pytest.raises(ValueError, match="whole numbers"):
         pm.gseq_edit_insert(_site().assign(start=100.5), "A")
+
+
+def test_masked_count_at_and_past_short_file_eof_is_zero(short_seq_db):
+    # as in R misha: a bin the file holds no base of counts no masked base
+    pm.gvtrack_create("m", None, "masked.count")
+    for start in (short_seq_db + 1, short_seq_db + 5):
+        row = pm.gintervals("chr1", start, start + 4)
+        assert pm.gextract("m", row, iterator=row)["m"].tolist() == [0]
+    pm.gvtrack_rm("m")
+
+
+def test_edit_elsewhere_leaves_read_past_short_file_eof(short_seq_db):
+    # a read past the file's end is as long as without edits unless an edit reaches there
+    row = pm.gintervals("chr1", short_seq_db - 9, short_seq_db + 11)
+    far = pm.gseq_edit_implant(pm.gintervals("chr1", 10, 12), "AA")
+    pm.gvtrack_create("plain", None, "masked.frac")
+    pm.gvtrack_create("edited", None, "masked.frac", edits=far)
+    got = pm.gextract(["plain", "edited"], row, iterator=row)
+    assert got["edited"].tolist() == got["plain"].tolist()
+    pm.gvtrack_rm("plain")
+    pm.gvtrack_rm("edited")

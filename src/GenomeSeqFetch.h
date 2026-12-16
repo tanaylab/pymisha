@@ -194,12 +194,6 @@ public:
 	// whether the bases that reads return may have changed since the previous call (a piece was
 	// entered, replaced or left), so that scores kept from earlier reads must be dropped.
 	bool set_piece(int chromid, int64_t start, int64_t end, const GenomeChromKey &chromkey);
-	// Masked counts distinguish a read at physical EOF from one past it.
-	bool starts_at_file_end(const GInterval &iv) const {
-		return !m_fasta_mode && !m_indexed_mode && iv.chromid == m_cur_chromid &&
-		       iv.start == m_bfile.file_size();
-	}
-
 	// Whether a read may differ from the same read at another time (a piece, a row with edits):
 	// a scorer must then not keep or score bases beyond the read it was asked for. A scorer
 	// drops what it kept when set_row() says the reads changed.

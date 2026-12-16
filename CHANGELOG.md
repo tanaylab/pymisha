@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.32.3 (2026-12-16)
+
+### Fixes
+
+* An edit elsewhere on a chromosome no longer changes `masked.frac` (and other per-base fractions) of a read past the end of a short sequence file.
+* `masked.count` is 0 on a bin that starts at the end of a sequence file shorter than its chromosome, as past it and as in R misha (it was NaN).
+
 ## v0.32.2 (2026-12-16)
 
 * Fix a test that failed with torch 2.15: its edits did not always change the motif score it checks.
