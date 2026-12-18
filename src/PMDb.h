@@ -20,6 +20,7 @@
 
 #include "GenomeChromKey.h"
 #include "GenomeTrack.h"
+#include "MmapFile.h"
 
 class PMDb {
 public:
@@ -54,10 +55,21 @@ public:
     // The warning the last init() gave (check_genome_idx), empty if none
     const std::string &init_warning() const { return m_init_warning; }
 
-    // The per-chromosome files of a track or intervals set directory (GenomeTrack::ChromFiles),
-    // listed once per call from Python, as R's IntervUtils::get_chrom_files lists them once per
-    // call from R. Thread-safe.
+    // The per-chromosome files of a track or intervals set directory (GenomeTrack::ChromFiles).
+    // The listing is kept between calls from Python and made again when the directory's stamp
+    // (FileStamp: a file added, removed or renamed in it changes it) is not the one it was listed
+    // with or was not settled then, which is checked once per call. The reference holds until the next call. Thread-safe.
     const GenomeTrack::ChromFiles &chrom_files(const std::string &dir) const;
+
+    // GenomeTrack::get_type(chrom_files(dir), false). Kept with the listing for a track with no
+    // track.idx (an indexed track's type is read with the check of its index, every call).
+    GenomeTrack::Type track_type(const std::string &dir) const;
+
+    // Drops what is kept between calls about the files of tracks: the listings of chrom_files()
+    // and the mapped files of dense tracks (GenomeTrackFixedBin::clear_mmap_cache). Called where
+    // the tracks may have changed: a database loaded, reloaded or unloaded, a track listed again
+    // (created, removed, moved), a directory's caches invalidated.
+    void clear_file_caches() const;
 
     // Track operations
     std::vector<std::string> track_names() const;
@@ -109,8 +121,15 @@ private:
 
     GenomeChromKey m_chromkey;
     std::string m_init_warning;  // check_genome_idx's warning at init(), empty if none
-    // chrom_files(), by directory, for the call g_transact_id names
-    mutable std::unordered_map<std::string, std::unique_ptr<GenomeTrack::ChromFiles>> m_chrom_files;
+    // chrom_files(), by directory: the listing, the directory's stamp when it was listed, the call
+    // (g_transact_id) the stamp was last checked in, and the track's type if kept (track_type())
+    struct DirFiles {
+        std::unique_ptr<GenomeTrack::ChromFiles> files;
+        FileStamp stamp;
+        unsigned transact;
+        GenomeTrack::Type type;
+    };
+    mutable std::unordered_map<std::string, DirFiles> m_chrom_files;
     mutable unsigned m_chrom_files_transact{0};
     mutable std::mutex m_chrom_files_mutex;
     mutable std::set<std::string> m_track_cache;  // Cached track names

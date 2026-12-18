@@ -65,6 +65,8 @@ Functions for creating, importing, modifying, and managing genomic tracks, inclu
 ::: pymisha.gtrack_import_parquet
 
 ::: pymisha.gtrack_writer
+
+::: pymisha.gtrack_create_from_model
     options:
       show_root_heading: true
       heading_level: 3

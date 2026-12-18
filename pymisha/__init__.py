@@ -30,7 +30,7 @@ from ._gpu_edit import (
 )
 from ._iterator_policy import CartesianGridSpec, FixedRectPolicy, IntervalsPolicy, TrackRectsPolicy
 from ._log import PymishaWarning
-from ._model_score import gseq_model_score
+from ._model_score import gseq_model_score, gtrack_create_from_model
 from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
     CONFIG,
     _checkroot,
@@ -508,6 +508,7 @@ __all__ = [
     'grevcomp',
     'gseq_extract',
     'gseq_model_score',
+    'gtrack_create_from_model',
     'gseq_onehot',
     'gseq_rev',
     'gseq_comp',

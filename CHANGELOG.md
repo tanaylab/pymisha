@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.34.0 (2026-12-18)
+
+### Features
+
+* `gtrack_create_from_model(model, heads=None, prefix="", suffix="", stride=None)` writes a sequence model's output over the whole genome as Dense tracks, one per head, in a single pass of the model.
+
+### Performance
+
+* Extracting many `sum` or `avg` virtual tracks of Dense tracks with shifts is about 4 times faster through `gextract_matrix` and the `ml` datasets and loaders, and repeated `gextract` calls no longer list and map the same track files again. Values are unchanged.
 
 ## v0.33.0 (2026-12-16)
 

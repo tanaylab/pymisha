@@ -589,6 +589,19 @@ def bulk_db(tmp_path_factory):
         pm.gtrack_copy(track, indexed)
         pm.gtrack_convert_to_indexed(indexed)
         assert (root / "db" / "tracks" / f"{indexed}.track" / "track.idx").exists()
+    # for the virtual tracks read in bulk: values over many orders of magnitude (their sums round),
+    # small integers (their sums are exact), and a track with no file for chr2
+    rng = np.random.default_rng(SEED + 1)
+    for track, binsize in (("dwide", 20), ("dint", 32), ("d50m", 50)):
+        bins = pd.concat([pd.DataFrame({"chrom": c, "start": np.arange(0, n, binsize),
+                                        "end": np.minimum(np.arange(0, n, binsize) + binsize, n)})
+                          for c, n in BULK_SIZES.items()], ignore_index=True)
+        v = (rng.integers(0, 50, len(bins)).astype(float) if track == "dint"
+             else rng.normal(size=len(bins)) * 10.0 ** rng.integers(-6, 7, len(bins)))
+        for st in rng.choice(len(bins), 30, replace=False):
+            v[st:st + int(rng.integers(1, 40))] = np.nan
+        pm.gtrack_create_dense(track, "bulk", bins, v, binsize, np.nan)
+    (root / "db" / "tracks" / "d50m.track" / "chr2").unlink()
     pm.gdb_reload()
     return db
 
@@ -733,6 +746,121 @@ def test_intervals_that_do_not_lie_in_one_bin_of_each_track_are_read_one_by_one(
     check(lambda: pm.gextract("d50a", scope, iterator=pd.DataFrame({"chrom": "chr1", "start": [100, 1049],
                                                                     "end": [110, 1051]})), "intervals iterator")
     check(lambda: pm.gscreen("v_shift > 0", scope, iterator=50), "gscreen shift")
+
+
+# ---------------------------------------------------------------------------------------------
+# A sum or avg virtual track of a dense track, with or without iterator shifts, is read a run of
+# iterator intervals at a time too. The values must be those of the per-interval path to the bit:
+# the sliding sums add and drop the same bins in the same order.
+# ---------------------------------------------------------------------------------------------
+
+BULK_VT_SOURCES = ("d50a", "i50b", "d20", "i20", "d1", "d50z", "i50z", "dwide", "dint", "d50m")
+BULK_VT_SHIFTS = ((0, 0), (-134, 134), (-50, 50), (-7, 3), (40, -10), (30, 60), (-60, -30), (-10**6, 10**6),
+                  (-1000, 0))
+
+
+def _bulk_vtracks(sshift, eshift, funcs=("sum", "avg")):
+    names = []
+    for src in BULK_VT_SOURCES:
+        for func in funcs:
+            names.append(f"bv_{src}_{func}")
+            pm.gvtrack_create(names[-1], src, func, sshift=sshift, eshift=eshift)
+    return names
+
+
+def _bulk_random_scope(rng, num=12):
+    """Sorted intervals of every chromosome, some overlapping, the chromosome ends included."""
+    rows = []
+    for chrom, size in BULK_SIZES.items():
+        starts = np.sort(rng.integers(0, size, num))
+        ends = np.minimum(starts + rng.integers(1, 4000, num), size)
+        rows.append(pd.DataFrame({"chrom": chrom, "start": np.r_[0, starts], "end": np.r_[min(size, 700), ends]}))
+        rows.append(pd.DataFrame({"chrom": [chrom], "start": [max(0, size - 900)], "end": [size]}))
+    scope = pd.concat(rows, ignore_index=True)
+    return scope[scope["end"] > scope["start"]].reset_index(drop=True)
+
+
+@pytest.mark.parametrize("binsize", [7, 20, 32, 50, 100])
+def test_sum_and_avg_virtual_tracks_of_dense_tracks_read_the_same_in_bulk(same_both_paths, binsize):
+    check = same_both_paths
+    rng = np.random.default_rng(SEED + binsize)
+    all_iv = pm.gintervals_all()
+    for sshift, eshift in BULK_VT_SHIFTS:
+        names = _bulk_vtracks(sshift, eshift)
+        what = f"shifts {sshift} {eshift} iterator {binsize}"
+        check(lambda names=names: pm.gextract(names, all_iv, iterator=binsize), what)
+        scope = _bulk_random_scope(rng)
+        check(lambda names=names, scope=scope: pm.gextract(names, scope, iterator=binsize), what + " random scope")
+        # each interval its own row: bins relative to the intervals, as the matrix extract makes them
+        bins = pm.giterator_intervals(None, scope, iterator=binsize, interval_relative=True)[["chrom", "start", "end"]]
+        check(lambda names=names, bins=bins: pm.gextract(names, bins, iterator=bins), what + " intervals iterator")
+        pm.gvtrack_clear()
+
+
+def test_virtual_tracks_read_in_bulk_alone_with_tracks_and_in_small_buffers(same_both_paths, monkeypatch):
+    check = same_both_paths
+    rng = np.random.default_rng(SEED)
+    scope = _bulk_random_scope(rng)
+    # a reader of its own for each virtual track (no other function of the same source and shifts)
+    for func in ("sum", "avg"):
+        names = _bulk_vtracks(-134, 134, funcs=(func,))
+        check(lambda names=names: pm.gextract(names, scope, iterator=32), func + " alone")
+        pm.gvtrack_clear()
+    names = _bulk_vtracks(-134, 134)
+    # the same source under other shifts, a dense track named as it is, expressions
+    pm.gvtrack_create("bv_other", "dwide", "sum", sshift=-20, eshift=500)
+    pm.gvtrack_create("bv_plain", "dwide", "avg")
+    exprs = names + ["bv_other", "bv_plain", "d20", "np.nan_to_num(bv_dwide_sum) + d50a", "bv_dint_sum / (1 + i20)"]
+    check(lambda: pm.gextract(exprs, scope, iterator=32, colnames=[f"c{i}" for i in range(len(exprs))]), "mixed")
+    for buf in (1, 7, 64):
+        monkeypatch.setitem(pm.CONFIG, "eval_buf_size", buf)
+        check(lambda: pm.gextract(names, scope, iterator=32), f"buffer of {buf}")
+    monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 1000)
+    check(lambda: pm.gscreen("bv_dwide_sum > bv_d20_avg", scope, iterator=32), "gscreen")
+    check(lambda: pm.gsummary("bv_dwide_avg", scope, iterator=20), "gsummary")
+    check(lambda: pm.gextract_matrix(names, pd.DataFrame({"chrom": ["chr1", "chr2", "chr1", "chr3"],
+                                                          "start": [13, 55555 - 640, 100007 - 640, 0],
+                                                          "end": [653, 55555, 100007, 640]}), 32), "matrix")
+    # every window read afresh, in order, without the sliding sums
+    monkeypatch.setenv("PYMISHA_DISABLE_SLIDING_REDUCER", "1")
+    check(lambda: pm.gextract(names, scope, iterator=32), "no sliding")
+    monkeypatch.delenv("PYMISHA_DISABLE_SLIDING_REDUCER")
+    monkeypatch.setitem(pm.CONFIG, "multitasking", True)
+    monkeypatch.setitem(pm.CONFIG, "max_processes", 4)
+    monkeypatch.setitem(pm.CONFIG, "min_scope4process", 1000)
+    check(lambda: pm.gextract(names, pm.gintervals_all(), iterator=32), "multitasking")
+
+
+def test_virtual_tracks_read_in_bulk_give_the_sums_of_the_bins(bulk_db):
+    """Against the bins themselves: small integers, whose sums are exact in any order."""
+    pm.gdb_init(bulk_db)
+    size, tb, shift = BULK_SIZES["chr1"], 32, 134
+    stored = pm.gextract("dint", pm.gintervals("chr1"))["dint"].to_numpy()
+    pm.gvtrack_create("s", "dint", "sum", sshift=-shift, eshift=shift)
+    pm.gvtrack_create("a", "dint", "avg", sshift=-shift, eshift=shift)
+    res = pm.gextract(["s", "a"], pm.gintervals("chr1"), iterator=20)
+    lo = np.maximum(res["start"].to_numpy() - shift, 0) // tb
+    hi = -(-np.minimum(res["end"].to_numpy() + shift, size) // tb)
+    want_sum, want_avg = np.empty(len(res)), np.empty(len(res))
+    for i, (first, last) in enumerate(zip(lo, hi, strict=True)):
+        v = stored[first:last]
+        v = v[~np.isnan(v)]
+        want_sum[i] = v.sum() if len(v) else np.nan
+        want_avg[i] = np.float32(v.sum() / len(v)) if len(v) else np.nan
+    np.testing.assert_array_equal(res["s"].to_numpy(), want_sum)
+    np.testing.assert_array_equal(res["a"].to_numpy(), want_avg)
+
+
+def test_a_virtual_track_that_shares_a_reader_is_nan_where_the_source_has_no_file(bulk_db, monkeypatch):
+    pm.gdb_init(bulk_db)
+    pm.gvtrack_create("s", "d50m", "sum", sshift=-50, eshift=50)
+    pm.gvtrack_create("a", "d50m", "avg", sshift=-50, eshift=50)
+    scope = pd.DataFrame({"chrom": ["chr1", "chr2"], "start": [0, 0], "end": [500, 500]})
+    for disable in ("1", "0"):
+        monkeypatch.setenv("MISHA_DISABLE_DENSE_BULK_READ", disable)
+        res = pm.gextract(["s", "a"], scope, iterator=50)
+        assert res.loc[res["chrom"] == "chr2", ["s", "a"]].isna().all().all()
+        assert res.loc[res["chrom"] == "chr1", ["s", "a"]].notna().any().all()
 
 
 def test_dense_tracks_of_different_bin_sizes_need_an_explicit_iterator(bulk_db):

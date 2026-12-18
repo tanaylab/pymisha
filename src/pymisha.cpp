@@ -965,6 +965,12 @@ void PyMisha::load_options()
     if (*opt.assign(PyDict_GetItem(opts, PMPY(PyUnicode_FromString("eval_buf_size"), true)), false) &&
         as_long("eval_buf_size", v))
         m_eval_buf_size = max(v, 1L);
+
+    // the buffer asked for the calls of this thread, if any (_shared._eval_buf_size)
+    if (!opt.assign(PyObject_CallMethod(shared, "_config_eval_buf_size", NULL), true))
+        python_error();
+    if (opt != Py_None && as_long("eval_buf_size", v))
+        m_eval_buf_size = max(v, 1L);
 }
 
 void PyMisha::sigint_handler(int)

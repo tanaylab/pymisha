@@ -246,6 +246,48 @@ def test_dataset_batches_equal_gextract_windows():
         ds[len(ds)]
 
 
+def test_dataset_shifted_vtracks_equal_the_track_bins():
+    """Several virtual tracks with shifts over one dense track, and the track itself, in one
+    dataset: each value is the function over the track's own bins that the shifted bin covers."""
+    track_bin, binsize, sshift, eshift = 50, 100, -130, 130
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("vsum", "dense_track", func="sum")
+        pm.gvtrack_create("vsum2", "dense_track", func="sum")
+        pm.gvtrack_create("vavg", "dense_track", func="avg")
+        pm.gvtrack_create("vwide", "dense_track", func="sum")
+        for name in ("vsum", "vsum2", "vavg"):
+            pm.gvtrack_iterator(name, sshift=sshift, eshift=eshift)
+        pm.gvtrack_iterator("vwide", sshift=2 * sshift, eshift=2 * eshift)
+        tracks = {"vsum": "vsum", "filled": "np.nan_to_num(vsum2)", "vavg": "vavg", "vwide": "vwide",
+                  "raw": "dense_track"}
+        ds = ml.WindowDataset(loci(n=40, width=2000, seed=SEED), tracks, width=2000, binsize=binsize, batch_size=8,
+                              prefetch=2)
+        batches = [ds[i] for i in range(len(ds))]
+    for _, y, meta in batches:
+        for k, row in enumerate(meta.itertuples()):
+            pad = 2 * max(-sshift, eshift) + track_bin
+            lo = max(0, (row.signal_start - pad) // track_bin * track_bin)
+            scope = pm.gintervals([row.chrom], [lo], [row.signal_end + pad])
+            bins = pm.gextract("dense_track", scope)
+            start, v = bins["start"].to_numpy(), bins["dense_track"].to_numpy()
+
+            def covered(a, b, start=start, v=v):
+                return v[(start + track_bin > a) & (start < b)]
+
+            def reduced(f, values):
+                return f(values) if np.isfinite(values).any() else np.nan
+
+            for j, s in enumerate(range(row.signal_start, row.signal_end, binsize)):
+                near = covered(s + sshift, s + binsize + eshift)
+                wide = covered(s + 2 * sshift, s + binsize + 2 * eshift)
+                ref = {"vsum": reduced(np.nansum, near), "vavg": reduced(np.nanmean, near),
+                       "vwide": reduced(np.nansum, wide), "raw": reduced(np.nanmean, covered(s, s + binsize))}
+                ref["filled"] = np.nan_to_num(ref["vsum"])
+                got = dict(zip(tracks, y[k, :, j], strict=True))
+                for name, value in ref.items():
+                    np.testing.assert_allclose(got[name], value, rtol=1e-5, equal_nan=True, err_msg=name)
+
+
 def test_dataset_snaps_signal_window_to_bin_grid():
     starts = np.array([10_000, 10_017, 10_049, 20_000])
     iv = pd.DataFrame({"chrom": "chr1", "start": starts, "end": starts + [400, 400, 400, 1]})

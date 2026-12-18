@@ -6,10 +6,85 @@
 #include <sys/types.h>
 
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <sys/resource.h>
 
 #include "TGLException.h"
 #include "GenomeTrackFixedBin.h"
 #include "TrackIndex.h"
+
+namespace {
+
+struct MappedFile {
+	std::shared_ptr<MmapFile> mmap;
+	uint64_t last_use;
+};
+
+std::mutex s_mmap_mutex;
+std::map<std::string, MappedFile> s_mmap_cache;
+uint64_t s_mmap_uses = 0;
+uint64_t s_mmap_bytes = 0;
+
+const size_t MAX_MAPPED_FILES = 4096;
+
+// The address space the kept mappings may take: 64 GB (the dense tracks of a few dozen 20 bp hg38
+// tracks), a quarter of the limit when the process has one (ulimit -v)
+uint64_t max_mapped_bytes()
+{
+	static const uint64_t max_bytes = [] {
+		struct rlimit lim;
+		if (!getrlimit(RLIMIT_AS, &lim) && lim.rlim_cur != RLIM_INFINITY)
+			return (uint64_t)lim.rlim_cur / 4;
+		return (uint64_t)64 << 30;
+	}();
+	return max_bytes;
+}
+
+}  // namespace
+
+std::shared_ptr<MmapFile> GenomeTrackFixedBin::cached_mmap(const std::string &path)
+{
+	FileStamp stamp;
+	if (!stamp.read(path))
+		return nullptr;
+
+	std::lock_guard<std::mutex> lock(s_mmap_mutex);
+	auto it = s_mmap_cache.find(path);
+	if (it != s_mmap_cache.end()) {
+		if (it->second.mmap->stamp() == stamp && it->second.mmap->stamp().settled()) {
+			it->second.last_use = ++s_mmap_uses;
+			return it->second.mmap;
+		}
+		s_mmap_bytes -= it->second.mmap->size();
+		s_mmap_cache.erase(it);
+	}
+
+	auto mmap = std::make_shared<MmapFile>();
+	if (!mmap->open(path, true /* sequential */) || !mmap->is_open())
+		return nullptr;
+	s_mmap_cache[path] = {mmap, ++s_mmap_uses};
+	s_mmap_bytes += mmap->size();
+
+	// ponytail: a scan of the list per mapping dropped; an ordered list if thousands are dropped often
+	while (s_mmap_cache.size() > 1 && (s_mmap_cache.size() > MAX_MAPPED_FILES || s_mmap_bytes > max_mapped_bytes())) {
+		auto oldest = s_mmap_cache.begin();
+		for (auto i = s_mmap_cache.begin(); i != s_mmap_cache.end(); ++i) {
+			if (i->second.last_use < oldest->second.last_use)
+				oldest = i;
+		}
+		s_mmap_bytes -= oldest->second.mmap->size();
+		s_mmap_cache.erase(oldest);
+	}
+	return mmap;
+}
+
+void GenomeTrackFixedBin::clear_mmap_cache()
+{
+	std::lock_guard<std::mutex> lock(s_mmap_mutex);
+	s_mmap_cache.clear();
+	s_mmap_bytes = 0;
+}
 
 void GenomeTrackFixedBin::classify_fast_path_mode()
 {
@@ -313,6 +388,246 @@ void GenomeTrackFixedBin::read_interval_reducers_only(const GInterval &interval)
 	m_lse_prev_sbin = sbin;
 	m_lse_prev_ebin = ebin;
 	m_lse_sliding_valid = bins_read == window_size && window_size > 0;
+}
+
+// read_interval_reducers_only() over a run of intervals, without LSE: the same reads, the same sliding
+// state and the same additions in the same order, so the same values to the bit. The window's bins
+// are read in place from the mapping; the deque of the window's bins, which the mapping makes
+// redundant here, is filled once at the end for the read_interval() calls that may follow.
+bool GenomeTrackFixedBin::read_intervals_sum_avg(const GInterval *intervals, unsigned num_intervals, int64_t sshift,
+                                                 int64_t eshift, int64_t chrom_size, double *sums, double *avgs)
+{
+	if (m_fast_path_mode == 0)
+		classify_fast_path_mode();
+	if (m_fast_path_mode != 1 || !m_mmap_data || (m_func_mask & ~((1u << SUM) | (1u << AVG))))
+		return false;
+
+	const float nan = numeric_limits<float>::quiet_NaN();
+	const float *const data = m_mmap_data;
+	const int64_t bin_size = m_bin_size;
+	const int64_t num_bins = m_mmap_num_bins;
+
+	// the reader's state, in locals over the run
+	int64_t cur_coord = m_cur_coord, cur_bin = m_cur_bin;
+	int64_t cached_idx = m_cached_bin_idx;
+	float cached_val = m_cached_bin_val;
+	bool cache_valid = m_cache_valid;
+	bool sliding_valid = m_lse_sliding_valid;
+	int64_t prev_sbin = m_lse_prev_sbin, prev_ebin = m_lse_prev_ebin;
+	double sum = m_sliding_sum, comp = m_sliding_sum_comp;
+	int64_t num_vs = m_sliding_num_vs;
+	int lo_exp = m_sum_lo_exp, hi_exp = m_sum_hi_exp;
+	bool sum_exact = m_sum_exact;
+	float last_sum = m_last_sum, last_avg = m_last_avg;
+	bool any_read = false;
+
+	// a bin as read_next_bin and read_bins_bulk give it: a stored inf is NaN
+	auto bin_val = [data](int64_t bin) {
+		const float v = data[bin];
+		return std::isinf(v) ? numeric_limits<float>::quiet_NaN() : v;
+	};
+	auto kahan_add = [&sum, &comp](double value) {
+		const double y = value - comp;
+		const double t = sum + y;
+		comp = (t - sum) - y;
+		sum = t;
+	};
+
+	for (unsigned i = 0; i < num_intervals; ++i) {
+		const int64_t start = std::max<int64_t>(intervals[i].start + sshift, 0);
+		const int64_t end = std::min<int64_t>(intervals[i].end + eshift, chrom_size);
+		if (start >= end) {
+			if (sums)
+				sums[i] = nan;
+			if (avgs)
+				avgs[i] = nan;
+			continue;
+		}
+		any_read = true;
+
+		// one bin: the next one, the cached one, or one to go to
+		bool single = false, have_value = false;
+		float v = nan;
+		int64_t sbin = 0, ebin = 0;
+		if (start == cur_coord && end == cur_coord + bin_size) {
+			single = true;
+			if (cur_bin < num_bins) {
+				v = bin_val(cur_bin++);
+				cur_coord += bin_size;
+				have_value = true;
+				cached_idx = start / bin_size;
+			}
+		} else {
+			sbin = start / bin_size;
+			ebin = (int64_t)ceil(end / (double)bin_size);
+			if (ebin == sbin + 1) {
+				single = true;
+				if (cache_valid && cached_idx == sbin) {
+					v = cached_val;
+					cur_coord = (sbin + 1) * bin_size;
+					have_value = true;
+				} else {
+					if (cur_coord != sbin * bin_size) {
+						cur_bin = sbin;
+						cur_coord = sbin * bin_size;
+					}
+					if (cur_bin < num_bins) {
+						v = bin_val(cur_bin++);
+						cur_coord += bin_size;
+						have_value = true;
+						cached_idx = sbin;
+					}
+				}
+			}
+		}
+
+		if (single) {
+			if (have_value) {
+				cached_val = v;
+				cache_valid = true;
+			}
+			const bool has_num = have_value && !std::isnan(v);
+			last_sum = has_num ? v : nan;
+			last_avg = has_num ? 0.f + v : nan;
+			sliding_valid = false;
+			sum = comp = 0;
+			num_vs = 0;
+		} else {
+			const int64_t window = ebin - sbin;
+			bool slid = false;
+
+			if (sliding_valid) {
+				const int64_t prev_window = prev_ebin - prev_sbin;
+				const int64_t drop = sbin - prev_sbin;
+				const int64_t add = ebin - prev_ebin;
+				// sliding_step(), then slide_window(): its reads first, which move the cursor also
+				// when the window is not slid in the end
+				if (drop >= 0 && add >= 0 && drop + add > 0 && drop <= prev_window && (drop == add || sum_exact)) {
+					bool ok = true;
+					if (add == 1) {
+						if (cur_coord != prev_ebin * bin_size) {
+							cur_bin = prev_ebin;
+							cur_coord = prev_ebin * bin_size;
+						}
+						if (cur_bin < num_bins) {
+							++cur_bin;
+							cur_coord += bin_size;
+						} else
+							ok = false;
+					} else if (add && prev_ebin < num_bins) {
+						const int64_t to_read = std::min(add, num_bins - prev_ebin);
+						cur_bin = prev_ebin + to_read;
+						cur_coord = cur_bin * bin_size;
+						ok = to_read == add;
+					} else if (add)
+						ok = false;
+
+					const float *new_vals = data + prev_ebin;
+					if (ok && sum_exact) {
+						int lo = lo_exp, hi = hi_exp;
+						bool widened = false;
+						for (int64_t k = 0; k < add; ++k)
+							widened |= add_to_exp_range(new_vals[k], lo, hi);
+						if (drop != add)
+							ok = sums_exact(lo, hi, std::max(prev_window + add, 2 * (prev_window - drop + add)));
+						else if (widened)
+							sum_exact = sums_exact(lo, hi, 2 * prev_window);
+						if (ok) {
+							lo_exp = lo;
+							hi_exp = hi;
+						}
+					}
+
+					if (ok) {
+						const float *old_vals = data + prev_sbin;
+						for (int64_t k = 0; k < drop; ++k) {
+							if (std::isfinite(old_vals[k])) {
+								kahan_add(-(double)old_vals[k]);
+								--num_vs;
+							}
+						}
+						for (int64_t k = 0; k < add; ++k) {
+							if (std::isfinite(new_vals[k])) {
+								kahan_add(new_vals[k]);
+								++num_vs;
+							}
+						}
+						cached_idx = ebin - 1;
+						cached_val = bin_val(ebin - 1);
+						cache_valid = true;
+						slid = true;
+					}
+				}
+			}
+
+			if (!slid) {
+				// the whole window afresh
+				const int64_t bins_read = sbin < num_bins ? std::min(window, num_bins - sbin) : 0;
+				sum = comp = 0;
+				num_vs = 0;
+				lo_exp = INT_MAX;
+				hi_exp = INT_MIN;
+				const float *vals = data + sbin;
+				for (int64_t k = 0; k < bins_read; ++k) {
+					if (std::isfinite(vals[k])) {
+						kahan_add(vals[k]);
+						add_to_exp_range(vals[k], lo_exp, hi_exp);
+						++num_vs;
+					}
+				}
+				sum_exact = sums_exact(lo_exp, hi_exp, 2 * bins_read);
+				if (bins_read > 0) {
+					cur_bin = sbin + bins_read;
+					cur_coord = cur_bin * bin_size;
+					cached_idx = cur_bin - 1;
+					cached_val = bin_val(cur_bin - 1);
+					cache_valid = true;
+				}
+				sliding_valid = bins_read == window;
+			}
+
+			prev_sbin = sbin;
+			prev_ebin = ebin;
+			if (num_vs > 0) {
+				last_sum = (float)sum;
+				last_avg = (float)(sum / (double)num_vs);
+			} else
+				last_sum = last_avg = nan;
+		}
+
+		if (sums)
+			sums[i] = last_sum;
+		if (avgs)
+			avgs[i] = last_avg;
+	}
+
+	if (!any_read)
+		return true;
+
+	m_cur_coord = cur_coord;
+	m_cur_bin = cur_bin;
+	m_cached_bin_idx = cached_idx;
+	m_cached_bin_val = cached_val;
+	m_cache_valid = cache_valid;
+	m_lse_sliding_valid = sliding_valid;
+	m_lse_prev_sbin = prev_sbin;
+	m_lse_prev_ebin = prev_ebin;
+	m_sliding_sum = sum;
+	m_sliding_sum_comp = comp;
+	m_sliding_num_vs = num_vs;
+	m_sum_lo_exp = lo_exp;
+	m_sum_hi_exp = hi_exp;
+	m_sum_exact = sum_exact;
+	m_running_lse_initialized = false;
+	m_last_sum = last_sum;
+	m_last_avg = m_last_nearest = last_avg;
+	m_last_min = m_last_max = m_last_stddev = nan;
+	if (sliding_valid) {
+		m_lse_window_bins.clear();
+		for (int64_t bin = prev_sbin; bin < prev_ebin; ++bin)
+			m_lse_window_bins.push_back(bin_val(bin));
+	}
+	return true;
 }
 
 void GenomeTrackFixedBin::read_interval(const GInterval &interval)
@@ -826,7 +1141,7 @@ void GenomeTrackFixedBin::init_read(const char *filename, const char *mode, int 
 			throw;
 		m_bfile.close();
 		m_dat_open = false;
-		m_mmap.close();
+		m_mmap.reset();
 		m_mmap_path.clear();
 		init_read_once(filename, mode, chromid);
 	}
@@ -920,6 +1235,24 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 		m_bfile.close();
 		m_dat_open = false;
 
+		// A file that is mapped (cached_mmap: kept from an earlier read while the file has not
+		// changed) is read from the mapping alone, without opening it. Any other file, one with no
+		// bins or one of an invalid format goes the way below.
+		if (!strcmp(mode, "rb")) {
+			m_mmap = cached_mmap(filename);
+			m_mmap_path = filename;
+			if (m_mmap && m_mmap->size() > sizeof(m_bin_size) && (m_mmap->size() - sizeof(m_bin_size)) % sizeof(float) == 0) {
+				memcpy(&m_bin_size, m_mmap->data(), sizeof(m_bin_size));
+				if (m_bin_size > 0) {
+					m_num_samples = (int64_t)((m_mmap->size() - sizeof(m_bin_size)) / sizeof(float));
+					m_chromid = chromid;
+					m_mmap_data = reinterpret_cast<const float *>(m_mmap->data() + sizeof(m_bin_size));
+					m_mmap_num_bins = m_num_samples;
+					return;
+				}
+			}
+		}
+
 		if (m_bfile.open(filename, mode))
 			TGLError<GenomeTrackFixedBin>("%s", strerror(errno));
 
@@ -951,28 +1284,25 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 		const std::string file_path = m_dat_open ? m_dat_path : std::string(filename);
 
 		// Only re-mmap if file changed (indexed format reuses same track.dat)
-		if (!m_mmap.is_open() || m_mmap_path != file_path) {
-			m_mmap.close();
-			m_mmap.open(file_path, true /* sequential */);
+		if (!m_mmap || m_mmap_path != file_path) {
+			m_mmap = cached_mmap(file_path);
 			m_mmap_path = file_path;
 		}
 
-		if (m_mmap.is_open()) {
+		if (m_mmap) {
 			const uint64_t data_offset = m_base_offset + sizeof(m_bin_size);
-			if (data_offset + m_num_samples * sizeof(float) <= m_mmap.size()) {
-				m_mmap_data = reinterpret_cast<const float *>(m_mmap.data() + data_offset);
+			if (data_offset + m_num_samples * sizeof(float) <= m_mmap->size()) {
+				m_mmap_data = reinterpret_cast<const float *>(m_mmap->data() + data_offset);
 				m_mmap_num_bins = m_num_samples;
 			} else {
-				m_mmap.close();  // file too small, fall back to BufferedFile
+				m_mmap.reset();  // file too small, fall back to BufferedFile
 				m_mmap_path.clear();
 			}
 		}
 	} else {
-		// Write/update mode or empty: close any existing mmap
-		if (m_mmap.is_open()) {
-			m_mmap.close();
-			m_mmap_path.clear();
-		}
+		// Write/update mode or empty: drop any existing mmap
+		m_mmap.reset();
+		m_mmap_path.clear();
 	}
 }
 

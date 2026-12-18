@@ -126,10 +126,9 @@ def _cases():
 
 
 def _ulp_differs(expr):
-    """Whether expr's values may differ in the last place on the device: CUDA's log, exp, sqrt,
-    ... are not numpy's; torch's CPU backend gives numpy's values."""
-    return DEV == "cuda" and re.search(r"np\.(log|log2|log10|log1p|exp|expm1|sqrt|power|sin|cos|tanh)\(",
-                                       expr) is not None
+    """Whether expr's values may differ in the last place on the device: torch's log, exp, sqrt,
+    ... are not numpy's on CUDA, nor on every CPU."""
+    return re.search(r"np\.(log|log2|log10|log1p|exp|expm1|sqrt|power|sin|cos|tanh)\(", expr) is not None
 
 
 def _close(a, b, rtol=1e-12):

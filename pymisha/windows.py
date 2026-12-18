@@ -607,10 +607,9 @@ def gextract_windows(
             chunk = max(1, int(1e7 // (num_bins * len(exprs))))
             for first in range(0, len(keep), chunk):
                 last = min(first + chunk, len(keep))
-                m = _gextract_matrix(exprs, sig_iv.iloc[first:last], binsize, None, caller_ns, device)
-                m = m.reshape(last - first, num_bins, len(exprs))
-                y[first:last] = m.transpose(0, 2, 1)
-                del m
+                # written in place, as (windows, bins, expressions)
+                _gextract_matrix(exprs, sig_iv.iloc[first:last], binsize, None, caller_ns, device,
+                                 out=y[first:last].transpose(0, 2, 1))
             neg = _numpy.flatnonzero(minus[keep])
             if len(neg):
                 y[neg] = y[neg, :, ::-1]
