@@ -24,9 +24,55 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 #include <cstdint>
 #include <cstddef>
 #include <string>
+
+// What tells a file from another one put at its path since: its device, inode and size, and the
+// times of its last modification and status change (a write or a rename changes them).
+//
+// A change made within the same tick of the file system's clock as the last one before the stamp
+// was taken leaves the times as they are, so a stamp tells nothing about later changes while its
+// times are within SETTLE_NS of when it was taken (settled()): what was read then is to be read
+// again.
+struct FileStamp {
+    static constexpr int64_t SETTLE_NS = 2000000000;   // above the 1 s of the coarsest clocks in use
+
+    int64_t dev{0}, ino{0}, size{-1}, mtime{0}, ctime{0};
+    int64_t taken{0};   // when the stamp was read (the system's clock)
+
+    bool settled() const { return (mtime > ctime ? mtime : ctime) + SETTLE_NS < taken; }
+
+    bool operator==(const FileStamp &o) const {
+        return dev == o.dev && ino == o.ino && size == o.size && mtime == o.mtime && ctime == o.ctime;
+    }
+
+    void set(const struct stat &st) {
+#ifdef __APPLE__
+        const struct timespec &mt = st.st_mtimespec, &ct = st.st_ctimespec;
+#else
+        const struct timespec &mt = st.st_mtim, &ct = st.st_ctim;
+#endif
+        dev = st.st_dev;
+        ino = st.st_ino;
+        size = st.st_size;
+        mtime = (int64_t)mt.tv_sec * 1000000000 + mt.tv_nsec;
+        ctime = (int64_t)ct.tv_sec * 1000000000 + ct.tv_nsec;
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        taken = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+    }
+
+    // false if there is no such file
+    bool read(const std::string &path) {
+        struct stat st;
+        if (stat(path.c_str(), &st))
+            return false;
+        set(st);
+        return true;
+    }
+};
 
 class MmapFile {
 public:
@@ -64,6 +110,7 @@ public:
         struct stat st;
         if (fstat(m_fd, &st) < 0) { ::close(m_fd); m_fd = -1; return false; }
         m_size = st.st_size;
+        m_stamp.set(st);
         if (m_size == 0) { ::close(m_fd); m_fd = -1; return true; }
         int flags = MAP_PRIVATE;
         m_data = static_cast<uint8_t*>(mmap(nullptr, m_size, PROT_READ, flags, m_fd, 0));
@@ -82,6 +129,8 @@ public:
     bool is_open() const { return m_data != nullptr; }
     const uint8_t* data() const { return m_data; }
     size_t size() const { return m_size; }
+    // the stamp of the file when it was opened
+    const FileStamp &stamp() const { return m_stamp; }
 
     template<typename T>
     const T& read_at(size_t offset) const {
@@ -96,6 +145,7 @@ private:
     uint8_t* m_data;
     size_t m_size;
     int m_fd;
+    FileStamp m_stamp;
 };
 
 #endif // MMAP_FILE_H

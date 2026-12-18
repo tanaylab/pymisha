@@ -14,12 +14,16 @@
  * Negative lookups are never cached, so the only stale state is "cache says
  * indexed" - per-chrom -> indexed conversion is structurally safe.
  *
+ * Both also drop what PMDb keeps between calls about the files of tracks (directory
+ * listings, mapped dense track files: PMDb::clear_file_caches), all of it.
+ *
  * Mirrors misha's src/GdbInvalidateCaches.cpp (defect F, 5.11.20).
  */
 
 #include <string>
 
 #include "GenomeTrack.h"
+#include "PMDb.h"
 #include "TrackIndex2D.h"
 #include "pymisha.h"
 
@@ -39,6 +43,8 @@ PyObject *pm_invalidate_dir_cache(PyObject *self, PyObject *args)
             if (*path) {
                 GenomeTrack::invalidate_index_cache(path);
                 TrackIndex2D::invalidate_cache(path);
+                if (g_pmdb)
+                    g_pmdb->clear_file_caches();
             }
             Py_RETURN_NONE;
         }
@@ -60,6 +66,8 @@ PyObject *pm_invalidate_dir_cache(PyObject *self, PyObject *args)
             if (*path) {
                 GenomeTrack::invalidate_index_cache(path);
                 TrackIndex2D::invalidate_cache(path);
+                if (g_pmdb)
+                    g_pmdb->clear_file_caches();
             }
         }
         Py_RETURN_NONE;
@@ -76,6 +84,8 @@ PyObject *pm_clear_dir_caches(PyObject *self, PyObject *args)
     try {
         GenomeTrack::clear_index_cache();
         TrackIndex2D::clear_cache();
+        if (g_pmdb)
+            g_pmdb->clear_file_caches();
         Py_RETURN_NONE;
     } catch (TGLException &e) {
         PyMisha::handle_error(e.msg());

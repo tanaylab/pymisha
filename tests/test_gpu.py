@@ -717,7 +717,8 @@ def _numpy_cases():
 
 def test_numpy_functions_follow_numpy():
     """Every function that expressions on torch take from np gives numpy's dtype and values (sign
-    of zero included); a few (the list below) may differ from numpy's in the last bit (sqrt on AVX512 CPUs)."""
+    of zero included); a few (the lists below) may differ from numpy's in the last bit, or in which zero fmax and fmin
+    return, depending on the CPU."""
     import warnings
 
     tnp = _gpu._TorchNP()
@@ -743,13 +744,16 @@ def test_numpy_functions_follow_numpy():
             continue
         if want.dtype.kind == "f":
             same = (np.isnan(want) & np.isnan(got)) | ((want == got) & (np.signbit(want) == np.signbit(got)))
-            if name in ("log1p", "tanh", "power", "sqrt", "exp2", "arcsinh", "arctanh", "arctan2", "float_power"):
+            if name in ("log1p", "log2", "expm1", "tanh", "power", "sqrt", "exp2", "arccos", "arcsinh", "arctanh",
+                        "arctan2", "float_power"):
                 same |= np.abs(want - got) <= 2.3e-16 * np.abs(want)
+            if name in ("fmax", "fmin"):    # of +0 and -0, which one is returned depends on the CPU
+                same |= want == got
         else:
             same = want == got
         if not np.all(same):
             bad.append((name, args, kw, want, got))
-    assert not bad, bad[:5]
+    assert not bad, (sorted({b[0] for b in bad}), bad[:5])
 
 
 def test_numpy_functions_numbers_and_promotion(dbs):

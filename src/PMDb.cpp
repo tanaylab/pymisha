@@ -16,6 +16,7 @@
 #include <cstdlib>
 
 #include "PMDb.h"
+#include "GenomeTrackFixedBin.h"
 #include "PMDataFrame.h"
 #include "TGLException.h"
 #include "GenomeTrack.h"
@@ -54,10 +55,6 @@ void PMDb::init(const std::string &groot, const std::string &uroot) {
     m_datasets.clear();
     m_gwd = groot + "/tracks";
     m_chromkey = std::move(chromkey);
-    {
-        std::lock_guard<std::mutex> lock(m_chrom_files_mutex);
-        m_chrom_files.clear();
-    }
     m_init_warning = warning;
 
     // Cache track list
@@ -91,10 +88,6 @@ void PMDb::unload() {
     m_interv_cache.clear();
     m_chromkey = GenomeChromKey();  // Reset
     m_init_warning.clear();
-    {
-        std::lock_guard<std::mutex> lock(m_chrom_files_mutex);
-        m_chrom_files.clear();
-    }
     m_initialized = false;
 }
 
@@ -114,6 +107,7 @@ void PMDb::invalidate_caches() {
     // on a database swap (init/unload, below), and per directory at each site that
     // changes what lives at a path. Same split as misha, whose
     // gdb.reload(rescan = FALSE) also leaves the index cache alone.
+    clear_file_caches();
     m_intervals_all_names.clear();
     m_intervals_all_names.shrink_to_fit();
     m_intervals_all_sizes.clear();
@@ -152,16 +146,61 @@ PyObject *PMDb::get_intervals_all_py() const {
 
 extern unsigned g_transact_id;
 
+// Directories whose listings are kept between calls; past it all are dropped at the next call
+static const size_t MAX_DIR_LISTINGS = 16384;
+
 const GenomeTrack::ChromFiles &PMDb::chrom_files(const std::string &dir) const {
     std::lock_guard<std::mutex> lock(m_chrom_files_mutex);
     if (m_chrom_files_transact != g_transact_id) {
-        m_chrom_files.clear();
+        if (m_chrom_files.size() > MAX_DIR_LISTINGS)
+            m_chrom_files.clear();
         m_chrom_files_transact = g_transact_id;
     }
     auto it = m_chrom_files.find(dir);
-    if (it == m_chrom_files.end())
-        it = m_chrom_files.emplace(dir, std::unique_ptr<GenomeTrack::ChromFiles>(new GenomeTrack::ChromFiles(m_chromkey, dir))).first;
-    return *it->second;
+    if (it != m_chrom_files.end() && it->second.transact == g_transact_id)
+        return *it->second.files;
+
+    // the first use in this call: listed if the directory is not the one that was listed
+    FileStamp stamp;
+    const bool has_stamp = stamp.read(dir);
+    if (it == m_chrom_files.end() || !has_stamp || !(stamp == it->second.stamp) || !it->second.stamp.settled()) {
+        std::unique_ptr<GenomeTrack::ChromFiles> files(new GenomeTrack::ChromFiles(m_chromkey, dir));
+        DirFiles &entry = m_chrom_files[dir];
+        entry.files = std::move(files);
+        entry.stamp = stamp;
+        entry.type = GenomeTrack::NUM_TYPES;
+        it = m_chrom_files.find(dir);
+    }
+    it->second.transact = g_transact_id;
+    return *it->second.files;
+}
+
+GenomeTrack::Type PMDb::track_type(const std::string &dir) const {
+    const GenomeTrack::ChromFiles &files = chrom_files(dir);
+    {
+        std::lock_guard<std::mutex> lock(m_chrom_files_mutex);
+        auto it = m_chrom_files.find(dir);
+        if (it != m_chrom_files.end() && it->second.type != GenomeTrack::NUM_TYPES)
+            return it->second.type;
+    }
+
+    const GenomeTrack::Type type = GenomeTrack::get_type(files, false);
+    // an indexed track lists no files
+    if (files.files().empty())
+        return type;
+    std::lock_guard<std::mutex> lock(m_chrom_files_mutex);
+    auto it = m_chrom_files.find(dir);
+    if (it != m_chrom_files.end() && it->second.files.get() == &files)
+        it->second.type = type;
+    return type;
+}
+
+void PMDb::clear_file_caches() const {
+    {
+        std::lock_guard<std::mutex> lock(m_chrom_files_mutex);
+        m_chrom_files.clear();
+    }
+    GenomeTrackFixedBin::clear_mmap_cache();
 }
 
 void read_chrom_sizes(const std::string &groot, std::vector<std::string> &names,
@@ -599,6 +638,9 @@ bool PMDb::refresh_track(const std::string &name) const {
             }
         }
     }
+
+    // the track may be a new one at the path of one read before
+    clear_file_caches();
 
     if (found) {
         m_track_cache.insert(name);

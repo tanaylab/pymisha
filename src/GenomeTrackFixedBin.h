@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <memory>
 
 #include "GenomeTrack1D.h"
 #include "MmapFile.h"
@@ -68,8 +69,21 @@ public:
 	// The bins read_bins_bulk would read, in place in the mapping: returns them and sets bins_read, or
 	// returns nullptr when the track is not mapped. A stored inf is left as it is (read_bins_bulk gives NaN).
 	const float *mapped_bins(int64_t start_bin, int64_t num_bins, int64_t &bins_read);
+	// read_interval() for a run of intervals of this chromosome, for a mapped reader whose registered
+	// functions are SUM and/or AVG and nothing else (the sliding reducers): interval i is shifted by
+	// sshift and eshift and clamped to [0, chrom_size) as a virtual track's iterator shifts are, then
+	// read; sums[i] gets last_sum() and avgs[i] last_avg() (either may be nullptr), NaN with no read
+	// when nothing is left of the interval. The values and the reader's state afterwards are those of
+	// the same read_interval() calls. Returns false, with nothing done, for any other reader.
+	bool read_intervals_sum_avg(const GInterval *intervals, unsigned num_intervals, int64_t sshift, int64_t eshift,
+	                            int64_t chrom_size, double *sums, double *avgs);
 	void write_next_bin(float val);
 	void write_next_bins(float *vals, uint64_t num_vals);
+
+	// Drops the mapped files kept between reads (cached_mmap). Called where the tracks of the
+	// database may have changed: a database loaded or reloaded, a track created, removed or
+	// replaced.
+	static void clear_mmap_cache();
 
 protected:
 	unsigned  m_bin_size;
@@ -149,8 +163,16 @@ protected:
 	bool        m_dat_open{false};
 
 	// mmap-backed read path (naryn pattern): pointer dereference instead of fread
-	MmapFile m_mmap;
+	std::shared_ptr<MmapFile> m_mmap;
 	std::string m_mmap_path;  // track which file is mmap'd (avoid re-mmap on chrom switch)
+
+	// The mapping of a dense track file, kept in the process between reads and calls, so that a
+	// file read again is not opened and mapped again: the one made before if the file's stamp
+	// (FileStamp) is still that of the mapped file and was settled, a new one otherwise; nullptr if the file cannot
+	// be mapped. The number and the total size of the mappings kept are capped, the least recently
+	// used dropped first (a reader keeps its own alive). A forked process inherits the mappings and
+	// from then on keeps its own list.
+	static std::shared_ptr<MmapFile> cached_mmap(const std::string &path);
 	const float *m_mmap_data{nullptr};  // points to first bin value in mmap'd region
 	int64_t m_mmap_num_bins{0};
 	int64_t m_cur_bin{0};  // current bin index for mmap path

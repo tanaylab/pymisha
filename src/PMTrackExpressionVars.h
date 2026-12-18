@@ -84,6 +84,11 @@ public:
         // registration order (primary before its followers) per interval.
         int shared_primary_idx{-1};
 
+        // A sum or avg of a dense source with no filter: read a run of intervals at a time by
+        // set_vtrack_vars_bulk()
+        enum BulkFunc { BULK_NONE, BULK_SUM, BULK_AVG };
+        BulkFunc bulk_func{BULK_NONE};
+
         // Sparse fast-reduce state
         const std::vector<GInterval> *sp_intervals_ptr{nullptr};
         const std::vector<float> *sp_vals_ptr{nullptr};
@@ -115,7 +120,9 @@ public:
     // Set variable values for current batch of intervals
     void set_vars(const GInterval &interval, unsigned idx);
 
-    // Whether the expressions hold only dense tracks named as they are (no virtual track)
+    // Whether the expressions hold only dense tracks named as they are and virtual tracks that are a
+    // sum or avg of a dense track with no filter (with any iterator shifts), which set_vars_bins()
+    // and set_vars_intervals() can set
     bool dense_tracks_only() const;
 
     // Apply an array track's column slice + reduction from the vtrack spec
@@ -251,6 +258,11 @@ private:
     // Set up value-based vtrack from physical track source
     void setup_value_based_vtrack(VTrackVar &vvar, PyObject *spec, const std::string &func);
 
+
+    // Sets slots idx, idx + 1, ... of every virtual track variable (all of them sums or avgs of dense
+    // tracks, see dense_tracks_only()) as set_vars() sets them for intervals[0], intervals[1], ...
+    // (num_intervals of them, all of one chromosome)
+    void set_vtrack_vars_bulk(const GInterval *intervals, unsigned num_intervals, unsigned idx);
 
     // Evaluate a value-based vtrack for a single interval
     double eval_value_based_vtrack(VTrackVar &vvar, const GInterval &interval);

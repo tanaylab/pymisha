@@ -990,12 +990,13 @@ void PMTrackExprScanner::set_coord_arrays(unsigned idx, const GInterval &interva
         m_end_array[idx] = interval.end;
 }
 
-// With a fixed-bin iterator and only dense tracks named as they are in the expressions
-// (PMTrackExpressionVars::dense_tracks_only), the value of an iterator interval is the mean of the
-// track's bins it overlaps: the value of the one bin it lies in when the track's bin size is the
-// iterator's. fill_bins_bulk() then fills a run of iterator bins with one loop per track, not a
-// read_interval() per interval and track. The environment variable MISHA_DISABLE_DENSE_BULK_READ=1
-// turns this off, so that tests can compare the two.
+// With a fixed-bin iterator and only dense tracks named as they are in the expressions, and virtual
+// tracks that are a sum or avg of a dense track (PMTrackExpressionVars::dense_tracks_only), the value
+// of an iterator interval is the mean of the track's bins it overlaps: the value of the one bin it
+// lies in when the track's bin size is the iterator's (for a virtual track, the sum or mean over the
+// interval after its shifts). fill_bins_bulk() then fills a run of iterator bins with one loop per
+// track, not a read_interval() per interval and track. The environment variable
+// MISHA_DISABLE_DENSE_BULK_READ=1 turns this off, so that tests can compare the two.
 bool PMTrackExprScanner::can_fill_bins_bulk() const
 {
     const PMFixedBinIterator *itr = dynamic_cast<const PMFixedBinIterator *>(m_itr.get());

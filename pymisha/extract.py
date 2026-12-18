@@ -3260,7 +3260,7 @@ def gextract(
     >>> len(result)
     5
     """
-    _check_kwargs("gextract", kwargs, ("progress", "progress_desc", "file", "intervals_set_out"))
+    _check_kwargs("gextract", kwargs, ("progress", "progress_desc", "file", "intervals_set_out", "_sink"))
     intervals = _check_scope_arg(intervals)
     _checkroot()
 
@@ -3477,10 +3477,12 @@ def gextract(
     # Check if vtracks can go through C++ path
     cpp_vtracks_extract = used_vtracks and _can_vtracks_use_cpp(used_vtracks) and not all_user_vars
 
-    def extract_frame(scope, id_map, prog, allow_parallel):
+    def extract_frame(scope, id_map, prog, allow_parallel, sink=None):
         """The rows of the expressions over *scope* (a scope after the iterator preprocessing
         above), in the order of the scan, their intervalID mapped through *id_map*, or None if
-        there are none. *allow_parallel*: whether the Python fork paths may be used."""
+        there are none. *allow_parallel*: whether the Python fork paths may be used. *sink*: the
+        matrix extract's (see _gextract_matrix_chunks); True is returned when the values were
+        written into it, which a C++ scan in this process does."""
 
         if (not used_vtracks and not all_user_vars) or cpp_vtracks_extract:
             if len(scope) == 0 and (iterator is None or (isinstance(iterator, numbers.Real)
@@ -3513,6 +3515,14 @@ def gextract(
                 )
 
             if df is None:
+                if sink is not None:
+                    # the sink's rows and starts are per interval of the caller's scope: here per
+                    # interval of the scope of the scan
+                    out, rows, starts, bin_size = sink
+                    idx = slice(None) if id_map is None else _numpy.asarray(id_map) - 1
+                    rows = _numpy.ascontiguousarray(rows[idx], dtype=_numpy.int64)
+                    starts = _numpy.ascontiguousarray(starts[idx], dtype=_numpy.int64)
+                    sink = (out, rows, starts, bin_size) if len(rows) == len(scope) else None
                 with _progress_context(prog, desc=progress_desc):
                     result = _pymisha.pm_extract(
                         exprs,
@@ -3520,7 +3530,10 @@ def gextract(
                         iterator,
                         CONFIG,
                         vtracks_dict,
+                        sink,
                     )
+                if result is True:
+                    return True
                 df = _pymisha2df(result)
             df = _remap_interval_ids(df, id_map)
             if colnames is not None and df is not None and isinstance(df, _pandas.DataFrame):
@@ -3692,7 +3705,9 @@ def gextract(
         )
         return None
 
-    df = extract_frame(intervals, _itr_id_map, progress, True)
+    df = extract_frame(intervals, _itr_id_map, progress, True, kwargs.get("_sink"))
+    if df is True:
+        return True
     return _apply_extract_output(
         df, intervals_set_out, is_2d=False,
         intervals_join=intervals_join,
@@ -3790,9 +3805,12 @@ def _gextract_matrix(
     colnames: str | list[str] | None,
     caller_ns: dict[str, Any],
     device: Any = None,
+    out: Any = None,
 ) -> Any:
-    """gextract_matrix with the namespace its expressions' variables are looked up in."""
-    from .intervals import gintervals_load, giterator_intervals
+    """gextract_matrix with the namespace its expressions' variables are looked up in. *out*: a
+    float array of shape (intervals, bins, expressions), of any strides, to fill and return in
+    place of a new float64 one; the values are cast to its type."""
+    from .intervals import gintervals_load
 
     exprs = [expr] if isinstance(expr, str) else list(expr)
     if isinstance(colnames, str):
@@ -3830,13 +3848,59 @@ def _gextract_matrix(
     num_intervals = len(intervals)
     num_bins = width // iterator
     num_exprs = len(exprs)
-    res = _numpy.full((num_intervals, num_bins, num_exprs), _numpy.nan)
+    if out is None:
+        res = _numpy.full((num_intervals, num_bins, num_exprs), _numpy.nan)
+    else:
+        if out.shape != (num_intervals, num_bins, num_exprs):
+            raise ValueError(f"out has shape {out.shape}, not {(num_intervals, num_bins, num_exprs)}")
+        res = out
+        res[...] = _numpy.nan
     intervals = intervals[["chrom", "start", "end"]]
-    # about 1e6 values per gextract call, within max_data_size rows: larger chunks
-    # raise the peak memory (a gextract DataFrame takes several times its values)
-    # and gain no speed
-    chunk_rows = max(1, int(min(1e6 / num_exprs, _shared._config_limit("max_data_size")) // num_bins))
+    # about 4e6 values per gextract call, within max_data_size rows. A larger chunk raises
+    # the peak memory (a gextract DataFrame takes several times its values); a smaller one
+    # repeats the setup of a call, which lists the directory of every track, more often
+    chunk_rows = max(1, int(min(4e6 / num_exprs, _shared._config_limit("max_data_size")) // num_bins))
 
+    with _shared._eval_buf_size(_matrix_eval_buf_size(exprs, caller_ns) if device is None else None):
+        _gextract_matrix_chunks(res, exprs, intervals, iterator, relative, starts, chunk_rows, caller_ns, device)
+    return res[:, :, 0] if num_exprs == 1 and out is None else res
+
+
+# The evaluation buffer of the matrix extract's scans, in iterator intervals. Python evaluates an
+# expression that calls a function, such as np.nan_to_num(track), once per buffer: for 46 of them
+# over 6,144 bins a window, 2.6 ms per window at CONFIG's default 1,000, 1.3 at 4,096, 0.95 at
+# 8,192, 1.0 at 32,768 and 2.1 at 131,072 (the buffers no longer fit the cache).
+_MATRIX_EVAL_BUF_SIZE = 8192
+
+
+def _matrix_eval_buf_size(exprs: list[str], caller_ns: dict[str, Any]) -> int | None:
+    """The evaluation buffer for the matrix extract of *exprs* (_shared._eval_buf_size), None to
+    leave CONFIG's: a larger one when the value of every expression for a bin is independent of
+    the other bins (an expression such as ``t - np.nanmean(t)`` is evaluated per buffer, so its
+    values depend on the buffer's size)."""
+    size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
+    if size >= _MATRIX_EVAL_BUF_SIZE:
+        return None
+    try:
+        _check_npy_expressions(exprs, caller_ns)
+    except Exception:
+        return None
+    return _MATRIX_EVAL_BUF_SIZE
+
+
+def _gextract_matrix_chunks(res, exprs, intervals, iterator, relative, starts, chunk_rows, caller_ns, device):
+    """Fills *res* (intervals x bins x expressions) for _gextract_matrix, *chunk_rows* intervals
+    per gextract call. A float32 or float64 *res* is given to gextract as a sink (private
+    ``_sink``: the array, and for each interval of the call's scope its row in the array and the
+    start its bins are counted from, and the bin size): a C++ scan in this process writes its
+    values there and gextract returns True, with no DataFrame built. Otherwise (a Python
+    evaluation, multitasking, a device) gextract returns its rows, which are put in place here."""
+    from .intervals import giterator_intervals
+
+    sink = device is None and res.dtype in (_numpy.float32, _numpy.float64)
+
+    num_intervals = len(intervals)
+    num_exprs = len(exprs)
     for first in range(0, num_intervals, chunk_rows):
         last = min(first + chunk_rows, num_intervals)
         chunk = intervals.iloc[first:last]
@@ -3847,17 +3911,22 @@ def _gextract_matrix(
             # the bins are also the scope: as an iterator alone, overlapping bins
             # of different intervals are merged into one block, but each scope
             # interval gets its own row, with intervalID pointing into bins
-            vals = gextract(exprs, bins, iterator=bins, vars=caller_ns, progress=False, device=device)
+            sink_rows = first + bin_rows - 1
+            vals = gextract(exprs, bins, iterator=bins, vars=caller_ns, progress=False, device=device,
+                            _sink=(res, sink_rows, starts[sink_rows], iterator) if sink else None)
+            if vals is True:
+                continue
             rows = first + bin_rows[vals["intervalID"].to_numpy() - 1] - 1
         else:
-            vals = gextract(exprs, chunk, iterator=iterator, vars=caller_ns, progress=False, device=device)
+            vals = gextract(exprs, chunk, iterator=iterator, vars=caller_ns, progress=False, device=device,
+                            _sink=(res, _numpy.arange(first, last), starts[first:last], iterator) if sink else None)
+            if vals is True:
+                continue
             rows = first + vals["intervalID"].to_numpy() - 1
         # rows of vals map to cells by interval and start, not by their order
         cols = (vals["start"].to_numpy() - starts[rows]) // iterator
         for i in range(num_exprs):
             res[rows, cols, i] = vals.iloc[:, 3 + i].to_numpy()
-
-    return res[:, :, 0] if num_exprs == 1 else res
 
 
 # Peak memory of a gextract call over the size of its result as float64 columns

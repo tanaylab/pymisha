@@ -180,6 +180,8 @@ _LIMIT_DEFAULTS = {"max_data_size": _DEFAULT_MAX_DATA_SIZE, "max_mem_usage": _NO
 _no_max_data_size_state = _threading.local()
 # _config_no_mt's state, per thread: it turns multitasking off for its own thread's calls only
 _no_mt_state = _threading.local()
+# _eval_buf_size's state, per thread: the evaluation buffer of its own thread's calls only
+_eval_buf_state = _threading.local()
 
 
 def _config_limit(name: str, config: dict | None = None) -> int:
@@ -1745,6 +1747,28 @@ def _no_max_data_size():
         yield
     finally:
         st.depth -= 1
+
+
+def _config_eval_buf_size() -> int | None:
+    """The number of iterator intervals the C++ scans of this thread evaluate at a time in place of
+    CONFIG['eval_buf_size'] (inside an _eval_buf_size block), None for CONFIG's. The C++ side
+    reads it (PyMisha::load_options)."""
+    return vars(_eval_buf_state).get("size")
+
+
+@_contextlib.contextmanager
+def _eval_buf_size(size: int | None) -> Any:
+    """The C++ scans of this thread evaluate their expressions *size* iterator intervals at a time
+    (None: as CONFIG['eval_buf_size'] says); CONFIG is not changed. Python evaluates an expression
+    once per buffer, so a larger buffer costs less per interval. Only for expressions whose value
+    for an interval does not depend on the other intervals of its buffer."""
+    st = _eval_buf_state
+    old = getattr(st, "size", None)
+    st.size = old if size is None else size
+    try:
+        yield
+    finally:
+        st.size = old
 
 
 def _check_kwargs(func: str, kwargs: dict, allowed: tuple[str, ...]) -> None:

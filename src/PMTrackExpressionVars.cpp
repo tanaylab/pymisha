@@ -312,7 +312,8 @@ PMTrackExpressionVars::TrackVar &PMTrackExpressionVars::add_track_var(const std:
     var.track_path = g_pmdb->track_path(track_name);
 
     // Check track type
-    GenomeTrack::Type track_type = GenomeTrack::get_type(var.track_path.c_str(), g_pmdb->chromkey(), false);
+    // the directory listing of this call (PMDb::chrom_files), which the chromosomes' files are found in too
+    GenomeTrack::Type track_type = g_pmdb->track_type(var.track_path);
     var.track_type = track_type;
 
     // These variables are read by a 1D iterator (R's TrackExpressionVars::init message)
@@ -721,13 +722,74 @@ void PMTrackExpressionVars::load_dense_chrom(TrackVar &var, int chromid)
 
 bool PMTrackExpressionVars::dense_tracks_only() const
 {
-    if (!m_vtrack_vars.empty() || m_track_vars.empty())
+    if (m_track_vars.empty() && m_vtrack_vars.empty())
         return false;
     for (const auto &var : m_track_vars) {
         if (var.track_type != GenomeTrack::FIXED_BIN)
             return false;
     }
+    for (const auto &vvar : m_vtrack_vars) {
+        if (vvar.bulk_func == VTrackVar::BULK_NONE)
+            return false;
+    }
     return true;
+}
+
+// A virtual track and those that share its reader (its followers, see shared_primary_idx) at a time:
+// the reader reads the run in one pass where it can (GenomeTrackFixedBin::read_intervals_sum_avg),
+// and interval by interval as set_vars() does where it cannot.
+void PMTrackExpressionVars::set_vtrack_vars_bulk(const GInterval *intervals, unsigned num_intervals, unsigned idx)
+{
+    const GenomeChromKey &chromkey = g_pmdb->chromkey();
+    const int chromid = intervals[0].chromid;
+    const int64_t chrom_size = (int64_t)chromkey.get_chrom_size(chromid);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    for (size_t ivar = 0; ivar < m_vtrack_vars.size(); ++ivar) {
+        VTrackVar &vvar = m_vtrack_vars[ivar];
+        if (vvar.shared_primary_idx >= 0)
+            continue;
+
+        // where the group's sums and avgs go: the first variable of each kind
+        double *sums = nullptr, *avgs = nullptr;
+        for (size_t i = ivar; i < m_vtrack_vars.size(); ++i) {
+            const VTrackVar &member = m_vtrack_vars[i];
+            if (i != ivar && member.shared_primary_idx != (int)ivar)
+                continue;
+            double *&vals = member.bulk_func == VTrackVar::BULK_SUM ? sums : avgs;
+            if (!vals)
+                vals = member.values + idx;
+        }
+
+        GenomeTrackFixedBin *track = static_cast<GenomeTrackFixedBin *>(vvar.src_track.get());
+        if (!load_src_chrom(vvar, chromid)) {
+            for (double *vals : {sums, avgs}) {
+                if (vals)
+                    std::fill(vals, vals + num_intervals, nan);
+            }
+        } else if (!track->read_intervals_sum_avg(intervals, num_intervals, vvar.sshift, vvar.eshift, chrom_size, sums,
+                                                  avgs)) {
+            for (unsigned i = 0; i < num_intervals; ++i) {
+                GInterval eval;
+                const bool has_eval = apply_shift(intervals[i], vvar.sshift, vvar.eshift, chromkey, eval);
+                if (has_eval)
+                    track->read_interval(eval);
+                if (sums)
+                    sums[i] = has_eval ? track->last_sum() : nan;
+                if (avgs)
+                    avgs[i] = has_eval ? track->last_avg() : nan;
+            }
+        }
+
+        for (size_t i = ivar; i < m_vtrack_vars.size(); ++i) {
+            const VTrackVar &member = m_vtrack_vars[i];
+            if (i != ivar && member.shared_primary_idx != (int)ivar)
+                continue;
+            const double *vals = member.bulk_func == VTrackVar::BULK_SUM ? sums : avgs;
+            if (vals != member.values + idx)
+                std::copy(vals, vals + num_intervals, member.values + idx);
+        }
+    }
 }
 
 // The value read_interval() gives an interval of a plain dense track whose bins are vals[0], ...,
@@ -845,6 +907,9 @@ void PMTrackExpressionVars::set_vars_bins(const GInterval *intervals, int64_t fi
             }
         }
     }
+
+    if (!m_vtrack_vars.empty())
+        set_vtrack_vars_bulk(intervals, num_bins, idx);
 }
 
 void PMTrackExpressionVars::set_vars_intervals(const GInterval *intervals, unsigned num_intervals)
@@ -907,6 +972,9 @@ void PMTrackExpressionVars::set_vars_intervals(const GInterval *intervals, unsig
             for (int k = 0; k < num_held; ++k)
                 *held_avgs[k] = avg_of_bins(held_vals[k], held_n[k]);
         }
+
+        if (!m_vtrack_vars.empty())
+            set_vtrack_vars_bulk(intervals + first, last - first, first);
     }
 }
 
@@ -1053,6 +1121,12 @@ PMTrackExpressionVars::VTrackVar &PMTrackExpressionVars::add_vtrack_var(
             } else {
                 m_value_vtrack_groups[key] = m_vtrack_vars.size() - 1;
             }
+        }
+        if (vvar.src_track_type == GenomeTrack::FIXED_BIN && !vvar.filter) {
+            if (func == "sum")
+                vvar.bulk_func = VTrackVar::BULK_SUM;
+            else if (func == "avg" || func == "mean")
+                vvar.bulk_func = VTrackVar::BULK_AVG;
         }
     } else if (py_src && py_src != Py_None) {
         // A DataFrame source: R misha's Interv_var / Value_var. The distance functions do not look
@@ -1258,7 +1332,7 @@ void PMTrackExpressionVars::setup_value_based_vtrack(VTrackVar &vvar, PyObject *
     }
 
     vvar.src_track_path = g_pmdb->track_path(vvar.src_track_name);
-    vvar.src_track_type = GenomeTrack::get_type(vvar.src_track_path.c_str(), g_pmdb->chromkey(), false);
+    vvar.src_track_type = g_pmdb->track_type(vvar.src_track_path);
 
     if (vvar.src_track_type == GenomeTrack::FIXED_BIN) {
         vvar.src_track = std::make_unique<GenomeTrackFixedBin>();
@@ -1408,6 +1482,10 @@ double PMTrackExpressionVars::eval_value_based_vtrack(VTrackVar &vvar, const GIn
     // chromosome and ran read_interval for this exact interval earlier in the
     // set_vars loop, so just extract our own last_<func>() from its reader.
     if (vvar.shared_primary_idx >= 0) {
+        // The primary read nothing where its source has no data for the chromosome: its reader
+        // still holds the values of the last interval it did read
+        if (!m_vtrack_vars[vvar.shared_primary_idx].src_cur_chromid_valid)
+            return vvar.func == "exists" || vvar.func == "size" ? 0.0 : std::numeric_limits<double>::quiet_NaN();
         GenomeTrack1D *pt = dynamic_cast<GenomeTrack1D *>(
             m_vtrack_vars[vvar.shared_primary_idx].src_track.get());
         if (pt)

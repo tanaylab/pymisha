@@ -1497,6 +1497,84 @@ static void run_extract_direct(PMDirectAccumulator &acc,
     }
 }
 
+// The scan of run_extract_direct() with its values written into an array, not collected as columns
+// (the matrix extract). sink is (out, rows, starts, bin_size): the value of expression i in an iterator
+// interval of scope interval k (intervalID k + 1) goes to
+// out[rows[k], (the interval's start - starts[k]) / bin_size, i], cast to out's type. out is a 3D
+// float32 or float64 array of any strides, rows and starts int64 arrays with an entry per scope
+// interval.
+static void run_extract_into(PMTrackExprScanner &scanner, size_t num_exprs, const std::vector<GInterval> &intervals,
+                             PyObject *py_sink)
+{
+    PyObject *py_out = NULL, *py_rows = NULL, *py_starts = NULL;
+    long long bin_size = 0;
+    if (!PyTuple_Check(py_sink) || !PyArg_ParseTuple(py_sink, "OOOL", &py_out, &py_rows, &py_starts, &bin_size))
+        verror("Invalid sink argument to pm_extract");
+
+    auto is_index = [&](PyObject *obj) {
+        return PyArray_Check(obj) && PyArray_NDIM((PyArrayObject *)obj) == 1 &&
+               PyArray_TYPE((PyArrayObject *)obj) == NPY_INT64 && PyArray_ISCARRAY_RO((PyArrayObject *)obj) &&
+               (size_t)PyArray_DIM((PyArrayObject *)obj, 0) == intervals.size();
+    };
+    PyArrayObject *out = (PyArrayObject *)py_out;
+    if (!PyArray_Check(py_out) || PyArray_NDIM(out) != 3 || !PyArray_ISBEHAVED(out) ||
+        (PyArray_TYPE(out) != NPY_FLOAT32 && PyArray_TYPE(out) != NPY_FLOAT64) ||
+        (size_t)PyArray_DIM(out, 2) != num_exprs || !is_index(py_rows) || !is_index(py_starts) || bin_size <= 0)
+        verror("Invalid sink argument to pm_extract");
+
+    const int64_t *rows = (const int64_t *)PyArray_DATA((PyArrayObject *)py_rows);
+    const int64_t *starts = (const int64_t *)PyArray_DATA((PyArrayObject *)py_starts);
+    const int64_t num_rows = PyArray_DIM(out, 0);
+    const int64_t num_bins = PyArray_DIM(out, 1);
+    const npy_intp row_stride = PyArray_STRIDE(out, 0);
+    const npy_intp bin_stride = PyArray_STRIDE(out, 1);
+    const npy_intp expr_stride = PyArray_STRIDE(out, 2);
+    const bool is_float = PyArray_TYPE(out) == NPY_FLOAT32;
+    char *data = PyArray_BYTES(out);
+
+    scanner.start(intervals);
+
+    const uint64_t max_rows = g_pymisha->max_data_size();
+    uint64_t num_written = 0;
+    std::vector<npy_intp> offsets;
+
+    while (!scanner.isend()) {
+        const size_t n = scanner.batch_size();
+        const GInterval *batch = scanner.batch_intervals();
+        const uint64_t *ids = scanner.batch_interval_ids();
+
+        offsets.resize(n);
+        for (size_t j = 0; j < n; ++j) {
+            const uint64_t k = ids[j] - 1;
+            if (k >= intervals.size())
+                verror("Iterator interval of an unknown scope interval");
+            const int64_t row = rows[k];
+            const int64_t bin = batch[j].start >= starts[k] ? (batch[j].start - starts[k]) / bin_size : -1;
+            if (row < 0 || row >= num_rows || bin < 0 || bin >= num_bins)
+                verror("Iterator interval outside the matrix");
+            offsets[j] = row * row_stride + bin * bin_stride;
+        }
+
+        for (size_t iexpr = 0; iexpr < num_exprs; ++iexpr) {
+            const double *vals = scanner.batch_doubles(iexpr);
+            char *expr_data = data + iexpr * expr_stride;
+            if (is_float) {
+                for (size_t j = 0; j < n; ++j)
+                    *(float *)(expr_data + offsets[j]) = (float)vals[j];
+            } else {
+                for (size_t j = 0; j < n; ++j)
+                    *(double *)(expr_data + offsets[j]) = vals[j];
+            }
+        }
+
+        // the limit on the rows of the result, as in run_extract_direct()
+        num_written += n;
+        g_pymisha->verify_max_data_size(std::min<uint64_t>(num_written, max_rows + 1), "Result", "rows");
+        check_interrupt();
+        scanner.skip_batch();
+    }
+}
+
 // The result size of a kid of gextract: a row is start, end, intervalID, the values, chromid
 static inline uint64_t extract_kid_row_size(size_t num_exprs)
 {
@@ -1725,7 +1803,8 @@ static std::vector<GInterval> compute_screen(PMTrackExprScanner &scanner, const 
 }
 
 // Track extraction - main function
-// Called from Python as: pm_extract(exprs, intervals, iterator, config[, vtracks])
+// Called from Python as: pm_extract(exprs, intervals, iterator, config[, vtracks[, sink]]): the columns
+// of the result, None if it has no rows, or True when the values were written into sink (run_extract_into)
 PyObject *pm_extract(PyObject *self, PyObject *args)
 {
     try {
@@ -1736,8 +1815,10 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
         PyObject *py_iterator = NULL;
         PyObject *py_config = NULL;
         PyObject *py_vtracks = NULL;
+        PyObject *py_sink = NULL;
 
-        if (!PyArg_ParseTuple(args, "OO|OOO", &py_exprs, &py_intervals, &py_iterator, &py_config, &py_vtracks)) {
+        if (!PyArg_ParseTuple(args, "OO|OOOO", &py_exprs, &py_intervals, &py_iterator, &py_config, &py_vtracks,
+                              &py_sink)) {
             verror("Invalid arguments to pm_extract");
         }
 
@@ -1796,6 +1877,12 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
             if (progress_cb) {
                 scanner.set_progress_callback(progress_cb);
                 scanner.report_progress(false);
+            }
+            // A scan in this process writes into the sink, if one is given, and True is returned;
+            // the kids' rows above come back as columns in any case
+            if (py_sink && py_sink != Py_None) {
+                run_extract_into(scanner, exprs.size(), intervals, py_sink);
+                Py_RETURN_TRUE;
             }
             run_extract_direct(acc, scanner, exprs.size(), colnames, intervals);
         }

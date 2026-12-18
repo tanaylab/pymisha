@@ -11,15 +11,28 @@ _FN = "gseq_model_score"
 
 
 @contextlib.contextmanager
-def _errors():
-    """Errors of the model virtual track code, which name a virtual track, name this function."""
+def _errors(fn: str = _FN):
+    """Errors of the model virtual track code, which name a virtual track, name function ``fn``."""
     try:
         yield
     except (ValueError, ImportError, NotImplementedError) as exc:
         msg = str(exc)
-        if f"Virtual track {_FN}: " not in msg:
+        if f"Virtual track {fn}: " not in msg:
             raise
-        raise type(exc)(msg.replace(f"Virtual track {_FN}: ", f"{_FN}: ")) from None
+        raise type(exc)(msg.replace(f"Virtual track {fn}: ", f"{fn}: ")) from None
+
+
+def _keep(names: list[str], heads: list[str] | None, fn: str) -> list[int] | None:
+    """Indices into ``names`` of the heads asked for; None for all."""
+    if heads is None:
+        return None
+    if (not isinstance(heads, (list, tuple)) or not heads or not all(isinstance(h, str) for h in heads)
+            or len(set(heads)) != len(heads)):
+        raise ValueError(f"{fn}: heads must be a non-empty list of distinct head names, got {heads!r}")
+    unknown = [h for h in heads if h not in names]
+    if unknown:
+        raise ValueError(f"{fn}: {unknown[0]!r} is not a head of the model; heads are {', '.join(names)}")
+    return [names.index(h) for h in heads]
 
 
 def _whole(windows: pd.DataFrame, col: str) -> np.ndarray:
@@ -130,15 +143,7 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     with _errors():
         seq_len, _, bins, span = _model_vt.model_geometry(model, _FN)
     names = [str(h) for h in model.track_names]
-    keep = None
-    if heads is not None:
-        if (not isinstance(heads, (list, tuple)) or not heads or not all(isinstance(h, str) for h in heads)
-                or len(set(heads)) != len(heads)):
-            raise ValueError(f"{_FN}: heads must be a non-empty list of distinct head names, got {heads!r}")
-        unknown = [h for h in heads if h not in names]
-        if unknown:
-            raise ValueError(f"{_FN}: {unknown[0]!r} is not a head of the model; heads are {', '.join(names)}")
-        keep = [names.index(h) for h in heads]
+    keep = _keep(names, heads, _FN)
 
     windows = windows.reset_index(drop=True)
     start, end = _whole(windows, "start"), _whole(windows, "end")
@@ -184,3 +189,100 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     with _errors():
         out = _model_vt.run_model(model, w, chrom_names, bins=bins, edits=literal, keep=keep, name=_FN)
     return _model_vt._on_host(out)
+
+
+def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix: str = "", suffix: str = "",
+                             stride: int | None = None, description: str = "", overwrite: bool = False,
+                             attrs: dict[str, Any] | None = None) -> list[str]:
+    """
+    Write a sequence model's output over the whole genome as Dense tracks, one per head.
+
+    The model runs once over the genome for all the heads together, one
+    chromosome at a time, and only one chromosome of output is held in memory.
+    The values are those :func:`gextract` gives for a model virtual track of
+    the head (``pm.gvtrack_create(name, model, head=head, stride=stride)``)
+    with ``iterator=model.bin_size``; :func:`gtrack_create` over such a virtual
+    track writes one head per call and runs the model again for each.
+
+    Parameters
+    ----------
+    model : object
+        A model as :func:`gvtrack_create` takes it: ``seq_len``, ``bin_size``,
+        ``track_names`` and ``score(codes)``, with the optional ``batch_size``
+        and ``heads`` parameter of ``score``. It runs on the device it holds.
+    heads : list of str, optional
+        The heads to write, names out of ``model.track_names``. Default: all.
+    prefix, suffix : str
+        The track of a head is named ``prefix + head + suffix``.
+    stride : int, optional
+        Distance between windows, a multiple of ``model.bin_size`` no larger
+        than the model's output span (the default). With a smaller stride a
+        bin takes the window whose centre is nearest, as in a model virtual
+        track.
+    description, overwrite, attrs
+        As in :func:`gtrack_writer`.
+
+    Returns
+    -------
+    list of str
+        The names of the tracks created, in the order of the heads.
+
+    Notes
+    -----
+    The tracks have the model's ``bin_size``. Bins the model does not predict
+    (a last bin cut by the chromosome end) are NaN. The session cache of model
+    outputs is not used. Memory: one chromosome's bins times the heads, as
+    float32, twice at the peak.
+
+    See Also
+    --------
+    gtrack_writer : Write values computed elsewhere chromosome by chromosome.
+    gvtrack_create : A model as a virtual track.
+    gseq_model_score : A model's output on windows the caller places.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> class GcModel:
+    ...     seq_len, bin_size, track_names = 64, 16, ["gc"]
+    ...     def score(self, codes):
+    ...         gc = (codes == 1) | (codes == 2)
+    ...         return gc[:, 16:48].reshape(len(codes), 2, 16).mean(axis=2)[:, :, None]
+    >>> pm.gtrack_create_from_model(GcModel(), prefix="pred_")
+    ['pred_gc']
+    >>> pm.gtrack_rm("pred_gc", force=True)
+    """
+    from . import _model_vt
+    from .intervals import gintervals_all
+    from .tracks import gtrack_writer
+
+    fn = "gtrack_create_from_model"
+    if not isinstance(prefix, str) or not isinstance(suffix, str):
+        raise ValueError(f"{fn}: prefix and suffix must be strings")
+    with _errors(fn):
+        seq_len, bin_size, bins, span = _model_vt.model_geometry(model, fn)
+        if stride is not None and not _model_vt._positive_int(stride):
+            raise ValueError(f"{fn}: stride must be a positive integer, got {stride!r}")
+        step = _model_vt.resolve_stride({"stride": stride}, span, bin_size, fn)
+    names = [str(h) for h in model.track_names]
+    keep = _keep(names, heads, fn)
+    tracks = [prefix + h + suffix for h in (names if heads is None else heads)]
+    genome = gintervals_all()
+    chrom_names = [str(c) for c in genome["chrom"]]
+    sizes = genome["end"].to_numpy(dtype=np.int64)
+
+    with gtrack_writer(tracks, bin_size, description, overwrite, attrs) as writer:
+        for c, size in enumerate(sizes):
+            w = _model_vt.plan_grid([c], [0], [size], sizes, seq_len, span, step, bin_size)
+            _, bstart, _, win, ob, _ = _model_vt.bins_of(w, span, bin_size, sizes)
+            if not len(bstart):
+                continue        # shorter than a bin: the writer fills it with NaN
+            with _errors(fn), _model_vt.in_pieces():    # every window is new: the cache would only evict
+                out = _model_vt._on_host(_model_vt.run_model(model, w, chrom_names, bins=bins, keep=keep,
+                                                             kept=(win, ob), name=fn))
+            dense = np.full((-(-int(size) // bin_size), len(tracks)), np.nan, dtype=np.float32)
+            dense[bstart // bin_size] = out
+            dense[~np.isfinite(dense)] = np.nan
+            writer._write_dense(chrom_names[c], (dense[:, j] for j in range(len(tracks))))
+    return tracks

@@ -210,3 +210,105 @@ def test_rejects_invalid_input():
     past_end_unaligned = pd.DataFrame({"chrom": ["chr1"], "start": [chrom_end - 53], "end": [chrom_end + 47]})
     with pytest.raises(Exception, match="chromosome boundaries"):
         pm.gextract_matrix("dense_track", past_end_unaligned, iterator=10)
+
+
+def test_per_bin_expressions_are_evaluated_in_larger_buffers_with_the_same_values(monkeypatch):
+    """Python evaluates an expression once per buffer of CONFIG['eval_buf_size'] bins. The matrix
+    extract uses larger buffers for expressions whose value for a bin does not depend on the
+    other bins, and CONFIG's for the others, whose values depend on the buffer."""
+    from pymisha import _shared, extract
+
+    monkeypatch.setitem(pm.CONFIG, "multitasking", False)
+    monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 37)
+    intervs = windows(2000)
+    per_bin = ["np.nan_to_num(dense_track) * 2", "np.where(np.isnan(sparse_track), -1, sparse_track) + START"]
+    assert extract._matrix_eval_buf_size(per_bin, {}) == extract._MATRIX_EVAL_BUF_SIZE
+    ref = reference(per_bin, intervs)
+    np.testing.assert_array_equal(pm.gextract_matrix(per_bin, intervs), ref)
+
+    by_buffer = ["dense_track - np.nanmean(dense_track)", "np.nan_to_num(dense_track)"]
+    assert extract._matrix_eval_buf_size(by_buffer, {}) is None
+    ref = reference(by_buffer, intervs)
+    np.testing.assert_array_equal(pm.gextract_matrix(by_buffer, intervs), ref)
+    with _shared._eval_buf_size(extract._MATRIX_EVAL_BUF_SIZE):
+        assert _shared._config_eval_buf_size() == extract._MATRIX_EVAL_BUF_SIZE
+        other = reference(by_buffer, intervs)
+    assert not np.array_equal(other[:, :, 0], ref[:, :, 0], equal_nan=True)
+    np.testing.assert_array_equal(other[:, :, 1], ref[:, :, 1])
+    assert _shared._config_eval_buf_size() is None
+
+    # a buffer of CONFIG's that is larger already is kept
+    monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 20000)
+    assert extract._matrix_eval_buf_size(per_bin, {}) is None
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.float16])
+@pytest.mark.parametrize("align", [1, 10])
+def test_values_written_into_a_given_array_are_those_of_the_rows_of_gextract(monkeypatch, dtype, align):
+    """The scan of one process writes its values straight into the result (float32 and float64),
+    also one of other strides. They are gextract's values cast to the array's type, as the rows
+    of the multitasking and float16 paths, which are put in place from a DataFrame."""
+    from pymisha import extract
+
+    pm.gvtrack_create("vsum", "dense_track", "sum", sshift=-13, eshift=27)
+    try:
+        exprs = ["sparse_track", "np.nan_to_num(sparse_track, nan=-1.0)", "vsum", "dense_track * 1e30"]
+        intervs = windows(200, align=align)
+        monkeypatch.setitem(pm.CONFIG, "multitasking", False)
+        ref = bin_reference(exprs, intervs, 10)
+        assert np.isnan(ref).any()
+        with np.errstate(over="ignore"):
+            cast = ref.astype(dtype)
+
+        calls = []
+        real = extract._pymisha.pm_extract
+        monkeypatch.setattr(extract._pymisha, "pm_extract",
+                            lambda *args: calls.append(real(*args)) or calls[-1])
+        np.testing.assert_array_equal(pm.gextract_matrix(exprs, intervs, iterator=10), ref)
+        assert calls and all(c is True for c in calls)
+
+        for max_rows in (10**7, 60):     # one gextract call, and one per 3 windows
+            monkeypatch.setitem(pm.CONFIG, "max_data_size", max_rows)
+            calls.clear()
+            out = np.zeros((len(exprs), ref.shape[1], len(intervs)), dtype=dtype)
+            with np.errstate(over="ignore"):
+                res = extract._gextract_matrix(exprs, intervs, 10, None, {}, out=out.transpose(2, 1, 0))
+            assert np.shares_memory(res, out)
+            np.testing.assert_array_equal(out.transpose(2, 1, 0), cast)
+            assert all(c is True for c in calls) == (dtype != np.float16)
+
+        # kids return rows, which are put in place here
+        monkeypatch.setitem(pm.CONFIG, "max_data_size", 10**7)
+        monkeypatch.setitem(pm.CONFIG, "multitasking", True)
+        monkeypatch.setitem(pm.CONFIG, "min_scope4process", 0)
+        out = np.zeros(ref.shape, dtype=dtype)
+        with np.errstate(over="ignore"):
+            extract._gextract_matrix(exprs, intervs, 10, None, {}, out=out)
+        np.testing.assert_array_equal(out, cast)
+
+        with pytest.raises(ValueError, match="out has shape"):
+            extract._gextract_matrix(exprs, intervs, 10, None, {}, out=np.zeros((2, 2, 2)))
+    finally:
+        pm.gvtrack_rm("vsum")
+
+
+def test_a_scan_refuses_to_write_outside_the_given_array():
+    from pymisha import _pymisha
+    from pymisha.extract import _df2pymisha
+
+    scope = pm.gintervals("chr1", [100, 300], [200, 400])
+    out = np.zeros((2, 10, 1), dtype=np.float32)
+    rows, starts = np.array([0, 1]), np.array([100, 300])
+    sink = (out, rows, starts, 10)
+    assert _pymisha.pm_extract(["dense_track"], _df2pymisha(scope), 10, pm.CONFIG, None, sink) is True
+    ref = pm.gextract_matrix("dense_track", scope, iterator=10)
+    np.testing.assert_array_equal(out[:, :, 0], ref.astype(np.float32))
+    for bad in [(out, np.array([0, 2]), starts, 10),                # no such row
+                (out, rows, np.array([100, 310]), 10),              # bins before the start
+                (out, rows, np.array([100, 200]), 10),              # bins past the last column
+                (out[:, :, :0], rows, starts, 10),                  # not a column per expression
+                (out, rows[:1], starts[:1], 10),                    # not an entry per scope interval
+                (out.astype(np.int32), rows, starts, 10),
+                (out, rows, starts, 0)]:
+        with pytest.raises(Exception, match="outside the matrix|Invalid sink"):
+            _pymisha.pm_extract(["dense_track"], _df2pymisha(scope), 10, pm.CONFIG, None, bad)
