@@ -569,3 +569,111 @@ def test_mutating_a_batch_does_not_change_prefetched_data():
     np.testing.assert_array_equal(x, original[0])
     np.testing.assert_array_equal(y, original[1])
     pd.testing.assert_frame_equal(meta, original[2])
+
+
+def test_dataset_region_crops():
+    iv = pd.DataFrame({"chrom": ["chr1"] * 4, "start": [1, 501, 901, 2000], "end": [1000, 701, 999, 2200]})
+    ds = make_ds(intervals=iv, samples_per_region=5, batch_size=3, seed=SEED)
+    assert ds.dropped["index"].tolist() == [1, 2]
+    assert len(ds) == 4 and ds.spec["n_windows"] == 10
+    assert ds.spec["samples_per_region"] == 5
+    pd.testing.assert_frame_equal(ds.intervals[iv.columns], iv.iloc[[0, 3]].reset_index(drop=True))
+    epochs = []
+    for epoch in (0, 1, 0):
+        ds.set_epoch(epoch)
+        for batch in ds:
+            assert_batch_equals_direct_call(ds, batch)
+        meta = pd.concat([batch[2] for batch in ds])
+        assert meta["index"].tolist() == [0, 3] * 5
+        assert (meta.signal_start % 50 == 0).all()
+        assert meta.signal_start.iloc[::2].between(100, 800).all()
+        assert (meta.signal_start.iloc[1::2] == 2000).all()
+        epochs.append(meta.start.tolist())
+    assert epochs[0] == epochs[2] and epochs[0] != epochs[1]
+    assert len(set(epochs[0][::2])) > 1
+    with pytest.raises(ValueError, match="samples_per_region"):
+        make_ds(intervals=iv, samples_per_region=0)
+
+
+def test_dataset_sequence_crops():
+    ds = ml.WindowDataset(pm.gintervals("chr1", 501, 602), width=101, binsize=50, samples_per_region=2)
+    x, y, meta = ds[0]
+    assert meta.start.tolist() == [501, 501] and y is None
+    np.testing.assert_array_equal(x, pm.gseq_onehot(meta))
+
+
+def test_dataset_padding_preserves_bin_offsets():
+    iv = pd.DataFrame({"chrom": ["chr1"] * 4, "start": [1, 499999, 1000, 500500],
+                       "end": [2, 500000, 1001, 500501], "strand": [1, -1, 1, 1]})
+    ds = ml.WindowDataset(iv, "dense_track", width=301, signal_width=240, binsize=60, pad=True)
+    x, y, meta = ds[0]
+    assert ds.dropped.empty and ds.spec["pad"]
+    np.testing.assert_array_equal(x, pm.gseq_onehot(meta, pad=True))
+    assert not x[0, :, :150].any() and not x[1, :, :131].any() and not x[3].any()
+    expected = np.full((4, 4), np.nan, dtype=np.float32)
+    for i, row in enumerate(meta.itertuples()):
+        lo = max(0, row.signal_start)
+        hi = min(500000 // 60 * 60, row.signal_end)
+        if lo < hi:
+            bins = pm.gextract("dense_track", pm.gintervals(row.chrom, lo, hi), iterator=60)
+            offset = (lo - row.signal_start) // 60
+            expected[i, offset:offset + len(bins)] = bins["dense_track"]
+        if row.strand == -1:
+            expected[i] = expected[i, ::-1]
+    np.testing.assert_array_equal(y[:, 0], expected)
+
+
+def test_dataset_padding_keeps_crop_context():
+    iv = pm.gintervals("chr1", 0, 200)
+    ds = make_ds(intervals=iv, samples_per_region=1, pad=True)
+    x, y, meta = ds[0]
+    assert meta.start.tolist() == [-100]
+    np.testing.assert_array_equal(x, pm.gseq_onehot(meta, pad=True))
+    np.testing.assert_array_equal(y, pm.gextract_windows(iv, ds.tracks, width=200, binsize=50).y)
+    seq = ml.WindowDataset(iv, width=401, pad=True)
+    assert seq[0][1] is None
+    np.testing.assert_array_equal(seq[0][0], pm.gseq_onehot(seq.intervals, pad=True))
+
+
+def test_dataset_shift_and_reverse_complement():
+    iv = pd.DataFrame({"chrom": ["chr1"] * 32, "start": np.arange(32) * 500 + 200,
+                       "end": np.arange(32) * 500 + 201, "strand": ["-", "+"] * 16})
+    ds = make_ds(intervals=iv, shift_max=15, reverse_complement=True, seed=SEED)
+    assert ds.spec["shift_max"] == 15 and ds.spec["reverse_complement"]
+    x, y, meta = ds[0]
+    shifts = meta.start - (iv.start - 200)
+    assert shifts.between(-15, 15).all() and shifts.min() < 0 < shifts.max()
+    assert shifts.iloc[0] >= 0
+    assert (meta.signal_start == iv.start - 100).all()
+    flips = (meta.strand == -1) != (iv.strand == "-")
+    assert flips.any() and not flips.all()
+    seq = pm.gseq_onehot(iv.assign(start=meta.start, end=meta.end))
+    signals = pm.gextract_windows(iv, ds.tracks, width=400, signal_width=200, binsize=50).y
+    seq[flips] = seq[flips, ::-1, ::-1]
+    signals[flips] = signals[flips, :, ::-1]
+    np.testing.assert_array_equal(x, seq)
+    np.testing.assert_array_equal(y, signals)
+    assert x.flags.c_contiguous and y.flags.c_contiguous
+    with pytest.raises(ValueError, match="shift_max"):
+        make_ds(intervals=iv, shift_max=-1)
+
+
+def test_dataset_augmented_crops_in_workers():
+    iv = pd.DataFrame({"chrom": ["chr1", "chr2"], "start": [0, 5000], "end": [205, 5500]})
+    opts = {"intervals": iv, "samples_per_region": 12, "shift_max": 17, "reverse_complement": True,
+                "seed": SEED, "shuffle": True, "batch_size": 4, "pad": True}
+    ds = make_ds(**opts, prefetch=3)
+    other = make_ds(**opts, prefetch=1)
+    tasks = [(other, e, i) for e in (1, 0) for i in reversed(range(len(ds)))]
+    expected = []
+    for _, epoch, i in tasks:
+        expected.append(_batch_digest((ds, epoch, i))[:3])
+        x, y, meta = ds[i]
+        shifted = meta.start + 100
+        assert (shifted >= iv.start.to_numpy()[meta["index"]]).all()
+        assert (shifted + 200 <= iv.end.to_numpy()[meta["index"]]).all()
+        np.testing.assert_array_equal(x, pm.gseq_onehot(meta, pad=True))
+        target = meta.assign(start=meta.signal_start, end=meta.signal_end)
+        np.testing.assert_array_equal(y, pm.gextract_windows(target, ds.tracks, width=200, binsize=50).y)
+    with multiprocessing.get_context("fork").Pool(2, initializer=ml._worker_init) as pool:
+        assert [b[:3] for b in pool.map(_batch_digest, tasks, chunksize=1)] == expected
