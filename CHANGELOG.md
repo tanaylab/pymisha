@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.35.0 (2026-12-20)
+
+### Features
+
+* `ml.WindowDataset` can redraw crops each epoch with `samples_per_region`, shift sequences with `shift_max` and randomly reverse complement examples with `reverse_complement=True`. Use `pad=True` to keep chromosome overhangs with all-zero bases and NaN signal bins.
+
 ## v0.34.0 (2026-12-18)
 
 ### Features

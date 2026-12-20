@@ -560,7 +560,7 @@ class WindowDataset:
     One item is one batch: ``ds[i]`` returns ``(x, y, meta)`` with ``x`` the
     one-hot sequences ``(B, 4, width)`` uint8, ``y`` the signals
     ``(B, T, signal_width // binsize)`` float32 (None without *tracks*) and
-    ``meta`` a DataFrame with one row per window. The arrays are those of
+    ``meta`` a DataFrame with one row per window. By default the arrays match
     :func:`gextract_windows` for the windows in ``meta``, and are
     C-contiguous, so ``torch.from_numpy`` takes them without a copy. The
     dataset is a plain Python object with ``__len__`` and ``__getitem__``:
@@ -577,7 +577,7 @@ class WindowDataset:
     which is faster for calls of this size and required inside worker
     processes.
 
-    The windows are placed on the bin grid. A window is centred on its
+    By default windows use the bin grid. A window is centred on its
     interval as in :func:`gextract_windows`
     (``mid = start + (end - start) // 2``); with *tracks*, the centre is
     then moved left by less than *binsize* so that the signal window starts
@@ -586,16 +586,16 @@ class WindowDataset:
     the bins of a track made with the same bin size. An interval that is
     already a window on the grid (as :func:`gsample_tiles` gives with a
     *width* and *stride* that are multiples of *binsize*) is not moved.
-    ``meta`` and ``ds.intervals`` hold the windows that are read.
+    Batch metadata describes the actual reads. The intervals attribute
+    holds fixed windows before augmentation or the retained crop regions.
 
     Windows that run past a chromosome end are left out when the dataset is
-    made and listed in ``ds.dropped``.
+    made unless padding is enabled. Omitted rows are listed in ``ds.dropped``.
 
-    The order of the windows depends on ``(seed, epoch)`` only, and batch
-    ``i`` is the same whichever process computes it. There is no
-    augmentation (random reverse complement, shifts, variants): apply it to
-    the batch in the training loop. Rows with strand -1 are reverse
-    complemented, as in :func:`gextract_windows`.
+    The shuffle depends on (seed, epoch). Crops and augmentation depend
+    on (seed, epoch, sample index before shuffling). Each worker computes
+    the same batch. Call set_epoch before starting workers for each epoch.
+    Rows with strand -1 are reverse complemented before any random flip.
     Read batches with the same database and user root used to create the dataset.
     When reading tracks, use the original working directory too.
 
@@ -621,7 +621,7 @@ class WindowDataset:
         If True, the windows are shuffled, differently in every epoch (see
         :meth:`set_epoch`).
     seed : int, default 60427
-        Seed of the shuffle.
+        Seed of the shuffle, crops and augmentation.
     drop_last : bool, default False
         If True, a last batch with fewer than *batch_size* windows is left
         out.
@@ -633,11 +633,31 @@ class WindowDataset:
     split : ChromSplit, optional
         The split the intervals come from, to be recorded in ``spec``. It
         does not filter the intervals.
+    samples_per_region : int, optional
+        Draw this many crops per region with replacement each epoch. The
+        signal must fit inside the region on the bin grid. Without tracks
+        the sequence must fit and starts can be at any base. Regions with
+        no valid start are dropped. Each repeat visits regions in input
+        order before shuffling. ds.intervals stores each retained region
+        once and batch metadata gives the actual windows.
+    pad : bool, default False
+        Keep windows crossing chromosome boundaries. Bases outside the
+        chromosome have all channels zero. Signal bins that are partly or
+        wholly outside the chromosome are NaN.
+    shift_max : int, default 0
+        Shift sequence only by a uniform integer from -shift_max through
+        shift_max. Clip to keep the displaced target span in its crop
+        region and, without padding, the sequence on the chromosome.
+        Batch start and end include the shift. Signal coordinates stay fixed.
+    reverse_complement : bool, default False
+        Independently flip each window with probability one half. Reverse
+        and complement sequence and reverse signal bins in each track.
+        Batch strand gives the resulting orientation as 1 or -1.
 
     Attributes
     ----------
     intervals : DataFrame
-        The windows, one row each: ``chrom``, ``start``, ``end`` of the
+        The regions in crop mode. Otherwise one row per fixed window with ``chrom``, ``start``, ``end`` of the
         sequence window, ``strand`` if given, ``signal_start`` and
         ``signal_end`` with tracks, the other columns of the input,
         ``index`` (the 0-based row of the input) and, for a dict, ``set``.
@@ -678,6 +698,11 @@ class WindowDataset:
         drop_last: bool = False,
         prefetch: int | None = None,
         split: ChromSplit | None = None,
+        *,
+        samples_per_region: int | None = None,
+        pad: bool = False,
+        shift_max: int = 0,
+        reverse_complement: bool = False,
     ) -> None:
         if intervals is None or width is None:
             raise ValueError("Usage: WindowDataset(intervals, tracks, width=..., binsize=..., ...)")
@@ -691,6 +716,15 @@ class WindowDataset:
         self.seed = _whole(seed, "seed", 0)
         self.drop_last = bool(drop_last)
         self.epoch = 0
+        for name, value in (("pad", pad), ("reverse_complement", reverse_complement)):
+            if not isinstance(value, (bool, _numpy.bool_)):
+                raise ValueError(f"{name} must be True or False")
+        self.pad = bool(pad)
+        self.reverse_complement = bool(reverse_complement)
+        self.shift_max = _whole(shift_max, "shift_max", 0)
+        self.samples_per_region = None if samples_per_region is None else _whole(
+            samples_per_region, "samples_per_region", 1
+        )
 
         if isinstance(tracks, str):
             tracks = [tracks]
@@ -726,30 +760,49 @@ class WindowDataset:
         chrom_lens = _chrom_sizes(names)[codes]
         _minus_strand(iv)  # checks the strand column
 
-        mids = starts + (ends - starts) // 2
-        if self.tracks is not None:  # the signal window starts on the bin grid
-            mids -= (mids - self.signal_width // 2) % self.binsize
-        seq_start = mids - self.width // 2
-        sig_start = mids - self.signal_width // 2
-        lo, hi = seq_start, seq_start + self.width
-        if self.tracks is not None:
-            lo, hi = _numpy.minimum(lo, sig_start), _numpy.maximum(hi, sig_start + self.signal_width)
-        keep = _numpy.flatnonzero((lo >= 0) & (hi <= chrom_lens))
-        if not len(keep):
-            raise ValueError("No window lies within its chromosome")
+        self._grid = self.binsize if self.tracks is not None else 1
+        if self.samples_per_region is not None:
+            # Limit target starts so the surrounding sequence also fits.
+            span = self.signal_width or self.width
+            flank = self.width // 2 - span // 2
+            lo, hi = starts, ends - span
+            if not self.pad:
+                lo = _numpy.maximum(lo, max(0, flank))
+                hi = _numpy.minimum(hi, chrom_lens - max(span, self.width - flank))
+            first = -(-lo // self._grid) * self._grid
+            count = (hi - first) // self._grid + 1
+            keep = _numpy.flatnonzero(count > 0)
+            if not len(keep):
+                raise ValueError("No region contains a valid crop")
+            self._counts = count[keep]
+            mids = first + span // 2
+            seq_start, seq_end = starts, ends
+        else:
+            mids = starts + (ends - starts) // 2
+            if self.tracks is not None:  # the signal window starts on the bin grid
+                mids -= (mids - self.signal_width // 2) % self.binsize
+            seq_start = mids - self.width // 2
+            sig_start = mids - self.signal_width // 2
+            seq_end = seq_start + self.width
+            lo, hi = seq_start, seq_end
+            if self.tracks is not None:
+                lo, hi = _numpy.minimum(lo, sig_start), _numpy.maximum(hi, sig_start + self.signal_width)
+            keep = _numpy.arange(len(iv)) if self.pad else _numpy.flatnonzero((lo >= 0) & (hi <= chrom_lens))
+            if not len(keep):
+                raise ValueError("No window lies within its chromosome")
 
         table = _pandas.DataFrame(
             {
                 "chrom": _numpy.array(names, dtype=object)[codes[keep]],
                 "start": seq_start[keep],
-                "end": seq_start[keep] + self.width,
+                "end": seq_end[keep],
             }
         )
         if "strand" in iv.columns:
             table["strand"] = iv["strand"].to_numpy()[keep]
-        if self.tracks is not None:
-            table["signal_start"] = sig_start[keep]
-            table["signal_end"] = sig_start[keep] + self.signal_width
+        if self.tracks is not None and self.samples_per_region is None:
+            table["signal_start"] = mids[keep] - self.signal_width // 2
+            table["signal_end"] = table["signal_start"] + self.signal_width
         for col in iv.columns:
             if col not in ("chrom", "start", "end", "strand", "index", "set"):
                 table[col] = iv[col].to_numpy()[keep]
@@ -758,9 +811,12 @@ class WindowDataset:
             table["set"] = set_labels[keep]
         self.intervals = table
         off = _numpy.setdiff1d(_numpy.arange(len(iv)), keep)
-        self.dropped = _pandas.DataFrame({"index": off, "reason": _numpy.full(len(off), "off_chrom", dtype=object)})
+        reason = "no_crop" if self.samples_per_region is not None else "off_chrom"
+        self.dropped = _pandas.DataFrame({"index": off, "reason": _numpy.full(len(off), reason, dtype=object)})
+        self._n = len(keep) * (self.samples_per_region or 1)
         self._mids = mids[keep]
         self._codes = codes[keep]
+        self._lengths = chrom_lens[keep]
 
         if prefetch is None:
             prefetch = max(1, min(512 // self.batch_size, 2**26 // (self.batch_size * 4 * self.width)))
@@ -779,11 +835,13 @@ class WindowDataset:
                                "Restore it or create a new WindowDataset.")
 
     def __len__(self) -> int:
-        n = len(self.intervals)
+        n = self._n
         return n // self.batch_size if self.drop_last else -(-n // self.batch_size)
 
     def set_epoch(self, epoch: int) -> None:
-        """Choose the epoch: with ``shuffle=True`` every epoch has its own order of the windows,
+        """Choose the epoch for crops, augmentation and shuffling.
+
+        With ``shuffle=True`` every epoch has its own order of the windows,
         a function of ``(seed, epoch)``. Call it before iterating (and before a loader starts its
         workers)."""
         self.epoch = _whole(epoch, "epoch", 0)
@@ -792,6 +850,8 @@ class WindowDataset:
     def spec(self) -> _Spec:
         from . import __version__
 
+        keys = ("samples_per_region", "pad", "shift_max", "reverse_complement")
+        options = {key: getattr(self, key) for key in keys if getattr(self, key)}
         return _Spec(
             tracks=self.tracks,
             width=self.width,
@@ -801,38 +861,96 @@ class WindowDataset:
             shuffle=self.shuffle,
             seed=self.seed,
             drop_last=self.drop_last,
-            n_windows=len(self.intervals),
+            n_windows=self._n,
+            **options,
             split=None if self.split is None else self.split.to_dict(),
             pymisha_version=__version__,
         )
 
     def _order(self) -> _numpy.ndarray:
-        n = len(self.intervals)
+        n = self._n
         if not self.shuffle:
             return _numpy.arange(n)
         return _numpy.random.default_rng([self.seed, self.epoch]).permutation(n)
 
-    def _extract(self, rows: _numpy.ndarray) -> tuple[_numpy.ndarray, _numpy.ndarray | None, _numpy.ndarray]:
-        """x and y of the windows rows as read, sorted by chromosome, and for each of rows its
-        position in them."""
-        order = _numpy.lexsort((self._mids[rows], self._codes[rows]))
-        srt = rows[order]
-        loci = _pandas.DataFrame(
-            {"chrom": self.intervals["chrom"].to_numpy()[srt], "start": self._mids[srt], "end": self._mids[srt] + 1}
-        )
-        if "strand" in self.intervals.columns:
-            loci["strand"] = self.intervals["strand"].to_numpy()[srt]
+    def _plan(self, indices: _numpy.ndarray) -> tuple[_pandas.DataFrame, _numpy.ndarray, _numpy.ndarray]:
+        rows = indices % len(self.intervals) if self.samples_per_region else indices
+        meta = self.intervals.iloc[rows].reset_index(drop=True)
+        mids = self._mids[rows]
+        if self.samples_per_region or self.shift_max or self.reverse_complement:
+            shifts = _numpy.zeros(len(rows), dtype=_numpy.int64)
+            flips = _numpy.zeros(len(rows), dtype=bool)
+            for i, (index, row) in enumerate(zip(indices, rows, strict=True)):
+                rng = _numpy.random.default_rng([self.seed, self.epoch, int(index), 1])
+                if self.samples_per_region:
+                    mids[i] += self._grid * rng.integers(self._counts[row])
+                if self.shift_max:
+                    shifts[i] = rng.integers(-self.shift_max, self.shift_max + 1)
+                if self.reverse_complement:
+                    flips[i] = rng.random() > 0.5
+
+            starts = mids - self.width // 2
+            if self.shift_max:
+                if self.samples_per_region:
+                    span = self.signal_width or self.width
+                    target = mids - span // 2
+                    _numpy.clip(shifts, meta["start"].to_numpy() - target,
+                                meta["end"].to_numpy() - target - span, out=shifts)
+                if not self.pad:
+                    _numpy.clip(shifts, -starts, self._lengths[rows] - starts - self.width, out=shifts)
+            meta["start"] = starts + shifts
+            meta["end"] = meta["start"] + self.width
+            if self.tracks is not None:
+                meta["signal_start"] = mids - self.signal_width // 2
+                meta["signal_end"] = meta["signal_start"] + self.signal_width
+            if self.reverse_complement:
+                meta["strand"] = _numpy.where(_minus_strand(meta) ^ flips, -1, 1)
+        order = _numpy.lexsort((mids, self._codes[rows]))
+        return meta, order, self._lengths[rows[order]]
+
+    def _signals(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray) -> _numpy.ndarray | None:
+        """Read equal stretches of complete bins together and preserve their offsets."""
+        if self.tracks is None:
+            return None
+        size = self.binsize
+        n = self.signal_width // size
+        start = loci["signal_start"].to_numpy() // size
+        left = _numpy.maximum(0, -start)
+        right = _numpy.minimum(n, lengths // size - start)
+        if (left == 0).all() and (right == n).all():
+            iv = loci.assign(start=loci["signal_start"], end=loci["signal_end"])
+            return gextract_windows(iv, self.tracks, width=self.signal_width, binsize=size,
+                                    sequence=False, vars={}).y
+
+        y = _numpy.full((len(loci), len(self.tracks), n), _numpy.nan, dtype=_numpy.float32)
+        for lo, hi in _numpy.unique(_numpy.column_stack((left, right)), axis=0):
+            if hi <= lo:
+                continue
+            rows = _numpy.flatnonzero((left == lo) & (right == hi))
+            iv = loci.iloc[rows][["chrom"]].copy()
+            iv["start"] = (start[rows] + lo) * size
+            iv["end"] = (start[rows] + hi) * size
+            w = gextract_windows(iv, self.tracks, width=int(hi - lo) * size, binsize=size,
+                                 sequence=False, vars={})
+            assert w.y is not None
+            y[rows, :, lo:hi] = w.y
+        minus = _minus_strand(loci)
+        y[minus] = y[minus, :, ::-1]
+        return y
+
+    def _extract(self, loci: _pandas.DataFrame,
+                 lengths: _numpy.ndarray) -> tuple[_numpy.ndarray, _numpy.ndarray | None]:
         with gwith_config(multitasking=False, progress=False):
+            if self.pad or self.shift_max:
+                return gseq_onehot(loci, pad=self.pad), self._signals(loci, lengths)
             w = gextract_windows(
                 loci, self.tracks, width=self.width, binsize=self.binsize,
                 signal_width=self.signal_width if self.tracks is not None else None, vars={},
             )
-        if len(w.intervals) != len(rows):
+        if len(w.intervals) != len(loci):
             raise RuntimeError("gextract_windows dropped windows of the dataset")
-        back = _numpy.empty(len(rows), dtype=_numpy.int64)
-        back[order] = _numpy.arange(len(rows))
         assert w.x is not None
-        return w.x, w.y, back
+        return w.x, w.y
 
     def __getitem__(self, i: int) -> tuple[_numpy.ndarray, _numpy.ndarray | None, _pandas.DataFrame]:
         db_generation = _shared._DB_GEN
@@ -850,7 +968,10 @@ class WindowDataset:
             last = min(first + self.prefetch, n_batches)
             b = self.batch_size
             rows = self._order()[first * b:last * b]
-            x, y, back = self._extract(rows)
+            windows, order, lengths = self._plan(rows)
+            x, y = self._extract(windows.iloc[order], lengths)
+            back = _numpy.empty(len(rows), dtype=_numpy.int64)
+            back[order] = _numpy.arange(len(rows))
             self._check_db()
             if db_generation != _shared._DB_GEN:
                 raise RuntimeError("The database changed while reading a WindowDataset batch. Retry the read.")
@@ -859,7 +980,7 @@ class WindowDataset:
             batches = []
             for k in range(last - first):
                 sel = back[k * b:(k + 1) * b]
-                meta = self.intervals.iloc[rows[k * b:(k + 1) * b]].reset_index(drop=True)
+                meta = windows.iloc[k * b:(k + 1) * b].reset_index(drop=True)
                 batches.append((x[sel], None if y is None else y[sel], meta))
             self._cache = (key, batches)
         # In-place augmentation must not mutate a prefetched batch.
