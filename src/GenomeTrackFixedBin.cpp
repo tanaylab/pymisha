@@ -66,8 +66,9 @@ std::shared_ptr<MmapFile> GenomeTrackFixedBin::cached_mmap(const std::string &pa
 	s_mmap_cache[path] = {mmap, ++s_mmap_uses};
 	s_mmap_bytes += mmap->size();
 
-	// ponytail: a scan of the list per mapping dropped; an ordered list if thousands are dropped often
-	while (s_mmap_cache.size() > 1 && (s_mmap_cache.size() > MAX_MAPPED_FILES || s_mmap_bytes > max_mapped_bytes())) {
+	// ponytail: a scan of the list per mapping dropped; an ordered list if thousands are dropped often.
+	// Down to an empty cache: a file larger than the whole budget is mapped for its readers only.
+	while (!s_mmap_cache.empty() && (s_mmap_cache.size() > MAX_MAPPED_FILES || s_mmap_bytes > max_mapped_bytes())) {
 		auto oldest = s_mmap_cache.begin();
 		for (auto i = s_mmap_cache.begin(); i != s_mmap_cache.end(); ++i) {
 			if (i->second.last_use < oldest->second.last_use)

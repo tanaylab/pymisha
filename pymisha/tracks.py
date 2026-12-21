@@ -23,6 +23,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import warnings
 import zipfile
 from collections.abc import Iterable
@@ -2270,11 +2271,21 @@ class _TrackWriter:
         sizes = gintervals_all()
         self._sizes = {str(c): int(e) for c, e in zip(sizes["chrom"], sizes["end"], strict=True)}
         self._written: set[str] = set()
+        # The mode is set on each file: a call on another thread can change the process umask
+        # while this one writes.
+        umask: Any = _shared.CONFIG.get("permissions_umask")
+        if umask is None:
+            umask = os.umask(0o022)
+            os.umask(umask)
+        self._mode = 0o666 & ~int(umask)
+        self._lock = threading.Lock()
+        self._closed = False
 
     def _save(self, chrom: str, columns: Iterable[np.ndarray]) -> None:
         header = struct.pack("<I", self._binsize)
         for stage_dir, dense in zip(self._staging, columns, strict=True):
             with open(stage_dir / chrom, "wb") as fout:
+                os.fchmod(fout.fileno(), self._mode)
                 fout.write(header)
                 dense.tofile(fout)
 
@@ -2352,10 +2363,18 @@ class _TrackWriter:
     def _write_dense(self, name: str, columns: Iterable[np.ndarray]) -> None:
         """Write a chromosome from float32 columns already on the track's bins, one per
         track. *columns* may be a generator, so one column is in memory at a time."""
-        if name in self._written:
-            raise ValueError(f"chromosome {name} was already written")
-        self._save(name, columns)
-        self._written.add(name)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("the tracks were rolled back: nothing more can be written")
+            if name in self._written:
+                raise ValueError(f"chromosome {name} was already written")
+            self._save(name, columns)
+            self._written.add(name)
+
+    def _close(self) -> None:
+        """Refuse every later write; one under way on another thread ends first."""
+        with self._lock:
+            self._closed = True
 
     def _fill_unwritten(self) -> None:
         for chrom, size in self._sizes.items():
@@ -2494,7 +2513,11 @@ def gtrack_writer(
         raise ValueError("attrs must be a dict of attribute name -> value")
     with _stage_tracks(names, overwrite) as staging:
         writer = _TrackWriter(names, staging, binsize, _shared._GROOT)
-        yield writer
+        try:
+            yield writer
+        except BaseException:
+            writer._close()     # before the rollback removes what it writes into
+            raise
         with _shared._with_umask():
             writer._fill_unwritten()
             for name, stage_dir in zip(names, staging, strict=True):

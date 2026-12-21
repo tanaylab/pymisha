@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.36.0 (2026-12-21)
+
+### Features
+
+* `gtrack_create_from_model` takes a list of models, one per device, and scores the genome on all of them. Each chromosome is batched on its own, so a model sees the same windows in the same batches however many devices ran.
+
+### Fixes
+
+* `gtrack_create_from_model` uses the model's `stride` attribute when `stride` is not given, as `gvtrack_create` does; since 0.34.0 it used the whole output span.
+* `ml.WindowDataset` ignores `signal_start` and `signal_end` columns of its input, such as another dataset's `intervals`. With `pad=True` they could misalign the signal with the sequence.
+* Chromosome files written by `gtrack_writer` take `CONFIG["permissions_umask"]`, like the other database files.
+
 ## v0.35.0 (2026-12-20)
 
 ### Features
