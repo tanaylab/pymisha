@@ -116,6 +116,8 @@ protected:
 	StreamPercentiler<float> m_sp;
 
 	GenomeTrack1D(Type type) : GenomeTrack(type), m_use_quantile(false) {
+		// a reader can copy these before its first interval sets them (the bulk dense reader does)
+		m_last_avg = m_last_min = m_last_max = m_last_nearest = m_last_sum = numeric_limits<float>::quiet_NaN();
 		m_last_max_pos = numeric_limits<double>::quiet_NaN();
 		m_last_min_pos = numeric_limits<double>::quiet_NaN();
 		m_last_sample_pos = numeric_limits<double>::quiet_NaN();

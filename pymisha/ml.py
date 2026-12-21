@@ -651,8 +651,11 @@ class WindowDataset:
         Batch start and end include the shift. Signal coordinates stay fixed.
     reverse_complement : bool, default False
         Independently flip each window with probability one half. Reverse
-        and complement sequence and reverse signal bins in each track.
-        Batch strand gives the resulting orientation as 1 or -1.
+        and complement sequence and reverse signal bins in each track;
+        paired plus and minus tracks are not swapped. When ``width -
+        signal_width`` is odd the signal is one base off centre, on the
+        other side after a flip. Batch strand gives the resulting
+        orientation as 1 or -1.
 
     Attributes
     ----------
@@ -804,7 +807,7 @@ class WindowDataset:
             table["signal_start"] = mids[keep] - self.signal_width // 2
             table["signal_end"] = table["signal_start"] + self.signal_width
         for col in iv.columns:
-            if col not in ("chrom", "start", "end", "strand", "index", "set"):
+            if col not in ("chrom", "start", "end", "strand", "index", "set") and col not in table.columns:
                 table[col] = iv[col].to_numpy()[keep]
         table["index"] = keep
         if set_labels is not None:

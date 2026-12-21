@@ -677,3 +677,16 @@ def test_dataset_augmented_crops_in_workers():
         np.testing.assert_array_equal(y, pm.gextract_windows(target, ds.tracks, width=200, binsize=50).y)
     with multiprocessing.get_context("fork").Pool(2, initializer=ml._worker_init) as pool:
         assert [b[:3] for b in pool.map(_batch_digest, tasks, chunksize=1)] == expected
+
+
+def test_dataset_ignores_the_signal_columns_of_its_input():
+    """Another dataset's intervals carry its own signal window, which must not be read."""
+    stale = ml.WindowDataset(pm.gintervals("chr1", 1000, 1400), "dense_track", width=400,
+                             signal_width=150, binsize=50).intervals
+    for pad in (False, True):
+        kw = {"width": 400, "signal_width": 200, "binsize": 50, "pad": pad}
+        x1, y1, m1 = ml.WindowDataset(stale[["chrom", "start", "end"]], "dense_track", **kw)[0]
+        x2, y2, m2 = ml.WindowDataset(stale, "dense_track", **kw)[0]
+        np.testing.assert_array_equal(x2, x1)
+        np.testing.assert_array_equal(y2, y1)
+        assert m2[["signal_start", "signal_end"]].equals(m1[["signal_start", "signal_end"]])

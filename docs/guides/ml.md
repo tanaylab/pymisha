@@ -91,7 +91,7 @@ One item of the dataset is one batch: `ds[i]` returns `(x, y, meta)`.
 - `y`: signals, `(B, T, signal_width // binsize)` float32, or None without tracks.
 - `meta`: a DataFrame with one row per window: `chrom`, `start`, `end` of the sequence window, `signal_start`, `signal_end`, the other columns of the input, `index` (row of the input) and `set` (for a dict of inputs).
 
-The arrays equal those of `pm.gextract_windows` called on the windows in `meta`, and are C-contiguous, so `torch.from_numpy` takes them without a copy. The dataset is a plain object with `__len__` and `__getitem__`: loop over it, pass it to `torch_loader`, or wrap it for another framework.
+Without the augmentation options below, the arrays equal those of `pm.gextract_windows` called on the windows in `meta`. They are C-contiguous, so `torch.from_numpy` takes them without a copy. The dataset is a plain object with `__len__` and `__getitem__`: loop over it, pass it to `torch_loader`, or wrap it for another framework.
 
 What the dataset does, and why:
 
@@ -101,11 +101,11 @@ What the dataset does, and why:
 - **No inner multitasking.** The extraction runs with `CONFIG['multitasking']` off, which is faster for calls of this size and needed inside worker processes. The setting is restored afterwards.
 - **Reproducible order.** With `shuffle=True` the order of the windows is a function of `(seed, epoch)`; call `ds.set_epoch(e)` before each pass. Batch `i` is the same whichever process computes it.
 
-Windows that run past a chromosome end are left out when the dataset is made and listed in `ds.dropped`.
+Windows that run past a chromosome end are left out when the dataset is made and listed in `ds.dropped`, unless `pad=True`, which keeps them with all-zero bases and NaN signal bins outside the chromosome.
 
 `ds.spec` is a dict with the tracks, widths, bin size, batch settings, the split and the pymisha version; `ds.spec.to_json(path)` writes it. Save it with the model. Virtual tracks are recorded by name only: keep the code that creates them.
 
-There is no augmentation in the dataset: no random reverse complement, no random shift or crop, no variants. Apply them to the batch in the training loop. (Rows with strand -1 are reverse complemented, as in `gextract_windows`.)
+Augmentation is drawn again each epoch from `(seed, epoch)` and is the same in every worker process. `samples_per_region=n` draws `n` random crops of each region, with the signal on the bin grid inside the region. `shift_max=s` shifts the sequence alone by up to `s` bases either way; the signal stays in place. `reverse_complement=True` flips each window with probability one half and reverses the bins of each track; paired plus and minus tracks are not swapped. `meta` gives the windows actually read. Variants are not applied. Rows with strand -1 are reverse complemented, as in `gextract_windows`.
 
 ## PyTorch
 
