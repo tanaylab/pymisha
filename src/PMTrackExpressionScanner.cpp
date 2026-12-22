@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "PMTrackExpressionScanner.h"
+#include "ReadAhead.h"
 #include "TGLException.h"
 
 namespace {
@@ -922,8 +923,8 @@ bool PMTrackExprScanner::next_batch()
     if (eval_next())
         return true;
 
-    // Report final progress
-    if (m_last_progress_reported >= 0) {
+    // Report final progress, as text where it was reported as text
+    if (m_last_progress_reported >= 0 && reports_text()) {
         if (m_last_progress_reported != 100)
             vemsg("100%%\n");
         else
@@ -1019,11 +1020,19 @@ bool PMTrackExprScanner::can_fill_intervals_bulk() const
 
 // Fills the buffers as fill_slot() would, a run of bins of one scope interval at a time: the
 // intervals are clipped to the scope interval as PMFixedBinIterator::next() clips them, and the
-// values come from PMTrackExpressionVars::set_vars_bins().
+// values come from PMTrackExpressionVars::set_vars_bins(). Before the first run of a chromosome, what
+// the buffer's runs of that chromosome read is asked for ahead (PMTrackExpressionVars::read_ahead).
 void PMTrackExprScanner::fill_bins_bulk()
 {
     PMFixedBinIterator &itr = *static_cast<PMFixedBinIterator *>(m_itr.get());
     const int64_t binsize = itr.get_bin_size();
+
+    uint64_t budget = ReadAhead::buffer_bytes();
+    size_t ahead = 0;   // the first piece of m_ahead not asked for yet
+    if (ReadAhead::enabled())
+        itr.upcoming(m_eval_buf_limit, m_ahead);
+    else
+        m_ahead.clear();
 
     m_eval_buf_size = 0;
     while (m_eval_buf_size < m_eval_buf_limit && !itr.isend()) {
@@ -1052,6 +1061,13 @@ void PMTrackExprScanner::fill_bins_bulk()
             set_coord_arrays(first + i, interval);
         }
 
+        if (ahead < m_ahead.size() && m_ahead[ahead].chromid == cur_interval.chromid) {
+            size_t end = ahead + 1;
+            while (end < m_ahead.size() && m_ahead[end].chromid == cur_interval.chromid)
+                ++end;
+            m_expr_vars.read_ahead(&m_ahead[ahead], (unsigned)(end - ahead), budget);
+            ahead = end;
+        }
         m_expr_vars.set_vars_bins(&m_expr_itr_intervals[first], first_bin, (unsigned)num_bins, binsize, first);
         m_eval_buf_size += num_bins;
         itr.advance(num_bins);
@@ -1238,13 +1254,21 @@ bool PMTrackExprScanner::eval_next()
     return !m_isend;
 }
 
+// Whether the scan reports its progress as text on stderr ("N%...", as R misha does): not in a kid,
+// which hands it to its parent (PyMisha::update_progress), and only where the call may report text
+// (PyMisha::progress_text(): not with progress=False)
+bool PMTrackExprScanner::reports_text() const
+{
+    return m_do_report_progress && !PyMisha::is_kid() && (!g_pymisha || g_pymisha->progress_text());
+}
+
 void PMTrackExprScanner::report_progress_impl()
 {
     m_num_evals += m_eval_buf_size;
 
     // a kid hands its progress to its parent (PyMisha::update_progress), which reports the kids'
     const bool is_kid = PyMisha::is_kid();
-    const bool want_text = m_do_report_progress && !is_kid;
+    const bool want_text = reports_text();
     const bool want_cb = m_progress_cb && !is_kid;
 
     if (!want_text && !want_cb && !is_kid)
@@ -1254,12 +1278,16 @@ void PMTrackExprScanner::report_progress_impl()
         uint64_t curclock = get_cur_clock();
         double delta = curclock - m_last_report_clock;
 
+        // the intervals in proportion to the call's progress interval (REPORT_INTERVAL by default,
+        // PyMisha::progress_interval())
+        const int report_interval = g_pymisha ? g_pymisha->progress_interval() : REPORT_INTERVAL;
+        const double min_report_interval = (double)MIN_REPORT_INTERVAL * report_interval / REPORT_INTERVAL;
         if (delta)
-            m_report_step = (int)(m_report_step * (REPORT_INTERVAL / delta) + 0.5);
+            m_report_step = (int)(m_report_step * (report_interval / delta) + 0.5);
         else
             m_report_step *= 10;
 
-        if (delta > MIN_REPORT_INTERVAL) {
+        if (delta > min_report_interval) {
             int progress = 0;
 
             if (m_itr->size()) {

@@ -491,7 +491,7 @@ arrays = {c: np.load(f"{out}/{c}.npy", mmap_mode="r") for c in meta["chromosomes
 y = arrays["chr1"][start // 32 : end // 32]                           # row i is bin [32 * i, 32 * (i + 1))
 ```
 
-Values are gextract's for `iterator=binsize`, NaN kept; the last row of a chromosome is its partial last bin. `intervals=` limits the chromosomes written (bins outside the intervals are NaN); `max_memory_gb` (default 2) sets how much is extracted at a time. No `metadata.json` in the directory means the run did not finish. A `path` ending in `.zarr` writes a zarr group instead (needs zarr 3). The reverse direction, arrays to Dense tracks, is `gtrack_writer`.
+Values are gextract's for `iterator=binsize`, NaN kept; the last row of a chromosome is its partial last bin. `intervals=` limits the chromosomes written (bins outside the intervals are NaN); `max_memory_gb` (default 2) sets how much is extracted at a time. No `metadata.json` in the directory means the run did not finish. A `path` ending in `.zarr` writes a zarr group instead (needs zarr 3). The reverse direction, arrays to Dense tracks, is `gtrack_writer`. `ml.WindowDataset(..., targets=out)` serves training batches from the `.npy` directory.
 
 **Training arrays in one call (`gextract_windows`, `gseq_onehot`).** For sequence-model inputs use `gextract_windows` rather than `gseq_extract` + your own one-hot + `gextract_matrix`: the one-hot is encoded in C++ straight from the `.seq` files (about 15x faster than the strings route).
 

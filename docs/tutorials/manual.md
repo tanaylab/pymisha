@@ -315,6 +315,22 @@ X    154913754
 Y    57772954
 ```
 
+### `chrom_aliases.tsv`
+
+An optional file under the root directory that gives other names of the chromosomes, read as R misha reads it. Every function that takes a chromosome name accepts an alias of the file as the chromosome: `pm.gintervals("NC_000001.11", 0, 5)` is `chr1 0 5`. `gdb_build_genome` writes it for NCBI genomes, and `gdb_install_intervals` extends it for NCBI and UCSC hub genomes; it can also be written by hand.
+
+The file is tab separated, with a header line that names the columns. Each row maps the name in its `alias` column to the chromosome in its `canonical` column; the `source` column says where the name comes from:
+
+```
+canonical	alias	source
+chr1	NC_000001.11	refseq
+chr1	CM000663.2	genbank
+```
+
+R misha's NCBI builds before 5.6.30 wrote a wide file instead, with a `canonical` column and any of the alias columns `refseqAccession`, `genbankAccession`, `sequenceName` and `chrName` (an earlier one of these wins when two rows give the same name); it is read too. A canonical name is the chromosome's name in the database (in a per-chromosome database, the name with the `chr` prefix of its files); a row of another chromosome is ignored. A chromosome's own name and its built-in aliases (`1` for `chr1`, `M`, `MT` and `chrM`) cannot be taken by the file, and when two rows give the same alias the first wins. Fields are read as R's `data.table::fread` reads them: spaces around a field are dropped, and a field may be quoted. The rows end at a blank line or at a line with another number of fields than the header, with a warning.
+
+The file is read when a name is first met that is neither a chromosome nor a built-in alias, so it does not slow opening a database (a file of 23 million rows takes about 15 seconds to read). `gdb_init` reads it again after it changes.
+
 ### Seq Files
 
 Genomic sequences are stored in the `seq/` directory. Two formats are supported.
@@ -416,6 +432,43 @@ print(info["format"])  # "indexed" or "per-chromosome"
 
 - **Maximum contigs per index**: 20,000,000 (applies to genome.idx, track.idx, intervals.idx)
 - **Maximum contig name length**: 1,024 bytes
+
+#### Reading Track Files Ahead
+
+A track file that is not in the operating system's page cache is read from the disk or the file server when a function first needs it, a few pages at a time. On a network file system each such read waits for a round trip, and for the file server's disks when it does not hold the data in its own cache.
+
+Scans read ahead by themselves where they read scattered parts of a file. Before a scan reads a buffer of intervals, it asks the kernel for the pages that the buffer will read, of every track at once (`madvise` or `posix_fadvise` with `WILLNEED`), so that these reads go out together instead of one after another. This covers Dense tracks and `sum` and `avg` virtual tracks of Dense tracks read with an intervals iterator or a fixed-bin iterator (as `gextract_windows` and `ml.WindowDataset` read them), and the sequence that `gseq_extract`, `gseq_onehot` and `gextract_windows` read. Only the pages of the intervals are asked for, at most 64 MB a buffer, and a scan along a chromosome is left to the kernel's own read-ahead after its first two buffers. The values do not change. Other tracks and virtual track functions are read as before. The environment variable `PYMISHA_DISABLE_READAHEAD=1` turns this off.
+
+`pm.gtrack_prefetch(tracks)` reads whole files of tracks ahead, with 32 threads by default, so that later reads are served from memory:
+
+```python
+pm.gtrack_prefetch(["atac.t_cell", "atac.b_cell"])            # every file of the tracks
+pm.gtrack_prefetch(tracks, pm.gintervals(["chr1", "chr2"]))  # only these chromosomes
+pm.gtrack_prefetch(tracks, pm.gintervals("chr8", 127e6, 129e6))
+```
+
+It covers Dense, Sparse, Array and 2D tracks in both formats. With intervals, a Dense track is read in the bins the intervals overlap (in blocks of 4 MB of the file), Sparse and Array tracks in the whole chromosomes the intervals touch, and a 2D track in the chromosome pairs of 2D intervals, or every pair of the chromosomes of 1D intervals. The function returns the number of bytes read and keeps none of them: the data stays in the page cache, which belongs to the machine, so it also serves forked workers and other sessions on the same machine, and nothing on other machines, until the system needs the memory. Tracks larger than the free memory of the machine push their own first parts out again.
+
+When to use it, on tracks that have not been read on this machine lately:
+
+- Before a scan along whole chromosomes, which reads one file at a time, page after page.
+- Before work that reads more than a few hundred scattered intervals or windows of each track, such as an `ml.WindowDataset` epoch. In the runs below, `gtrack_prefetch` read a 400 MB track in about 1 s, and the scans' read-ahead took about 2 ms for each interval and track in one process.
+- Not for fewer intervals: the read-ahead alone reads their parts in less time than the whole files take.
+- It gains little when the file server still holds the files in its own cache.
+
+Measured on hg38 over the lab's NFS, with Dense tracks of 400 MB each (binsize 32), new tracks or new windows for each cell so that neither this machine nor the file server had read them before, on a node shared with other jobs (`dev/benchmarks/bench_readahead_hg38.py`):
+
+| | read-ahead off | read-ahead (default) | `gtrack_prefetch` + the call |
+|---|---|---|---|
+| `gextract` of 1,000 intervals of 300 bp as the iterator, 8 tracks, one process (2 runs) | 136 s, 110 s | 19.3 s, 15.5 s | |
+| `ml.WindowDataset` batch of 4 windows of 196,608 bp (524,288 bp of sequence), 16 tracks, median of 8 | 1.2 s | 0.16 s | |
+| `ml.WindowDataset` epoch, 1,024 windows of 2 kb, 5 tracks, no workers | 67.1 s | 12.0 s | 5.4 s + 0.7 s |
+| the same, 16,384 windows, 16 workers | 22.8 s | 17.1 s | 3.9 s + 2.2 s |
+| `gextract` of chr1 to chr3, `iterator=1000`, 5 tracks, one process | 23.7 s | 22.0 s | |
+
+An earlier run, before the scans read ahead (`dev/benchmarks/bench_prefetch_hg38.py`): a `gextract` of the main chromosomes with `iterator=1000` over 5 such tracks took 82.9 s in one process and 12.3 s with multitasking, against 4.8 s of `gtrack_prefetch` and then 1.0 s and 0.7 s. Reading took 380 MB/s with 32 threads and 510 MB/s with 64, against 26 MB/s with one thread and 42 MB/s for `cat`. When the file server held the files in its own cache, the multitasking `gextract` took 1.8 s by itself, and 1.8 s + 0.3 s with the prefetch.
+
+With every file in the page cache, the read-ahead costs a system call for each interval and track (about 0.5 µs) and for each window of sequence, and opens the sequence file of each chromosome once more per call. Measured: a `gextract` of 1,000 intervals over 8 tracks took 14.5 ms instead of 10.3 ms, an `ml.WindowDataset` epoch of 1,024 windows of 2 kb over 8 tracks 52 ms instead of 42 ms, a batch of 4 windows of 196,608 bp 17.5 ms instead of 17.1 ms, and a scan along chr1 the same.
 
 ### PSSM Set
 
@@ -1057,3 +1110,14 @@ Each child process is a fork of the Python session. A fork copies the page table
 ### Other Considerations
 
 A multitasked call returns the same values as a call in one process, except the sums of `pm.gsummary()` and of Pearson's `pm.gcor()`, merged across the processes in R misha's order (they can differ in the last digits), and `pm.gquantiles()`. Each process of `pm.gquantiles()` samples at most `max_data_size` divided by the number of processes values, as in R misha, so its quantiles are approximate (with a warning) whenever a process has more values than that, also where one process would give them exactly. They then depend on the number of processes, and so on the number of CPU cores.
+
+## Progress
+
+The functions with a `progress` argument (`gextract`, `gscreen`, `gsummary`, `gquantiles` and others) show their progress as that argument says, and by default as `pm.CONFIG['progress']` says: `True` for the bar of `pm.CONFIG['progress_style']` (`'rich'` by default), `'tqdm'`, `'rich'` or `'text'` for that style, or a function, which is called as `f(done, total, percent)`. The other calls that scan print their progress as R misha does: `N%...` on stderr, about every 3 seconds once the scan has run for a second, also when it runs in several processes.
+
+`pm.CONFIG['progress'] = False` turns off both, and `progress=False` does so for one call:
+
+```python
+pm.CONFIG['progress'] = False                                   # no progress, no "N%..." either
+pm.gsummary("dense_track", pm.gintervals_all(), iterator=1, progress=False)   # for this call only
+```

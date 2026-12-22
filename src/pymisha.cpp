@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -23,6 +24,7 @@
 
 #include "pymisha.h"
 #include "pmutils.h"
+#include "GenomeTrackFixedBin.h"
 
 #include <numpy/arrayobject.h>
 #include <numpy/npy_math.h>
@@ -612,6 +614,12 @@ pid_t PyMisha::launch_process()
 
     vdebug("fork\n");
 
+    // A kid redirects its stdout and stderr, which flushes what those C streams hold: flush them
+    // here, once, or every kid writes it again. Only those two: fflush(NULL) also waits for the
+    // lock of an input stream another thread is reading.
+    fflush(stdout);
+    fflush(stderr);
+
     // Use Python 3.7+ fork handling for proper GIL and threading state management.
     // This is CRITICAL for Jupyter/IPython where ZMQ threads exist.
     // PyOS_BeforeFork() acquires all interpreter locks to ensure safe forking.
@@ -644,6 +652,7 @@ pid_t PyMisha::launch_process()
             _exit(1);
 
         s_is_kid = true;
+        GenomeTrackFixedBin::no_mmap_dropper();   // it ends with the call: a thread would only use a task
         // s_kid_index is this kid's index here (the parent increments it after the fork)
         pm::reseed_kid_rng(s_kid_index);
 
@@ -742,7 +751,13 @@ bool PyMisha::wait_for_kids(int millisecs)
 
 void PyMisha::wait_for_kids_reporting(PyObject *progress_cb)
 {
-    const int64_t REPORT_INTERVAL = 3000;   // ms, R misha's REPORT_INTERVAL_DELAY
+    // Py_None: report nothing (the caller shows its own progress, or none was asked for); without a
+    // callback, text only where the call may report text (progress_text(): not with progress=False)
+    const bool silent = progress_cb == Py_None || (!progress_cb && g_pymisha && !g_pymisha->progress_text());
+    if (progress_cb == Py_None)
+        progress_cb = NULL;
+    // ms, R misha's REPORT_INTERVAL_DELAY unless the call says otherwise (progress_interval())
+    const int64_t REPORT_INTERVAL = g_pymisha ? g_pymisha->progress_interval() : 3000;
     struct timespec last_report;
     clock_gettime(CLOCK_REALTIME, &last_report);
     int last_progress = -1;
@@ -758,6 +773,8 @@ void PyMisha::wait_for_kids_reporting(PyObject *progress_cb)
         if (progress < 100) {
             if (progress_cb)
                 call_progress_cb(progress_cb, progress, 100, progress);
+            else if (silent)
+                ;
             else if (progress != last_progress)
                 vemsg("%d%%...", progress);
             else
@@ -769,7 +786,7 @@ void PyMisha::wait_for_kids_reporting(PyObject *progress_cb)
 
     if (progress_cb)
         call_progress_cb(progress_cb, 100, 100, 100);
-    else if (last_progress >= 0)
+    else if (last_progress >= 0 && !silent)
         vemsg("100%%\n");
 }
 
@@ -971,6 +988,16 @@ void PyMisha::load_options()
         python_error();
     if (opt != Py_None && as_long("eval_buf_size", v))
         m_eval_buf_size = max(v, 1L);
+
+    // whether the calls of this thread may report progress as text, which progress=False (the
+    // call's or CONFIG's) does not, and at what interval
+    if (!opt.assign(PyObject_CallMethod(shared, "_config_progress_text", NULL), true))
+        python_error();
+    m_progress_text = opt == Py_True;
+    if (!opt.assign(PyObject_GetAttrString(shared, "_PROGRESS_INTERVAL_MS"), true))
+        python_error();
+    if (as_long("_PROGRESS_INTERVAL_MS", v))
+        m_progress_interval = (int)min(max(v, 0L), (long)std::numeric_limits<int>::max());
 }
 
 void PyMisha::sigint_handler(int)

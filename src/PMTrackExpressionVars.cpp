@@ -16,6 +16,7 @@
 
 #include <string>
 #include "PMTrackExpressionVars.h"
+#include "ReadAhead.h"
 #include "TGLException.h"
 #include "PWMScorer.h"
 #include "PWMEditDistanceScorer.h"
@@ -920,6 +921,7 @@ void PMTrackExpressionVars::set_vars_intervals(const GInterval *intervals, unsig
         double *vals;
     };
     std::vector<DenseTrack> tracks;
+    uint64_t budget = ReadAhead::buffer_bytes();
 
     // a run of intervals of one chromosome at a time
     for (unsigned first = 0, last; first < num_intervals; first = last) {
@@ -938,6 +940,7 @@ void PMTrackExpressionVars::set_vars_intervals(const GInterval *intervals, unsig
                     var.values[i] = std::nan("");
             }
         }
+        read_ahead(intervals + first, last - first, budget);
 
         // Interval by interval, every track's bins of the interval: the tracks' reads of one interval
         // are independent of each other, which a track at a time over the run would not overlap. Mapped
@@ -975,6 +978,33 @@ void PMTrackExpressionVars::set_vars_intervals(const GInterval *intervals, unsig
 
         if (!m_vtrack_vars.empty())
             set_vtrack_vars_bulk(intervals + first, last - first, first);
+    }
+}
+
+void PMTrackExpressionVars::read_ahead(const GInterval *intervals, unsigned num_intervals, uint64_t &budget)
+{
+    if (!num_intervals || !budget || !ReadAhead::enabled())
+        return;
+
+    const int chromid = intervals[0].chromid;
+    const int64_t chrom_size = (int64_t)g_pmdb->chromkey().get_chrom_size(chromid);
+    for (auto &var : m_track_vars) {
+        if (var.track_type != GenomeTrack::FIXED_BIN)
+            continue;
+        if (var.cur_chromid != chromid)
+            load_dense_chrom(var, chromid);
+        if (var.cur_chromid_valid)
+            static_cast<GenomeTrackFixedBin *>(var.track.get())->read_ahead(intervals, num_intervals, 0, 0, chrom_size,
+                                                                            budget);
+    }
+    for (auto &vvar : m_vtrack_vars) {
+        // a follower reads through its primary's reader (shared_primary_idx)
+        if (vvar.shared_primary_idx >= 0 || vvar.bulk_func == VTrackVar::BULK_NONE ||
+            vvar.src_track_type != GenomeTrack::FIXED_BIN || !vvar.src_track)
+            continue;
+        if (load_src_chrom(vvar, chromid))
+            static_cast<GenomeTrackFixedBin *>(vvar.src_track.get())->read_ahead(intervals, num_intervals, vvar.sshift,
+                                                                                 vvar.eshift, chrom_size, budget);
     }
 }
 

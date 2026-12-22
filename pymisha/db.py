@@ -44,6 +44,26 @@ def gdb_init(path: str, userpath: str | None = None):
     all subsequent genomic operations. Must be called before any other
     pymisha function that accesses track data.
 
+    The names of the database's tracks and interval sets are read from its
+    ``.db.cache``, the file R misha keeps them in, when the cache is not marked
+    dirty and ``.db.cache.stamps`` beside it shows that no directory under
+    ``tracks`` changed since the cache was written. Otherwise ``tracks`` is
+    scanned and the names are written to both files, as R misha writes
+    ``.db.cache``, for the next session of either package (nothing is written
+    to a database root that cannot be written). The user root (``userpath``)
+    is always scanned.
+
+    A chromosome can be named by its name in the database or by an alias:
+    the name with or without the ``chr`` prefix (``1`` for ``chr1``), ``M``,
+    ``MT`` and ``chrM`` for the mitochondrion, and, as in R misha, the
+    aliases of ``<path>/chrom_aliases.tsv`` (written by
+    :func:`gdb_build_genome` and :func:`gdb_install_intervals` for NCBI and
+    UCSC hub genomes), such as ``NC_000001.11`` for ``chr1``. The file is read when a name is first
+    met that is neither a chromosome nor a built-in alias, so opening a
+    database is not slowed by it; ``gdb_init`` reads it again after it
+    changes (:func:`gdb_reload` does not). Its format is described in the
+    manual, under File Formats.
+
     Parameters
     ----------
     path : str
@@ -102,7 +122,6 @@ def gdb_init(path: str, userpath: str | None = None):
     from .intervals import _clear_chrom_sizes_cache
     _clear_chrom_sizes_cache()
 
-    _pymisha.pm_dbsetdatasets([])
     if warning:
         warnings.warn(warning, stacklevel=2)
 
@@ -117,9 +136,10 @@ def gdb_reload():
     Reload the database, refreshing track lists and metadata.
 
     Re-scans the database root directories for newly created or removed
-    tracks and interval sets. Call this after external modifications to
-    the database on disk (e.g., tracks created by R misha or another
-    process).
+    tracks and interval sets. Call this after the database changed on disk
+    during the session (e.g., tracks created by R misha or another process).
+    The names found are written to the ``.db.cache`` of the working database
+    and of each loaded dataset, as R misha's ``gdb.reload()`` writes them.
 
     Returns
     -------
@@ -173,13 +193,13 @@ def gdb_mark_cache_dirty():
     """
     Mark the database cache as dirty so the next reload forces a rescan.
 
-    In R misha, this writes a ``.db.cache.dirty`` sentinel file so that
-    the next ``gsetroot()`` or ``gdb.reload(rescan=FALSE)`` knows it must
-    re-scan the file system. pymisha does the same: it performs a full
-    C++ rescan in-process (there is no lazy cache on the Python side) and
-    also writes the ``.db.cache.dirty`` sentinel, so a sibling R session
-    sharing this database picks up the change without needing
-    ``gdb.reload(rescan = TRUE)``.
+    In R misha, this writes a dirty flag beside the database's ``.db.cache``
+    (``.db.cache.dirty.<token>``, and ``.db.cache.dirty`` for earlier
+    versions) so that the next ``gsetroot()`` or ``gdb.reload(rescan=FALSE)``
+    knows it must re-scan the file system. pymisha does the same: it
+    rescans the database in-process and then writes the flags, so the next
+    :func:`gdb_init` or :func:`gsetroot` of a pymisha or R misha session
+    sharing this database rescans it too.
 
     This function is provided for API compatibility with R misha scripts
     that call ``gdb.mark_cache_dirty()``. On a FASTA genome (``gsetroot``
@@ -514,8 +534,9 @@ def gsetroot(groot, subdir=None, rescan=False, **kwargs):
     dir : str, optional
         Backward-compatible alias for ``subdir``.
     rescan : bool, default False
-        If True, force a rescan of the database after initialization.
-        Equivalent to calling :func:`gdb_reload` after :func:`gdb_init`.
+        If True, force a rescan of the database after initialization,
+        whatever its ``.db.cache`` shows. Equivalent to calling
+        :func:`gdb_reload` after :func:`gdb_init`.
 
     Returns
     -------
@@ -961,12 +982,19 @@ def gdb_export_fasta(
     """
     Export database genome sequence to a multi-FASTA file.
 
+    Writes every chromosome of the database as one FASTA record named by
+    its database name. The bases are written as stored (case and N kept).
+    The file is written to a temporary file in the output directory and
+    renamed into place at the end, so a failed export leaves no partial
+    file behind.
+
     Parameters
     ----------
     file : str or os.PathLike
-        Output FASTA file path.
+        Output FASTA file path. Its directory must exist.
     groot : str, optional
         Database root to export. If None, exports the currently active DB.
+        Another root is exported without changing the active database.
     line_width : int, default 80
         Number of bases per FASTA line.
     chunk_size : int, default 1000000
@@ -979,7 +1007,35 @@ def gdb_export_fasta(
     Returns
     -------
     str
-        Output FASTA path.
+        Output FASTA path (with ``~`` expanded).
+
+    Raises
+    ------
+    ValueError
+        If *file* is missing or empty, *line_width* or *chunk_size* is not a
+        positive integer, the database has no chromosomes, or its genome is
+        already a FASTA file (:func:`gsetroot` on a FASTA).
+    FileNotFoundError
+        If the output directory, *groot*, its ``seq`` directory or its
+        ``chrom_sizes.txt`` does not exist.
+    FileExistsError
+        If *file* exists and *overwrite* is False.
+
+    See Also
+    --------
+    gseq_extract : Extract the sequence of intervals.
+    ggenome_implant : Write a genome FASTA with regions replaced.
+    gdb_create : Create a database from a FASTA file.
+
+    Examples
+    --------
+    >>> import os, tempfile
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> out = pm.gdb_export_fasta(os.path.join(tempfile.mkdtemp(), "genome.fa"))
+    >>> with open(out) as fh:
+    ...     print(fh.readline().strip())
+    >chr1
     """
     usage = (
         "Usage: gdb_export_fasta(file, groot=None, line_width=80, "

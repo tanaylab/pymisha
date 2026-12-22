@@ -50,7 +50,7 @@ class TestGintervals2dBandIntersect:
         )
         result = pm.gintervals_2d_band_intersect(intervals, band=(0, 1000))
         assert len(result) == 1
-        assert result.iloc[0]['chrom2'] == '1'
+        assert result.iloc[0]['chrom2'] == 'chr1'   # the database's name, as R's
 
     def test_band_shrinks_rectangle(self):
         """Band intersect shrinks intervals to the band region."""

@@ -20,6 +20,7 @@
 
 #include "GenomeTrack1D.h"
 #include "MmapFile.h"
+#include "ReadAhead.h"
 #include "utils/RunningLogSumExp.h"
 
 // !!!!!!!!! IN CASE OF ERROR THIS CLASS THROWS TGLException  !!!!!!!!!!!!!!!!
@@ -77,6 +78,11 @@ public:
 	// the same read_interval() calls. Returns false, with nothing done, for any other reader.
 	bool read_intervals_sum_avg(const GInterval *intervals, unsigned num_intervals, int64_t sshift, int64_t eshift,
 	                            int64_t chrom_size, double *sums, double *avgs);
+	// Asks the kernel to read ahead the pages of the bins of these intervals of this chromosome,
+	// shifted and clamped as read_intervals_sum_avg shifts and clamps them (ReadAhead.h); budget is
+	// lowered by the bytes asked for. Nothing for a reader that is not mapped.
+	void read_ahead(const GInterval *intervals, unsigned num_intervals, int64_t sshift, int64_t eshift,
+	                int64_t chrom_size, uint64_t &budget);
 	void write_next_bin(float val);
 	void write_next_bins(float *vals, uint64_t num_vals);
 
@@ -84,6 +90,17 @@ public:
 	// database may have changed: a database loaded or reloaded, a track created, removed or
 	// replaced.
 	static void clear_mmap_cache();
+
+	// The idle spell (no read of a kept mapping) after which the mappings are dropped, so that
+	// an idle session does not hold the files of its tracks open; returns the previous one.
+	static int64_t set_mmap_idle_ms(int64_t ms);
+	// At module init: a fork holds the kept mappings' lock across, and the child starts with none.
+	static void register_mmap_fork_handlers();
+	// In a multitasking kid, which ends with the call: no thread to drop the mappings.
+	static void no_mmap_dropper();
+	// Test-only: the number of kept mappings, and a thread that holds their lock for ms
+	static size_t num_kept_mmaps();
+	static void hold_mmap_cache(int64_t ms);
 
 protected:
 	unsigned  m_bin_size;
@@ -175,6 +192,9 @@ protected:
 	static std::shared_ptr<MmapFile> cached_mmap(const std::string &path);
 	const float *m_mmap_data{nullptr};  // points to first bin value in mmap'd region
 	int64_t m_mmap_num_bins{0};
+	// read_ahead: what was asked for or skipped last on this chromosome, and the ranges of a call
+	ReadAhead::Last m_ra_last;
+	std::vector<ReadAhead::Range> m_ra_ranges;
 	int64_t m_cur_bin{0};  // current bin index for mmap path
 
 	void init_read(const char *filename, const char *mode, int chromid);

@@ -15,7 +15,8 @@ jobs:
   build_conda:
     name: conda (${{ matrix.os }}, py${{ matrix.python }}, np${{ matrix.numpy }})
     runs-on: ${{ matrix.os }}
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # a release: a tag pushed and published to PyPI, not a manual check of the wheel build
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     defaults:
       run:
         shell: bash -el {0}

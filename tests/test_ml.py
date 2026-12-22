@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -513,6 +514,305 @@ def test_dataset_argument_errors():
         make_ds(split={"train": ["chr1"]})
 
 
+# --------------------------------------------------------------- targets written by gextract_to_npy
+
+
+@pytest.fixture(scope="module")
+def npy(tmp_path_factory):
+    """The two track expressions of make_ds, exported genome-wide in 50 bp bins."""
+    return pm.gextract_to_npy(["dense_track", "dense_track * 2"], 50,
+                              str(tmp_path_factory.mktemp("targets") / "arrays"))
+
+
+def assert_same_batches(a, b):
+    assert len(a) == len(b)
+    for i in range(len(a)):
+        xa, ya, ma = a[i]
+        xb, yb, mb = b[i]
+        np.testing.assert_array_equal(xa, xb)
+        np.testing.assert_array_equal(ya, yb)
+        pd.testing.assert_frame_equal(ma, mb)
+        assert xb.flags.c_contiguous and yb.flags.c_contiguous
+        assert xb.dtype == np.uint8 and yb.dtype == np.float32
+
+
+def test_dataset_targets_equal_the_tracks(npy):
+    tracks = {"d": "dense_track", "d2": "dense_track * 2"}
+    assert_same_batches(make_ds(shuffle=True), make_ds(shuffle=True, tracks=tracks, targets=npy))
+    # the columns are chosen and renamed by the names metadata.json gives them
+    one = make_ds(tracks={"only": "dense_track * 2"}, targets=npy)
+    np.testing.assert_array_equal(one[0][1][:, 0], make_ds()[0][1][:, 1])
+    # without tracks, every column of the export, in its order
+    every = make_ds(tracks=None, targets=npy)
+    assert every.tracks == {"dense_track": "dense_track", "dense_track * 2": "dense_track * 2"}
+    np.testing.assert_array_equal(every[0][1], make_ds()[0][1])
+    assert every.targets == npy
+
+
+def test_dataset_targets_pad_crops_shifts_and_flips(npy):
+    edge = pd.DataFrame({"chrom": ["chr1"] * 4, "start": [1, 499_999, 1000, 500_500],
+                         "end": [2, 500_000, 1001, 500_501], "strand": [1, -1, 1, 1]})
+    regions = pd.DataFrame({"chrom": ["chr1", "chr2"], "start": [1000, 5000],
+                            "end": [20_000, 25_000], "strand": [1, -1]})
+    tracks = {"d": "dense_track", "d2": "dense_track * 2"}
+    for rows, options in ((edge, {"pad": True}),
+                          (edge, {"pad": True, "shift_max": 15, "reverse_complement": True, "seed": SEED}),
+                          (regions, {"samples_per_region": 4, "batch_size": 3, "seed": SEED}),
+                          (regions, {"samples_per_region": 4, "shift_max": 9, "reverse_complement": True,
+                                     "seed": SEED})):
+        a = make_ds(intervals=rows, **options)
+        b = make_ds(intervals=rows, tracks=tracks, targets=npy, **options)
+        for epoch in (0, 1):
+            a.set_epoch(epoch)
+            b.set_epoch(epoch)
+            assert_same_batches(a, b)
+    # a window wholly past the chromosome end has no bin in the arrays
+    y = make_ds(intervals=edge.iloc[[3]], pad=True, tracks={"d": "dense_track"}, targets=npy)[0][1]
+    assert np.isnan(y).all()
+
+
+def test_dataset_targets_leave_out_the_partial_last_bin(tmp_path):
+    """60 does not divide the chromosomes: as when the tracks are read, a bin the chromosome
+    covers in part is NaN, although the export holds a value for it."""
+    expr = "np.nan_to_num(dense_track) + 1"
+    out = pm.gextract_to_npy(expr, 60, str(tmp_path / "arrays"), colnames=["filled"])
+    assert np.load(Path(out) / "chr1.npy", mmap_mode="r")[-1] == 1     # the partial bin has a value
+    iv = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [1, 499_999], "end": [2, 500_000],
+                       "strand": [1, -1]})
+    kw = {"width": 301, "signal_width": 240, "binsize": 60, "pad": True}
+    tracks = ml.WindowDataset(iv, {"filled": expr}, **kw)[0]
+    cached = ml.WindowDataset(iv, "filled", targets=out, **kw)[0]
+    np.testing.assert_array_equal(tracks[1], cached[1])
+    assert np.isnan(cached[1]).any()
+
+
+def test_dataset_targets_of_virtual_tracks(tmp_path):
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("v_sum", "dense_track", func="sum", sshift=-70, eshift=30)
+        pm.gvtrack_create("v_cg", None, func="kmer.count", kmer="CG", strand=1)
+        tracks = {"s": "v_sum", "g": "np.log1p(v_cg)"}
+        out = pm.gextract_to_npy(list(tracks.values()), 50, str(tmp_path / "arrays"))
+        options = {"tracks": tracks, "shuffle": True, "shift_max": 7, "reverse_complement": True, "seed": SEED}
+        a, b = make_ds(**options), make_ds(targets=out, **options)
+        assert "vtracks" in a.spec and "vtracks" not in b.spec
+        for epoch in (0, 1):
+            a.set_epoch(epoch)
+            b.set_epoch(epoch)
+            assert_same_batches(a, b)
+
+
+def test_dataset_targets_path_is_absolute(npy, tmp_path, monkeypatch):
+    monkeypatch.chdir(Path(npy).parent)
+    ds = make_ds(tracks={"d": "dense_track"}, targets=Path(npy).name)
+    assert ds.targets == npy and ds.spec["targets"] == npy
+    monkeypatch.chdir(tmp_path)
+    back = ml.WindowDataset.from_spec(ds.spec, loci())
+    np.testing.assert_array_equal(back[0][1], ds[0][1])
+
+
+def test_dataset_targets_with_the_least_metadata(npy, tmp_path):
+    """A directory whose metadata.json holds only the format, the names, the bin size and the
+    chromosomes, with arrays that stop before the chromosome ends."""
+    arrays = tmp_path / "short"
+    arrays.mkdir()
+    np.save(arrays / "chr1.npy", np.load(Path(npy) / "chr1.npy", mmap_mode="r")[:200])
+    (arrays / "metadata.json").write_text(json.dumps(
+        {"format": "npy-dir-v1", "track_names": ["dense_track", "dense_track * 2"],
+         "bin_size": 50, "chromosomes": ["chr1"]}))
+    iv = pm.gintervals(["chr1", "chr1"], [1000, 400_000], [1300, 400_300])
+    tracks = {"d": "dense_track", "d2": "dense_track * 2"}
+    y = make_ds(intervals=iv, tracks=tracks, targets=str(arrays))[0][1]
+    np.testing.assert_array_equal(y[0], make_ds(intervals=iv)[0][1][0])
+    assert np.isnan(y[1]).all()           # past the rows the arrays hold
+
+
+def test_dataset_targets_in_a_fork_pool(npy):
+    """A dataset of targets is picklable and its batches are the same in another process."""
+    ds = make_ds(tracks={"d": "dense_track"}, targets=npy, shuffle=True, prefetch=2)
+    tasks = [(ds, e, i) for e in (0, 1) for i in range(len(ds))]
+    serial = [_batch_digest(t)[:3] for t in tasks]
+    with multiprocessing.get_context("fork").Pool(2, initializer=ml._worker_init) as pool:
+        assert [p[:3] for p in pool.map(_batch_digest, tasks, chunksize=1)] == serial
+    ml._touch_tracks(ds)        # torch_loader maps the arrays before it forks its workers
+    assert {chrom for _, chrom in ds._target_arrays} == set(ds.intervals["chrom"])
+
+
+def test_dataset_targets_errors(npy, tmp_path):
+    tracks = {"d": "dense_track"}
+    with pytest.raises(ValueError, match="bins of 50 bp"):
+        make_ds(binsize=100, signal_width=400, tracks=tracks, targets=npy)
+    with pytest.raises(ValueError, match="no column"):
+        make_ds(tracks={"d": "no_such_track"}, targets=npy)
+    with pytest.raises(FileNotFoundError, match="metadata.json"):
+        make_ds(tracks=tracks, targets=str(tmp_path))
+    with pytest.raises(ValueError, match="zarr"):
+        make_ds(tracks=tracks, targets=str(tmp_path / "x.zarr"))
+    on_chr1 = pm.gintervals(["chr1", "chr1"], [1000, 2000], [1300, 2300])
+    one_chrom = pm.gextract_to_npy("dense_track", 50, str(tmp_path / "one"),
+                                   intervals=pm.gintervals("chr1", 0, 500_000))
+    make_ds(intervals=on_chr1, tracks=tracks, targets=one_chrom)
+    with pytest.raises(ValueError, match="no array for chr2"):
+        make_ds(intervals=pm.gintervals("chr2", 1000, 1300), tracks=tracks, targets=one_chrom)
+    meta = json.loads((Path(npy) / "metadata.json").read_text())
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "metadata.json").write_text(json.dumps({**meta, "chrom_sizes": {"chr1": 123}}))
+    with pytest.raises(ValueError, match="a 123 bp chr1.*another genome"):
+        make_ds(intervals=on_chr1, tracks=tracks, targets=str(other))
+    # without chrom_sizes: an array with more bins than the chromosome has
+    longer = tmp_path / "longer"
+    longer.mkdir()
+    np.save(longer / "chr1.npy", np.zeros((10_001, 2), dtype=np.float32))
+    (longer / "metadata.json").write_text(json.dumps(
+        {"format": "npy-dir-v1", "track_names": ["dense_track", "dense_track * 2"], "bin_size": 50,
+         "chromosomes": ["chr1"]}))
+    with pytest.raises(ValueError, match="10001 bins of chr1.*another genome"):
+        make_ds(intervals=on_chr1, tracks=tracks, targets=str(longer))
+    np.save(longer / "chr1.npy", np.zeros((10_000, 1), dtype=np.float32))
+    with pytest.raises(ValueError, match="shape"):
+        make_ds(intervals=on_chr1, tracks={"d": "dense_track * 2"}, targets=str(longer))
+
+
+def test_dataset_targets_spec_round_trip(npy):
+    tracks = {"d": "dense_track", "d2": "dense_track * 2"}
+    ds = make_ds(tracks=tracks, targets=npy, shuffle=True)
+    spec = ds.spec
+    assert spec["targets"] == npy and spec["tracks"] == tracks and "vtracks" not in spec
+    assert_same_batches(ds, ml.WindowDataset.from_spec(json.loads(spec.to_json()), loci(), shuffle=True))
+
+
+# ----------------------------------------------------------------------------- spec and from_spec
+
+
+def define_vtracks():
+    """One virtual track of each kind a spec must hold, over the test database."""
+    pssm = np.array([[0.7, 0.1, 0.1, 0.1], [0.1, 0.7, 0.1, 0.1], [0.25, 0.25, 0.25, 0.25]])
+    source = pd.DataFrame({"chrom": "chr1", "start": [0, 1000], "end": [500, 2000], "v": [1.0, 2.0]})
+    pm.gvtrack_create("v_sum", "dense_track", func="sum", sshift=-20, eshift=20)
+    pm.gvtrack_create("v_quantile", "dense_track", func="quantile", params=0.5)
+    pm.gvtrack_create("v_kmer", None, func="kmer.count", kmer="CG", strand=1)
+    pm.gvtrack_create("v_pwm", None, func="pwm", pssm=pssm, bidirect=True, prior=0.01)
+    pm.gvtrack_create("v_filtered", "dense_track", func="avg")
+    pm.gvtrack_filter("v_filtered", pm.gintervals("chr1", 0, 100_000))
+    pm.gvtrack_create("v_intervals", source, func="avg")
+    pm.gvtrack_create("v_slice", src="array_track")
+    pm.gvtrack_array_slice("v_slice", slice=["col1"], func="avg")
+    # gvtrack_create stores spat_min and spat_max as anchors, not as the positions it is given
+    pm.gvtrack_create("v_spat", None, func="pwm.max", pssm=pssm, spat_min=3, spat_max=40)
+    # edits of the genome are stored as the bases they write, and anchor=None is not the default
+    edits = pd.concat([pm.gseq_edit_insert(pm.gintervals("chr1", 1010, 1011), "CGCG"),
+                       pm.gseq_edit_delete(pm.gintervals("chr1", 3000, 3010))])
+    pm.gvtrack_create("v_edits", None, func="kmer.count", kmer="CG", strand=1, edits=edits, anchor=None)
+    return {"a": "v_sum", "b": "np.log2(1 + v_quantile)", "c": "v_kmer", "d": "v_pwm",
+            "e": "v_filtered", "f": "v_intervals", "g": "v_slice", "h": "v_spat", "i": "v_edits"}
+
+
+VTRACKS = ["v_sum", "v_quantile", "v_kmer", "v_pwm", "v_filtered", "v_intervals", "v_slice", "v_spat", "v_edits"]
+
+
+def test_dataset_spec_records_virtual_tracks(tmp_path):
+    with pm.gwith_vtracks():
+        tracks = define_vtracks()
+        ds = make_ds(tracks=tracks, intervals=loci(20))
+        spec = ds.spec
+        text = spec.to_json(str(tmp_path / "spec.json"))
+    assert list(spec["vtracks"]) == VTRACKS
+    written = json.loads(text)["vtracks"]
+    assert written["v_sum"] == {"src": "dense_track", "func": "sum", "sshift": -20, "eshift": 20}
+    assert written["v_quantile"]["params"] == 0.5
+    assert written["v_kmer"]["kmer"] == "CG"
+    assert written["v_pwm"]["pssm"][0] == [0.7, 0.1, 0.1, 0.1]
+    assert written["v_filtered"]["filter"] == {"chrom": ["chr1"], "start": [0], "end": [100_000]}
+    assert written["v_intervals"]["src"]["value"] == [1.0, 2.0]
+    assert written["v_slice"]["slice"] == {"slice": [1], "func": "avg", "params": None}
+    assert written["v_edits"]["anchor"] is None and "op" not in written["v_edits"]["edits"]
+    assert "filter_key" not in written["v_filtered"] and "kind" not in written["v_slice"]
+    # a dataset over tracks alone records no definitions
+    assert "vtracks" not in make_ds().spec
+
+
+def test_spec_lists_virtual_tracks_in_the_order_they_were_created():
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("v_first", "dense_track", func="max")
+        pm.gvtrack_create("v_second", "dense_track", func="min")
+        spec = make_ds(tracks={"a": "v_second", "b": "v_first + v_second"}).spec
+    assert list(spec["vtracks"]) == ["v_first", "v_second"]
+
+
+def test_dataset_from_spec_creates_the_virtual_tracks(tmp_path):
+    # random windows, and two that read the edits of v_edits
+    windows = pd.concat([loci(20), pm.gintervals("chr1", [900, 2900], [1300, 3300])], ignore_index=True)
+    with pm.gwith_vtracks():
+        ds = make_ds(tracks=define_vtracks(), intervals=windows, shuffle=True)
+        ds.spec.to_json(str(tmp_path / "spec.json"))
+        wanted = [ds[i] for i in range(len(ds))]
+    assert pm.gvtrack_ls() == []
+    with pm.gwith_vtracks():
+        back = ml.WindowDataset.from_spec(str(tmp_path / "spec.json"), windows)
+        assert pm.gvtrack_ls() == VTRACKS
+        assert pm.gvtrack_info("v_sum")["sshift"] == -20
+        assert pm.gvtrack_info("v_edits")["anchor"] is None
+        assert len(pm.gvtrack_info("v_filtered")["filter"]) == 1
+        assert back.shuffle and back.width == 400 and back.binsize == 50 and back.signal_width == 200
+        for i, (x, y, meta) in enumerate(wanted):
+            np.testing.assert_array_equal(back[i][0], x)
+            np.testing.assert_array_equal(back[i][1], y)
+            pd.testing.assert_frame_equal(back[i][2], meta)
+
+
+def test_from_spec_options_and_errors(tmp_path):
+    split = ml.gsplit_chroms(val=["chr2"])
+    tiles = ml.gsample_tiles(1000, chroms=split.train)
+    spec = dict(make_ds(intervals=tiles, split=split, pad=True).spec)
+    ds = ml.WindowDataset.from_spec(spec, tiles, batch_size=8)
+    assert ds.batch_size == 8 and ds.pad and ds.split == split and ds.tracks == spec["tracks"]
+    # a spec written by 0.36 or earlier names its virtual tracks in the expressions only
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("v_old", "dense_track", func="max")
+        old = {k: v for k, v in make_ds(tracks={"m": "v_old"}).spec.items() if k != "vtracks"}
+        back = ml.WindowDataset.from_spec(old, tiles)
+        assert back.tracks == {"m": "v_old"} and back.width == 400 and pm.gvtrack_ls() == ["v_old"]
+    with pytest.raises(ValueError, match="WindowDataset.spec"):
+        ml.WindowDataset.from_spec({"nothing": 1}, tiles)
+
+
+def test_from_spec_refuses_a_virtual_track_it_cannot_create_as_recorded():
+    """gvtrack_filter merges overlapping intervals, so this filter cannot be the one of a virtual
+    track: the virtual track is removed and from_spec raises."""
+    spec = dict(make_ds(tracks={"m": "v_masked"}).spec)
+    spec["vtracks"] = {"v_masked": {"src": "dense_track", "func": "avg", "sshift": 0, "eshift": 0,
+                                    "filter": {"chrom": ["chr1", "chr1"], "start": [0, 50], "end": [100, 200]}}}
+    with pm.gwith_vtracks():
+        with pytest.raises(ValueError, match="'v_masked' was not created as the spec records it: filter"):
+            ml.WindowDataset.from_spec(spec, loci(8))
+        assert pm.gvtrack_ls() == []
+
+
+def test_spec_of_a_model_virtual_track_names_it_without_a_definition():
+    class GcModel:
+        seq_len, bin_size, track_names = 64, 16, ["gc"]
+
+        def score(self, codes):
+            gc = (codes == 1) | (codes == 2)
+            return gc[:, 16:48].reshape(len(codes), 2, 16).mean(axis=2)[:, :, None]
+
+    windows = loci(8)
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("v_model", GcModel())
+        pm.gvtrack_create("v_plain", "dense_track", func="avg")
+        spec = dict(make_ds(tracks={"m": "v_model", "p": "v_plain"}, intervals=windows).spec)
+        assert spec["vtracks"] == {"v_model": None,
+                                   "v_plain": {"src": "dense_track", "func": "avg",
+                                               "sshift": 0, "eshift": 0}}
+        assert json.loads(json.dumps(spec))["vtracks"]["v_model"] is None
+    with pm.gwith_vtracks():
+        with pytest.raises(ValueError, match="'v_model' without its definition"):
+            ml.WindowDataset.from_spec(spec, windows)
+        pm.gvtrack_create("v_model", GcModel())      # the session's own model is kept
+        ds = ml.WindowDataset.from_spec(spec, windows)
+        assert ds[0][1].shape[1] == 2
+
+
 # ----------------------------------------------------------------------------- torch
 
 
@@ -556,6 +856,26 @@ def test_torch_loader(num_workers, monkeypatch):
     assert pm.CONFIG["multitasking"] is True
     with pytest.raises(ValueError, match="belong to the dataset"):
         ml.torch_loader(ds, batch_size=4)
+
+
+def test_torch_loader_with_a_bin_size_per_track():
+    torch = pytest.importorskip("torch")
+    ds = make_ds(binsize={"d": 50, "d2": 1}, batch_size=16)
+    x, y, meta = next(iter(ml.torch_loader(ds)))
+    assert isinstance(x, torch.Tensor) and isinstance(y, dict) and sorted(y) == [1, 50]
+    for size, array in ds[0][1].items():
+        assert isinstance(y[size], torch.Tensor) and y[size].dtype == torch.float32
+        np.testing.assert_array_equal(y[size].numpy(), array)
+
+
+def test_torch_loader_over_targets(npy, monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setitem(pm.CONFIG, "multitasking", True)
+    ds = make_ds(tracks={"d": "dense_track"}, targets=npy, shuffle=True, prefetch=2)
+    loader = ml.torch_loader(ds, num_workers=2)
+    for i, (x, y, _) in zip(ml._worker_order(len(ds), 2, 2), loader, strict=True):
+        np.testing.assert_array_equal(x.numpy(), ds[i][0])
+        np.testing.assert_array_equal(y.numpy(), ds[i][1])
 
 
 def test_mutating_a_batch_does_not_change_prefetched_data():
@@ -690,3 +1010,396 @@ def test_dataset_ignores_the_signal_columns_of_its_input():
         np.testing.assert_array_equal(x2, x1)
         np.testing.assert_array_equal(y2, y1)
         assert m2[["signal_start", "signal_end"]].equals(m1[["signal_start", "signal_end"]])
+
+
+# ----------------------------------------------------------------------------- strand pairs
+
+
+@pytest.mark.parametrize("pad", [False, True])
+def test_dataset_strand_pairs_swap_the_flipped_tracks(pad):
+    iv = pd.DataFrame({"chrom": ["chr1"] * 16, "start": np.arange(16) * 500 + 1000,
+                       "end": np.arange(16) * 500 + 1001, "strand": [1, -1] * 8})
+    tracks = {"plus": "dense_track", "minus": "dense_track * 2", "atac": "dense_track * 3"}
+    args = {"intervals": iv, "tracks": tracks, "reverse_complement": True, "seed": SEED,
+            "batch_size": 16, "pad": pad}
+    plain = make_ds(**args)
+    paired = make_ds(**args, strand_pairs=[("plus", "minus")])
+    x0, y0, meta0 = plain[0]
+    x, y, meta = paired[0]
+    pd.testing.assert_frame_equal(meta, meta0)     # the draws do not change
+    np.testing.assert_array_equal(x, x0)
+    flipped = meta["strand"].to_numpy() == -1
+    assert flipped.any() and not flipped.all()
+    want = y0.copy()
+    want[flipped] = want[flipped][:, [1, 0, 2]]
+    assert not np.array_equal(y, y0)
+    np.testing.assert_array_equal(y, want)
+    # a pair may also be given as the positions of its tracks
+    np.testing.assert_array_equal(make_ds(**args, strand_pairs=[(0, 1)])[0][1], y)
+    assert paired.spec["strand_pairs"] == [["plus", "minus"]]
+    assert "strand_pairs" not in plain.spec
+
+
+def test_dataset_strand_pairs_swap_minus_strand_rows():
+    """Without a drawn flip the rows of strand -1 are the flipped ones, and a drawn flip of such a
+    row leaves it on the plus strand, so nothing is swapped."""
+    iv = pd.DataFrame({"chrom": ["chr1"] * 8, "start": np.arange(8) * 500 + 1000,
+                       "end": np.arange(8) * 500 + 1001, "strand": [1, -1] * 4})
+    tracks = {"plus": "dense_track", "minus": "dense_track * 2"}
+    base = make_ds(intervals=iv, tracks=tracks, batch_size=8)
+    paired = make_ds(intervals=iv, tracks=tracks, batch_size=8, strand_pairs=[("plus", "minus")])
+    want = base[0][1].copy()
+    minus = iv["strand"].to_numpy() == -1
+    want[minus] = want[minus][:, [1, 0]]
+    np.testing.assert_array_equal(paired[0][1], want)
+    flipped = make_ds(intervals=iv, tracks=tracks, batch_size=8, reverse_complement=True, seed=SEED,
+                      strand_pairs=[("plus", "minus")])
+    _, y, meta = flipped[0]
+    swapped = meta["strand"].to_numpy() == -1
+    assert (swapped != minus).any()               # some rows changed orientation
+    want = base[0][1].copy()
+    want[minus] = want[minus][:, :, ::-1]         # the unflipped reads, on the plus strand
+    want[swapped] = want[swapped][:, [1, 0], ::-1]
+    np.testing.assert_array_equal(y, want)
+
+
+def test_dataset_strand_pairs_errors():
+    tracks = {"plus": "dense_track", "minus": "dense_track", "atac": "dense_track"}
+    for pairs, message in (
+        ([("plus", "minus"), ("minus", "atac")], "more than one strand pair"),
+        ([("plus", "plus")], "two different tracks"),
+        ([("plus", "minus", "atac")], "two different tracks"),
+        ([("plus", "nope")], "does not have"),
+        ([("plus", 7)], "past the 3 tracks"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            make_ds(tracks=tracks, strand_pairs=pairs)
+    with pytest.raises(ValueError, match="one bin size"):
+        make_ds(tracks=tracks, binsize={"plus": 50, "minus": 100, "atac": 50},
+                strand_pairs=[("plus", "minus")])
+    with pytest.raises(ValueError, match="strand_pairs needs tracks"):
+        ml.WindowDataset(loci(4), None, width=100, strand_pairs=[("a", "b")])
+
+
+# ----------------------------------------------------------------------------- bin sizes
+
+
+def test_dataset_reads_each_track_at_its_own_bin_size():
+    iv = loci(40)
+    tracks = {"coarse": "dense_track", "wide": "dense_track * 2", "fine": "dense_track * 3"}
+    sizes = {"coarse": 50, "wide": 100, "fine": 1}
+    ds = ml.WindowDataset(iv, tracks, width=400, signal_width=200, binsize=sizes, batch_size=8,
+                          prefetch=2)
+    x, y, meta = ds[0]
+    assert list(y) == [50, 100, 1]
+    assert (y[50].shape, y[100].shape, y[1].shape) == ((8, 1, 4), (8, 1, 2), (8, 1, 200))
+    # every window is on the grid of all the bin sizes
+    assert (meta["signal_start"] % 100 == 0).all()
+    for i in range(len(ds)):
+        x, y, meta = ds[i]
+        np.testing.assert_array_equal(x, pm.gseq_onehot(meta[["chrom", "start", "end"]]))
+        for size, name in ((50, "coarse"), (100, "wide"), (1, "fine")):
+            w = pm.gextract_windows(meta[["chrom", "start", "end"]], {name: tracks[name]}, width=400,
+                                    binsize=size, signal_width=200)
+            np.testing.assert_array_equal(y[size], w.y)
+            assert y[size].flags.c_contiguous and y[size].dtype == np.float32
+    assert ds.spec["binsize"] == sizes and json.loads(ds.spec.to_json())["binsize"]["fine"] == 1
+    # a batch is a copy: changing it does not change the prefetched one
+    ds[0][1][50][:] = -99
+    assert not (ds[0][1][50] == -99).any()
+    # one bin size, given as a dict: y is still a dict
+    one = ml.WindowDataset(iv, {"coarse": "dense_track"}, width=400, signal_width=200,
+                           binsize={"coarse": 50})[0][1]
+    assert list(one) == [50]
+
+
+def test_dataset_bin_sizes_with_padding_and_crops():
+    iv = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [0, 2000], "end": [600, 2600]})
+    tracks = {"coarse": "dense_track", "fine": "dense_track * 2"}
+    ds = ml.WindowDataset(iv, tracks, width=400, signal_width=200, binsize={"coarse": 50, "fine": 1},
+                          samples_per_region=3, pad=True, batch_size=6, seed=SEED)
+    x, y, meta = ds[0]
+    assert (meta["signal_start"] % 50 == 0).all()
+    np.testing.assert_array_equal(x, pm.gseq_onehot(meta, pad=True))
+    target = meta.assign(start=meta["signal_start"], end=meta["signal_end"])
+    for size, name in ((50, "coarse"), (1, "fine")):
+        w = pm.gextract_windows(target, {name: tracks[name]}, width=200, binsize=size, sequence=False)
+        np.testing.assert_array_equal(y[size], w.y)
+
+
+def test_dataset_bin_size_errors():
+    tracks = {"a": "dense_track", "b": "dense_track"}
+    with pytest.raises(ValueError, match="gives no bin size for b"):
+        make_ds(tracks=tracks, binsize={"a": 50})
+    with pytest.raises(ValueError, match="does not have: c"):
+        make_ds(tracks=tracks, binsize={"a": 50, "b": 50, "c": 50})
+    with pytest.raises(ValueError, match="does not divide"):
+        make_ds(tracks=tracks, binsize={"a": 50, "b": 32})
+    with pytest.raises(ValueError, match="whole number"):
+        make_ds(tracks=tracks, binsize={"a": 50, "b": 0})
+    with pytest.raises(ValueError, match="binsize names tracks, but the dataset has none"):
+        ml.WindowDataset(loci(4), None, width=100, binsize={"a": 50})
+
+
+# ----------------------------------------------------------------------------- shifted tracks
+
+
+def test_dataset_shift_tracks_follow_the_sequence():
+    iv = pd.DataFrame({"chrom": ["chr1"] * 16, "start": np.arange(16) * 500 + 1000,
+                       "end": np.arange(16) * 500 + 1001})
+    tracks = {"binned": "dense_track", "per_base": "dense_track * 2"}
+    ds = ml.WindowDataset(iv, tracks, width=400, signal_width=200, batch_size=16, seed=SEED,
+                          binsize={"binned": 50, "per_base": 1}, shift_max=11, shift_tracks=["per_base"])
+    x, y, meta = ds[0]
+    moved = meta["start"] + 400 // 2 - 200 // 2
+    assert (moved != meta["signal_start"]).any()
+    np.testing.assert_array_equal(x, pm.gseq_onehot(meta))
+    fixed = meta.assign(start=meta["signal_start"], end=meta["signal_end"])
+    np.testing.assert_array_equal(y[50], pm.gextract_windows(fixed, {"binned": tracks["binned"]},
+                                                             width=200, binsize=50, sequence=False).y)
+    np.testing.assert_array_equal(y[1], pm.gextract_windows(meta.assign(start=moved, end=moved + 200),
+                                                            {"per_base": tracks["per_base"]}, width=200,
+                                                            binsize=1, sequence=False).y)
+    assert ds.spec["shift_tracks"] == ["per_base"]
+    # without shift_tracks both are read at the fixed signal window
+    same = ml.WindowDataset(iv, tracks, width=400, signal_width=200, batch_size=16, seed=SEED,
+                            binsize={"binned": 50, "per_base": 1}, shift_max=11)
+    np.testing.assert_array_equal(same[0][1][1],
+                                  pm.gextract_windows(fixed, {"per_base": tracks["per_base"]}, width=200,
+                                                      binsize=1, sequence=False).y)
+
+
+def test_dataset_shifted_track_past_a_chromosome_end():
+    iv = pd.DataFrame({"chrom": ["chr1"], "start": [60], "end": [61]})
+    ds = ml.WindowDataset(iv, {"binned": "dense_track", "per_base": "dense_track"}, width=400,
+                          signal_width=200, binsize={"binned": 50, "per_base": 1}, pad=True,
+                          shift_max=13, shift_tracks=["per_base"], seed=SEED, batch_size=1)
+    x, y, meta = ds[0]
+    start = int(meta["start"].iloc[0]) + 400 // 2 - 200 // 2
+    assert start < 0
+    expected = np.full(200, np.nan, dtype=np.float32)
+    inside = pm.gextract("dense_track", pm.gintervals("chr1", max(0, start), start + 200), iterator=1)
+    expected[inside["start"].to_numpy() - start] = inside["dense_track"].to_numpy()
+    np.testing.assert_allclose(y[1][0, 0], expected, equal_nan=True, rtol=1e-6)
+
+
+def test_dataset_shift_tracks_errors():
+    tracks = {"a": "dense_track", "b": "dense_track"}
+    with pytest.raises(ValueError, match="all or none"):
+        make_ds(tracks=tracks, shift_tracks=["a"])
+    with pytest.raises(ValueError, match="does not have"):
+        make_ds(tracks=tracks, binsize={"a": 50, "b": 1}, shift_tracks=["c"])
+    with pytest.raises(ValueError, match="shift_tracks needs tracks"):
+        ml.WindowDataset(loci(4), None, width=100, shift_tracks=["a"])
+
+
+# ----------------------------------------------------------------------------- ranks
+
+
+@pytest.mark.parametrize("opts", [{}, {"samples_per_region": 3, "shift_max": 9,
+                                       "reverse_complement": True, "pad": True}])
+def test_dataset_ranks_split_the_epoch(opts):
+    iv = loci(25, width=600) if opts else loci(50)
+    args = {"intervals": iv, "shuffle": True, "batch_size": 1, "seed": SEED, **opts}
+    full = make_ds(**args)
+    for world_size in (2, 3):
+        parts = [make_ds(**args, rank=r, world_size=world_size) for r in range(world_size)]
+        assert sum(len(p) for p in parts) == len(full)
+        assert max(len(p) for p in parts) - min(len(p) for p in parts) <= 1
+        for epoch in (0, 1):
+            seen = []
+            for r, part in enumerate(parts):
+                part.set_epoch(epoch)
+                full.set_epoch(epoch)
+                for j in range(len(part)):
+                    x, y, meta = part[j]
+                    fx, fy, fmeta = full[r + j * world_size]
+                    np.testing.assert_array_equal(x, fx)
+                    np.testing.assert_array_equal(y, fy)
+                    pd.testing.assert_frame_equal(meta, fmeta)
+                    seen.append(int(meta["index"].iloc[0]))
+            assert sorted(seen) == sorted(np.concatenate([m["index"].to_numpy() for _, _, m in full]))
+
+
+def test_dataset_rank_batches_and_errors():
+    iv = loci(50)
+    assert len(make_ds(intervals=iv, batch_size=4)) == 13
+    parts = [make_ds(intervals=iv, batch_size=4, rank=r, world_size=3) for r in range(3)]
+    assert [len(p) for p in parts] == [5, 5, 4]            # 17, 17 and 16 windows
+    assert [len(make_ds(intervals=iv, batch_size=4, rank=r, world_size=3, drop_last=True))
+            for r in range(3)] == [4, 4, 4]
+    assert parts[1].spec["rank"] == 1 and parts[1].spec["world_size"] == 3
+    assert parts[1].spec["n_windows"] == 50               # the whole epoch, over all the ranks
+    assert "rank" not in make_ds(intervals=iv).spec
+    with pytest.raises(ValueError, match="rank"):
+        make_ds(intervals=iv, rank=3, world_size=3)
+    with pytest.raises(ValueError, match="world_size"):
+        make_ds(intervals=loci(4), world_size=5)
+    with pytest.raises(ValueError, match="world_size"):
+        make_ds(intervals=iv, world_size=0)
+
+
+# ------------------------------------------- targets, bin sizes, strand pairs, shifted tracks and ranks
+
+
+COMBINED = {"plus": "dense_track", "minus": "dense_track * 2", "fine": "dense_track * 3"}
+COMBINED_SIZES = {"plus": 50, "minus": 50, "fine": 1}
+
+
+@pytest.fixture(scope="module")
+def npy1(tmp_path_factory):
+    """The per-base track of COMBINED, exported genome-wide in 1 bp bins."""
+    return pm.gextract_to_npy(["dense_track * 3"], 1, str(tmp_path_factory.mktemp("targets1") / "arrays"))
+
+
+def stranded_loci(n=40):
+    iv = loci(n)
+    return iv.assign(strand=np.where(np.arange(len(iv)) % 3 == 0, -1, 1))
+
+
+def make_combined(**kw):
+    args = {"intervals": stranded_loci(), "tracks": COMBINED, "binsize": COMBINED_SIZES, "batch_size": 8}
+    args.update(kw)
+    return make_ds(**args)
+
+
+def assert_same_signal_batches(a, b):
+    """The batches of two datasets whose y is a dict of one array per bin size."""
+    assert len(a) == len(b)
+    for i in range(len(a)):
+        xa, ya, ma = a[i]
+        xb, yb, mb = b[i]
+        np.testing.assert_array_equal(xa, xb)
+        pd.testing.assert_frame_equal(ma, mb)
+        assert list(ya) == list(yb)
+        for size in ya:
+            np.testing.assert_array_equal(ya[size], yb[size])
+            assert yb[size].flags.c_contiguous and yb[size].dtype == np.float32
+
+
+@pytest.mark.parametrize("opts", [
+    {},
+    {"shift_max": 11, "shift_tracks": ["fine"], "reverse_complement": True, "strand_pairs": [("plus", "minus")]},
+    {"samples_per_region": 2, "pad": True, "shift_max": 7, "shift_tracks": ["fine"], "reverse_complement": True,
+     "strand_pairs": [("plus", "minus")], "regions": True},
+])
+def test_dataset_targets_with_bin_sizes_strand_pairs_shift_tracks_and_ranks(npy, npy1, opts):
+    """Targets of two bin sizes give the batches of the dataset that reads the tracks, with the
+    strand pairs swapped, the per-base track moved with the shift, and each rank its share."""
+    opts = {"shuffle": True, "seed": SEED, **opts}
+    if opts.pop("regions", False):       # crops of regions wider than the window
+        iv = stranded_loci(20)
+        opts["intervals"] = iv.assign(end=iv["start"] + 800)
+    for rank in (0, 1):
+        tracks = make_combined(**opts, rank=rank, world_size=2)
+        targets = make_combined(**opts, rank=rank, world_size=2, targets=[npy, npy1])
+        assert targets.targets == [npy, npy1]
+        for epoch in (0, 1):
+            tracks.set_epoch(epoch)
+            targets.set_epoch(epoch)
+            assert_same_signal_batches(tracks, targets)
+    if opts.get("shift_tracks"):
+        meta = pd.concat([targets[i][2] for i in range(len(targets))])
+        assert (meta["strand"] == -1).any() and (meta["strand"] == 1).any()
+        assert (meta["start"] + 400 // 2 - 200 // 2 != meta["signal_start"]).any()      # some windows shifted
+
+
+def test_dataset_targets_with_strand_pairs_swap_the_columns(npy):
+    """Without a drawn flip the rows of strand -1 have their pair swapped, from targets as from tracks."""
+    iv = stranded_loci(24)
+    tracks = {"plus": "dense_track", "minus": "dense_track * 2"}
+    base = make_ds(intervals=iv, tracks=tracks, targets=npy, batch_size=24)
+    paired = make_ds(intervals=iv, tracks=tracks, targets=npy, batch_size=24, strand_pairs=[("plus", "minus")])
+    _, y, meta = paired[0]
+    want = base[0][1].copy()
+    minus = meta["strand"].to_numpy() == -1
+    want[minus] = want[minus][:, [1, 0]]
+    np.testing.assert_array_equal(y, want)
+    np.testing.assert_array_equal(y, make_ds(intervals=iv, tracks=tracks, batch_size=24,
+                                             strand_pairs=[("plus", "minus")])[0][1])
+
+
+def test_dataset_spec_round_trip_with_targets_bin_sizes_strand_pairs_shift_tracks_and_ranks(npy, npy1):
+    opts = {"shuffle": True, "seed": SEED, "shift_max": 11, "shift_tracks": ["fine"], "reverse_complement": True,
+            "strand_pairs": [("plus", "minus")], "rank": 1, "world_size": 2, "targets": [npy, npy1]}
+    iv = stranded_loci()
+    ds = make_combined(intervals=iv, **opts)
+    spec = json.loads(ds.spec.to_json())
+    assert spec["targets"] == [npy, npy1] and spec["binsize"] == COMBINED_SIZES
+    assert spec["strand_pairs"] == [["plus", "minus"]] and spec["shift_tracks"] == ["fine"]
+    assert (spec["rank"], spec["world_size"]) == (1, 2) and "vtracks" not in spec
+    back = ml.WindowDataset.from_spec(spec, iv)
+    assert (back.binsize, back.strand_pairs, back.shift_tracks, back.rank, back.world_size, back.targets) == \
+        (COMBINED_SIZES, [["plus", "minus"]], ["fine"], 1, 2, [npy, npy1])
+    for epoch in (0, 1):
+        ds.set_epoch(epoch)
+        back.set_epoch(epoch)
+        assert_same_signal_batches(ds, back)
+    # another rank's share of the same spec
+    other = ml.WindowDataset.from_spec(spec, iv, rank=0)
+    assert_same_signal_batches(other, make_combined(intervals=iv, **{**opts, "rank": 0}))
+
+
+def test_dataset_spec_round_trip_with_virtual_tracks_bin_sizes_strand_pairs_and_ranks():
+    """A dataset that reads tracks: from_spec creates the virtual tracks again and keeps the bin
+    sizes, the strand pairs, the shifted tracks and the rank."""
+    iv = stranded_loci()
+    tracks = {"plus": "v_sum", "minus": "dense_track * 2", "fine": "v_sum * 3"}
+    opts = {"tracks": tracks, "shuffle": True, "seed": SEED, "shift_max": 11, "shift_tracks": ["fine"],
+            "reverse_complement": True, "strand_pairs": [("plus", "minus")], "rank": 1, "world_size": 3}
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("v_sum", "dense_track", func="sum", sshift=-20, eshift=20)
+        ds = make_combined(intervals=iv, **opts)
+        spec = json.loads(ds.spec.to_json())
+        wanted = [ds[i] for i in range(len(ds))]
+    assert list(spec["vtracks"]) == ["v_sum"] and spec["world_size"] == 3
+    with pm.gwith_vtracks():
+        back = ml.WindowDataset.from_spec(spec, iv)
+        assert pm.gvtrack_ls() == ["v_sum"]
+        assert (back.binsize, back.strand_pairs, back.shift_tracks, back.rank) == \
+            (COMBINED_SIZES, [["plus", "minus"]], ["fine"], 1)
+        for i, (x, y, meta) in enumerate(wanted):
+            bx, by, bmeta = back[i]
+            np.testing.assert_array_equal(bx, x)
+            pd.testing.assert_frame_equal(bmeta, meta)
+            for size in y:
+                np.testing.assert_array_equal(by[size], y[size])
+
+
+def _signal_digest(args):
+    ds, epoch, i = args
+    ds.set_epoch(epoch)
+    x, y, meta = ds[i]
+    return x.tobytes(), {size: a.tobytes() for size, a in y.items()}, meta["index"].tolist()
+
+
+def test_dataset_targets_of_two_bin_sizes_in_a_fork_pool(npy, npy1):
+    ds = make_combined(targets=[npy, npy1], shuffle=True, prefetch=2, shift_max=5, shift_tracks=["fine"],
+                       reverse_complement=True, strand_pairs=[("plus", "minus")], rank=1, world_size=2)
+    tasks = [(ds, e, i) for e in (0, 1) for i in range(len(ds))]
+    serial = [_signal_digest(t) for t in tasks]
+    with multiprocessing.get_context("fork").Pool(2, initializer=ml._worker_init) as pool:
+        assert pool.map(_signal_digest, tasks, chunksize=1) == serial
+    ml._touch_tracks(ds)        # torch_loader maps the arrays of both bin sizes before it forks
+    chroms = set(ds.intervals["chrom"])
+    assert set(ds._target_arrays) == {(size, c) for size in (50, 1) for c in chroms}
+
+
+def test_dataset_targets_with_bin_sizes_errors(npy, npy1, tmp_path):
+    with pytest.raises(ValueError, match="bins of 50 bp, not binsize \\(1\\)"):
+        make_combined(targets=npy)
+    with pytest.raises(ValueError, match="tracks must name the columns"):
+        make_combined(targets=[npy, npy1], tracks=None, binsize=50)
+    with pytest.raises(ValueError, match="both hold bins of 50 bp"):
+        make_combined(targets=[npy, pm.gextract_to_npy("dense_track", 50, str(tmp_path / "again"))])
+    with pytest.raises(ValueError, match="No track is read at the bin size of the targets at " + npy1):
+        make_ds(tracks={"plus": "dense_track"}, targets=[npy, npy1])
+    with pytest.raises(ValueError, match="no column"):
+        make_combined(targets=[npy, npy1], tracks={**COMBINED, "fine": "dense_track"})
+    with pytest.raises(ValueError, match="empty list"):
+        make_combined(targets=[])
+    # a shifted window of 50 bp bins is off the grid the export holds
+    shifted = {"shift_tracks": ["plus", "minus"], "targets": [npy, npy1]}
+    with pytest.raises(ValueError, match="read them at bin size 1"):
+        make_combined(shift_max=5, **shifted)
+    make_combined(**shifted)        # with no shift, the window stays on the grid

@@ -9,7 +9,10 @@
 #include "PMTrackExpressionScanner.h"
 #include "PMTrackExpressionIterator.h"
 #include "GenomeTrackFixedBin.h"
+#include "TrackIndex.h"
+#include "TrackIndex2D.h"
 #include "GenomeSeqFetch.h"
+#include "ReadAhead.h"
 #include "StreamPercentiler.h"
 #include "StreamSampler.h"
 #include "RandomShuffle.h"
@@ -3189,14 +3192,16 @@ PyObject *pm_tracks_refresh(PyObject *self, PyObject *args)
     }
 }
 
-// Get track information
+// Get track information. pm_track_info(track, validate=False); with validate, the index of an
+// indexed track is loaded from its file first, as R's gtrack.info(validate = TRUE).
 PyObject *pm_track_info(PyObject *self, PyObject *args)
 {
     try {
         PyMisha pymisha(true);
 
         const char *track_name = NULL;
-        if (!PyArg_ParseTuple(args, "s", &track_name)) {
+        int validate = 0;
+        if (!PyArg_ParseTuple(args, "s|p", &track_name, &validate)) {
             verror("Invalid arguments to pm_track_info");
         }
 
@@ -3211,6 +3216,23 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
 
         std::string track_path = g_pmdb->track_path(track_name);
         const GenomeChromKey &chromkey = g_pmdb->chromkey();
+
+        if (validate) {
+            // A fresh load checks the header, the entries and their checksum. R loads every
+            // track.idx as a 1D index, which fails on a 2D track's; that one is loaded as a 2D index.
+            std::string idx_path = track_path + "/track.idx";
+            struct stat idx_st;
+            if (stat(idx_path.c_str(), &idx_st) == 0) {
+                char magic[8];
+                FILE *fp = fopen(idx_path.c_str(), "rb");
+                bool is_2d = fp && fread(magic, 1, sizeof(magic), fp) == sizeof(magic) && !memcmp(magic, "MISHT2D", 8);
+                if (fp)
+                    fclose(fp);
+                bool loaded = is_2d ? TrackIndex2D().load(idx_path) : TrackIndex().load(idx_path);
+                if (!loaded)
+                    verror("Track index file exists but could not be loaded: %s", idx_path.c_str());
+            }
+        }
 
         // Get track type
         const GenomeTrack::ChromFiles &files = g_pmdb->chrom_files(track_path);
@@ -3692,7 +3714,20 @@ PyObject *pm_seq_extract(PyObject *self, PyObject *args)
 
         std::vector<char> seq_buf;
 
+        // The reads of the intervals are asked for ahead (ReadAhead.h) a part at a time, of about
+        // ReadAhead::buffer_bytes() of sequence: part_end is the end of the part asked for last
+        const bool read_ahead = ReadAhead::enabled();
+        const uint64_t part_bytes = ReadAhead::buffer_bytes();
+        size_t part_end = 0;
+
         for (size_t i = 0; i < intervals.size(); ++i) {
+            if (read_ahead && i == part_end) {
+                uint64_t bytes = 0;
+                for (part_end = i; part_end < intervals.size() && (part_end == i || bytes < part_bytes); ++part_end)
+                    bytes += (uint64_t)std::max<int64_t>(0, intervals[part_end].end - intervals[part_end].start);
+                uint64_t budget = part_bytes;
+                seqfetch.ask_read_ahead(&intervals[i], part_end - i, chromkey, budget);
+            }
             seqfetch.read_interval(intervals[i], chromkey, seq_buf);
 
             // One character per byte (Latin-1): a byte above 127 in a .seq file
@@ -6304,6 +6339,14 @@ PyObject *pm_test_fixed_rect_iterator(PyObject *self, PyObject *args)
     return result;
 }
 
+// The error of a 2D binding that may wait for kids: an exception a Python signal handler raised
+// meanwhile (KeyboardInterrupt) is the one raised, not the "Command interrupted!" that follows it.
+static void set_2d_error(const char *msg)
+{
+    if (!PyErr_Occurred())
+        PyErr_SetString(PyExc_RuntimeError, msg);
+}
+
 //---------------------------------------------------------------------------
 // pm_test_fixed_rect_scanner
 //
@@ -6400,7 +6443,7 @@ PyObject *pm_test_fixed_rect_scanner(PyObject *self, PyObject *args)
         }
         return arr;
     } catch (const TGLException &e) {
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        set_2d_error(e.msg());
         return NULL;
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
@@ -6518,7 +6561,7 @@ PyObject *pm_test_scanner_reuse(PyObject *self, PyObject *args)
         PyTuple_SET_ITEM(result, 2, arr);
         return result;
     } catch (const TGLException &e) {
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        set_2d_error(e.msg());
         return NULL;
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
@@ -6633,7 +6676,7 @@ PyObject *pm_test_2d_scanner(PyObject *self, PyObject *args)
         }
         return out;
     } catch (const TGLException &e) {
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        set_2d_error(e.msg());
         return NULL;
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
@@ -6657,7 +6700,9 @@ static size_t fork_pairs(const std::vector<GInterval> &pairs, size_t row_size, W
     auto plan = plan_kids(pairs, 0, -1);
     if (plan.empty() || !PyMisha::prepare4multitasking(plan.size(), 0, row_size))
         return 0;
-    fork_kids(plan, nullptr, [&](int, const auto &, const auto &ids) {
+    // the call's progress callback, if it has one; no text on stderr otherwise
+    PyObject *progress_cb = thread_progress_cb();
+    fork_kids(plan, progress_cb ? progress_cb : Py_None, [&](int, const auto &, const auto &ids) {
         work(ids.front(), ids.back() + 1);
     });
     return plan.size();
@@ -7150,7 +7195,7 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
 
         return result;
     } catch (const TGLException &e) {
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        set_2d_error(e.msg());
         return nullptr;
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
@@ -7378,7 +7423,7 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
         else
             collect_objects_2d(pairs, scan, out_c1, out_c2, out_s1, out_e1, out_s2, out_e2, out_id, out_val);
     } catch (const TGLException &e) {
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        set_2d_error(e.msg());
         return NULL;
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
@@ -7636,7 +7681,7 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
         }
     } catch (const TGLException &e) {
         Py_DECREF(out_arr);
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        set_2d_error(e.msg());
         return NULL;
     } catch (const std::exception &e) {
         Py_DECREF(out_arr);
@@ -8502,4 +8547,20 @@ PyObject *pm_verify_no_overlaps_2d(PyObject *self, PyObject *args) {
         PyMisha::handle_error("Out of memory");
         return NULL;
     }
+}
+
+// pm_readahead_stats(reset=False, buffer_bytes=-1) -> (calls, bytes): the WILLNEED calls made by the
+// scans of this process and the bytes they asked for (ReadAhead.h); reset sets both to 0 after
+// reading them. buffer_bytes, for tests: sets the most a buffer asks for (0: the default)
+PyObject *pm_readahead_stats(PyObject *self, PyObject *args)
+{
+    int reset = 0;
+    long long buffer_bytes = -1;
+    if (!PyArg_ParseTuple(args, "|pL", &reset, &buffer_bytes))
+        return NULL;
+    if (buffer_bytes >= 0)
+        ReadAhead::set_buffer_bytes((uint64_t)buffer_bytes);
+    uint64_t calls = 0, bytes = 0;
+    ReadAhead::stats(calls, bytes, reset != 0);
+    return Py_BuildValue("(KK)", (unsigned long long)calls, (unsigned long long)bytes);
 }

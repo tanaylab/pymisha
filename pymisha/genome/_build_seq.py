@@ -212,18 +212,21 @@ def _build_seq_ncbi(
 ) -> None:
     """Build a groot from an NCBI Datasets accession.
 
-    Fetches ``GENOME_FASTA`` (the full assembly) via the Datasets v2 API,
-    decompresses to a tmp file, and calls :func:`gdb_create`.
+    Fetches ``GENOME_FASTA`` (the full assembly) and ``SEQUENCE_REPORT`` via
+    the Datasets v2 API, decompresses the FASTA to a tmp file, calls
+    :func:`gdb_create`, and writes the other names of the contigs that the
+    sequence report gives to ``<groot>/chrom_aliases.tsv``, as R misha's NCBI
+    build does.
     """
     import io
     import zipfile
 
     from pymisha.db_create import gdb_create
 
-    from ._ncbi import _ncbi_post_download
+    from ._ncbi import _ncbi_post_download, _ncbi_sequence_report
 
     accession = recipe["accession"]
-    zip_bytes = _ncbi_post_download(accession, ["GENOME_FASTA"])
+    zip_bytes = _ncbi_post_download(accession, ["GENOME_FASTA", "SEQUENCE_REPORT"])
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         fa_candidates = [
             n for n in zf.namelist()
@@ -253,3 +256,27 @@ def _build_seq_ncbi(
             Path(fasta).unlink(missing_ok=True)
         except OSError:
             _logger.warning("could not remove the temporary FASTA %s", fasta, exc_info=True)
+    _write_ncbi_chrom_aliases(Path(groot), _ncbi_sequence_report(zip_bytes))
+
+
+def _write_ncbi_chrom_aliases(groot: Path, alias_df) -> None:
+    """Write the names of the sequence report's contigs to <groot>/chrom_aliases.tsv,
+    each as an alias of the contig's name in the database (R's .build_seq_ncbi). The
+    database names its contigs by the FASTA's ids, the RefSeq accessions (as R's
+    chrom_naming = "accession"), or the GenBank ones of an assembly without RefSeq: the
+    column of the report that covers its chromosomes is the canonical one."""
+    from ._chrom_alias import _detect_alias_column, _length_column, _merge_chrom_aliases_tsv
+
+    if alias_df is None or alias_df.empty:
+        return
+    length_col = _length_column(alias_df)
+    if length_col is not None:
+        alias_df = alias_df.drop(columns=[length_col])
+    sizes = [line.split("\t") for line in (groot / "chrom_sizes.txt").read_text().splitlines() if line]
+    canonical, coverages = _detect_alias_column(alias_df, [s[0] for s in sizes], [int(s[1]) for s in sizes],
+                                                min_coverage=0.0)
+    if canonical is None or not coverages[canonical]:
+        return
+    alias_df = alias_df.reset_index(drop=True)
+    alias_df[".canonical"] = alias_df[canonical]
+    _merge_chrom_aliases_tsv(groot, alias_df, ".canonical")

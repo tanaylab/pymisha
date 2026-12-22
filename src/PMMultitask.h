@@ -71,7 +71,7 @@ template <typename F>
 }
 
 // Forks a kid per element of plan and waits for them all, reporting their progress to progress_cb
-// as one process reports its own to it (with none, as text on stderr; see
+// as one process reports its own to it (with none, as text on stderr; with Py_None, not at all; see
 // PyMisha::wait_for_kids_reporting). Kid k runs kid_work(k, intervals, ids): its intervals and, per
 // interval, its row in the scope (0-based). PyMisha::prepare4multitasking() with the result sizes
 // comes first.

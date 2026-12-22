@@ -23,6 +23,7 @@
 #include <string>
 
 #include "GenomeTrack.h"
+#include "GenomeTrackFixedBin.h"
 #include "PMDb.h"
 #include "TrackIndex2D.h"
 #include "pymisha.h"
@@ -93,3 +94,29 @@ PyObject *pm_clear_dir_caches(PyObject *self, PyObject *args)
     }
 }
 
+
+// Test-only: the idle spell, in seconds, after which the mapped dense track files kept between
+// reads are dropped (GenomeTrackFixedBin::set_mmap_idle_ms); returns the previous one.
+PyObject *pm_test_set_mmap_idle(PyObject *self, PyObject *args)
+{
+    (void)self;
+    double seconds;
+    if (!PyArg_ParseTuple(args, "d", &seconds))
+        return NULL;
+    return PyFloat_FromDouble(GenomeTrackFixedBin::set_mmap_idle_ms((int64_t)(seconds * 1000)) / 1000.);
+}
+
+// Test-only: the number of kept dense track mappings. With a number of milliseconds instead, a thread
+// holds their lock that long (it holds it when this returns None): a fork meanwhile must not deadlock.
+PyObject *pm_test_kept_mmaps(PyObject *self, PyObject *args)
+{
+    (void)self;
+    long long hold_ms = 0;
+    if (!PyArg_ParseTuple(args, "|L", &hold_ms))
+        return NULL;
+    if (hold_ms > 0) {
+        GenomeTrackFixedBin::hold_mmap_cache(hold_ms);
+        Py_RETURN_NONE;
+    }
+    return PyLong_FromSize_t(GenomeTrackFixedBin::num_kept_mmaps());
+}

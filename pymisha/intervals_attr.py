@@ -108,6 +108,11 @@ def gintervals_attr_get(intervals_set: str, attr: str) -> str:
     str
         Attribute value, or ``""`` if the attribute does not exist.
 
+    Raises
+    ------
+    ValueError
+        If the interval set does not exist.
+
     See Also
     --------
     gintervals_attr_set : Assign an attribute value.
@@ -149,6 +154,12 @@ def gintervals_attr_set(intervals_set: str, attr: str, value: str) -> None:
     -------
     None
 
+    Raises
+    ------
+    ValueError
+        If the interval set does not exist or belongs to a read-only
+        dataset.
+
     See Also
     --------
     gintervals_attr_get : Retrieve an attribute value.
@@ -177,6 +188,9 @@ def gintervals_attr_export(
     attrs: str | list[str] | None = None,
 ) -> pd.DataFrame:
     """Return interval set attributes as a DataFrame.
+
+    Attributes are kept per interval set in a ``.iattr`` file next to the
+    set (inside the directory of a big set).
 
     Parameters
     ----------
@@ -208,7 +222,9 @@ def gintervals_attr_export(
     >>> import pymisha as pm
     >>> _ = pm.gdb_init_examples()
     >>> pm.gintervals_attr_set("annotations", "color", "red")
-    >>> pm.gintervals_attr_export("annotations")  # doctest: +SKIP
+    >>> pm.gintervals_attr_export("annotations")
+                color
+    annotations   red
     >>> pm.gintervals_attr_set("annotations", "color", "")
     """
     _checkroot()
@@ -272,18 +288,22 @@ def gintervals_attr_import(table: pd.DataFrame, remove_others: bool = False) -> 
     ----------
     table : pandas.DataFrame
         DataFrame with interval set names as the index and attribute names
-        as columns. Values must be strings. An empty string removes the
-        attribute.
+        as columns. Values are converted to strings with ``str``. An empty
+        string removes the attribute.
     remove_others : bool, default False
         If ``True``, attributes not present in the table are removed.
         If ``False``, existing attributes not in the table are preserved.
+
+    Returns
+    -------
+    None
 
     Raises
     ------
     ValueError
         If *table* is ``None``, has invalid format, references non-existent
-        interval sets, or contains duplicate interval set names or attribute
-        names.
+        interval sets or sets of a read-only dataset, or contains duplicate
+        interval set names or attribute names.
 
     See Also
     --------
@@ -298,7 +318,8 @@ def gintervals_attr_import(table: pd.DataFrame, remove_others: bool = False) -> 
     >>> _ = pm.gdb_init_examples()
     >>> t = pd.DataFrame({"myattr": ["val"]}, index=["annotations"])
     >>> pm.gintervals_attr_import(t)
-    >>> pm.gintervals_attr_export("annotations", "myattr")  # doctest: +SKIP
+    >>> pm.gintervals_attr_get("annotations", "myattr")
+    'val'
     >>> t = pd.DataFrame({"myattr": [""]}, index=["annotations"])
     >>> pm.gintervals_attr_import(t)
     """

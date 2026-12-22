@@ -705,7 +705,7 @@ def is_intervals_source(src: Any) -> bool:
 
 # registry keys of a model or function vtrack (vtracks._model_source_config), and of a model's
 # edits (_vt_edits.prepare)
-MODEL_KEYS = {"kind", "head", "head_name", "stride", "edits", "edits_by", "anchor"}
+MODEL_KEYS = {"kind", "head", "head_name", "stride", "offset", "edits", "edits_by", "anchor"}
 
 
 def _model_comps(r, grid: bool, c, s, e, ss: int, es: int):
@@ -736,26 +736,29 @@ def _model_comps(r, grid: bool, c, s, e, ss: int, es: int):
     return pc, ps, pe, piece
 
 
-def _model_plan(r, name: str, grid: bool, geometry, stride: int, pc, ps, pe):
+def _model_plan(r, name: str, grid: bool, geometry, stride: int, pc, ps, pe, offset: int = 0):
     """Windows of the model over the pieces (as _model_vt.prepared plans them) and where each of
     their kept bins goes: a dense layout with each piece as its own row of bins starting at x0
     (on the bins' grid, at or before the piece's start). Returns (windows, x0, bins per piece,
-    flat index of each kept bin, its window, its output bin)."""
+    flat index of each kept bin, its window, its output bin). ``offset``: the start of the grid's
+    first window (a bin-size iterator only); the bins of the layout before it stay NaN."""
     from . import _model_vt
 
     seq_len, bin_size, _, span = geometry
     size = r.np_sizes[pc]
     if grid:
-        w = _model_vt.plan_grid(pc, ps, pe, r.np_sizes, seq_len, span, stride, bin_size)
+        w = _model_vt.plan_grid(pc, ps, pe, r.np_sizes, seq_len, span, stride, bin_size, offset)
         bc, bs, _, win, ob, _ = _model_vt.bins_of(w, span, bin_size, r.np_sizes)
         _model_vt._check_bins(name, len(bc))
         x0 = ps // bin_size * bin_size
         nb = np.maximum(-(-np.minimum(pe, size // bin_size * bin_size) // bin_size) - ps // bin_size, 0)
-        # every bin of a piece inside the chromosome's whole bins is a planned bin
+        # every bin of a piece inside the chromosome's whole bins and from offset on is a planned bin
         base = r.base.cpu().numpy()
         owner, j = _model_vt._ranges(np.zeros_like(nb), nb)
-        k = np.searchsorted(base[bc] + bs, base[pc[owner]] + x0[owner] + j * bin_size)
-        return w, x0, nb, np.arange(len(k)), win[k], ob[k]
+        at = x0[owner] + j * bin_size
+        flat = np.flatnonzero(at >= offset)
+        k = np.searchsorted(base[bc] + bs, base[pc[owner[flat]]] + at[flat])
+        return w, x0, nb, flat, win[k], ob[k]
     w, frame, b = _model_vt._frame_bins(pc, ps, pe, r.np_sizes, geometry, stride)
     _model_vt._check_bins(name, len(b[0]))
     _, bs, _, win, ob, g = b
@@ -785,7 +788,7 @@ def model_check(r, exprs: list[str], c, s, e, grid: bool) -> None:
 
 def _model_run(r, name: str, cfg: dict, grid: bool, c, s, e, run: bool = True):
     """The plan, pieces and output of a model vtrack's model over the rows, kept in r._model_runs
-    for the query: one run per model, stride and shifts, shared by the vtracks model_check noted
+    for the query: one run per model, stride, shifts and offset, shared by the vtracks model_check noted
     (_model_vt.run_plan: the windows that touch an edit of a vtrack are scored again on edited
     sequence). The output holds per vtrack the values of the planned bins, on the device.
     Returns the run [rows, plan, output], the piece of each row and the bin size."""
@@ -797,8 +800,9 @@ def _model_run(r, name: str, cfg: dict, grid: bool, c, s, e, run: bool = True):
     if geometry is None:
         geometry = runs["geometry", id(model)] = _model_vt.model_geometry(model, name)
     stride = _model_vt.resolve_stride(cfg, geometry[3], geometry[1], name)
+    offset = _model_vt.resolve_offset(cfg, stride, geometry[1], name) if grid else 0
     ss, es = int(cfg.get("sshift") or 0), int(cfg.get("eshift") or 0)
-    key = (id(model), stride, ss, es, grid)
+    key = (id(model), stride, ss, es, grid, offset)
     if not run:
         runs.setdefault(("users", key), {})[name] = (
             _model_vt.head_index(cfg, name), _model_vt.vtrack_edits(name, cfg, r.names, r.np_sizes))
@@ -806,7 +810,8 @@ def _model_run(r, name: str, cfg: dict, grid: bool, c, s, e, run: bool = True):
     hit = runs.get(key)
     if hit is None or not all(np.array_equal(a, b) for a, b in zip(hit[0], (pc, ps, pe), strict=True)):
         runs.pop(key, None)     # release the previous piece's output first
-        hit = runs[key] = [(pc, ps, pe), _model_plan(r, name, grid, geometry, stride, pc, ps, pe), None]
+        hit = runs[key] = [(pc, ps, pe), _model_plan(r, name, grid, geometry, stride, pc, ps, pe, offset),
+                           None]
     if run and (hit[2] is None or name not in hit[2]):
         torch = r.torch
         plan = hit[1]

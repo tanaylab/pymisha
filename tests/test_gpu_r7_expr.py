@@ -60,7 +60,8 @@ REFUSED = [
     # the same objects through numpy's re-export of itself in numpy._core.umath
     "np.lib.mixins.um.numpy.load",
     "np.lib.mixins.um.numpy.ctypeslib.ctypes",
-    "np.lib.mixins.um.numpy.lib.format.open_memmap",
+    # numpy 1.x has no such path: there is nothing to refuse
+    *(["np.lib.mixins.um.numpy.lib.format.open_memmap"] if int(np.__version__.split(".")[0]) >= 2 else []),
 ]
 
 ACCEPTED = [

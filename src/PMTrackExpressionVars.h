@@ -139,8 +139,16 @@ public:
                        unsigned idx);
 
     // For dense_tracks_only() variables: sets slots 0, ..., num_intervals - 1 of every variable as
-    // set_vars() sets them for intervals[0], ..., intervals[num_intervals - 1], any 1D intervals.
+    // set_vars() sets them for intervals[0], ..., intervals[num_intervals - 1], any 1D intervals. What
+    // the intervals of each chromosome read is asked for ahead first (read_ahead).
     void set_vars_intervals(const GInterval *intervals, unsigned num_intervals);
+
+    // For dense_tracks_only() variables: asks the kernel to read ahead what the dense tracks and the
+    // sources of the virtual tracks will read for these intervals, all of one chromosome, before any
+    // of it is read (ReadAhead.h), opening that chromosome as set_vars_bins() and
+    // set_vars_intervals() open it; budget is lowered by the bytes asked for. Nothing when the
+    // read-ahead is off.
+    void read_ahead(const GInterval *intervals, unsigned num_intervals, uint64_t &budget);
 
     // Get number of track variables
     unsigned get_num_track_vars() const { return m_track_vars.size(); }

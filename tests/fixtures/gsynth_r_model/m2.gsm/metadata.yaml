@@ -1,0 +1,37 @@
+format: gsynth_model
+version: 2
+markov_order: 2
+n_dims: 0
+dim_sizes: []
+total_bins: 1
+pseudocount: 0.5
+prior_mode: uniform
+prior:
+- - 0.25
+  - 0.25
+  - 0.25
+  - 0.25
+min_obs: 0
+total_kmers: 1565206.0
+total_masked: 0.0
+total_n: 217391.0
+per_bin_kmers: 1565206.0
+dim_specs: []
+data:
+  counts:
+    dtype: float64
+    shape:
+    - 1
+    - 16
+    - 4
+    order: C
+    file: counts.bin
+  cdf:
+    dtype: float64
+    shape:
+    - 1
+    - 16
+    - 4
+    order: C
+    file: cdf.bin
+iterator: 1000

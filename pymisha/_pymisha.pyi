@@ -313,6 +313,12 @@ def pm_clear_create_dir_override() -> None:
     computing the track directory from the track name.
     """
 
+def pm_readahead_stats(reset: bool = ..., buffer_bytes: int = ..., /) -> tuple[int, int]:
+    """The WILLNEED calls the scans of this process made to read pages ahead, and
+    the bytes they asked for (src/ReadAhead.h); ``reset`` sets both to 0 after
+    reading them. ``buffer_bytes`` (tests) sets the most a buffer asks for, 0 the
+    default of 64 MB."""
+
 def pm_modify(
     track: str,
     expr: str,

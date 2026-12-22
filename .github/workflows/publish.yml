@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "v*"
+  # A manual run builds every wheel and the sdist without publishing: a check of the build before
+  # a release is tagged.
+  workflow_dispatch:
 
 jobs:
   build_wheels_linux:
@@ -31,18 +34,18 @@ jobs:
   build_wheels_macos:
     name: Build wheels on macOS
     runs-on: macos-latest
-    # macOS builds are best-effort: python.org rate limits (429) on
-    # GitHub's shared runners frequently cause transient failures.
-    # Publishing proceeds with Linux wheels + sdist if macOS fails.
+    # The x86_64 wheels are built on the arm64 runner from the same universal2 python.org
+    # installers as the arm64 ones, so they add no download (python.org rate limits on the
+    # shared runners are why this job once built arm64 only). A failure still blocks the publish.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v6
 
       - uses: pypa/cibuildwheel@v2.22
         env:
-          CIBW_BUILD: "cp311-* cp312-*"
+          CIBW_BUILD: "cp310-* cp311-* cp312-*"
           CIBW_SKIP: "*-win* *-musllinux* *i686*"
-          CIBW_ARCHS: arm64
+          CIBW_ARCHS: "x86_64 arm64"
           CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=11.0"
           CIBW_BUILD_VERBOSITY: 1
 
@@ -74,7 +77,7 @@ jobs:
     # which is how 0.11.0 published Linux-only wheels plus an sdist that could
     # not compile on a Mac: pip fell back to the sdist and failed. A release
     # that cannot build on a supported platform should fail, not ship partially.
-    if: always() && needs.build_wheels_linux.result == 'success' && needs.build_wheels_macos.result == 'success' && needs.build_sdist.result == 'success'
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build_wheels_linux.result == 'success' && needs.build_wheels_macos.result == 'success' && needs.build_sdist.result == 'success'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

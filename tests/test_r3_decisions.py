@@ -226,12 +226,15 @@ def test_gextract_torch_float_iterator_truncated():
         pm.gextract_torch("dense_track", SCOPE, iterator=float("nan"), device="cpu")
 
 
-# 6. the import hint does not send the user to chrom_aliases.tsv, which pymisha does not read
+# 6. the import hint sends the user to the database's chrom_aliases.tsv, as R's, and to gdb_init
+#    (not gdb_reload, which does not read the file again)
 
-def test_alias_hint_does_not_mention_chrom_aliases_file():
+def test_alias_hint_names_the_chrom_aliases_file():
+    from pymisha import _shared
     from pymisha.tracks import _alias_hint
 
     hint = _alias_hint()
-    assert "chrom_aliases.tsv" not in hint
+    assert f"{_shared._GROOT}/chrom_aliases.tsv if present" in hint
+    assert "canonical<TAB>alias<TAB>source" in hint and "gdb_init" in hint
     assert "gdb_reload" not in hint
     assert "chr1 <-> 1" in hint and "rename the chromosomes" in hint

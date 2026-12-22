@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import bisect as _bisect
 import codecs as _codecs
+import collections.abc as _collections_abc
 import contextlib as _contextlib
 import datetime as _datetime
 import os as _os
+import re as _re
+import secrets as _secrets
 import subprocess as _subprocess
 import sys as _sys
 import threading as _threading
 import warnings as _warnings
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
@@ -161,7 +165,9 @@ CONFIG = {
     'model_cache_size': 1 << 30,
     'eval_buf_size': 1000,          # Batch size for expression eval
     'debug': False,                 # Debug prints
-    'progress': True,              # False, True, 'tqdm', 'rich', 'text', or callable
+    # False, True, 'tqdm', 'rich', 'text', or callable(done, total, percent); False shows no progress,
+    # also no "N%..." on stderr (see _config_progress_text)
+    'progress': True,
     'progress_style': 'rich',       # Default when progress=True
     # Parallel writers for the empty-chrom signature-file dispatch inside
     # gtrack_create_sparse on non-indexed DBs. None = follow multitasking
@@ -438,19 +444,39 @@ _GVTRACKS: dict[str, dict[str, dict[str, Any]]] = {}
 def gmax_processes(n=None):
     """Get or set the maximum number of worker processes for parallel operations.
 
+    The value is ``CONFIG['max_processes']``, R misha's ``gmax.processes``
+    option. It defaults to 70% of the cores, at least 1 and at most 32.
     When called without arguments, returns the current value.
-    When called with a positive integer, sets the value and returns it.
+    When called with a positive integer, sets it for the session and returns
+    it; :func:`gwith_config` sets it for a ``with`` block instead.
 
     Parameters
     ----------
     n : int, optional
-        Maximum number of worker processes.  Must be >= 1.
-        ``1`` means single-process (no parallelism).
+        Maximum number of worker processes.  Must be >= 1 (converted with
+        ``int``). ``1`` means single-process (no parallelism).
 
     Returns
     -------
     int
         Current (or newly set) maximum process count.
+
+    Raises
+    ------
+    ValueError
+        If *n* is less than 1.
+
+    See Also
+    --------
+    gwith_config : Set ``CONFIG`` values for a ``with`` block.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> n = pm.gmax_processes()
+    >>> pm.gmax_processes(4)
+    4
+    >>> _ = pm.gmax_processes(n)      # restore
     """
     if n is None:
         return int(CONFIG.get("max_processes", 1))
@@ -575,9 +601,13 @@ def _make_progress_callback(progress, total=None, desc=None):
     return None, None
 
 
-# _progress_context's callback, per thread: the C++ side reads it (thread_progress_cb in
-# pymisha.cpp) when the config it is given has no "_progress_cb"
+# The progress callback of this thread's calls (None for none), set by _thread_progress: the C++
+# side reads it (thread_progress_cb in pymisha.cpp) when the config it is given has no "_progress_cb"
 _progress_state = _threading.local()
+
+# The interval (ms) at which the C++ scans and the processes of multitasking calls report progress,
+# R misha's REPORT_INTERVAL_DELAY (PyMisha::load_options reads it at each call)
+_PROGRESS_INTERVAL_MS = 3000
 
 
 def _thread_progress_cb():
@@ -586,16 +616,39 @@ def _thread_progress_cb():
 
 
 @contextmanager
+def _thread_progress(cb):
+    """The C++ calls of this thread in the block report progress to *cb*, and none when it is None."""
+    st = vars(_progress_state)
+    had, prev = "cb" in st, st.get("cb")
+    _progress_state.cb = cb
+    try:
+        yield
+    finally:
+        if had:
+            _progress_state.cb = prev
+        else:
+            del _progress_state.cb
+
+
+def _config_progress_text() -> bool:
+    """Whether the C++ calls of this thread may report progress as text on stderr ("N%...", as R
+    misha does) where no callback reports it: inside a _thread_progress block, when the block has
+    a callback (a scan that does not reach it prints as before); outside any, when
+    CONFIG['progress'] is on. So progress=False, the call's or CONFIG's, prints nothing.
+    PyMisha::load_options reads it at each call."""
+    st = vars(_progress_state)
+    if "cb" in st:
+        return st["cb"] is not None
+    return bool(CONFIG.get("progress"))
+
+
+@contextmanager
 def _progress_context(progress=None, total=None, desc=None):
     cb, close = _make_progress_callback(progress, total=total, desc=desc)
-    prev = _thread_progress_cb()
-    if cb:
-        _progress_state.cb = cb
     try:
-        yield cb
+        with _thread_progress(cb):
+            yield cb
     finally:
-        if cb:
-            _progress_state.cb = prev
         if close:
             close()
 
@@ -684,40 +737,46 @@ def _clear_track_content_caches() -> None:
 
 
 def _touch_db_cache_dirty(groot: str | None = None) -> None:
-    """Write R misha's ``.db.cache.dirty`` sentinel for *groot*.
+    """Mark the ``.db.cache`` of *groot* dirty, as R misha's ``.gdb.cache_mark_dirty`` does.
 
-    R misha caches its track/interval-set inventory in
-    ``<groot>/.db.cache`` and decides whether that cache is stale purely
-    by checking whether ``<groot>/.db.cache.dirty`` exists (see misha's
-    ``R/db-cache.R``, ``.gdb.cache_is_dirty`` / ``.gdb.cache_mark_dirty``).
-    pymisha writes directly to the database through the C++ layer and
-    never wrote that sentinel, so a track or interval set created in
-    Python stayed invisible to a fresh R ``gsetroot()`` on the same
-    database until someone ran ``gdb.reload(rescan = TRUE)``.
+    R misha keeps the names of a database's tracks and interval sets in
+    ``<groot>/.db.cache`` and reads them from there unless the cache is marked dirty:
+    by a flag file per mark, ``<groot>/.db.cache.dirty.<token>`` (R misha 5.16.0 and
+    later), or by ``<groot>/.db.cache.dirty``, the single flag earlier versions read.
+    This writes both, the second holding the mark's token; the next rescan of the
+    database, by either package, removes them (see misha's ``R/db-cache.R``,
+    ``.gdb.cache_dirty_files`` / ``.gdb.cache_rescan``). pymisha reads the cache only
+    when it is not marked dirty either (``gdb_init``).
 
-    Call this from every pymisha path that creates, removes, or renames
-    a track or interval set. Best-effort: a failure to write the
-    sentinel (e.g. a read-only database) does not raise, mirroring R's
-    own tolerant behavior in ``.gdb.cache_mark_dirty`` - but it does warn,
-    as R does, because the consequence is a sibling R session serving a
-    stale inventory with no other sign that anything went wrong.
+    Call this from every pymisha path that creates, removes, or renames a track or
+    interval set. Best-effort: a failure to write the flag (e.g. a read-only database)
+    does not raise, mirroring R's own tolerant behavior in ``.gdb.cache_mark_dirty`` -
+    but it does warn, as R does, because the consequence is a sibling R session
+    serving a stale inventory with no other sign that anything went wrong.
     """
     if groot is None:
         groot = _GROOT
     if not groot:
         return
+    from .extract import _host_tag
+
+    token = f"{_host_tag()}-{_os.getpid()}-{_secrets.token_hex(8)}"
     dirty_path = _os.path.join(groot, ".db.cache.dirty")
     try:
-        with _with_umask(), open(dirty_path, "w") as fh:
-            fh.write(_datetime.datetime.now().isoformat())
+        with _with_umask(), open(f"{dirty_path}.{token}", "w") as fh:
+            fh.write(_datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f") + "\n")
     except OSError as exc:
         _warnings.warn(
-            f"could not write {dirty_path}: {exc}. An R misha session on this database "
+            f"could not write {dirty_path}.{token}: {exc}. An R misha session on this database "
             "may keep serving a stale track/interval-set list until it runs "
             "gdb.reload(rescan = TRUE).",
             PymishaWarning,
             stacklevel=user_stacklevel(),
         )
+        return
+    # (the flag of earlier versions, best effort, as in R)
+    with _contextlib.suppress(OSError), _with_umask(), open(dirty_path, "w") as fh:
+        fh.write(token + "\n")
 
 
 @_contextlib.contextmanager
@@ -1031,15 +1090,15 @@ def _with_chrom_names(df: _pandas.DataFrame) -> _pandas.DataFrame:
     return out
 
 
-def _with_canonical_chroms(df: _pandas.DataFrame) -> _pandas.DataFrame:
-    """df with its chromosome columns holding the database's names for the
-    chromosomes (an alias, such as "1" for chr1, replaced; a number is a name,
-    as in _chrom_names). A name the database does not know is kept, and all of
-    them with no database."""
+def _with_canonical_chroms(df: _pandas.DataFrame, cols: tuple[str, ...] = _CHROM_COLS) -> _pandas.DataFrame:
+    """df with its chromosome columns (those of *cols* it has) holding the database's
+    names for the chromosomes (an alias, such as "1" for chr1 or one of the database's
+    chrom_aliases.tsv, replaced; a number is a name, as in _chrom_names). A name the
+    database does not know is kept, and all of them with no database."""
     out = df
     if _GROOT is None:
         return _with_chrom_names(df)
-    for col in _CHROM_COLS:
+    for col in cols:
         if col not in df.columns:
             continue
         raw = df[col]
@@ -1501,13 +1560,15 @@ def _check_iterator_intervals(iterator: _pandas.DataFrame) -> None:
     """R's errors for the intervals of a 1D DataFrame iterator (its chromosomes named by the
     database), checked as R's IntervalConverter checks them, the first bad row first: an
     unknown chromosome, start below 0, start not below end, end past the chromosome."""
-    from .intervals import _chrom_sizes_for_2d_verify
+    from .intervals import _add_alias_sizes, _chrom_sizes_for_2d_verify
 
     sizes = _chrom_sizes_for_2d_verify()
     if sizes is None or len(iterator) == 0:
         return
     names = iterator["chrom"].astype(str)
     size = names.map(sizes).to_numpy(dtype=float)
+    if _numpy.isnan(size).any() and _add_alias_sizes(sizes, names[_numpy.isnan(size)].unique()):
+        size = names.map(sizes).to_numpy(dtype=float)
     s = _pandas.to_numeric(iterator["start"], errors="coerce").to_numpy(dtype=float)
     e = _pandas.to_numeric(iterator["end"], errors="coerce").to_numpy(dtype=float)
     unknown = _numpy.isnan(size)
@@ -1894,6 +1955,39 @@ def _names_dir(db: str | None = None) -> str:
     if db is None or (_gwd_is_subdir() and _same_path(db, _gwd_db())):
         return _GWD
     return _os.path.join(db, "tracks")
+
+
+def _name_matcher(pattern: str, *, ignore_case: bool = False, perl: bool = False, fixed: bool = False,
+                  use_bytes: bool = False) -> Callable[[str], bool]:
+    """Whether a name matches *pattern*, as R's ``grepl(pattern, name, ignore.case, perl, fixed,
+    useBytes)``: the pattern is a Python regular expression searched in the name, a dialect close
+    to R's perl = TRUE (so *perl* changes nothing), or with *fixed* a string searched for as it is;
+    with *use_bytes* both are matched as their UTF-8 bytes. With *fixed*, *ignore_case* and *perl*
+    are ignored with a warning, as in R. *perl*, *fixed* and *use_bytes* must be True or False (as
+    keyword arguments of gtrack_ls they once were attribute filters). An invalid regular expression
+    raises re.error."""
+    for arg, value in (("perl", perl), ("fixed", fixed), ("use_bytes", use_bytes)):
+        if not isinstance(value, (bool, _numpy.bool_)):
+            raise TypeError(f"{arg} must be True or False, not {value!r}")
+    if fixed:
+        for arg, value in (("ignore_case", ignore_case), ("perl", perl)):
+            if value:
+                _warnings.warn(f"{arg}=True is ignored with fixed=True", stacklevel=user_stacklevel())
+
+    def as_bytes(text: str) -> bytes:
+        return text.encode("utf-8", "surrogateescape")
+
+    if fixed:
+        if use_bytes:
+            needle = as_bytes(pattern)
+            return lambda name: needle in as_bytes(name)
+        return lambda name: pattern in name
+    flags = _re.IGNORECASE if ignore_case else 0
+    if use_bytes:
+        regex_b = _re.compile(as_bytes(pattern), flags)
+        return lambda name: regex_b.search(as_bytes(name)) is not None
+    regex = _re.compile(pattern, flags)
+    return lambda name: regex.search(name) is not None
 
 
 def _same_path(a: Any, b: Any) -> bool:
@@ -2546,3 +2640,17 @@ def _checked_int64(values: Any, name: str) -> _numpy.ndarray:
     if not valid:
         raise ValueError(f"{name} must contain whole numbers in the int64 range")
     return a.astype(_numpy.int64)
+
+
+def _not_vars(value) -> bool:
+    """Whether a *vars* argument is what R misha's argument order puts in its place (an iterator
+    or a band), not variables: a number, a string, a DataFrame, or anything dict() does not take."""
+    if value is None or isinstance(value, _collections_abc.Mapping):
+        return False
+    if isinstance(value, (str, bytes, int, float, _numpy.number, _pandas.DataFrame)):
+        return True
+    try:
+        dict(value)
+    except (TypeError, ValueError):
+        return True
+    return False

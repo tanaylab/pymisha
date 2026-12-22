@@ -61,39 +61,68 @@ def ggenome_implant(
 
     Takes a reference genome (FASTA file or the current misha database),
     replaces the given intervals with donor sequences, and writes a new
-    FASTA file.  Optionally creates a misha trackdb from the result.
+    FASTA file and its ``.fai`` index (``<output>.fai``).  Optionally
+    creates a misha trackdb from the result.
 
-    The core FASTA read/perturb/write loop runs in C++ with buffered I/O.
+    Every donor sequence must be as long as its interval: an edit never
+    changes the length of a chromosome. Donor sequences are written in
+    upper case. The core FASTA read/perturb/write loop runs in C++ with
+    buffered I/O.
 
     Parameters
     ----------
     intervals : DataFrame
         Genomic intervals to replace.  Must have ``chrom``, ``start``, ``end``
-        columns.
+        columns; ``chrom`` must name records of the reference FASTA (with
+        ``genome_fasta=None``, the database's chromosome names).
     donor : list of str or str
         Donor sequences to implant.  Either:
 
         - A list of DNA strings, one per row in *intervals* (same length).
-        - A misha database root path — sequences will be extracted from that
-          database at the same coordinates.
+        - A misha database root path: sequences are extracted from that
+          database at the same coordinates (it is the active database only
+          for the extraction).
     output : str
-        Path for the output FASTA file.
+        Path for the output FASTA file. Missing parent directories are
+        created.
     genome_fasta : str, optional
         Path to the reference genome FASTA that will be edited.  If ``None``,
-        the current misha database genome is exported to a temporary FASTA.
+        the current misha database genome is exported to a temporary FASTA
+        (:func:`gdb_export_fasta`).
     create_trackdb : bool, default False
-        If True, create a misha trackdb alongside the FASTA.
+        If True, create a misha trackdb from the output FASTA with
+        :func:`gdb_create`. R misha's default is True.
     trackdb_path : str, optional
         Path for the trackdb directory.  Defaults to ``<output_dir>/trackdb``.
+        A directory already there is refused unless *overwrite* is True,
+        which replaces it; one that would hold *output* is refused.
     line_width : int, default 80
         Bases per line in the output FASTA.
     overwrite : bool, default False
-        If True, overwrite an existing output file.
+        If True, overwrite an existing output file, and replace an existing
+        ``trackdb_path``.
 
     Returns
     -------
     str
         Path to the output FASTA file.
+
+    Raises
+    ------
+    ValueError
+        If *intervals* is empty or lacks a column, *line_width* is not a
+        positive integer, the number of donor sequences differs from the
+        number of intervals, a donor sequence is not as long as its
+        interval, a chromosome of *intervals* is not in the reference, or
+        *trackdb_path* would hold *output* (with *create_trackdb* and
+        *overwrite*).
+    TypeError
+        If *donor* is neither a list nor a string.
+    FileExistsError
+        If *overwrite* is False and *output* exists, or, with
+        *create_trackdb*, *trackdb_path* exists or would hold *output*.
+    FileNotFoundError
+        If *genome_fasta* does not exist.
 
     Examples
     --------
@@ -181,6 +210,12 @@ def ggenome_implant(
         raise FileExistsError(
             f"Output file already exists: {output_path}. Use overwrite=True."
         )
+    if create_trackdb:      # checked before anything is written; overwrite=True replaces it
+        tdb_check = _Path(trackdb_path) if trackdb_path is not None else output_path.parent / "trackdb"
+        # the output's own directory, or one above it, is about to exist
+        inside = tdb_check.resolve() in output_path.resolve().parents
+        if (tdb_check.exists() or inside) and not overwrite:
+            raise FileExistsError(f"trackdb_path already exists: {tdb_check}. Use overwrite=True.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_fasta: str | None = None
@@ -233,6 +268,8 @@ def ggenome_implant(
         if trackdb_path is None:
             trackdb_path = str(output_path.parent / "trackdb")
         tdb = _Path(trackdb_path)
+        if tdb.resolve() in output_path.resolve().parents:
+            raise ValueError(f"trackdb_path {tdb} holds the output file {output_path}: give another directory")
         if tdb.exists():
             import shutil
 
@@ -257,9 +294,13 @@ def ggenome_transplant(
     """Transplant sequences from one genome to another at given intervals.
 
     Extracts DNA from *source_genome* at the given *intervals* and implants
-    it into *target_genome*, writing a new FASTA.
+    it into *target_genome*, writing a new FASTA (and ``<output>.fai``).
+    The same coordinates are read in the source and written in the target,
+    so the two genomes must share the chromosome names and coordinates of
+    the intervals.
 
-    This is convenience sugar around :func:`ggenome_implant`.
+    This is convenience sugar around :func:`ggenome_implant`, which also
+    describes the errors.
 
     Parameters
     ----------
@@ -268,17 +309,22 @@ def ggenome_transplant(
     source_genome : str
         Misha database root **or** FASTA path to extract donor sequences from.
         If a misha root, sequences are extracted via ``gseq_extract``.
-        If a FASTA file (ends with ``.fa`` or ``.fasta``), sequences are read
-        directly.
+        If a FASTA file (a file whose name ends with ``.fa``, ``.fasta`` or
+        ``.fna``), it is read whole into memory and the sequences are cut
+        from the records whose names equal the ``chrom`` values; any other
+        path is taken as a misha root.
     output : str
         Output FASTA path.
     target_genome : str, optional
         Path to the reference FASTA that will be edited.  If ``None``, the
         current misha database is used.
     create_trackdb : bool, default False
-        Create a misha trackdb alongside the output FASTA.
+        Create a misha trackdb from the output FASTA, as in
+        :func:`ggenome_implant` (R misha's default is True).
     trackdb_path : str, optional
-        Path for the trackdb directory.
+        Path for the trackdb directory, ``<output_dir>/trackdb`` by default.
+        A directory already there is refused unless *overwrite* is True,
+        as in :func:`ggenome_implant`.
     line_width : int, default 80
         Bases per line in the output FASTA.
     overwrite : bool, default False

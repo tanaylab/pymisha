@@ -1,18 +1,22 @@
+import io
 import os
 import pickle
 import shutil
 import tarfile
+import warnings
 from pathlib import Path
 
+import numpy as np
 import pytest
+from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
 import pymisha.db_create as db_create
 import pymisha.intervals as intervals_mod
 import pymisha.liftover as liftover_mod
+from pymisha._safe_pickle import restricted_loads
 from pymisha.tracks import _validate_track_name
 
-from _dbpath import TESTDB_ROOT
 TEST_DB = TESTDB_ROOT
 
 
@@ -88,6 +92,90 @@ def test_gsynth_load_rejects_unsafe_pickle(tmp_path):
     with pytest.raises(Exception):
         pm.gsynth_load(str(payload_path))
     assert not marker.exists()
+
+
+def _frombuffer_stand_in(buf, dtype, shape, order):
+    raise AssertionError("never called: its name is replaced in the pickle")
+
+
+def _numpy1_pickle(value, module=b"numpy.core.numeric", name=b"_frombuffer"):
+    """*value* pickled as under numpy 1.x: each array as a call of numpy.core.numeric._frombuffer
+    (or of another function named by *module* and *name*)."""
+
+    class _Pickler(pickle.Pickler):
+        def reducer_override(self, obj):
+            if isinstance(obj, np.ndarray):
+                return _frombuffer_stand_in, (obj.tobytes(), obj.dtype, obj.shape, "C")
+            return NotImplemented
+
+    buf = io.BytesIO()
+    _Pickler(buf, protocol=3).dump(value)   # protocol 3 names a function by a GLOBAL text line
+    stand_in = f"c{__name__}\n_frombuffer_stand_in\n".encode()
+    assert stand_in in buf.getvalue()
+    return buf.getvalue().replace(stand_in, b"c" + module + b"\n" + name + b"\n")
+
+
+def test_numpy1_array_pickle_is_read():
+    value = {"a": np.arange(4.0), "b": np.array([[1, 2], [3, 4]], dtype=np.int32)}
+    data = _numpy1_pickle(value)
+    assert b"numpy.core.numeric" in data
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")   # not through numpy 2's deprecated numpy.core
+        got = restricted_loads(data)
+    np.testing.assert_array_equal(got["a"], value["a"])
+    np.testing.assert_array_equal(got["b"], value["b"])
+    assert got["b"].dtype == np.int32
+
+
+def test_numpy2_array_pickle_is_read():
+    value = np.arange(5.0)
+    data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    np.testing.assert_array_equal(restricted_loads(data), value)
+    data = _numpy1_pickle(value, module=b"numpy._core.numeric")
+    np.testing.assert_array_equal(restricted_loads(data), value)
+
+
+@pytest.mark.parametrize("module,name", [
+    (b"numpy.core.numeric", b"ones"),
+    (b"numpy.core.multiarray", b"_frombuffer"),
+    (b"numpy._core.numeric", b"fromstring"),
+])
+def test_other_numpy_globals_stay_refused(module, name):
+    with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+        restricted_loads(_numpy1_pickle(np.arange(3.0), module=module, name=name))
+
+
+def test_gtrack_var_get_reads_numpy1_pickle(tmp_path):
+    root = _copy_db(tmp_path)
+    try:
+        pm.gdb_init(str(root))
+        var_dir = _track_var_dir("dense_track")
+        var_dir.mkdir(parents=True, exist_ok=True)
+        (var_dir / "np1").write_bytes(_numpy1_pickle({"x": np.arange(3.0)}))
+        np.testing.assert_array_equal(pm.gtrack_var_get("dense_track", "np1")["x"], np.arange(3.0))
+    finally:
+        pm.gdb_init(str(TEST_DB))
+
+
+@pytest.mark.skipif(np.lib.NumpyVersion(np.__version__) >= "2.0.0", reason="numpy 1.x pickles")
+def test_gtrack_var_set_array_under_numpy1(tmp_path):
+    root = _copy_db(tmp_path)
+    try:
+        pm.gdb_init(str(root))
+        pm.gtrack_var_set("dense_track", "arr", np.arange(3.0))
+        np.testing.assert_array_equal(pm.gtrack_var_get("dense_track", "arr"), np.arange(3.0))
+    finally:
+        pm.gdb_init(str(TEST_DB))
+
+
+def test_gsynth_load_reads_numpy1_pickle(tmp_path):
+    model = pm.gsynth_train(k=2)
+    path = tmp_path / "model.pkl"
+    path.write_bytes(_numpy1_pickle(model))
+    got = pm.gsynth_load(str(path))
+    assert got.total_kmers == model.total_kmers
+    np.testing.assert_array_equal(got.model_data["cdf"][0], model.model_data["cdf"][0])
+    np.testing.assert_array_equal(got.model_data["counts"][0], model.model_data["counts"][0])
 
 
 def test_expression_eval_blocks_object_traversal():

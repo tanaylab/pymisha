@@ -2,9 +2,11 @@
 track that was created again, changed or removed since is read as it is now."""
 
 import os
+import subprocess
 import sys
 import time
 
+import _pymisha
 import numpy as np
 import pandas as pd
 import pytest
@@ -162,3 +164,147 @@ def test_kept_files_are_read_in_forked_processes(db, monkeypatch):
     monkeypatch.setitem(pm.CONFIG, "min_scope4process", 100)
     for _ in range(2):
         pd.testing.assert_frame_equal(pm.gextract(["d", "e", "d + e"], pm.gintervals_all(), iterator=BIN), one)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/self/maps")
+def test_an_idle_session_lets_go_of_the_kept_files(db):
+    """A kept mapping holds its file open, which on NFS keeps another process from removing the
+    track: an idle session drops them."""
+    _create("d", 1)
+    chr1 = db / "tracks" / "d.track" / "chr1"
+    time.sleep(2.1)     # files just written are read anew at every call
+    old = _pymisha.pm_test_set_mmap_idle(1)
+    try:
+        assert (_read() == 1).all()
+        assert _times_mapped(chr1) == 1
+        deadline = time.monotonic() + 10
+        while _times_mapped(chr1) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert _times_mapped(chr1) == 0
+        assert (_read() == 1).all()     # read again, and kept again
+        assert _times_mapped(chr1) == 1
+    finally:
+        _pymisha.pm_test_set_mmap_idle(old)
+
+
+def _python(script, *args):
+    """Run script in a fresh interpreter that imports this pymisha."""
+    pkg_root = os.path.dirname(os.path.dirname(pm.__file__))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [pkg_root, os.environ.get("PYTHONPATH")]))}
+    out = subprocess.run([sys.executable, "-W", "ignore", "-c", script, *map(str, args)], capture_output=True,
+                         text=True, timeout=120, env=env)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return out.stdout.strip()
+
+
+_PRELUDE = """
+import os, signal, sys, time
+import _pymisha, pymisha as pm
+db = sys.argv[1]
+pm.gdb_init(db)
+pm.CONFIG.update(multitasking=False, progress=False)
+iv = pm.gintervals_all()
+f = os.path.realpath(os.path.join(db, "tracks", "d.track", "chr1"))
+def mapped(pid="self"):
+    with open(f"/proc/{pid}/maps") as m:
+        return sum(line.rstrip("\\n").endswith(f) for line in m)
+_pymisha.pm_test_set_mmap_idle(1)
+"""
+
+
+@pytest.fixture
+def two_tracks(db):
+    _create("d", 1)
+    _create("e", 2)
+    time.sleep(2.1)     # files just written are mapped again at every call
+    return db
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/self/maps")
+def test_a_busy_session_drops_a_track_it_no_longer_reads(two_tracks):
+    """The idle spell is a file's, not the session's: reading other tracks does not keep it."""
+    out = _python(_PRELUDE + """
+pm.gextract("d", iv, iterator=50)
+first = mapped()
+t0 = time.monotonic()
+while time.monotonic() - t0 < 5:
+    pm.gextract("e", iv, iterator=50)
+    time.sleep(0.4)
+print(first, mapped())
+""", two_tracks)
+    assert out == "1 0", f"d's chr1 mapped after its read, then after 5 s of reading e only: {out}"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/<pid>/maps")
+def test_a_forked_child_starts_with_no_kept_files(two_tracks):
+    """A child that reads nothing (a pool worker) would keep the inherited files for its whole
+    life; one that reads keeps its own, and drops them once idle."""
+    out = _python(_PRELUDE + """
+pm.gextract("d", iv, iterator=50)
+pid = os.fork()
+if pid == 0:
+    idle = mapped()
+    pm.gextract("d", iv, iterator=50)
+    read = mapped()
+    time.sleep(3.5)                 # idle spell 1 s, the thread polls once a second
+    os._exit(100 * idle + 10 * read + mapped())
+print(mapped(), os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+""", two_tracks)
+    assert out == "1 10", f"parent mapped, child (before a read, after it, idle): {out}"
+
+
+def test_a_fork_while_the_kept_files_are_locked_does_not_deadlock_the_child(two_tracks):
+    """A fork holds the lock of the kept files across, so the child does not inherit it held by a
+    thread it does not have."""
+    out = _python(_PRELUDE + """
+pm.gextract("d", iv, iterator=50)
+for _ in range(5):
+    _pymisha.pm_test_kept_mmaps(300)        # a thread holds the lock for 300 ms
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(10)                    # a deadlocked child dies, and the test fails, in 10 s
+        pm.gextract("d", iv, iterator=50)   # takes the lock
+        os._exit(0)
+    if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]):
+        sys.exit("a child failed")
+print("ok")
+""", two_tracks)
+    assert out == "ok"
+
+
+def test_a_file_read_within_its_idle_spell_stays_kept(two_tracks):
+    """Each read restarts a file's idle spell: a file read every 0.3 s, with a spell of 2 s, is never
+    dropped."""
+    out = _python(_PRELUDE + """
+_pymisha.pm_test_set_mmap_idle(2)
+pm.gextract("d", iv, iterator=50)
+kept = []
+t0 = time.monotonic()
+while time.monotonic() - t0 < 7:
+    time.sleep(0.3)
+    kept.append(_pymisha.pm_test_kept_mmaps())    # before the read: dropped since the last one?
+    pm.gextract("d", iv, iterator=50)
+print(min(kept), max(kept))
+""", two_tracks)
+    assert out == "2 2", f"(fewest, most) kept files of d sampled before each read: {out}"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/self/task")
+def test_the_dropping_thread_blocks_every_signal(two_tracks):
+    """The thread the first read starts blocks the signals a session gets: they go to the thread
+    that runs Python."""
+    out = _python(_PRELUDE + """
+def tasks():
+    res = {}
+    for t in os.listdir("/proc/self/task"):
+        with open(f"/proc/self/task/{t}/status") as f:
+            st = f.read()
+        res[t] = int(st.split("SigBlk:")[1].split()[0], 16)
+    return res
+before = tasks()
+pm.gextract("d", iv, iterator=50)
+new = [blk for t, blk in tasks().items() if t not in before]
+need = [signal.SIGINT, signal.SIGTERM, signal.SIGALRM, signal.SIGCHLD, signal.SIGHUP, signal.SIGUSR1]
+print(len(new), all(blk >> (s - 1) & 1 for blk in new for s in need))
+""", two_tracks)
+    assert out == "1 True", f"(new threads, all of them block the signals): {out}"

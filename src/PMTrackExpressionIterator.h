@@ -69,6 +69,11 @@ public:
     // Moves k intervals forward, as k calls of next() would; 1 <= k <= get_end_bin() - get_cur_bin().
     void advance(int64_t k);
 
+    // The parts of the scope intervals that the next num_bins intervals lie in, from the current one
+    // on, in the order next() reaches them (the last one may reach further), into pieces; the
+    // iterator does not move. Not for an interval-relative iterator.
+    void upcoming(int64_t num_bins, std::vector<GInterval> &pieces) const;
+
 private:
     std::vector<GInterval> m_intervals;
     int64_t m_bin_size;

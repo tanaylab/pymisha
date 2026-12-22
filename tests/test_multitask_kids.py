@@ -83,7 +83,7 @@ def _run(call, multitask, **cfg):
     16 GB host, which then runs the call in one process."""
     saved = dict(pm.CONFIG)
     cfg = {"max_data_size": 10_000_000, "max_processes": 8, "min_scope4process": 0, **cfg}
-    pm.CONFIG.update(multitasking=multitask, progress=False, **cfg)
+    pm.CONFIG.update({"multitasking": multitask, "progress": False, **cfg})
     try:
         before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt
         res = call()
@@ -386,6 +386,56 @@ def test_a_multitasked_call_reports_its_progress(db, name):
                          multitask)
         assert forked == multitask
         assert calls and calls[-1][2] == 100 and calls[-1][0] == calls[-1][1], calls
+
+
+@pytest.fixture
+def quick_progress(monkeypatch):
+    # progress is reported every 3 s, as R misha does it; every millisecond here, so that a scan of
+    # the test database reports it too
+    monkeypatch.setattr(_shared, "_PROGRESS_INTERVAL_MS", 1)
+
+
+def _create_twice(name):
+    for _ in range(2):   # the second call replaces the first one's track
+        if pm.gtrack_exists(name):
+            pm.gtrack_rm(name, force=True)
+        pm.gtrack_create(name, "", "dense * 2", iterator=1)
+    pm.gtrack_rm(name, force=True)
+
+
+TEXT_PROGRESS = re.compile(r"\d+%\.\.\.")
+
+
+@pytest.mark.parametrize("multitask", [False, True])
+def test_progress_false_prints_nothing(db, capfd, quick_progress, multitask):
+    # progress=False, CONFIG's or the call's, printed "N%..." on stderr all the same: the C++ scan
+    # in one process, and the parent of the processes of a multitasked call, when no callback took
+    # the progress
+    capfd.readouterr()
+    # a call without a progress argument reports its progress as text, as R misha does
+    _, forked = _run(lambda: _create_twice("mt_progress_text"), multitask, progress=True)
+    assert forked == multitask
+    err = capfd.readouterr().err
+    assert TEXT_PROGRESS.search(err) and "100%" in err, err
+    _, forked = _run(lambda: _create_twice("mt_progress_off"), multitask, progress=False)
+    assert forked == multitask
+    _, forked = _run(lambda: pm.gsummary("dense * 2", pm.gintervals_all(), iterator=1, progress=False),
+                     multitask, progress=True)
+    assert forked == multitask
+    assert "%" not in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("multitask", [False, True])
+def test_a_progress_callback_takes_the_whole_progress(db, capfd, quick_progress, multitask):
+    # Where a callback took the progress, a scan in one process still printed its "100%" on stderr
+    calls = []
+    capfd.readouterr()
+    _, forked = _run(lambda: pm.gsummary("dense * 2", pm.gintervals_all(), iterator=1,
+                                         progress=lambda done, total, pct: calls.append(pct)),
+                     multitask, progress=True)
+    assert forked == multitask
+    assert calls and calls[-1] == 100    # how many reports come before it depends on the load
+    assert "%" not in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("value", [8.0, 8.7, np.int64(8), np.float32(8)])

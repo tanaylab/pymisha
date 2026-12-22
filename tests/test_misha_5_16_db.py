@@ -514,7 +514,7 @@ def test_copy_that_fails_after_another_session_rescanned_leaves_the_cache_dirty(
 
 
 def test_copy_that_succeeds_leaves_r_to_rescan(tmp_path):  # R :385
-    # (pymisha writes no .db.cache: R sessions rescan after any pymisha write)
+    # (pymisha does not add the name to .db.cache: it marks the cache dirty, and R sessions rescan)
     db = review_db(tmp_path)
     sparse("orig", pm.gintervals("chr1", 0, 10), [42])
     sparse("src", pm.gintervals("chr1", 100, 110), [7])

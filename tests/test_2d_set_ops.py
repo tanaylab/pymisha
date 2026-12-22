@@ -405,3 +405,22 @@ class TestCombined2D:
         row = result.iloc[0]
         assert row['start1'] == 1200
         assert row['end1'] == 1800
+
+    def test_intervals_set_names(self):
+        """As R and the 1D functions, an intervals set name is accepted in place of a
+        DataFrame (it raised AttributeError); a name that is no set raises a clear error."""
+        iv1 = pm.gintervals_2d("chr1", 0, 1000, "chr2", 0, 1000)
+        iv2 = pm.gintervals_2d("chr1", 500, 1500, "chr2", 500, 1500)
+        try:
+            pm.gintervals_save(iv1, "tmp_2d_set_ops_a")
+            pm.gintervals_save(iv2, "tmp_2d_set_ops_b")
+            for f in (pm.gintervals_2d_intersect, pm.gintervals_2d_union):
+                expected = f(iv1, iv2)
+                pd.testing.assert_frame_equal(f("tmp_2d_set_ops_a", "tmp_2d_set_ops_b"), expected)
+                pd.testing.assert_frame_equal(f(iv1, "tmp_2d_set_ops_b"), expected)
+                pd.testing.assert_frame_equal(f("tmp_2d_set_ops_a", iv2), expected)
+                with pytest.raises(ValueError, match="does not exist"):
+                    f("tmp_2d_set_ops_none", iv2)
+        finally:
+            pm.gintervals_rm("tmp_2d_set_ops_a", force=True)
+            pm.gintervals_rm("tmp_2d_set_ops_b", force=True)

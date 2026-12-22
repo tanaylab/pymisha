@@ -132,6 +132,11 @@ def gdb_install_intervals(
 ) -> dict:
     """Install annotation interval sets into an existing groot.
 
+    For a ``ucsc-hub`` or ``ncbi`` source, the other names of the contigs
+    (the source's alias table, mapped to the groot's names) are added to
+    ``<groot>/chrom_aliases.tsv`` and the groot is opened again, so they name
+    its chromosomes, as R misha does. Rows the file has already are kept.
+
     Parameters
     ----------
     groot : str
@@ -236,7 +241,13 @@ def gdb_install_intervals(
 
     import pymisha as pm
 
-    from ._chrom_alias import _resolve_chrom_alias
+    from ._chrom_alias import (
+        _build_translator,
+        _chrom_aliases_tsv_frame,
+        _identity_translator,
+        _merge_chrom_aliases_tsv,
+        _resolve_alias_frame,
+    )
     from ._install_sets import (
         _fetch_blacklist,
         _install_blacklist,
@@ -324,13 +335,22 @@ def gdb_install_intervals(
         groot_lengths = chrom_sizes["length"].tolist()
 
     # 8. Build the chrom-name translator.
-    translator = _resolve_chrom_alias(
-        assets.get("chrom_alias"),
+    alias_df = assets.get("chrom_alias")
+    frame = _resolve_alias_frame(
+        alias_df,
         groot_chroms,
         groot_lengths,
         min_coverage=min_coverage,
         match_by_length=match_by_length,
     )
+    translator = _identity_translator(groot_chroms) if frame is None else _build_translator(*frame)
+
+    # The aliases go to <groot>/chrom_aliases.tsv, which the database is then reloaded to
+    # read, as R does for the sources whose fetcher gives an alias table (not ucsc there)
+    if (src in ("ucsc-hub", "ncbi") and frame is not None and alias_df is not None and not alias_df.empty
+            and Path(groot).is_dir()):
+        _merge_chrom_aliases_tsv(groot, *_chrom_aliases_tsv_frame(alias_df, frame, match_by_length))
+        pm.gdb_init(str(groot))
 
     # 9. Per-set installation.
     gene_set_map = dict(gene_sets) if gene_sets is not None else {
@@ -569,7 +589,11 @@ def gdb_build_genome(
       bundled registry maps hg19, hg38, mm9, mm10, mm39, rn6, rn7, dm6,
       ce11, sacCer3 and danRer11 to this backend.
     - ``ucsc-hub``: the ``<accession>.fa.gz`` of a UCSC GenArk hub.
-    - ``ncbi``: the genome FASTA from NCBI Datasets.
+    - ``ncbi``: the genome FASTA from NCBI Datasets, its contigs named by
+      their accessions; the other names of the sequence report (GenBank
+      accession, chromosome name, UCSC-style name) are written to
+      ``<path>/chrom_aliases.tsv``, as R misha does, so they name the
+      chromosomes too.
     - ``s3``: a prebuilt database archive, as ``gdb_create_genome``.
     - ``manual``: an inline FASTA; ``local``: copies an existing groot.
 

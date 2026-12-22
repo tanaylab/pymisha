@@ -448,6 +448,26 @@ class TestGintervalsAnnotate:
         )
         assert result["remark"].iloc[0] == "new_value"
 
+    def test_intervals_set_out_saves_the_annotated_intervals(self):
+        """As R: intervals_set_out saves the annotated intervals, sorted by chromosome, and
+        returns None (it saved the neighbors table and returned NaN annotations)."""
+        intervs = pd.DataFrame({"chrom": ["chr1", "chr2", "chr1"], "start": [1000, 100, 5000],
+                                "end": [1100, 200, 5050]})
+        ann = pm.gintervals(["chr1", "chr1", "chr2"], [900, 5400, 150], [950, 5500, 160])
+        ann["remark"] = ["a", "b", "c"]
+        try:
+            assert pm.gintervals_annotate(intervs, ann, intervals_set_out="tmp_annotate_out") is None
+            saved = pm.gintervals_load("tmp_annotate_out")
+            assert list(saved.columns) == ["chrom", "start", "end", "remark", "dist"]
+            assert saved["chrom"].astype(str).tolist() == ["chr1", "chr1", "chr2"]
+            assert saved["start"].tolist() == [1000, 5000, 100]
+            assert saved["remark"].tolist() == ["a", "b", "c"]
+            assert saved["dist"].tolist() == [50.0, 350.0, 0.0]
+            with pytest.raises(ValueError, match="already exists"):
+                pm.gintervals_annotate(intervs, ann, intervals_set_out="tmp_annotate_out")
+        finally:
+            pm.gintervals_rm("tmp_annotate_out", force=True)
+
 
 # ---------------------------------------------------------------------------
 # gintervals_normalize

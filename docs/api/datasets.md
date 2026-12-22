@@ -26,3 +26,8 @@ Functions for loading, saving, and managing named datasets within the genomic da
     options:
       show_root_heading: true
       heading_level: 3
+
+::: pymisha.gdataset_example_path
+    options:
+      show_root_heading: true
+      heading_level: 3

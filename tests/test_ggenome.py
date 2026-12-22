@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
 
-from _dbpath import TESTDB_ROOT
 TEST_DB = TESTDB_ROOT
 
 
@@ -140,6 +140,31 @@ class TestGgenomeImplant:
         chroms_order = list(seqs.keys())
         assert chroms_order == ["chrB", "chrA"]
         assert seqs["chrA"] == "TTCC"
+
+    def test_implant_keeps_an_existing_trackdb_path_without_overwrite(self, tmp_path):
+        ref_fasta = tmp_path / "ref.fa"
+        ref_fasta.write_text(">chrA\nAAAAAAAA\n")
+        intervals = pd.DataFrame({"chrom": ["chrA"], "start": [0], "end": [4]})
+        tdb = tmp_path / "tdb"
+        tdb.mkdir()
+        (tdb / "precious").write_text("data")
+        with pytest.raises(FileExistsError, match="trackdb_path already exists"):
+            pm.ggenome_implant(intervals, ["TTTT"], str(tmp_path / "out.fa"), genome_fasta=str(ref_fasta),
+                               create_trackdb=True, trackdb_path=str(tdb))
+        assert (tdb / "precious").read_text() == "data" and not (tmp_path / "out.fa").exists()
+
+    def test_implant_refuses_a_trackdb_path_that_holds_the_output(self, tmp_path):
+        ref_fasta = tmp_path / "ref.fa"
+        ref_fasta.write_text(">chrA\nAAAAAAAA\n")
+        intervals = pd.DataFrame({"chrom": ["chrA"], "start": [0], "end": [4]})
+        newdb = tmp_path / "newdb"
+        with pytest.raises(FileExistsError):
+            pm.ggenome_implant(intervals, ["TTTT"], str(newdb / "genome.fa"), genome_fasta=str(ref_fasta),
+                               create_trackdb=True, trackdb_path=str(newdb))
+        with pytest.raises(ValueError, match="holds the output file"):
+            pm.ggenome_implant(intervals, ["TTTT"], str(newdb / "genome.fa"), genome_fasta=str(ref_fasta),
+                               create_trackdb=True, trackdb_path=str(newdb), overwrite=True)
+        assert (newdb / "genome.fa").exists()
 
     def test_implant_creates_trackdb(self, tmp_path):
         """create_trackdb=True should produce a working misha database."""

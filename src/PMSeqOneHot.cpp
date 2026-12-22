@@ -2,6 +2,7 @@
 // the sequence store, and of byte strings, for gseq_onehot and gextract_windows. The encoding
 // itself is in SeqOneHot.h, shared verbatim with R misha (src/GenomeSeqOneHot.cpp there).
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -11,6 +12,7 @@
 #include "pymisha.h"
 #include "PMDb.h"
 #include "GenomeSeqFetch.h"
+#include "ReadAhead.h"
 #include "SeqOneHot.h"
 
 using namespace std;
@@ -107,11 +109,30 @@ PyObject *pm_seq_onehot(PyObject *self, PyObject *args)
 		GenomeSeqFetch seqfetch;
 		seqfetch.set_seqdir(g_pmdb->groot() + "/seq");
 
+		// The windows are encoded a part at a time, of at most ReadAhead::buffer_bytes() of sequence, and
+		// the reads of a part are asked for ahead (ReadAhead.h)
+		const bool read_ahead = ReadAhead::enabled();
+		const uint64_t part_bytes = ReadAhead::buffer_bytes();
+		int64_t part = std::max<int64_t>(num, 1);
+		if (read_ahead)
+			part = std::max<int64_t>(1, (int64_t)part_bytes / std::max<int64_t>(width, 1));
+		vector<GInterval> ahead;
 		seqonehot::Strides s = { 4 * width, width, 1 };
 		auto interrupt = []() { check_interrupt(); };
-		dispatch(out, [&](auto *data) {
-			seqonehot::encode_windows(seqfetch, chromkey, chromids.data(), start, rc, num, width, 0, data, s, interrupt);
-		});
+		for (int64_t first = 0; first < num; first += part) {
+			const int64_t n = std::min(part, num - first);
+			if (read_ahead) {
+				ahead.clear();
+				for (int64_t i = first; i < first + n; ++i)
+					ahead.emplace_back(chromids[i], start[i], start[i] + width, 0);
+				uint64_t budget = part_bytes;
+				seqfetch.ask_read_ahead(ahead.data(), ahead.size(), chromkey, budget);
+			}
+			dispatch(out, [&](auto *data) {
+				seqonehot::encode_windows(seqfetch, chromkey, chromids.data() + first, start + first, rc + first, n, width,
+				                          first, data, s, interrupt);
+			});
+		}
 
 		Py_RETURN_NONE;
 	} catch (TGLException &e) {

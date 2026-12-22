@@ -22,12 +22,32 @@ Functions for creating, importing, modifying, and managing genomic tracks, inclu
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gtrack_path
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_prefetch
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_dbs
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gtrack_create
     options:
       show_root_heading: true
       heading_level: 3
 
 ::: pymisha.gtrack_create_dense
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_create_dense_direct
     options:
       show_root_heading: true
       heading_level: 3
@@ -63,10 +83,21 @@ Functions for creating, importing, modifying, and managing genomic tracks, inclu
       heading_level: 3
 
 ::: pymisha.gtrack_import_parquet
+    options:
+      show_root_heading: true
+      heading_level: 3
 
 ::: pymisha.gtrack_writer
+    options:
+      show_root_heading: true
+      heading_level: 3
 
 ::: pymisha.gtrack_create_from_model
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_create_from_model_finish
     options:
       show_root_heading: true
       heading_level: 3
@@ -126,6 +157,16 @@ Functions for creating, importing, modifying, and managing genomic tracks, inclu
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gtrack_2d_get_insu_doms
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_2d_get_insu_borders
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gtrack_create_pwm_energy
     options:
       show_root_heading: true
@@ -141,6 +182,11 @@ and as the source of value / slice virtual tracks. Use `gtrack_array_extract`
 to dump the full multi-column matrix.
 
 ::: pymisha.gtrack_array_create
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_array_import
     options:
       show_root_heading: true
       heading_level: 3

@@ -140,6 +140,32 @@ void PMFixedBinIterator::advance(int64_t k)
     next();
 }
 
+void PMFixedBinIterator::upcoming(int64_t num_bins, std::vector<GInterval> &pieces) const
+{
+    pieces.clear();
+    if (m_isend || m_interval_relative)
+        return;
+
+    int64_t cur = m_cur_bin;
+    int64_t end = m_end_bin;
+    size_t idx = m_cur_interv_idx;
+    const GInterval *scope = &m_last_scope_interval;
+    while (num_bins > 0) {
+        const int64_t n = std::min(end - cur, num_bins);
+        if (n > 0) {
+            GInterval piece = *scope;
+            piece.start = std::max(cur * m_bin_size, scope->start);
+            piece.end = std::min((cur + n) * m_bin_size, scope->end);
+            pieces.push_back(piece);
+            num_bins -= n;
+        }
+        if (++idx >= m_intervals.size())
+            break;
+        scope = &m_intervals[idx];
+        cur = (int64_t)(scope->start / (double)m_bin_size);
+        end = (int64_t)ceil(scope->end / (double)m_bin_size);
+    }
+}
 
 // ========================= PMIntervalsIterator =========================
 

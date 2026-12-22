@@ -1,8 +1,10 @@
 import glob
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
 
 src_files = sorted(glob.glob('src/*.cpp'))
 
@@ -48,7 +50,44 @@ elif os.environ.get('PYMISHA_ASSERTS'):
 else:
     compile_args += ['-O2']
 
+
+
+class ParallelBuildExt(build_ext):
+    """Compile the sources of an extension in parallel.
+
+    setuptools' ``-j`` builds separate extensions in parallel, and _pymisha is one
+    extension of some 80 sources, so on its own it compiles them one at a time. Here
+    ``-j N`` is the number of compilers run at once (``-j 1``: one at a time); without
+    it, the CPUs this process may run on, at most 16.
+    """
+
+    def build_extensions(self):
+        jobs = self.parallel
+        if not isinstance(jobs, int) or isinstance(jobs, bool):
+            # the CPUs this process may run on (a batch job's share), not the machine's
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+            jobs = min(cpus or 1, 16)
+        one_by_one = self.compiler.compile
+
+        def compile(sources, *args, **kwargs):
+            if jobs <= 1 or len(sources) <= 1:
+                return one_by_one(sources, *args, **kwargs)
+            objects = one_by_one(sources[:1], *args, **kwargs)  # creates the build directories
+            pool = ThreadPoolExecutor(jobs)
+            try:
+                futures = [pool.submit(one_by_one, [src], *args, **kwargs) for src in sources[1:]]
+                for future in futures:      # in order, for the link
+                    objects += future.result()
+            finally:    # a failed compile cancels those not started yet
+                pool.shutdown(cancel_futures=True)
+            return objects
+
+        self.compiler.compile = compile
+        super().build_extensions()
+
+
 setup(
+    cmdclass={'build_ext': ParallelBuildExt},
     ext_modules=[
         Extension('_pymisha',
             sources=src_files,

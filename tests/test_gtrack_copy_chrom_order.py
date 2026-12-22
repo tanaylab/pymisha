@@ -215,8 +215,8 @@ def test_copy_per_pair_2d_between_prefixed_and_unprefixed_names(tmp_path):
 
 def test_overwriting_copy_into_an_unloaded_db(tmp_path):
     """R: gtrack.copy with overwrite = TRUE into an unloaded database leaves the session's
-    tracks out of its cache (pymisha keeps no .db.cache: the database lists only its own
-    tracks)."""
+    tracks out of its cache (pymisha writes in .db.cache only what a scan of the database's own
+    tracks/ finds)."""
     src = unsorted_db(tmp_path / "src")
     dest = unsorted_db(tmp_path / "dest")
     pm.gdb_init(src)

@@ -125,6 +125,8 @@ pm.gtrack_2d_import_contacts("hic.cell_a", "Cell A Hi-C contacts",
 
 For pre-scored rectangle outputs (shaman `.score` files), `contacts=` accepts a list of file paths.
 
+`contacts=` also takes 4DN `.pairs` files (plain, gzipped or bgzipped, as pairtools and the 4DN portal write them), read directly: each line is one contact of value 1 at (pos1 - 1, pos2 - 1), and `min_mapq=30` keeps the lines whose `mapq1` and `mapq2` are both at least 30.
+
 **`gtrack_2d_create` for sparse rectangles from Python.**
 
 ```python
@@ -472,7 +474,8 @@ ds = ml.WindowDataset({"peak": peaks, "neg": neg}, tracks={"atac": "atac_sum"},
                       width=2048, binsize=32, batch_size=64, shuffle=True, split=split)
 x, y, meta = ds[0]      # one item = one batch: x (64, 4, 2048) uint8, y (64, T, 64) float32, meta DataFrame
 ds.set_epoch(3)         # order of the windows = f(seed, epoch); same batches in any process
-ds.spec.to_json("run/data_spec.json")
+ds.spec.to_json("run/data_spec.json")   # records the definitions of the virtual tracks too
+ds = ml.WindowDataset.from_spec("run/data_spec.json", windows)   # creates them and rebuilds the dataset
 
 loader = ml.torch_loader(ds, num_workers=4)   # DataLoader(batch_size=None), forked workers
 for x, y, meta in loader: ...
@@ -484,21 +487,24 @@ for x, y, meta in loader: ...
 | `pm.gsample_tiles(width, stride, chroms, exclude, max_n_frac)` | intervals | Whole windows from 0; `max_n_frac` reads every tile's sequence (hg38: 16,607 tiles of 524 kb in about 40 s, 1.43M tiles of 2 kb in 14 s). |
 | `pm.gsample_random(n, width, chroms, exclude, seed)` | intervals | `gintervals_random` up to the chromosome ends, seeded on any genome. |
 | `pm.gsample_matched(intervals, n_per, match="gc", bins, chroms, exclude, seed)` | intervals + `gc` | Equal-width input; background does not overlap the input. hg38, 10,000 windows of 2 kb: 1.5 s. |
-| `ml.WindowDataset(intervals, tracks, width, binsize, signal_width, batch_size, shuffle, seed, drop_last, prefetch, split)` | `ds[i] -> (x, y, meta)` | `ds.intervals`, `ds.dropped`, `ds.spec`, `len(ds)` batches. |
+| `ml.WindowDataset(intervals, tracks, width, binsize, signal_width, batch_size, shuffle, seed, drop_last, prefetch, split, *, targets, samples_per_region, pad, shift_max, reverse_complement, strand_pairs, shift_tracks, rank, world_size)` | `ds[i] -> (x, y, meta)` | `ds.intervals`, `ds.dropped`, `ds.spec`, `len(ds)` batches. `ml.WindowDataset.from_spec(spec, intervals, **overrides)` rebuilds one from a saved spec. |
 | `ml.torch_loader(ds, num_workers, **kw)` | `torch.utils.data.DataLoader` | Tensors for `x`, `y`; `meta` stays a DataFrame. |
 
 Things to know:
 
 - **Windows are snapped to the bin grid.** With tracks, each window's centre moves left by less than `binsize` so the signal window starts on a multiple of `binsize` (sequence window moves with it). `meta[["chrom", "start", "end"]]` is what was read; `pm.gextract_windows(meta[["chrom","start","end"]], ...)` reproduces the batch.
 - **Off-chromosome windows are dropped at construction** (`ds.dropped`), not per batch, so every batch but the last is full.
-- **No augmentation**: no random reverse complement, shift or variants. Do it on the batch. Strand -1 rows are reverse complemented as in `gextract_windows`.
+- **Augmentation is the dataset's**: `samples_per_region` (random crops of each region each epoch), `shift_max` (the sequence moves, the signal stays), `reverse_complement` (half the windows flipped), `pad` (keep chromosome overhangs: zero bases, NaN bins). The draws are f(seed, epoch, window), the same in every worker; call `set_epoch`. Variants are not applied. Strand -1 rows are reverse complemented as in `gextract_windows`, and with every flip the two tracks of each `strand_pairs` pair are swapped.
+- **A bin size per track**: `binsize={"atac": 32, "cage": 1}` reads each track at its own bin size and `y` is then a dict of one array per bin size (`y[32]`, `y[1]`); `shift_tracks` names the tracks whose signal window moves with the sequence shift, for labels that follow the bases.
+- **Several ranks**: `rank=`/`world_size=` give each process of a data-parallel run a disjoint share of each epoch, the whole epoch between them; `drop_last=True` where the ranks must have the same number of batches.
 - **Multitasking is turned off around each extraction** by the dataset itself (and restored), so it is safe in any fork pool; `torch_loader` workers also set it off.
 - **Order with workers**: batches are the same for any `num_workers`, their order is not (batches of one `prefetch` group stay in one worker). `num_workers=0` gives the plain order.
 - **`set_epoch` before iterating; no `persistent_workers=True`** (workers are forked per pass and would keep the old epoch).
 - **`gdb_init` and `gvtrack_create` before `torch_loader`**: workers inherit them by fork. Expressions cannot use Python variables of the caller.
-- **Cold files dominate the first epoch on NFS**: about 20 ms per window and track until the track files are in the page cache. Pre-read them (`cat <track>.track/chr* > /dev/null`) or work from a local `pm.gdb_subset`.
+- **Cold files dominate the first epoch on NFS**: each batch asks the kernel for all its pages at once (about 2 ms per window and track in one process, 13 ms without), but an epoch over many windows is faster after `pm.gtrack_prefetch(tracks)` (or `pm.gtrack_prefetch(tracks, pm.gintervals(split.train))`), or from a local `pm.gdb_subset`. hg38, 5 tracks of 400 MB not read lately, 16,384 windows, 16 workers: epoch 17 s, or 4 s prefetch + 2 s epoch.
 - hg38, 2 kb, 5 tracks, batch 64, warm: `torch_loader` gave 6,064 windows/s with no workers, 13,424 with 4 and 25,670 with 16, on a shared node (`dev/benchmarks/results/ml_hg38.json`).
-- Genome-wide tiles with many tracks: write the targets once with `pm.gextract_to_npy` and memory-map them; `WindowDataset` does not read that cache (take `x` from `pm.gseq_onehot(meta)` and slice `y` yourself).
+- Genome-wide tiles with many tracks: write the targets once with `pm.gextract_to_npy` and pass the directory as `targets=`; `tracks` then names its columns, and for a float32 export of the same expressions the batches equal those read from the tracks (bins the chromosome covers in part are NaN). The `.npy` directory only, not a `.zarr` group. With several bin sizes (`binsize` dict), pass one export per bin size (`targets=["run/t32", "run/t1"]`, `tracks` required); `shift_tracks` come from targets only at bin size 1.
+- `ds.spec` holds each virtual track's `gvtrack_info` definition (a model or function source: name only, with no definition), so `from_spec` needs no code to recreate them; specs from 0.36 and earlier still load, without virtual tracks.
 
 ## 6b. Values and batches on a GPU (torch)
 
@@ -559,6 +565,7 @@ A model is any object with:
 | `track_names` | head names, the last axis of the output |
 | `score(codes)` | `(n, seq_len)` int8 numpy codes (0..3 = A, C, G, T; 4 = N or past a chromosome end, as `gseq_extract_edited`) to `(n, bins, len(track_names))` floats for the central `bins * bin_size` bp; or a dict by head name, `(n, bins)` for a profile head and `(n,)` for a head with one value per window (every output bin of the window carries it) |
 | `stride` | optional: bp between the output spans of successive windows; default the whole output span |
+| `offset` | optional: bp where the first output span starts on each chromosome on a fixed-bin iterator (tgseq2f's `tile_offset`); default 0 |
 | `batch_size` | optional: most windows per `score` call; default 64 |
 | `cache_key` | optional: any hashable value; with it the outputs are kept in memory for the session (see the cache, below) |
 
@@ -599,11 +606,11 @@ if eff is not None:
 
 Where the windows go:
 
-- **Fixed-bin iterator (or none; a model alone iterates its `bin_size`).** Output spans start at the chromosome origin and step by `stride`, as whole-genome inference places them, so a bin gets the same value whatever the query's scope. With `stride` smaller than the span, a bin covered by several windows takes the one whose centre is nearest. Only the windows the scope needs are run.
-- **Intervals iterator.** Each interval (after the shifts) gets one window centred on it if it is no longer than `stride`, else several stepping by `stride` symmetrically about its centre. Bins are counted from the centre.
+- **Fixed-bin iterator (or none; a model alone iterates its `bin_size`).** Output spans start at the chromosome origin and step by `stride`, as whole-genome inference places them, so a bin gets the same value whatever the query's scope. With `stride` smaller than the span, a bin covered by several windows takes the one whose centre is nearest. Only the windows the scope needs are run. `offset=` (default: the model's `offset`, else 0) starts the first span at that position instead, as inference with tgseq2f's `tile_offset` (a multiple of `bin_size` smaller than the stride); the bins before it have no value, as the last bin cut by the chromosome end. `gtrack_create_from_model` takes the same `offset=`.
+- **Intervals iterator.** Each interval (after the shifts) gets one window centred on it if it is no longer than `stride`, else several stepping by `stride` symmetrically about its centre. Bins are counted from the centre. `offset` is not used.
 - `func` and `sshift` / `eshift` then read the bins as for any value source: `sum` over a peak, `avg` over the centre bins. `avg` of a log head is the mean of the logs (the model's `value_scale` is not read).
 - `head=` picks one name of `track_names` (required with more than one head); `stride=` overrides the model's stride for one virtual track (a multiple of `bin_size`, no larger than the output span).
-- Virtual tracks on the same model object, with the same stride and shifts, share its windows in a query: each window is scored once (in batches of `batch_size`) for all their heads. Create one virtual track per head, not one model per head. A row longer than `stride` gets several windows.
+- Virtual tracks on the same model object, with the same stride, shifts and offset, share its windows in a query: each window is scored once (in batches of `batch_size`) for all their heads. Create one virtual track per head, not one model per head. A row longer than `stride` gets several windows.
 
 Things to know:
 
@@ -686,6 +693,8 @@ The hand-rolled equivalent is one `func="sum"` vtrack per `.meth` and `.cov`, th
 - `pm.gdb_create(groot, fasta, genes_file=None, annots_file=None, annots_names=None)` - write directory structure, index chromosomes from a FASTA, optionally seed annotation tracks from files you provide.
 - `pm.gdb_install_intervals(groot, source, sets=..., prefix=..., ...)` - install / refresh annotation interval sets into an existing groot from an upstream source. Only `ucsc`, `ucsc-hub` (UCSC GenArk hub) and `ncbi` recipes provide annotations: `local` and `s3` recipes raise `ValueError`, `manual` raises `NotImplementedError`. `sets=` is a whitelist (default `("genes", "rmsk", "cgi", "cytoband")`); `prefix` lets you namespace alternative versions.
 - `pm.gdb_build_genome(name, path=..., registry=..., sets=..., ...)` - top-level convenience: builds an assembly end-to-end from a registry entry (sequence from `ucsc`, `ucsc-hub`, `ncbi`, `s3`, `manual` or `local`), then runs `gdb_install_intervals` when `sets=` is given. The bundled registry builds hg19, hg38, mm9, mm10, mm39, rn6, rn7, dm6, ce11, sacCer3 and danRer11 from UCSC's whole-genome `<asm>.fa.gz`, keeping every contig (`_random`, `chrUn_`, alt) under its UCSC name. For hg19/hg38/mm9/mm10/mm39, `pm.gdb_create_genome(name)` downloads a prebuilt database instead and is faster.
+
+**Cold track files on a file server.** Scans ask the kernel ahead (`WILLNEED`) for the pages each buffer reads of Dense tracks, `sum`/`avg` vtracks of them (intervals or fixed-bin iterator) and the sequence (`gseq_extract`, `gseq_onehot`, `gextract_windows`): about 2 ms per interval and track cold on NFS instead of 13 to 17 ms, about 0.5 µs per interval and track when cached; scans along a chromosome are left to the kernel; `PYMISHA_DISABLE_READAHEAD=1` turns it off. `pm.gtrack_prefetch(tracks, intervals=None, threads=32)` reads whole files of tracks (Dense, Sparse, Array, 2D; per-chromosome or indexed) into the machine's page cache with parallel reads (about 1 s per 400 MB) and returns the bytes read; it holds no data. With `intervals`: Dense tracks in the overlapped bins (4 MB blocks), Sparse/Array in the touched chromosomes, 2D in the pairs of 2D intervals or every pair of 1D intervals' chromosomes. Use it before a scan along whole chromosomes or work that reads more than a few hundred intervals per track, on tracks not read lately (hg38, 5 x 400 MB: single-process `gextract` of the genome 83 s cold vs 5 s + 1 s; with multitasking 12 s vs 5 s + 0.7 s). The cache is per machine: run it on the node that does the work.
 
 **Shipping part of a database.** `pm.gdb_subset(path, tracks=..., intervals=..., chroms=..., link=False)` writes a self-contained database (same format as the current one) with the chosen tracks, interval sets and chromosomes, sequence included, and returns its path. Use it to rsync a slice to a node that cannot see the lab file server, e.g. `pm.gdb_subset("/scratch/hg38_slice", tracks=["atac.*", "tn5bias"], chroms=["chr21", "chr22"])`, then `pm.gdb_init("/scratch/hg38_slice")` there. `tracks` / `intervals` take names or shell-style patterns. With `chroms`, Dense, Sparse and Array tracks are cut to the kept chromosomes; a 2D track raises `ValueError` (keep all chromosomes to copy one). `path` must not exist or be empty.
 

@@ -30,7 +30,7 @@ from ._gpu_edit import (
 )
 from ._iterator_policy import CartesianGridSpec, FixedRectPolicy, IntervalsPolicy, TrackRectsPolicy
 from ._log import PymishaWarning
-from ._model_score import gseq_model_score, gtrack_create_from_model
+from ._model_score import gseq_model_score, gtrack_create_from_model, gtrack_create_from_model_finish
 from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
     CONFIG,
     _checkroot,
@@ -237,6 +237,7 @@ from .tracks import (
     gtrack_modify,
     gtrack_mv,
     gtrack_path,
+    gtrack_prefetch,
     gtrack_rm,
     gtrack_smooth,
     gtrack_var_get,
@@ -381,6 +382,7 @@ __all__ = [
     'gtrack_info',
     'gtrack_exists',
     'gtrack_path',
+    'gtrack_prefetch',
     'gtrack_dataset',
     'gtrack_create',
     'gtrack_create_dense',
@@ -509,6 +511,7 @@ __all__ = [
     'gseq_extract',
     'gseq_model_score',
     'gtrack_create_from_model',
+    'gtrack_create_from_model_finish',
     'gseq_onehot',
     'gseq_rev',
     'gseq_comp',
