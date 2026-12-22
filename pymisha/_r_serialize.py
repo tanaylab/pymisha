@@ -564,22 +564,34 @@ class _NamedArray(_numpy.ndarray):
         self.attributes = getattr(obj, "attributes", None)
 
 
+# The magic bytes of the compressions saveRDS() writes (compress = TRUE or "gzip", "bzip2", "xz"),
+# and the module that decompresses each
+_COMPRESSIONS = ((b"\x1f\x8b", "gzip"), (b"BZh", "bz2"), (b"\xfd7zXZ\x00", "lzma"))
+
+
+def looks_like_rds(head: bytes) -> bool:
+    """Whether a file that starts with *head* (its first 6 bytes) looks like saveRDS() output:
+    compressed as saveRDS() compresses, or an XDR, ASCII or native binary serialization."""
+    return head[:2] in (b"X\n", b"A\n", b"B\n") or any(head.startswith(m) for m, _ in _COMPRESSIONS)
+
+
 def read(path: str | Path) -> Any:
     """Read an R-serialize file at *path* and return a Python object.
 
-    Supports the XDR (binary) mode that R uses by default, including
-    gzip-compressed RDS files (``saveRDS()`` output). Returned types are
-    documented at the module level.
+    Supports the XDR (binary) mode that R uses by default, uncompressed or
+    compressed as ``saveRDS()`` compresses it: gzip (its default), bzip2 or
+    xz. Returned types are documented at the module level.
     """
-    import gzip
+    import importlib
     import io
 
     with open(path, "rb") as fh:
-        head = fh.read(2)
+        head = fh.read(6)
         fh.seek(0)
-        if head == b"\x1f\x8b":
-            data = gzip.decompress(fh.read())
-            return read_stream(io.BytesIO(data))
+        for magic, module in _COMPRESSIONS:
+            if head.startswith(magic):
+                data = importlib.import_module(module).decompress(fh.read())
+                return read_stream(io.BytesIO(data))
         return read_stream(fh)
 
 

@@ -37,7 +37,7 @@ ds = ml.WindowDataset(
     width=2048, binsize=32,
     batch_size=64, shuffle=True, split=split,
 )
-ds.spec.to_json("run/data_spec.json")          # tracks, widths, bin size, split, pymisha version
+ds.spec.to_json("run/data_spec.json")          # tracks and their virtual tracks, widths, bin size, split
 
 # 4. Train
 loader = ml.torch_loader(ds, num_workers=4)
@@ -81,14 +81,23 @@ Each sampler returns a DataFrame of intervals (`chrom`, `start`, `end`), so its 
 
 Cost on hg38 (sequence in the page cache; a first read from a file server is several times slower):
 
-SAMPLER_TABLE
+| Call | Windows | Time |
+|---|---|---|
+| `gsample_tiles(2048)` | 1,507,931 | 0.08 s |
+| `gsample_tiles(2048, max_n_frac=0.1)` | 1,434,106 | 14 s |
+| `gsample_tiles(524288, stride=174762)` | 17,608 | 0.002 s |
+| `gsample_tiles(524288, stride=174762, max_n_frac=0.1)` | 16,607 | 38 to 43 s |
+| `gsample_random(100_000, 2048)` | 100,000 | 0.012 s |
+| `gsample_matched` of 10,000 random windows of 2,048 bp | 9,520 | 1.5 s |
+
+Measured with `dev/benchmarks/bench_ml_hg38.py` on a shared node (load average about 22; results in `dev/benchmarks/results/ml_hg38.json`).
 
 ## WindowDataset
 
 One item of the dataset is one batch: `ds[i]` returns `(x, y, meta)`.
 
 - `x`: one-hot sequence, `(B, 4, width)` uint8, channels A, C, G, T.
-- `y`: signals, `(B, T, signal_width // binsize)` float32, or None without tracks.
+- `y`: signals, `(B, T, signal_width // binsize)` float32, or None without tracks. With a bin size per track (`binsize={"atac": 32, "cage": 1}`) it is a dict of one such array per bin size, each holding the tracks of that bin size in the order of `tracks`: `y[32]`, `y[1]`.
 - `meta`: a DataFrame with one row per window: `chrom`, `start`, `end` of the sequence window, `signal_start`, `signal_end`, the other columns of the input, `index` (row of the input) and `set` (for a dict of inputs).
 
 Without the augmentation options below, the arrays equal those of `pm.gextract_windows` called on the windows in `meta`. They are C-contiguous, so `torch.from_numpy` takes them without a copy. The dataset is a plain object with `__len__` and `__getitem__`: loop over it, pass it to `torch_loader`, or wrap it for another framework.
@@ -96,16 +105,42 @@ Without the augmentation options below, the arrays equal those of `pm.gextract_w
 What the dataset does, and why:
 
 - **Batches, not single windows.** A `gextract_windows` call costs about 7 ms plus about 0.3 ms for every track and chromosome it touches, whatever the number of windows. The dataset extracts `prefetch` batches in one call (by default about 512 windows and at most 64 MB of sequence) and serves the next indexes from memory.
-- **Windows on the bin grid.** The window is centred on its interval as in `gextract_windows`; with tracks, the centre is then moved left by less than `binsize`, so that the signal window starts at a multiple of `binsize`. The sequence window moves with it. Bins on the grid are read several times faster, and they are the bins of a track made with that bin size. A window that is already on the grid is not moved. `meta` and `ds.intervals` hold the windows that are read.
+- **Windows on the bin grid.** The window is centred on its interval as in `gextract_windows`; with tracks, the centre is then moved left by less than `binsize`, so that the signal window starts at a multiple of `binsize` (of the least common multiple of the bin sizes, when the tracks have several). The sequence window moves with it. Bins on the grid are read several times faster, and they are the bins of a track made with that bin size. A window that is already on the grid is not moved. `meta` and `ds.intervals` hold the windows that are read.
 - **Sorted reads.** Within a call the windows are read sorted by chromosome and put back in batch order.
 - **No inner multitasking.** The extraction runs with `CONFIG['multitasking']` off, which is faster for calls of this size and needed inside worker processes. The setting is restored afterwards.
 - **Reproducible order.** With `shuffle=True` the order of the windows is a function of `(seed, epoch)`; call `ds.set_epoch(e)` before each pass. Batch `i` is the same whichever process computes it.
 
 Windows that run past a chromosome end are left out when the dataset is made and listed in `ds.dropped`, unless `pad=True`, which keeps them with all-zero bases and NaN signal bins outside the chromosome.
 
-`ds.spec` is a dict with the tracks, widths, bin size, batch settings, the split and the pymisha version; `ds.spec.to_json(path)` writes it. Save it with the model. Virtual tracks are recorded by name only: keep the code that creates them.
+`ds.spec` is a dict with the tracks, widths, bin size, batch settings, the augmentation options (`strand_pairs` and `shift_tracks` among them), `rank` and `world_size` with several ranks, the split and the pymisha version; `ds.spec.to_json(path)` writes it. Save it with the model.
 
-Augmentation is drawn again each epoch from `(seed, epoch)` and is the same in every worker process. `samples_per_region=n` draws `n` random crops of each region, with the signal on the bin grid inside the region. `shift_max=s` shifts the sequence alone by up to `s` bases either way; the signal stays in place. `reverse_complement=True` flips each window with probability one half and reverses the bins of each track; paired plus and minus tracks are not swapped. `meta` gives the windows actually read. Variants are not applied. Rows with strand -1 are reverse complemented, as in `gextract_windows`.
+Each virtual track the track expressions use is recorded with its definition, as `gvtrack_info` gives it - the source, the function, its parameters, the shifts, a filter, an array slice - so the spec alone rebuilds the targets:
+
+```python
+ds = ml.WindowDataset.from_spec("run/data_spec.json", windows, batch_size=128)
+```
+
+`from_spec` takes the spec or the path it was written to, creates the virtual tracks it records (overwriting a virtual track of the same name) and returns the dataset over the windows given here; a keyword argument replaces what the spec says. It checks that each virtual track it creates has the recorded definition and raises if not. Tracks and intervals sets are recorded by name, so the database must hold the same ones; an intervals source given as a DataFrame is recorded in full.
+
+A virtual track whose source is a model or a function cannot be written to JSON: the spec names it with no definition, and `from_spec` uses the one the session has created, or raises when there is none. A spec written by pymisha 0.36 or earlier records no virtual tracks: create them before calling `from_spec`.
+
+Augmentation is drawn again each epoch from `(seed, epoch)` and is the same in every worker process. `samples_per_region=n` draws `n` random crops of each region, with the signal on the bin grid inside the region. `shift_max=s` shifts the sequence alone by up to `s` bases either way; the signal stays in place, except for the tracks of `shift_tracks`, whose window moves with the sequence (for labels that follow the bases, such as a track read at `binsize` 1). `reverse_complement=True` flips each window with probability one half and reverses the bins of each track; the two tracks of each pair of `strand_pairs` are swapped, as in `GpuWindows.batches`. `meta` gives the windows actually read; the window of a shifted track starts at `meta["start"] + width // 2 - signal_width // 2`. Variants are not applied. Rows with strand -1 are reverse complemented, as in `gextract_windows`, and their strand pairs swapped.
+
+Stranded signals and labels at two resolutions in one pass:
+
+```python
+ds = ml.WindowDataset(
+    windows,
+    tracks={"cage_plus": "cage_plus", "cage_minus": "cage_minus", "starts": "cage_starts"},
+    width=524288, signal_width=196608,
+    binsize={"cage_plus": 32, "cage_minus": 32, "starts": 1},
+    shift_max=3, shift_tracks=["starts"],
+    reverse_complement=True, strand_pairs=[("cage_plus", "cage_minus")],
+)
+x, y, meta = ds[0]            # y[32] (B, 2, 6144) float32, y[1] (B, 1, 196608) float32
+```
+
+A flipped window (or a row of strand -1) has its sequence reverse complemented, the bins of every track reversed and `cage_plus` and `cage_minus` swapped. The 32 bp bins stay on the bin grid whatever the shift; the 1 bp labels move with the sequence.
 
 ## PyTorch
 
@@ -118,7 +153,7 @@ for epoch in range(n_epochs):
         ...
 ```
 
-`torch_loader` returns a `DataLoader` with `batch_size=None` (the dataset already returns batches); `x` and `y` arrive as tensors and `meta` as the DataFrame. The workers are forked, so they inherit the open database and the virtual tracks, and each turns `CONFIG['multitasking']` and the progress bar off. Before the loader is made, one window of every track is read in the parent process.
+`torch_loader` returns a `DataLoader` with `batch_size=None` (the dataset already returns batches); `x` and `y` arrive as tensors and `meta` as the DataFrame. The workers are forked, so they inherit the open database and the virtual tracks, and each turns `CONFIG['multitasking']` and the progress bar off. Before the loader is made, one window of every track is read in the parent process (with `targets=`, the arrays are mapped there).
 
 - The batches do not depend on `num_workers`, but their order does: with workers, the batches of one extraction call stay in one worker, so they arrive as 0, 8, 16, 24, 1, 9, ... (4 workers, `prefetch=8`). Use `num_workers=0` where the plain order matters, or sort by `meta`.
 - Do not pass `persistent_workers=True`: workers are forked at the start of each pass and would otherwise keep the epoch they started with.
@@ -137,6 +172,18 @@ with mp.get_context("fork").Pool(8) as pool:
         ...
 ```
 
+### Several ranks
+
+In data-parallel training each process gives its own `rank` and the `world_size`:
+
+```python
+ds = ml.WindowDataset(windows, tracks=tracks, width=2048, binsize=32, shuffle=True,
+                      drop_last=True, rank=rank, world_size=world_size)
+loader = ml.torch_loader(ds, num_workers=4)
+```
+
+Every rank draws the same order of the epoch from `(seed, epoch)` and reads every `world_size`-th window of it, from its own `rank`. The shares are disjoint and together they are the whole epoch, so a window is read once per epoch over all the ranks, and it keeps the crop, shift and flip it would have in a dataset of one rank. The ranks' numbers of batches differ by at most one; where they must agree, as in a step that synchronizes gradients, use `drop_last=True`. Call `ds.set_epoch(e)` in every rank before each pass.
+
 ## Throughput
 
 Measured on hg38 over NFS, 2 kb windows, 5 Dense tracks, 32 bp bins, batch 64, files in the page cache (`dev/benchmarks/bench_ml_hg38.py`):
@@ -152,11 +199,40 @@ The node was shared (load average 22 to 61 during the run), so the numbers vary 
 Two things decide the first epoch:
 
 - The first read of a track in a process scans its chromosome files (0.1 to 0.6 s per track, seconds when the file server has not seen the track lately). `torch_loader` does it once in the parent.
-- Track and sequence files that are not in the page cache are read at the speed of the file server: about 20 ms per window and track on the lab's NFS, i.e. tens of windows per second per process. More workers help, and after a few thousand random windows per track the files are cached. For a large run, read the files once beforehand (`cat <groot>/tracks/<track>.track/chr* > /dev/null`), or train from a local copy made with `pm.gdb_subset`.
+- Track and sequence files that are not in the page cache are read at the speed of the file server. Each batch asks for the pages of all its windows at once (see [Reading Track Files Ahead](../tutorials/manual.md#reading-track-files-ahead)), which took about 2 ms per window and track in one process on the lab's NFS, against about 13 ms without. For an epoch over many windows, read the track files beforehand with `pm.gtrack_prefetch(tracks)`, or only the chromosomes of the split with `pm.gtrack_prefetch(tracks, pm.gintervals(split.train))`; or train from a local copy made with `pm.gdb_subset`. On hg38, with 5 Dense tracks (400 MB each) that the file server had not read lately and the sequence not in the page cache, an epoch of 1,024 windows with no workers took 67.1 s without the read-ahead, 12.0 s with it, and 5.4 s of `gtrack_prefetch` plus 0.7 s; 16,384 windows with 16 workers took 22.8 s, 17.1 s, and 3.9 s plus 2.2 s (`dev/benchmarks/bench_readahead_hg38.py`).
 
 ## Genome-wide targets on disk
 
-For models trained on tiles of the whole genome with many tracks (Borzoi-style), extracting every batch from the tracks repeats work in every epoch. `pm.gextract_to_npy(tracks, binsize, path)` writes the binned values once, one memory-mappable `(n_bins, n_tracks)` `.npy` file per chromosome plus a `metadata.json`. `WindowDataset` does not read such a cache yet: slice the arrays for `y` by `meta["signal_start"] // binsize` and take `x` from `pm.gseq_onehot(meta)`.
+For models trained on tiles of the whole genome with many tracks (Borzoi-style), extracting every batch from the tracks repeats work in every epoch. `pm.gextract_to_npy(tracks, binsize, path)` writes the binned values once, one memory-mappable `(n_bins, n_tracks)` `.npy` file per chromosome plus a `metadata.json`. `targets=` reads them:
+
+```python
+pm.gextract_to_npy(["atac_sum", "cage_plus", "cage_minus"], 32, "run/targets")
+
+regions = pm.gsample_tiles(524288, stride=196608, chroms=split.train)
+ds = ml.WindowDataset(regions, tracks=["atac_sum", "cage_plus"], targets="run/targets",
+                      width=524288, signal_width=196608, binsize=32, batch_size=4,
+                      samples_per_region=1, shift_max=3, reverse_complement=True)
+```
+
+`y` is then taken from the arrays and `x` is still read from the genome. The windows, bins, padding, crops, shifts, flips and order are those of the same dataset reading the tracks, and the values are the ones the files hold: for an export of the same expressions in float32 (the default), the batches are those of the dataset that reads the tracks. `tracks` names columns of the export, as `metadata.json` lists them, and a dict renames them (`{"atac": "atac_sum"}`); without `tracks` every column is read, in the order of the export. `binsize` must be the bin size of the export, and every chromosome of the windows must be in it. A bin outside the chromosome, or one the chromosome covers only in part, is NaN, as it is when the tracks are read; so is a bin past the rows of an array.
+
+With a bin size per track, give one export per bin size, as a list; each track is a column of the export of its bin size, and `tracks` must be given:
+
+```python
+pm.gextract_to_npy(["cage_plus", "cage_minus"], 32, "run/targets32")
+pm.gextract_to_npy(["cage_starts"], 1, "run/targets1")
+ds = ml.WindowDataset(windows, tracks={"plus": "cage_plus", "minus": "cage_minus", "starts": "cage_starts"},
+                      targets=["run/targets32", "run/targets1"],
+                      binsize={"plus": 32, "minus": 32, "starts": 1}, width=524288, signal_width=196608,
+                      shift_max=3, shift_tracks=["starts"],
+                      reverse_complement=True, strand_pairs=[("plus", "minus")])
+```
+
+The tracks of `shift_tracks` are read from an export only at bin size 1: a shifted window of coarser bins is off the grid the export holds.
+
+The directory needs a `metadata.json` with `format` `"npy-dir-v1"`, `track_names`, `bin_size` and, optionally, `chromosomes` and `chrom_sizes`; any writer of that layout will do, not only `gextract_to_npy` (a `.zarr` group is not read). When the dataset is made, it checks the bin size, the column names and that each chromosome of the windows has the size of this database's (from `chrom_sizes`; without it, that no array has more rows than its chromosome has bins), and maps the arrays. It does not check how the values were computed: `metadata.json` records the expressions but not the virtual tracks they name, so re-export after changing a virtual track.
+
+`ds.spec` records the absolute path of the directory (or of each), and `from_spec` reads the same files; pass `targets=` to `from_spec` to read a copy elsewhere. The files are mapped, not loaded, so a cache of any size costs no memory of its own, and forked `torch_loader` workers share the mapping.
 
 ## Values on a GPU
 
@@ -217,6 +293,126 @@ The targets are evaluated once over the genome at `binsize`, so the windows must
 
 Predictions made on the GPU go back to tracks without a host copy of the whole genome: `gtrack_writer`'s `write()` (and `gtrack_create_dense` and `gtrack_create_sparse`) take torch tensors on any device, and `write()` copies them to host memory one column at a time.
 
+`pm.gtrack_create_from_model(model, prefix="pred_")` writes a model's predictions over the whole genome, one Dense track per head, on one GPU, on several GPUs of a node or on several nodes ([below](#prediction-tracks-over-the-genome)).
+
+## Sequence models
+
+A trained sequence model can be read like a track: pymisha places the model's input windows, reads their sequence, calls the model and reduces its output bins as it reduces a track's values, so predictions sit next to stored tracks in one `gextract`, with no prediction track written first. pymisha imports no model code and no torch; it reads a few attributes of the model object and calls its `score`.
+
+### The model interface
+
+A model is any object with these attributes:
+
+| Attribute | Meaning |
+|---|---|
+| `seq_len` | input window, in bp |
+| `bin_size` | bp per output bin |
+| `track_names` | the names of the heads, the last axis of the output |
+| `score(codes)` | `(n, seq_len)` int8 numpy codes to `(n, bins, len(track_names))` floats, as numpy or torch |
+| `batch_size` | optional: the most windows per `score` call, 64 by default |
+| `stride` | optional: bp between the output spans of successive windows, by default the whole output span |
+| `offset` | optional: bp from the chromosome start to the output span of its first window on a bin-size iterator (tgseq2f's `tile_offset`), 0 by default |
+| `cache_key` | optional: any hashable value; with it the outputs are kept for the session ([below](#the-cache-of-model-outputs)) |
+
+The codes are 0, 1, 2, 3 for A, C, G, T and 4 for any other base and for positions past a chromosome end, as `gseq_extract_edited` writes them: `np.eye(4)[codes]` fails on N, `np.eye(5)[codes][..., :4]` gives N an all-zero column. The output covers the central `bins * bin_size` bp of the window, starting `(seq_len - bins * bin_size) // 2` bp into it; pymisha learns `bins` from one `score` call on an all-N window. `score` may instead return a dict by head name, `(n, bins)` for a profile head and `(n,)` for a head with one value per window. If `score` has a parameter named `heads`, it is given the names of the heads a query reads, in `track_names` order: an array it returns then holds exactly those heads, in that order, and a dict may hold others, which are ignored. Reverse-complement averaging, and anything else inference does per window, happens inside `score`: pymisha scores each window once.
+
+```python
+import numpy as np
+import torch
+
+class Scorer:                                   # wraps a trained network
+    seq_len, bin_size = 524_288, 32
+    track_names = ["CTCF_ES", "ATAC_ES"]
+    stride = 32_768
+    batch_size = 8
+    cache_key = ("rf524k.pt", "rc_average")
+
+    def __init__(self, net, device):
+        self.net, self.device = net.to(device).eval(), device
+
+    @torch.inference_mode()
+    def score(self, codes, heads):
+        x = torch.from_numpy(np.eye(5, dtype=np.float32)[codes][..., :4]).to(self.device)
+        out = self.net(x)                       # (n, bins, all heads), both strands averaged
+        return out[..., [self.track_names.index(h) for h in heads]]
+```
+
+### A model as a virtual track
+
+```python
+model = Scorer(net, "cuda")
+pm.gvtrack_create("ctcf_pred", model, func="sum", head="CTCF_ES")
+pm.gvtrack_create("atac_pred", model, func="sum", head="ATAC_ES")
+res = pm.gextract(["ctcf", "ctcf_pred", "atac_pred"], peaks, iterator=peaks)
+pm.gvtrack_create("ctcf_fine", model, head="CTCF_ES", stride=8_192)     # overlapping windows
+```
+
+- `head=` names the head a virtual track reads; it is needed when the model has more than one. Virtual tracks on the same model object, with the same stride, shifts and offset, share its windows in a query: each window is scored once for all their heads. Make one virtual track per head, not one model per head.
+- `stride=` sets the step between windows for one virtual track: a multiple of `bin_size`, no larger than the output span. It defaults to the model's `stride`, else the whole output span. When windows overlap, a bin takes the window whose centre is nearest.
+- On a bin-size iterator (or none: a model alone iterates its `bin_size`) the output spans start at `offset` (`offset=` of the virtual track, else the model's `offset`, else 0: the chromosome start) and step by `stride`, as whole-genome inference places them, so a bin has the same value whatever the scope. `offset` is a multiple of `bin_size` smaller than the stride; the bins before it have no value. On an intervals iterator each interval gets one window centred on it, or several stepping by `stride` when it is longer.
+- `func` reduces the output bins as it reduces a track's values (`sum` over a peak, `avg` over the centre bins), on the values as `score` returned them: `avg` of a log head is the mean of the logs.
+- A query that needs more than 20,000,000 output bins of one head is refused, except in `gtrack_create` and `gscreen`, which then run in pieces. A genome-wide `gextract` of a 32 bp model (97 million bins on hg38) is over the limit: write tracks (below) and read those.
+- `device=` and `gextract_torch` take model virtual tracks; `score` still gets numpy codes, and a tensor it returns on the query's device is used there.
+
+### All the output bins of given windows
+
+[`gseq_model_score`](../api/sequence.md) runs the model on windows the caller places and returns every output bin of every head, a numpy array `(len(windows), bins, len(heads))` in host memory. Each window must be exactly `seq_len` long and is read on the plus strand; positions past a chromosome end read as N.
+
+```python
+half = model.seq_len // 2
+mid = (peaks["start"] + peaks["end"]) // 2
+windows = peaks[["chrom"]].assign(start=mid - half, end=mid - half + model.seq_len)
+out = pm.gseq_model_score(model, windows, heads=["ATAC_ES"])      # (len(peaks), bins, 1)
+```
+
+`edits=` takes the tables of [edited sequences](#edited-sequences-for-model-interpretation): with `row`, row `r` edits window `r`; with `chrom`, the genome under every window is edited.
+
+### The cache of model outputs
+
+A model with a `cache_key` has its outputs kept in host memory for the session, per window and head, by the window's base codes. A later query scores only the windows whose sequence was not scored before for the heads it reads: another `func`, other shifts or another iterator over the same windows, or one more edited genome over the same loci, costs forward passes only for what is new. Model virtual tracks and `gseq_model_score` share the cache.
+
+- `cache_key` must change whenever the output for given codes would change: another checkpoint, reverse-complement averaging switched on or off, another precision, weights changed in place. Otherwise old values come back with no error. Models with equal `cache_key`, `seq_len` and `bin_size` share entries; a model without `cache_key` is not cached.
+- `pm.CONFIG["model_cache_size"]` is about the memory the cache may take, in bytes: the arrays held plus an estimate of 450 bytes per window and head. 1 GB by default. The least recently used entries go first; a lower value takes effect at the next query of a model, and 0 switches the cache off and empties it. `pm.gvtrack_cache_clear()` empties it.
+- With a `cache_key` the outputs are copied to host memory, also from a GPU. Queries run in pieces (`gtrack_create` and `gscreen` over the limit above) and `gtrack_create_from_model` neither read nor fill the cache.
+
+```python
+pm.CONFIG["model_cache_size"] = 8e9         # bytes
+pm.gvtrack_cache_clear()
+```
+
+### Prediction tracks over the genome
+
+[`gtrack_create_from_model`](../api/tracks.md) writes one Dense track per head, at the model's `bin_size`, running the model once over the genome for all the heads, a chromosome at a time. The values are those `gextract` gives for a model virtual track of the head with `iterator=model.bin_size`; `gtrack_create` over such a virtual track writes one head per call and runs the model again for each.
+
+```python
+pm.gtrack_create_from_model(Scorer(net, "cuda"), prefix="pred.rf524k.", description="ES predictions")
+# ['pred.rf524k.CTCF_ES', 'pred.rf524k.ATAC_ES']
+```
+
+The track of a head is named `prefix + head + suffix`. `heads=` writes some of the heads, `stride=` and `offset=` override the model's stride and offset, and `description`, `overwrite` and `attrs` are those of `gtrack_writer`. Bins the model does not predict (a last bin cut by the chromosome end, the bins before `offset`) are NaN, and so are infinite values.
+
+On several GPUs, give a list of models, the same model loaded once on each device:
+
+```python
+models = [Scorer(load_net(), f"cuda:{i}") for i in range(torch.cuda.device_count())]
+pm.gtrack_create_from_model(models, prefix="pred.rf524k.")
+```
+
+- The models take chromosomes off one queue, largest first, each model on a thread of its own, and another thread writes the tracks while the next chromosomes are scored. Every chromosome is planned and batched on its own, so a model is given the same windows in the same batches however many models run.
+- The models must be distinct objects and agree on `seq_len`, `bin_size`, `batch_size`, `stride`, `offset`, the number of output bins and `track_names`.
+- The threads run under the calling thread's torch grad and inference modes. Other thread-local torch state, such as `torch.autocast` or the current CUDA device, is not carried over: a model that needs it sets it in its `score`. A single model runs in the calling thread.
+- Memory grows with the largest chromosome. While a chromosome is scored, its windows are planned at once (more of them at a smaller stride) and the model's output for all of them is held as the model returns it, in device memory when `score` returns tensors on a GPU. It then becomes one float32 array in host memory of the chromosome's bins for the heads written: 4 bytes per bin and head, 31 MB per head for chr1 of hg38 at 32 bp. Each model can have up to two such arrays waiting to be written, and the writer holds one more.
+- If any model fails, the others stop after the chromosome they are on, the error is raised and no track is created; a track that `overwrite=True` would replace stays as it was. An interrupt (Ctrl-C) is raised once the current write ends, and no track is created unless the tracks were already being published. With several models, each finishes the chromosome it is on in the background, and a new call with any of them is refused until it has.
+
+On several nodes, start the processes with a launcher (`torchrun`, a Slurm array) and give each its `rank`, the same `world_size` and the same `staging` directory on a shared filesystem. Each process (which may hold a list of models) scores its share of the chromosomes into the directory and creates no track; once all have returned, one call publishes the tracks:
+
+```python
+pm.gtrack_create_from_model(model, prefix="pred_", rank=rank, world_size=world_size,
+                            staging="/shared/pred_run")       # in each process
+pm.gtrack_create_from_model_finish("/shared/pred_run")       # once, after all of them
+```
+
+A process that fails or is killed is run again alone. The finish call refuses to publish until every process has finished with the same arguments (`offset` among them), and creates all the tracks or none.
 
 ## Edited sequences for model interpretation
 

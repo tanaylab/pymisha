@@ -8,8 +8,8 @@ def _whole(size):
     return np.array([0]), np.array([0]), np.array([size]), np.array([size])
 
 
-def _tgseq2f_bins(size, seq_len, span, stride, bin_size):
-    """tgseq2f's _generate_windows (tile_offset 0), output_slice and merge_predictions.
+def _tgseq2f_bins(size, seq_len, span, stride, bin_size, tile_offset=0):
+    """tgseq2f's _generate_windows, output_slice and merge_predictions over a whole chromosome.
 
     Returns {bin start: (pred_start, output bin index, seq_start)}.
     """
@@ -18,7 +18,7 @@ def _tgseq2f_bins(size, seq_len, span, stride, bin_size):
 
     region_end = size // bin_size * bin_size
     tiles = []
-    for ps in range(0, region_end, stride):
+    for ps in range(tile_offset, region_end, stride):
         pe = min(ps + span, region_end)
         if ps < pe:
             tiles.append((ps, pe, pred_center(ps, pe) - seq_len // 2))
@@ -72,6 +72,43 @@ def test_grid_matches_tgseq2f(size, stride):
     got = {int(b): (int(w.pred_start[k]), int(i), int(w.seq_start[k]))
            for b, k, i in zip(s, win, idx, strict=True)}
     assert got == _tgseq2f_bins(size, 2048, 1024, stride, 32)
+
+
+@pytest.mark.parametrize("size", [10_000, 7_777, 50_016])
+@pytest.mark.parametrize("stride", [1024, 512, 480])
+@pytest.mark.parametrize("where", ["first bin", "middle", "last bin"])
+def test_grid_offset_matches_tgseq2f(size, stride, where):
+    offset = {"first bin": 32, "middle": stride // 2 // 32 * 32, "last bin": stride - 32}[where]
+    w = plan_grid(*_whole(size), 2048, 1024, stride, 32, offset)
+    assert w.pred_start[0] == offset
+    c, s, e, win, idx, _ = bins_of(w, 1024, 32, np.array([size]))
+    got = {int(b): (int(w.pred_start[k]), int(i), int(w.seq_start[k]))
+           for b, k, i in zip(s, win, idx, strict=True)}
+    assert got == _tgseq2f_bins(size, 2048, 1024, stride, 32, offset)
+    assert s[0] == offset       # the bins before the first window are in none
+
+
+def test_grid_offset_past_the_chromosome_end():
+    sizes = np.array([1000])
+    # the first window would start at 992, the end rounded down to a bin: no window, no bin
+    w = plan_grid(*_whole(1000), 2048, 1024, 1024, 32, 992)
+    assert w.pred_start.size == 0
+    _assert_empty(bins_of(w, 1024, 32, sizes))
+    w = plan_grid(*_whole(1000), 2048, 1024, 1024, 32, 960)
+    assert list(zip(w.pred_start, w.pred_end, strict=True)) == [(960, 992)]
+
+
+def test_grid_offset_scope_pieces():
+    size = 50_000
+    full = plan_grid(*_whole(size), 2048, 1024, 512, 32, 96)
+    w = plan_grid(np.array([0, 0, 1]), np.array([3000, 3100, 0]), np.array([3500, 4000, 800]),
+                  np.array([size, 900]), 2048, 1024, 512, 32, 96)
+    on0 = w.chrom == 0
+    assert list(w.pred_start[on0]) == [2144, 2656, 3168, 3680]
+    assert set(zip(w.pred_start[on0], w.seq_start[on0], strict=True)) <= \
+        set(zip(full.pred_start, full.seq_start, strict=True))
+    # chromosome 1 ends at 896: span 608-896 is cut, 96-896 too
+    assert list(zip(w.pred_start[~on0], w.pred_end[~on0], strict=True)) == [(96, 896), (608, 896)]
 
 
 def test_grid_scope_pieces():

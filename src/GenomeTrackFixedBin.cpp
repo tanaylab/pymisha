@@ -5,6 +5,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -18,13 +25,106 @@ namespace {
 
 struct MappedFile {
 	std::shared_ptr<MmapFile> mmap;
-	uint64_t last_use;
+	uint64_t last_use;                                  // order of use, for the size and count caps
+	std::chrono::steady_clock::time_point used_at;      // for the idle spell
 };
 
-std::mutex s_mmap_mutex;
-std::map<std::string, MappedFile> s_mmap_cache;
-uint64_t s_mmap_uses = 0;
-uint64_t s_mmap_bytes = 0;
+// The mapped files kept between reads. Never destroyed: the thread that drops them after an idle
+// spell runs until the process ends, and must not find them gone while the process exits.
+struct MmapCache {
+	std::mutex mutex;
+	std::mutex unmapping;          // held by the dropping thread while it unmaps; taken before mutex
+	std::map<std::string, MappedFile> files;
+	uint64_t uses = 0;
+	uint64_t bytes = 0;
+	bool dropper = false;          // this process runs the thread that drops them
+	bool dropper_failed = false;   // it could not be started: not tried again
+};
+
+MmapCache &mmap_cache()
+{
+	static MmapCache *cache = new MmapCache;
+	return *cache;
+}
+
+// A kept mapping holds its file open: on NFS a track another process removes then leaves .nfs files
+// behind, and the track's directory cannot be removed, while the session keeps the file. A file not
+// read for this long is dropped, whether or not the session reads others.
+std::atomic<int64_t> s_mmap_idle_ms{30000};
+
+void *drop_idle_mmaps(void *)
+{
+	// ponytail: polls once a second over at most MAX_MAPPED_FILES entries; a condition variable
+	// would wake it on time, at the price of a wait that survives fork
+	MmapCache &cache = mmap_cache();
+	for (;;) {
+		struct timespec second = {1, 0};
+		nanosleep(&second, nullptr);
+		const auto due = std::chrono::steady_clock::now() - std::chrono::milliseconds(s_mmap_idle_ms.load());
+		// The idle files are taken out under the cache's lock and unmapped after it is released: a
+		// reader, which waits for that lock holding the interpreter's, does not wait for the
+		// unmapping (about 45 ms per GB). A fork does, through unmapping: its child would
+		// otherwise keep the mappings this thread, which the child lacks, was about to drop.
+		std::lock_guard<std::mutex> drop(cache.unmapping);
+		std::vector<std::shared_ptr<MmapFile>> idle;
+		{
+			std::lock_guard<std::mutex> lock(cache.mutex);
+			for (auto it = cache.files.begin(); it != cache.files.end();) {
+				if (it->second.used_at <= due) {
+					cache.bytes -= it->second.mmap->size();
+					idle.push_back(std::move(it->second.mmap));     // a reader keeps the mapping it holds
+					it = cache.files.erase(it);
+				} else
+					++it;
+			}
+		}
+		idle.clear();
+	}
+	return nullptr;
+}
+
+// A fork while the thread drops the mappings must not leave the child's mutex locked. The child
+// starts with none kept: the thread is not in it, and a child that reads nothing (a pool worker)
+// would otherwise keep the files open for its whole life. Readers it inherits keep their own.
+void mmap_cache_before_fork()
+{
+	mmap_cache().unmapping.lock();
+	mmap_cache().mutex.lock();
+}
+void mmap_cache_after_fork_parent()
+{
+	mmap_cache().mutex.unlock();
+	mmap_cache().unmapping.unlock();
+}
+void mmap_cache_after_fork_child()
+{
+	MmapCache &cache = mmap_cache();
+	cache.files.clear();
+	cache.bytes = 0;
+	cache.dropper = cache.dropper_failed = false;
+	cache.mutex.unlock();
+	cache.unmapping.unlock();
+}
+
+// Under the mutex: starts the thread that drops the files not read for a while, if this process
+// has none
+void start_mmap_dropper(MmapCache &cache)
+{
+	if (cache.dropper || cache.dropper_failed)
+		return;
+	// no signal for this thread: an interrupt goes to the thread that runs Python
+	sigset_t all, old;
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_t thread;
+	cache.dropper = !pthread_create(&thread, &attr, drop_idle_mmaps, nullptr);
+	cache.dropper_failed = !cache.dropper;
+	pthread_attr_destroy(&attr);
+	pthread_sigmask(SIG_SETMASK, &old, nullptr);
+}
 
 const size_t MAX_MAPPED_FILES = 4096;
 
@@ -49,42 +149,105 @@ std::shared_ptr<MmapFile> GenomeTrackFixedBin::cached_mmap(const std::string &pa
 	if (!stamp.read(path))
 		return nullptr;
 
-	std::lock_guard<std::mutex> lock(s_mmap_mutex);
-	auto it = s_mmap_cache.find(path);
-	if (it != s_mmap_cache.end()) {
+	MmapCache &cache = mmap_cache();
+	std::lock_guard<std::mutex> lock(cache.mutex);
+	start_mmap_dropper(cache);
+	const auto now = std::chrono::steady_clock::now();
+	auto it = cache.files.find(path);
+	if (it != cache.files.end()) {
 		if (it->second.mmap->stamp() == stamp && it->second.mmap->stamp().settled()) {
-			it->second.last_use = ++s_mmap_uses;
+			it->second.last_use = ++cache.uses;
+			it->second.used_at = now;
 			return it->second.mmap;
 		}
-		s_mmap_bytes -= it->second.mmap->size();
-		s_mmap_cache.erase(it);
+		cache.bytes -= it->second.mmap->size();
+		cache.files.erase(it);
 	}
 
 	auto mmap = std::make_shared<MmapFile>();
 	if (!mmap->open(path, true /* sequential */) || !mmap->is_open())
 		return nullptr;
-	s_mmap_cache[path] = {mmap, ++s_mmap_uses};
-	s_mmap_bytes += mmap->size();
+	cache.files[path] = {mmap, ++cache.uses, now};
+	cache.bytes += mmap->size();
 
 	// ponytail: a scan of the list per mapping dropped; an ordered list if thousands are dropped often.
 	// Down to an empty cache: a file larger than the whole budget is mapped for its readers only.
-	while (!s_mmap_cache.empty() && (s_mmap_cache.size() > MAX_MAPPED_FILES || s_mmap_bytes > max_mapped_bytes())) {
-		auto oldest = s_mmap_cache.begin();
-		for (auto i = s_mmap_cache.begin(); i != s_mmap_cache.end(); ++i) {
+	while (!cache.files.empty() && (cache.files.size() > MAX_MAPPED_FILES || cache.bytes > max_mapped_bytes())) {
+		auto oldest = cache.files.begin();
+		for (auto i = cache.files.begin(); i != cache.files.end(); ++i) {
 			if (i->second.last_use < oldest->second.last_use)
 				oldest = i;
 		}
-		s_mmap_bytes -= oldest->second.mmap->size();
-		s_mmap_cache.erase(oldest);
+		cache.bytes -= oldest->second.mmap->size();
+		cache.files.erase(oldest);
 	}
 	return mmap;
 }
 
+void GenomeTrackFixedBin::read_ahead(const GInterval *intervals, unsigned num_intervals, int64_t sshift,
+                                     int64_t eshift, int64_t chrom_size, uint64_t &budget)
+{
+	if (!m_mmap_data || !m_mmap || !num_intervals || !m_bin_size || !budget)
+		return;
+
+	const int64_t bin_size = (int64_t)m_bin_size;
+	const uint64_t data = (uint64_t)((const unsigned char *)m_mmap_data - m_mmap->data());
+	m_ra_ranges.clear();
+	for (unsigned i = 0; i < num_intervals; ++i) {
+		const int64_t s = std::max<int64_t>(0, intervals[i].start + sshift);
+		const int64_t e = std::min<int64_t>(chrom_size, intervals[i].end + eshift);
+		if (s >= e)
+			continue;
+		const int64_t sbin = s / bin_size;
+		const int64_t ebin = std::min<int64_t>(m_mmap_num_bins, (e + bin_size - 1) / bin_size);
+		if (sbin < ebin)
+			m_ra_ranges.push_back({data + (uint64_t)sbin * sizeof(float), data + (uint64_t)ebin * sizeof(float)});
+	}
+	ReadAhead::ask(m_ra_ranges, m_mmap->data(), -1, m_ra_last, budget);
+}
+
 void GenomeTrackFixedBin::clear_mmap_cache()
 {
-	std::lock_guard<std::mutex> lock(s_mmap_mutex);
-	s_mmap_cache.clear();
-	s_mmap_bytes = 0;
+	MmapCache &cache = mmap_cache();
+	std::lock_guard<std::mutex> lock(cache.mutex);
+	cache.files.clear();
+	cache.bytes = 0;
+}
+
+int64_t GenomeTrackFixedBin::set_mmap_idle_ms(int64_t ms)
+{
+	return s_mmap_idle_ms.exchange(ms);
+}
+
+void GenomeTrackFixedBin::no_mmap_dropper()
+{
+	MmapCache &cache = mmap_cache();
+	std::lock_guard<std::mutex> lock(cache.mutex);
+	cache.dropper_failed = true;
+}
+
+void GenomeTrackFixedBin::register_mmap_fork_handlers()
+{
+	pthread_atfork(mmap_cache_before_fork, mmap_cache_after_fork_parent, mmap_cache_after_fork_child);
+}
+
+size_t GenomeTrackFixedBin::num_kept_mmaps()
+{
+	MmapCache &cache = mmap_cache();
+	std::lock_guard<std::mutex> lock(cache.mutex);
+	return cache.files.size();
+}
+
+void GenomeTrackFixedBin::hold_mmap_cache(int64_t ms)
+{
+	std::atomic<bool> held{false};
+	std::thread([ms, &held] {
+		std::lock_guard<std::mutex> lock(mmap_cache().mutex);
+		held = true;
+		std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+	}).detach();
+	while (!held)
+		std::this_thread::yield();
 }
 
 void GenomeTrackFixedBin::classify_fast_path_mode()
@@ -1168,6 +1331,7 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 	m_mmap_data = nullptr;
 	m_mmap_num_bins = 0;
 	m_cur_bin = 0;
+	m_ra_last = ReadAhead::Last();
 
 	// Check for indexed format FIRST.
 	// E.1.4: get_track_index() already caches loaded indexes and returns

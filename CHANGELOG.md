@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.37.0 (2026-12-22)
+
+### Features
+
+* `gtrack_create_from_model` runs across nodes: each process launched with `rank=`, `world_size=` and a shared `staging=` directory scores its share of the chromosomes, and `gtrack_create_from_model_finish(staging)` creates the tracks once all have finished, all or none.
+* `gvtrack_create` (model source) and `gtrack_create_from_model` take `offset=`: the model's windows start at that position on each chromosome instead of 0. The default is the model's `offset` attribute, else 0.
+* `ml.WindowDataset` reads each track at its own bin size (`binsize={"atac": 32, "cage": 1}`; `y` is then a dict of one array per bin size), swaps paired strands on a reverse complement (`strand_pairs=`), moves chosen tracks with the sequence shift (`shift_tracks=`) and gives each process of a multi-GPU run its share of an epoch (`rank=`, `world_size=`).
+* `ml.WindowDataset(targets=path)` reads `y` from the arrays `gextract_to_npy` wrote. `ds.spec` records the definition of each virtual track, and `ml.WindowDataset.from_spec(spec, intervals)` rebuilds the dataset.
+* `gtrack_2d_import_contacts` reads 4DN `.pairs` files (plain, gzipped or bgzipped) directly; `min_mapq=` keeps the pairs whose two mapping qualities are at least that.
+* Chromosome names are resolved through `<groot>/chrom_aliases.tsv`, as in R misha, in every function. `gdb_build_genome` writes the file for NCBI genomes and `gdb_install_intervals` extends it.
+* `gtrack_prefetch(tracks, intervals=None)` reads track files into the page cache ahead of a scan or an ML epoch on a network file system.
+* `gtrack_ls(pattern=)` and the `ignore_case`, `perl`, `fixed` and `use_bytes` options of the listing functions, `gtrack_info(validate=)`, `gintervals_rm(db=)`, `gtrack_array_extract(intervals_set_out=)` and `gdir_create(mode=)`, as in R misha.
+* `gsynth_load` reads a model R misha saved with `saveRDS`.
+* Wheels for Intel Macs, and for Python 3.10 on macOS.
+
+### Performance
+
+* `gdb_init` and `gsetroot` read track names from the database's `.db.cache`, shared with R misha, and rescan only when something changed: a warm open of a 160,000-track database takes 0.25 s instead of 5.5 s.
+* Scans ask for the pages of a whole buffer before reading it: scattered reads of Dense tracks and sequence that are not in the page cache are 5 to 8 times faster on NFS. `PYMISHA_DISABLE_READAHEAD=1` turns it off.
+
+### Changes
+
+* pymisha now needs numpy 1.26 or newer and pandas 2.2 or newer.
+* An idle session releases the Dense track files it keeps mapped after 30 seconds, so another process can remove the tracks.
+* `gextract(intervals_join="intervals")`, `gintervals_chrom_sizes`, the 2D `gintervals_intersect`, `gintervals_2d_union`, `gintervals_2d_band_intersect`, `gtrack_array_extract` and `gintervals_pwm_hits` return the database's chromosome names for an alias such as `1` for `chr1`, as R does.
+* `gsynth_score` gives R misha's scores exactly; they could differ in the last float digit.
+
+### Fixes
+
+* 2D `gextract`, `gscreen`, `gsummary` and `gquantiles` give the same results, limits and errors with `CONFIG["multitasking"]` on as off; `gextract(file=)` holds a bounded number of rows; Ctrl-C raises `KeyboardInterrupt`.
+* `progress=False` prints nothing; C++ scans and multitasking calls printed `N%...` all the same.
+* `ggenome_implant(create_trackdb=True)` refuses an existing `trackdb_path` unless `overwrite=True`; it deleted the directory.
+* `gintervals_annotate(intervals_set_out=)` saves the annotated intervals; it saved an internal table.
+* `gintervals_2d_intersect` and `gintervals_2d_union` accept intervals set names.
+* `gsummary`, `gquantiles` and `gscreen` given R's positional `band` raise an error that names `band=`; `gscreen` no longer ignores an iterator passed third.
+* Pickles written under numpy 1.x are read under numpy 2.
+
 ## v0.36.0 (2026-12-21)
 
 ### Features

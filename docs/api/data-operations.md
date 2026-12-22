@@ -8,6 +8,9 @@ Functions for extracting, summarizing, and analyzing track data across genomic i
       heading_level: 3
 
 ::: pymisha.gextract_matrix
+    options:
+      show_root_heading: true
+      heading_level: 3
 
 ::: pymisha.gextract_to_npy
     options:
@@ -25,6 +28,11 @@ Functions for extracting, summarizing, and analyzing track data across genomic i
       heading_level: 3
 
 ::: pymisha.gextract_variants
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.giterator_intervals_2d
     options:
       show_root_heading: true
       heading_level: 3
@@ -100,6 +108,11 @@ Functions for extracting, summarizing, and analyzing track data across genomic i
       heading_level: 3
 
 ::: pymisha.gwilcox
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gcompute_strands_autocorr
     options:
       show_root_heading: true
       heading_level: 3

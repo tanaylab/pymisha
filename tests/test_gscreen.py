@@ -43,3 +43,16 @@ def test_gscreen_vtrack_on_sparse_track_iterates_its_intervals():
     pd.testing.assert_frame_equal(pm.gscreen("gscreen_sparse_vt > 0.4", scope), expected)
     pd.testing.assert_frame_equal(pm.gscreen("gscreen_sparse_vt > k", scope, vars={"k": 0.4}), expected,
                                   check_dtype=False)
+
+
+def test_gscreen_r_positional_iterator_and_band_say_to_pass_them_by_keyword():
+    """R's gscreen(expr, intervals, iterator, band): an iterator passed 3rd lands on vars and a band
+    passed 4th on device; both say to pass them as iterator= and band= (an intervals iterator was
+    taken as the variables and ignored)."""
+    scope = pm.gintervals("chr1", 0, 10000)
+    for it in (100, "sparse_track", pm.gintervals("chr1", [0, 5000], [2000, 9000])):
+        with pytest.raises(TypeError, match=r"vars must be a dict.*iterator= and band="):
+            pm.gscreen("dense_track > 0.2", scope, it)
+    scope2d = pm.gintervals_2d("chr1", 0, 100000, "chr1", 0, 100000)
+    with pytest.raises(TypeError, match=r"device must be a torch device.*iterator= and band="):
+        pm.gscreen("rects_track > 0", scope2d, None, (-50000, 0))

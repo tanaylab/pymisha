@@ -745,17 +745,24 @@ def gcompute_strands_autocorr(
 
     Each line in the file describes one read.  The file must contain
     columns for sequence, chromosome, coordinate, and strand. Their
-    positions are specified by ``cols_order``.
+    positions are specified by ``cols_order``. Lines whose chromosome
+    column is not the database's name of *chrom* (the name
+    :func:`gintervals_all` gives, after aliases such as ``1`` for
+    ``chr1``), whose coordinate is not an integer inside the chromosome
+    and inside ``[min_coord, max_coord]``, or whose strand is not one of
+    ``+``, ``F``, ``-`` and ``R`` are skipped.
 
     Forward-strand reads (``+`` or ``F``) contribute to position
     ``coord // binsize``.  Reverse-strand reads (``-`` or ``R``)
-    contribute to position ``(coord + len(sequence)) // binsize``.
+    contribute to position ``(coord + len(sequence)) // binsize``, the
+    last bin of the chromosome if that is past its end.
     Coverage per bin is capped at 10.
 
     Correlation is computed for each offset ``d`` in
     ``[-maxread/binsize, maxread/binsize)`` as Pearson correlation
     between forward and shifted reverse coverage within the coordinate
-    range ``[min_coord, max_coord]``.
+    range ``[min_coord, max_coord]``. It is 0 at every offset when the
+    coverage of either strand is constant over that range.
 
     Parameters
     ----------
@@ -772,9 +779,12 @@ def gcompute_strands_autocorr(
         1-based column indices for (sequence, chromosome, coordinate,
         strand).  Default ``(9, 11, 13, 14)``.
     min_coord : int, optional
-        Minimum coordinate for the analysis window. Default 0.
+        Minimum coordinate for the analysis window. Default 0; a negative
+        value is taken as 0.
     max_coord : int, optional
-        Maximum coordinate for the analysis window. Default 3e8.
+        Maximum coordinate for the analysis window. Default 3e8; a negative
+        value or one past the chromosome end is taken as the chromosome
+        end.
 
     Returns
     -------
@@ -782,17 +792,46 @@ def gcompute_strands_autocorr(
         A 2-element tuple:
 
         - ``stats`` : dict with keys ``'forward_mean'``,
-          ``'forward_stdev'``, ``'reverse_mean'``, ``'reverse_stdev'``.
-        - ``bins`` : DataFrame with columns ``'bin'`` (integer offset
-          index) and ``'corr'`` (Pearson correlation at that offset).
+          ``'forward_stdev'``, ``'reverse_mean'``, ``'reverse_stdev'``:
+          the mean and standard deviation of the binned coverage of each
+          strand.
+        - ``bins`` : DataFrame with columns ``'bin'`` (the offset of the
+          reverse strand, in bins, as floats) and ``'corr'`` (Pearson
+          correlation at that offset). The offset with the highest
+          correlation estimates the fragment length in bins.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *file* does not exist.
+    ValueError
+        If *binsize* or *maxread* is not positive, *cols_order* is not
+        four distinct positive column numbers, *chrom* is not in the
+        database, or the coordinate range is too short for the offsets.
+
+    See Also
+    --------
+    gtrack_import_mappedseq : Import a file of mapped reads as a track.
 
     Examples
     --------
+    >>> import os, tempfile
     >>> import pymisha as pm
     >>> _ = pm.gdb_init_examples()
-    >>> stats, bins = pm.gcompute_strands_autocorr(
-    ...     "reads.tsv", "1", 50, maxread=300
-    ... )  # doctest: +SKIP
+
+    Reads of 150 bp fragments, a forward read at each fragment start and a
+    reverse read of 36 bp at each fragment end, in the default columns
+    9 (sequence), 11 (chromosome), 13 (coordinate) and 14 (strand):
+
+    >>> path = os.path.join(tempfile.mkdtemp(), "reads.tsv")
+    >>> with open(path, "w") as fh:
+    ...     for pos in range(1000, 400000, 997):
+    ...         for coord, strand in ((pos, "+"), (pos + 150 - 36, "-")):
+    ...             _ = fh.write("\\t".join(["."] * 8 + ["A" * 36, ".", "chr1", ".",
+    ...                                                 str(coord), strand]) + "\\n")
+    >>> stats, bins = pm.gcompute_strands_autocorr(path, "chr1", 50, maxread=300)
+    >>> int(bins.loc[bins["corr"].idxmax(), "bin"])      # 150 bp / 50 bp bins
+    3
     """
     import os
 

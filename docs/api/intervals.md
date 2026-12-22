@@ -27,6 +27,16 @@ Functions for creating, manipulating, and querying genomic intervals, including 
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gintervals_2d_intersect
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_2d_union
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gintervals_union
     options:
       show_root_heading: true
@@ -147,6 +157,26 @@ Functions for creating, manipulating, and querying genomic intervals, including 
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gintervals_import_bed
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_import_bigwig
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_import_gff
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_import_vcf
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gintervals_window
     options:
       show_root_heading: true
@@ -163,6 +193,16 @@ Functions for creating, manipulating, and querying genomic intervals, including 
       heading_level: 3
 
 ::: pymisha.gintervals_dataset
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_path
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_dbs
     options:
       show_root_heading: true
       heading_level: 3
@@ -192,12 +232,42 @@ Functions for creating, manipulating, and querying genomic intervals, including 
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gintervals_attr_get
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_attr_set
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_attr_export
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_attr_import
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gintervals_rbind
     options:
       show_root_heading: true
       heading_level: 3
 
 ::: pymisha.gintervals_mapply
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_to_mat
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_from_mat
     options:
       show_root_heading: true
       heading_level: 3
@@ -213,6 +283,11 @@ Functions for creating, manipulating, and querying genomic intervals, including 
       heading_level: 3
 
 ::: pymisha.gintervals_is_indexed
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gintervals_is_bigset
     options:
       show_root_heading: true
       heading_level: 3

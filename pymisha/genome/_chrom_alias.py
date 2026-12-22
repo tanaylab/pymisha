@@ -13,7 +13,11 @@ collisions, and synthesize rows for user-supplied target_chroms.
 """
 from __future__ import annotations
 
+import csv
+import os
+import warnings
 from collections.abc import Callable
+from pathlib import Path
 
 import pandas as pd
 
@@ -370,18 +374,18 @@ def _identity_translator(groot_chroms: list[str]) -> Callable[[str], str | None]
     return lambda name: name if name in groot_set else None
 
 
-def _resolve_chrom_alias_single_pass(
+def _alias_frame_single_pass(
     alias_df: pd.DataFrame | None,
     groot_chroms: list[str],
     groot_lengths: list[int],
     *,
     min_coverage: float = 1.0,
-) -> Callable[[str], str | None]:
+) -> tuple[pd.DataFrame, str] | None:
     """Single-pass resolver: pick the column that hits min_coverage on its
-    own and build a translator. Raises if no column qualifies.
+    own. Raises if no column qualifies.
     """
     if alias_df is None or alias_df.empty:
-        return _identity_translator(groot_chroms)
+        return None
     canonical, coverages = _detect_alias_column(
         alias_df, groot_chroms, groot_lengths, min_coverage=min_coverage
     )
@@ -390,7 +394,7 @@ def _resolve_chrom_alias_single_pass(
             f"chromAlias has no column with >= {min_coverage:.0%} bp-weighted "
             f"coverage of groot chroms. Per-column coverages: {coverages}"
         )
-    return _build_translator(alias_df, canonical)
+    return alias_df, canonical
 
 
 def _resolve_chrom_alias(
@@ -403,7 +407,29 @@ def _resolve_chrom_alias(
     min_coverage: float = 1.0,
     match_by_length: bool = False,
 ) -> Callable[[str], str | None]:
-    """Pick a canonical column and return a translator.
+    """The translator of :func:`_resolve_alias_frame`'s table (an identity
+    translator when there is none)."""
+    frame = _resolve_alias_frame(
+        alias_df, groot_chroms, groot_lengths, target_chroms=target_chroms,
+        target_lengths=target_lengths, min_coverage=min_coverage,
+        match_by_length=match_by_length,
+    )
+    return _identity_translator(groot_chroms) if frame is None else _build_translator(*frame)
+
+
+def _resolve_alias_frame(
+    alias_df: pd.DataFrame | None,
+    groot_chroms: list[str],
+    groot_lengths: list[int],
+    *,
+    target_chroms: list[str] | None = None,
+    target_lengths: list[int] | None = None,
+    min_coverage: float = 1.0,
+    match_by_length: bool = False,
+) -> tuple[pd.DataFrame, str] | None:
+    """Pick a canonical column: the alias table and the name of its column
+    that holds the groot's names (rescued as below), or None when there is
+    no table (names are used as they are).
 
     When `match_by_length=False`, runs the single-pass resolver: pick the
     column that hits `min_coverage` on its own, or raise.
@@ -420,10 +446,10 @@ def _resolve_chrom_alias(
     If `alias_df` is None or empty:
       * With target_chroms / target_lengths supplied, build a synthetic
         alias frame containing just those rows.
-      * Otherwise, return an identity translator.
+      * Otherwise, return None.
     """
     if not match_by_length:
-        return _resolve_chrom_alias_single_pass(
+        return _alias_frame_single_pass(
             alias_df, groot_chroms, groot_lengths, min_coverage=min_coverage
         )
 
@@ -461,8 +487,8 @@ def _resolve_chrom_alias(
                     f"synthetic target_chroms cover {final_coverage:.2%} of "
                     f"groot bp; need >= {min_coverage:.2%}"
                 )
-            return _build_translator(synth, "_target")
-        return _identity_translator(groot_chroms)
+            return synth, "_target"
+        return None
 
     # Pre-rescue canonical column pick. min_coverage=0 so we always get a
     # winner if any column has signal; the gate is applied after rescue.
@@ -483,7 +509,7 @@ def _resolve_chrom_alias(
                     f"synthetic target_chroms cover {final_coverage:.2%} of "
                     f"groot bp; need >= {min_coverage:.2%}"
                 )
-            return _build_translator(synth, "_target")
+            return synth, "_target"
         raise ValueError("alias_df has no candidate columns for canonical pick")
 
     canonical_col, coverages = _detect_alias_column(
@@ -526,4 +552,81 @@ def _resolve_chrom_alias(
             f"coverages: {coverages}"
         )
 
-    return _build_translator(rescued_df, canonical_col)
+    return rescued_df, canonical_col
+
+
+# ---------------------------------------------------------------------------
+# <groot>/chrom_aliases.tsv
+# ---------------------------------------------------------------------------
+
+def _chrom_aliases_tsv_frame(
+    alias_df: pd.DataFrame,
+    frame: tuple[pd.DataFrame, str],
+    match_by_length: bool,
+) -> tuple[pd.DataFrame, str]:
+    """The table and canonical column R's gdb.install_intervals writes to
+    chrom_aliases.tsv (.merge_chrom_aliases_tsv): with match_by_length, every
+    column of the alias table maps to the rescued canonical name (a
+    ".canonical" column); without it, every other column maps to the picked
+    one. The length column is not written."""
+    df, canonical_col = frame
+    length_col = _length_column(alias_df)
+    table = alias_df.drop(columns=[length_col]) if length_col is not None else alias_df.copy()
+    if not match_by_length:
+        return table, canonical_col
+    table = table.reset_index(drop=True)
+    table[".canonical"] = df[canonical_col].iloc[:len(table)].to_numpy()
+    return table, ".canonical"
+
+
+def _merge_chrom_aliases_tsv(groot: str | os.PathLike, alias_df: pd.DataFrame, canonical_col: str) -> None:
+    """Extend (or create) <groot>/chrom_aliases.tsv, as R's .merge_chrom_aliases_tsv:
+    each value of each column of *alias_df* other than *canonical_col* becomes a
+    row (canonical, alias, source = the column's name), after the rows of the file.
+    An alias the file has already is not added again (the file's row wins; a
+    differing canonical name is counted in a warning). An empty or missing value
+    is skipped. A file in the wide format of R misha's NCBI builds before 5.6.30
+    is rewritten in the long one."""
+    path = Path(groot) / "chrom_aliases.tsv"
+    cols = ["canonical", "alias", "source"]
+    if path.exists():
+        raw = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False,
+                          quoting=csv.QUOTE_NONE)
+        if not {"alias", "source"} <= set(raw.columns) and "canonical" in raw.columns:
+            parts = []
+            for col in (c for c in raw.columns if c not in ("canonical", "role", "length")):
+                vals = raw[col]
+                keep = (vals != "") & (vals != "NA") & (vals != raw["canonical"])
+                if keep.any():
+                    parts.append(pd.DataFrame({"canonical": raw["canonical"][keep], "alias": vals[keep],
+                                               "source": col}))
+            raw = (pd.concat(parts, ignore_index=True).drop_duplicates(ignore_index=True)
+                   if parts else pd.DataFrame(columns=cols))
+        existing = raw
+    else:
+        existing = pd.DataFrame(columns=cols)
+
+    canonical = alias_df[canonical_col].reset_index(drop=True)
+    first_canonical: dict[str, str] = {}   # as R's match(): the file's first row of an alias
+    if {"alias", "canonical"} <= set(existing.columns):
+        for alias, canon in zip(existing["alias"], existing["canonical"], strict=True):
+            first_canonical.setdefault(alias, canon)
+    new_rows = []
+    conflicts = 0
+    for col in (c for c in alias_df.columns if c != canonical_col):
+        vals = alias_df[col].reset_index(drop=True)
+        keep = vals.notna() & (vals.astype(str) != "")
+        df = pd.DataFrame({"canonical": canonical[keep].map(lambda v: "NA" if pd.isna(v) else str(v)),
+                           "alias": vals[keep].astype(str), "source": str(col)})
+        known = df["alias"].isin(first_canonical.keys())
+        conflicts += int((df["canonical"][known] != df["alias"][known].map(first_canonical)).sum())
+        new_rows.append(df[~known])
+    if conflicts:
+        warnings.warn(f"chrom_aliases.tsv: {conflicts} alias->canonical conflict(s) preserved as existing.",
+                      stacklevel=3)
+    out = pd.concat([existing, *new_rows], ignore_index=True)
+    # as R's write.table(sep = "\t", quote = FALSE): the values as they are
+    lines = ["\t".join(map(str, out.columns))]
+    lines += ["\t".join(row) for row in out.astype(str).itertuples(index=False, name=None)]
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write("".join(f"{line}\n" for line in lines))

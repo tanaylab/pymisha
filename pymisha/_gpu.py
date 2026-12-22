@@ -1403,6 +1403,15 @@ class Resident:
         the number of chromosomes."""
         codes, uniq = pd.factorize(pd.Series(chroms).astype(str))
         ids = np.array([self.cid.get(x, -1) for x in uniq], dtype=np.int64)
+        unknown = np.flatnonzero(ids < 0)
+        if len(unknown):
+            # a name of the database's chrom_aliases.tsv, which the database resolves
+            from ._shared import _pymisha
+            names = [str(uniq[i]) for i in unknown]
+            found = [k for k, i in enumerate(_pymisha.pm_chrom_ids(names)) if i >= 0]
+            if found:
+                canonical = _pymisha.pm_normalize_chroms([names[k] for k in found])
+                ids[unknown[found]] = [self.cid.get(str(c), -1) for c in canonical]
         return ids[codes] if len(codes) else np.empty(0, np.int64)
 
     def intervals(self, df: pd.DataFrame):

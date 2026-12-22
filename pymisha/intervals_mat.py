@@ -19,25 +19,34 @@ def gintervals_to_mat(
 ) -> pd.DataFrame:
     """Pivot intervals + value columns into a DataFrame indexed by intervals.
 
+    The Python form of R misha's ``gintervals.to_mat``: where R returns a
+    numeric matrix that carries the intervals in an attribute, this returns
+    a DataFrame of the value columns whose row index holds the intervals.
+    Rows stay in the order of *df*. :func:`gintervals_from_mat` turns it
+    back into intervals with value columns.
+
     Parameters
     ----------
     df : DataFrame
         Must contain ``chrom``, ``start``, ``end`` columns. May contain
         an ``intervalID`` column (from :func:`gextract`); it is kept out of
-        the value columns.
+        the value columns and out of the result.
     id_col : str, optional
         Column name whose values become the leading row index level. If
         ``None`` (default), the index is a 3-level MultiIndex of
-        ``(chrom, start, end)``.
+        ``(chrom, start, end)``. The column is not left out of the
+        auto-detected value columns: give *value_cols* with it.
     value_cols : str or list of str, optional
         Columns to keep as values. If ``None`` (default), auto-detect: all
-        non-coord, non-``intervalID`` numeric columns. Non-numeric
-        auto-detect columns raise ``TypeError``; pass *value_cols*
-        explicitly to override.
+        columns other than ``chrom``, ``start``, ``end`` and
+        ``intervalID``. A non-numeric value column raises ``TypeError``,
+        auto-detected or given; pass *value_cols* to leave such columns
+        out.
     labels : bool, default True
         If False, return with a default :class:`pandas.RangeIndex` instead
-        of building the MultiIndex. Useful for million-row pipelines that
-        don't need row labels.
+        of building the MultiIndex (*id_col* is then only checked to
+        exist). Useful for million-row pipelines that don't need row
+        labels.
 
     Returns
     -------
@@ -55,6 +64,22 @@ def gintervals_to_mat(
     See Also
     --------
     gintervals_from_mat : Inverse operation.
+
+    Examples
+    --------
+    >>> import pandas as pd
+    >>> import pymisha as pm
+    >>> df = pd.DataFrame({"chrom": ["chr1", "chr1", "chr2"], "start": [100, 500, 200],
+    ...                    "end": [200, 700, 400], "t1": [1.5, 2.5, 3.5], "t2": [10.0, 20.0, 30.0]})
+    >>> mat = pm.gintervals_to_mat(df)
+    >>> mat
+                      t1    t2
+    chrom start end
+    chr1  100   200  1.5  10.0
+          500   700  2.5  20.0
+    chr2  200   400  3.5  30.0
+    >>> mat.to_numpy().shape
+    (3, 2)
     """
     if not isinstance(df, pd.DataFrame):
         raise ValueError("df must be a pandas DataFrame")
@@ -118,21 +143,45 @@ def gintervals_from_mat(mat: pd.DataFrame) -> pd.DataFrame:
     Requires *mat* to have a :class:`pandas.MultiIndex` with at least
     ``(chrom, start, end)`` as the last three levels. Drops any leading
     id level. Returns a flat DataFrame with ``chrom``, ``start``, ``end``
-    as columns plus all value columns.
+    as columns plus all value columns. Rows selected or reordered on *mat*
+    keep their intervals, since these are the index. Unlike R misha's
+    ``gintervals.from_mat``, there is no ``intervals`` argument for a
+    matrix without intervals: build the index, or join the values to the
+    intervals by position.
 
     Parameters
     ----------
     mat : DataFrame
-        Output of :func:`gintervals_to_mat` (with ``labels=True``).
+        Output of :func:`gintervals_to_mat` (with ``labels=True``), or any
+        DataFrame indexed that way.
 
     Returns
     -------
     DataFrame
+        ``chrom`` (str), ``start``, ``end`` (int) and the columns of *mat*,
+        in the row order of *mat*, with a new default index.
 
     Raises
     ------
     ValueError
         If the index is not a MultiIndex with the expected coord levels.
+
+    See Also
+    --------
+    gintervals_to_mat : Intervals with value columns to an
+        interval-indexed DataFrame.
+
+    Examples
+    --------
+    >>> import pandas as pd
+    >>> import pymisha as pm
+    >>> df = pd.DataFrame({"chrom": ["chr1", "chr1", "chr2"], "start": [100, 500, 200],
+    ...                    "end": [200, 700, 400], "t1": [1.5, 2.5, 3.5]})
+    >>> mat = pm.gintervals_to_mat(df)
+    >>> pm.gintervals_from_mat(mat.iloc[[2, 0]])
+      chrom  start  end   t1
+    0  chr2    200  400  3.5
+    1  chr1    100  200  1.5
     """
     idx = mat.index
     if not isinstance(idx, pd.MultiIndex):

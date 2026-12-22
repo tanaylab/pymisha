@@ -5,6 +5,8 @@
  */
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
@@ -16,6 +18,7 @@
 #include <cstdlib>
 
 #include "PMDb.h"
+#include "PMDbCache.h"
 #include "GenomeTrackFixedBin.h"
 #include "PMDataFrame.h"
 #include "TGLException.h"
@@ -58,7 +61,7 @@ void PMDb::init(const std::string &groot, const std::string &uroot) {
     m_init_warning = warning;
 
     // Cache track list
-    rebuild_track_cache();
+    rebuild_track_cache(false);
 
     m_initialized = true;
 }
@@ -71,7 +74,7 @@ void PMDb::reload() {
     invalidate_caches();
 
     // Re-scan tracks
-    rebuild_track_cache();
+    rebuild_track_cache(true);
 }
 
 void PMDb::unload() {
@@ -463,6 +466,36 @@ bool r_collate_less(const std::string &a, const std::string &b) {
     return ta < tb;
 }
 
+void r_collate_sort(std::vector<std::string> &names) {
+    // Each name's collation key (collation_key), built once, as bytes whose order is that of the
+    // keys: the primary weights (two bytes each, none zero), a zero, then the tertiary ones. Names
+    // with the same key are put in byte order, so that equal names end up next to each other.
+    std::vector<std::pair<std::string, size_t>> keyed(names.size());
+    std::vector<int> primary, tertiary;
+    for (size_t i = 0; i < names.size(); ++i) {
+        collation_key(names[i], primary, tertiary);
+        std::string &key = keyed[i].first;
+        key.reserve(3 * primary.size() + 2);
+        for (int w : primary) {
+            key.push_back((char)(w >> 8));
+            key.push_back((char)(w & 0xff));
+        }
+        key.append(2, '\0');
+        for (int w : tertiary)
+            key.push_back((char)w);
+        keyed[i].second = i;
+    }
+    std::sort(keyed.begin(), keyed.end(), [&names](const auto &a, const auto &b) {
+        const int c = a.first.compare(b.first);
+        return c ? c < 0 : names[a.second] < names[b.second];
+    });
+    std::vector<std::string> sorted;
+    sorted.reserve(names.size());
+    for (const auto &k : keyed)
+        sorted.push_back(std::move(names[k.second]));
+    names = std::move(sorted);
+}
+
 GdbChromOrder gdb_chrom_order(const std::string &groot, const std::vector<std::string> &chrom_sizes_names) {
     GdbChromOrder res;
     res.names = chrom_sizes_names;
@@ -580,6 +613,12 @@ void PMDb::load_chrom_sizes(const std::string &groot, GenomeChromKey &chromkey, 
             chromkey.add_chrom_alias("chrM", id);
         }
     }
+
+    // the aliases of <groot>/chrom_aliases.tsv, after these, read when first needed
+    std::string aliases_path = groot + "/chrom_aliases.tsv";
+    struct stat st;
+    if (!stat(aliases_path.c_str(), &st) && !S_ISDIR(st.st_mode))
+        chromkey.set_aliases_file(aliases_path);
 }
 
 std::vector<std::string> PMDb::track_names() const {
@@ -700,82 +739,170 @@ std::string PMDb::track_attrs_path(const std::string &track_name) const {
     return track_path(track_name) + "/.attributes";
 }
 
-void PMDb::scan_tracks(const std::string &root, bool override) const {
-    std::string dir = root + "/tracks";
+namespace {
+
+// The type of an entry of a directory, as stat() gives it (following a symbolic link): from the
+// directory's listing where the file system gives it, so that a scan of a tracks/ tree looks at
+// no other file than the links in it. With stamps, notes what a link led to. False if there is
+// no such file (a link to nothing).
+bool entry_type(const std::string &path, const std::string &rel, const struct dirent *entry, mode_t &type,
+                DbCache::ScanStamps *stamps) {
+    struct stat st;
+#ifdef DT_DIR
+    if (entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN) {
+        type = entry->d_type == DT_DIR ? S_IFDIR : entry->d_type == DT_REG ? S_IFREG : S_IFIFO;
+        return true;
+    }
+    bool link = entry->d_type == DT_LNK;
+#else
+    bool link = true;
+#endif
+    if (!link) {
+        if (lstat(path.c_str(), &st) != 0)
+            return false;
+        link = S_ISLNK(st.st_mode);
+        type = st.st_mode & S_IFMT;
+    }
+    if (link) {
+        const bool found = stat(path.c_str(), &st) == 0;
+        if (stamps) {
+            const int link_type = !found ? DbCache::ScanStamps::MISSING : S_ISDIR(st.st_mode) ? DbCache::ScanStamps::DIR
+                : S_ISREG(st.st_mode) ? DbCache::ScanStamps::REG : DbCache::ScanStamps::OTHER;
+            stamps->links.push_back({rel, link_type});
+        }
+        if (!found)
+            return false;
+        type = st.st_mode & S_IFMT;
+    }
+    return true;
+}
+
+// Lists the tracks (<name>.track directories) and the interval sets (<name>.interv or
+// <name>.interv2d, a file or a directory) under dir, named by their path from it with dots;
+// directories whose names have no dot are looked into. rel is the path of dir from the top of
+// the scan, prefix its name. With r_names, also lists the names R misha's scan finds there
+// (gfind_tracks_n_intervals: <name>.track and <name>.interv entries of any type, for a name
+// without a dot), which are those .db.cache holds. With stamps, notes the stamp of every
+// directory listed (before it is listed) and what every link followed led to
+// (DbCache::ScanStamps).
+void scan_names(const std::string &dir, const std::string &rel, const std::string &prefix, DbCache::Names &names,
+                DbCache::Names *r_names, DbCache::ScanStamps *stamps) {
+    struct stat st;
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int open_errno = errno;
+    if (stamps) {
+        // (a directory that cannot be read lists nothing until its stamp changes, as in a scan;
+        // one that could not be opened for another reason may hold names)
+        if ((fd >= 0 ? fstat(fd, &st) == 0 : stat(dir.c_str(), &st) == 0) && (fd >= 0 || open_errno == EACCES)) {
+            FileStamp stamp;
+            stamp.set(st);
+            stamps->dirs.push_back({rel, stamp.ino, stamp.size, stamp.mtime, stamp.ctime});
+        } else
+            stamps->usable = false;
+    }
+    if (fd < 0)
+        return;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        if (stamps)
+            stamps->usable = false;
+        return;
+    }
+    std::unique_ptr<DIR, int (*)(DIR *)> guard(d, closedir);
+
+    static const std::string suffix2d = ".interv2d";
+    static const std::string suffix1d = ".interv";
+    static const std::string track_suffix = ".track";
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(d);
+        if (!entry) {
+            // a listing cut short by an error may miss names
+            if (errno && stamps)
+                stamps->usable = false;
+            break;
+        }
+        const std::string name(entry->d_name);
+
+        // Skip hidden files and special entries
+        if (name[0] == '.')
+            continue;
+
+        auto ends_with = [&name](const std::string &suffix) {
+            return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        auto prefixed = [&prefix](const std::string &base) { return prefix.empty() ? base : prefix + "." + base; };
+
+        if (r_names) {
+            const std::string *suffix = ends_with(track_suffix) ? &track_suffix : ends_with(suffix1d) ? &suffix1d : nullptr;
+            if (suffix) {
+                const std::string base = name.substr(0, name.size() - suffix->size());
+                if (base.find('.') == std::string::npos)
+                    (suffix == &track_suffix ? r_names->tracks : r_names->intervs).push_back(prefixed(base));
+            }
+        }
+
+        // Interval-set names (.interv2d / .interv) are a single binary file or a per-chromosome
+        // directory (legacy layout, e.g. .../rmsk.interv/chr1, chr2, ...). Check .interv2d before
+        // .interv since .interv is a prefix of it. Other names are of directories: a track, or a
+        // subdirectory (track set) if the name has no dot; names with dots are not looked at.
+        std::string interv_base;
+        if (ends_with(suffix2d))
+            interv_base = name.substr(0, name.size() - suffix2d.size());
+        else if (ends_with(suffix1d))
+            interv_base = name.substr(0, name.size() - suffix1d.size());
+        const bool is_track = interv_base.empty() && ends_with(track_suffix);
+        const bool is_subdir = interv_base.empty() && !is_track && name.find('.') == std::string::npos;
+        if (interv_base.empty() && !is_track && !is_subdir)
+            continue;
+
+        const std::string full_path = dir + "/" + name;
+        const std::string entry_rel = rel.empty() ? name : rel + "/" + name;
+        mode_t type;
+        if (!entry_type(full_path, entry_rel, entry, type, stamps))
+            continue;
+
+        if (!interv_base.empty()) {
+            // Don't recurse into per-chrom interv dirs.
+            if (type == S_IFREG || type == S_IFDIR)
+                names.intervs.push_back(prefixed(interv_base));
+            continue;
+        }
+        if (type != S_IFDIR)
+            continue;
+        if (is_track)
+            names.tracks.push_back(prefixed(name.substr(0, name.size() - track_suffix.size())));
+        else
+            scan_names(full_path, entry_rel, prefixed(name), names, r_names, stamps);
+    }
+}
+
+}  // namespace
+
+void PMDb::add_names(const DbCache::Names &names, const std::string &root) const {
+    for (const auto &track : names.tracks) {
+        m_track_cache.insert(track);
+        m_track_db[track] = root;
+    }
+    m_interv_cache.insert(names.intervs.begin(), names.intervs.end());
+}
+
+void PMDb::add_root(const std::string &root, bool rescan, bool use_cache) {
+    const std::string dir = root + "/tracks";
     struct stat st;
     if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
         return;  // Directory doesn't exist, skip
     }
 
-    scan_tracks_impl(dir, "", root, override);
-}
-
-void PMDb::scan_tracks_impl(const std::string &base_dir,
-                            const std::string &prefix,
-                            const std::string &root,
-                            bool override) const {
-    std::unique_ptr<DIR, int(*)(DIR *)> dir(opendir(base_dir.c_str()), closedir);
-    if (!dir) return;
-
-    struct dirent *entry;
-    while ((entry = readdir(dir.get())) != nullptr) {
-        const char *name = entry->d_name;
-
-        // Skip hidden files and special entries
-        if (name[0] == '.') continue;
-
-        std::string full_path = base_dir + "/" + name;
-
-        struct stat st;
-        if (stat(full_path.c_str(), &st) != 0) {
-            continue;
-        }
-
-        std::string name_str(name);
-
-        // Detect interval-set names (.interv2d / .interv).  These can be a
-        // single binary file *or* a per-chromosome directory (legacy
-        // layout, e.g. .../rmsk.interv/chr1, chr2, ...).
-        // Check .interv2d before .interv since .interv is a prefix of it.
-        const std::string suffix2d = ".interv2d";
-        const std::string suffix1d = ".interv";
-        std::string interv_base;
-        if (name_str.size() > suffix2d.size() &&
-            name_str.compare(name_str.size() - suffix2d.size(), suffix2d.size(), suffix2d) == 0) {
-            interv_base = name_str.substr(0, name_str.size() - suffix2d.size());
-        } else if (name_str.size() > suffix1d.size() &&
-                   name_str.compare(name_str.size() - suffix1d.size(), suffix1d.size(), suffix1d) == 0) {
-            interv_base = name_str.substr(0, name_str.size() - suffix1d.size());
-        }
-        if (!interv_base.empty() && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
-            std::string interv_name = prefix.empty() ? interv_base : (prefix + "." + interv_base);
-            m_interv_cache.insert(interv_name);
-            // Don't recurse into per-chrom interv dirs.
-            continue;
-        }
-
-        if (!S_ISDIR(st.st_mode)) {
-            continue;
-        }
-
-        // Check if this is a .track directory
-        if (name_str.size() > 6 && name_str.substr(name_str.size() - 6) == ".track") {
-            // It's a track - extract name
-            std::string track_name = name_str.substr(0, name_str.size() - 6);
-            if (!prefix.empty()) {
-                track_name = prefix + "." + track_name;
-            }
-            m_track_cache.insert(track_name);
-            if (override || m_track_db.find(track_name) == m_track_db.end()) {
-                m_track_db[track_name] = root;
-            }
-        } else if (name_str.find('.') == std::string::npos) {
-            // It's a subdirectory (track set), recurse
-            std::string new_prefix = prefix.empty() ? name_str : (prefix + "." + name_str);
-            scan_tracks_impl(full_path, new_prefix, root, override);
-        }
-    }
-
+    DbCache::Names names;
+    if (!use_cache)
+        scan_names(dir, "", "", names, nullptr, nullptr);
+    else if (rescan || !DbCache::read(root, names))
+        DbCache::rescan(root, [&dir](DbCache::Names &found, DbCache::Names &r_found, DbCache::ScanStamps &stamps) {
+            scan_names(dir, "", "", found, &r_found, &stamps);
+        }, names);
+    add_names(names, root);
 }
 
 bool PMDb::is_track_dir(const std::string &path) const {
@@ -810,13 +937,17 @@ bool PMDb::is_track_dir(const std::string &path) const {
 
 void PMDb::set_datasets(const std::vector<std::string> &datasets)
 {
+    // the names listed are those of these datasets already
+    if (datasets == m_datasets) {
+        return;
+    }
     m_datasets = datasets;
     if (m_initialized) {
-        rebuild_track_cache();
+        rebuild_track_cache(false);
     }
 }
 
-void PMDb::rebuild_track_cache()
+void PMDb::rebuild_track_cache(bool rescan)
 {
     m_track_cache.clear();
     m_track_db.clear();
@@ -841,24 +972,27 @@ void PMDb::rebuild_track_cache()
     }
     m_gwd_subdir = !m_gwd.empty() && m_gwd_root.empty();
 
-    // In a subdirectory only the names under it are listed, relative to it
+    // In a subdirectory only the names under it are listed, relative to it (and always scanned,
+    // as in R misha)
     if (m_gwd_subdir) {
-        scan_tracks_impl(m_gwd, "", "", true);
+        DbCache::Names names;
+        scan_names(m_gwd, "", "", names, nullptr, nullptr);
+        add_names(names, "");
         return;
     }
 
     // Datasets (load order); later datasets override earlier ones
     for (const auto &ds : m_datasets) {
-        scan_tracks(ds, true);
+        add_root(ds, rescan, true);
     }
 
     // Working database overrides datasets
     if (!m_groot.empty()) {
-        scan_tracks(m_groot, true);
+        add_root(m_groot, rescan, true);
     }
 
-    // User database overrides all
+    // User database overrides all (R misha has no user root, and so no cache of one)
     if (!m_uroot.empty()) {
-        scan_tracks(m_uroot, true);
+        add_root(m_uroot, rescan, false);
     }
 }

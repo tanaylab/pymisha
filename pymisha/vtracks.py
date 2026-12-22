@@ -618,17 +618,21 @@ def _vtrack_source(vtrack_name: str, cfg: dict) -> Any:
 
 
 def _model_source_config(name: str, src: Any, func_lc: str, head: str | None,
-                         stride: int | None) -> dict[str, Any]:
+                         stride: int | None, offset: int | None = None) -> dict[str, Any]:
     """The registry fields of a model or function source; {} for any other source.
 
-    Checks the model's attributes, ``func``, ``head`` and ``stride``; whether ``stride`` fits the
-    output span is checked at the first ``score``, when the span is known.
+    Checks the model's attributes, ``func``, ``head``, ``stride`` and ``offset`` (the last two
+    default to the model's attributes of those names); whether ``stride`` fits the output span,
+    and ``offset`` the stride when it defaults to the span, is checked at a query, when the span
+    is known. ``offset`` is stored only when it is not 0.
     """
     from . import _model_vt
 
     if not _model_vt.is_model(src):
         if head is not None or stride is not None:
             raise ValueError(f"Virtual track {name}: head and stride apply only to a model source")
+        if offset is not None:
+            raise ValueError(f"Virtual track {name}: offset applies only to a model source")
         if _model_vt.is_function_source(src):
             if callable(getattr(src, "forward", None)) and callable(getattr(src, "parameters", None)):
                 raise ValueError(
@@ -665,7 +669,17 @@ def _model_source_config(name: str, src: Any, func_lc: str, head: str | None,
             raise ValueError(f"Virtual track {name}: stride must be a positive multiple of the "
                              f"model's bin_size ({bin_size}), got {stride!r}")
         stride = int(stride)
-    return {"kind": "model", "head": head, "stride": stride}
+    if offset is None:
+        offset = getattr(src, "offset", None)
+        offset = 0 if offset is None else offset
+    if (isinstance(offset, (bool, _numpy.bool_)) or not isinstance(offset, numbers.Integral)
+            or offset < 0 or offset % int(src.bin_size)):
+        raise ValueError(f"Virtual track {name}: offset must be a non-negative multiple of the "
+                         f"model's bin_size ({int(src.bin_size)}), got {offset!r}")
+    if stride is not None and offset >= stride:
+        raise ValueError(f"Virtual track {name}: offset {offset} must be smaller than the stride "
+                         f"({stride} bp)")
+    return {"kind": "model", "head": head, "stride": stride, **({"offset": int(offset)} if offset else {})}
 
 
 def _check_edits_source(name: str, src: Any, func_lc: str, kind: str | None, edits: Any,
@@ -2357,6 +2371,7 @@ def gvtrack_create(
     *,
     head: str | None = None,
     stride: int | None = None,
+    offset: int | None = None,
     edits: pd.DataFrame | None = None,
     anchor: str | None = "center",
     **kwargs: Any,
@@ -2418,7 +2433,8 @@ def gvtrack_create(
           once may both call it); the call is repeated when ``seq_len``,
           ``bin_size`` or ``track_names`` change. The head is kept by name,
           and ``stride`` is checked against ``bin_size`` on every query. Optional attributes: ``stride`` (bp),
-          ``batch_size`` (most windows per ``score`` call, default 64) and
+          ``offset`` (bp, see ``offset`` below), ``batch_size`` (most
+          windows per ``score`` call, default 64) and
           ``cache_key`` (any hashable value; with it the model's outputs
           are kept for the session, see Notes). The
           model's output bins act as a value source; ``func`` is one of the
@@ -2525,6 +2541,18 @@ def gvtrack_create(
         successive windows; a positive multiple of the model's ``bin_size``
         and no larger than its output span. Defaults to the model's
         ``stride`` attribute, else the whole output span.
+    offset : int, optional
+        Model source only: on a bin-size iterator (or none), where the
+        output span of the first window starts on each chromosome. The
+        spans start at ``offset``, ``offset + stride``, ..., as in
+        whole-genome inference whose tiling starts there (tgseq2f's
+        ``tile_offset``). A multiple of the model's ``bin_size`` smaller
+        than the stride, checked again at every such query. Defaults to the
+        model's ``offset`` attribute, else 0. The bins before
+        ``offset`` are in no window and have no value, as the last bin cut
+        by the chromosome end. On an intervals iterator, and in
+        :func:`gextract_variants`, the windows are centred on each row and
+        ``offset`` is not used.
     edits : pandas.DataFrame, optional
         Edits of the genome, applied to the sequence the virtual track
         reads: a table made by the ``gseq_edit_*`` functions (several joined
@@ -2720,8 +2748,9 @@ def gvtrack_create(
     Only what touches an edit is computed again. A sequence virtual track is
     scanned as without edits. For a model, the windows that touch no edit
     are those of the model without edits (scored once for all the virtual
-    tracks of a call that share the model, ``stride`` and shifts), and only
-    the windows that touch an edit are scored on the edited sequence: about
+    tracks of a call that share the model, ``stride``, shifts and
+    ``offset``), and only the windows that touch an edit are scored on the
+    edited sequence: about
     ``(seq_len + edit length) / stride`` windows per isolated edit.
 
     **Edits that change the length.** The sequence a virtual track reads
@@ -2826,8 +2855,8 @@ def gvtrack_create(
     ------
     ValueError
         If the filter source is invalid or refers to a non-intervals-type
-        track, or if ``head``, ``stride`` or ``func`` does not fit a model or
-        function source, or if ``edits`` or ``anchor`` is not accepted (see
+        track, or if ``head``, ``stride``, ``offset`` or ``func`` does not fit a
+        model or function source, or if ``edits`` or ``anchor`` is not accepted (see
         Notes).
     ImportError
         For shuffle edits without torch.
@@ -2944,7 +2973,7 @@ def gvtrack_create(
     if (isinstance(params, (tuple, _numpy.ndarray)) and len(params) == 1
             and isinstance(params[0], (int, float, _numpy.integer, _numpy.floating))):
         params = float(params[0])  # the C++ reads a number or a list, not a tuple or an array
-    model_cfg = _model_source_config(vtrack_name, src, func_lc, head, stride)
+    model_cfg = _model_source_config(vtrack_name, src, func_lc, head, stride, offset)
     _r_vtrack_checks(vtrack_name, src, func_lc, params)
     _check_edits_source(vtrack_name, src, func_lc, model_cfg.get("kind"), edits, anchor)
     if func_lc in _EDIT_DISTANCE_FUNCS_MAX_EDITS or func_lc == "pwm.n_mutations":
@@ -3175,20 +3204,44 @@ def gvtrack_create(
     _shared._VTRACK_GEN += 1
 
 
-def gvtrack_ls() -> list[str]:
+def gvtrack_ls(pattern: str = "", ignore_case: bool = False, perl: bool = False, fixed: bool = False,
+               use_bytes: bool = False) -> list[str]:
     """
     List all currently defined virtual tracks.
 
-    Returns the names of all virtual tracks that have been created in the
-    current session via ``gvtrack_create``. Unlike the R counterpart, this
-    function does not support pattern filtering; use standard Python list
-    comprehensions to filter the result if needed.
+    Returns the names of the virtual tracks that have been created in the
+    current session via ``gvtrack_create``, optionally only those that
+    match a pattern, as R's ``gvtrack.ls``.
+
+    Parameters
+    ----------
+    pattern : str, default ""
+        Regular expression the names are searched with; ``""`` lists all.
+    ignore_case : bool, default False
+        If True, pattern matching is case-insensitive.
+    perl : bool, default False
+        Accepted as in R: the pattern is a Python regular expression either
+        way, a dialect close to R's ``perl = TRUE``.
+    fixed : bool, default False
+        If True, the pattern is a string searched for as it is, not a
+        regular expression; *ignore_case* and *perl* are then ignored with
+        a warning, as in R.
+    use_bytes : bool, default False
+        If True, the pattern and the names are matched as their UTF-8 bytes
+        (R's ``useBytes``).
 
     Returns
     -------
     list of str
-        Names of all virtual tracks in the current session. Returns an
-        empty list if no virtual tracks have been created.
+        Names of the virtual tracks in the current session that match.
+        Returns an empty list if there are none.
+
+    Raises
+    ------
+    re.error
+        If *pattern* is not a valid regular expression.
+    TypeError
+        If *perl*, *fixed* or *use_bytes* is not True or False.
 
     See Also
     --------
@@ -3210,12 +3263,17 @@ def gvtrack_ls() -> list[str]:
     >>> pm.gvtrack_ls()
     ['vt1', 'vt2']
 
-    Filter with a list comprehension:
+    Only the names that match a pattern:
 
-    >>> [v for v in pm.gvtrack_ls() if "2" in v]
+    >>> pm.gvtrack_ls("2")
     ['vt2']
     """
-    return list(_shared._VTRACKS.keys())
+    names = list(_shared._VTRACKS.keys())
+    if pattern != "":
+        matches = _shared._name_matcher(pattern, ignore_case=ignore_case, perl=perl, fixed=fixed,
+                                        use_bytes=use_bytes)
+        names = [n for n in names if matches(n)]
+    return names
 
 
 def gvtrack_info(vtrack_name: str) -> dict[str, Any]:

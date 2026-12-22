@@ -23,6 +23,7 @@ from ._shared import (
     _pymisha,
     _seq_bytes,
     _seq_upper,
+    _with_canonical_chroms,
 )
 from .extract import _maybe_load_intervals_set
 
@@ -379,14 +380,16 @@ def grevcomp(seq: str | list[str]) -> str | list[str]:
     """
     Return reverse complement of a DNA string.
 
-    Standalone reverse-complement function matching R misha's ``grevcomp``.
-    Handles A/C/G/T and their lowercase equivalents; N and other IUPAC
-    characters are complemented according to the standard complement table.
+    Standalone reverse-complement function matching R misha's ``grevcomp``;
+    the same as :func:`gseq_revcomp`. A, C, G and T are complemented in
+    either case and keep their case; every other character (N, IUPAC codes,
+    gaps) is kept as it is, in the reversed position.
 
     Parameters
     ----------
     seq : str or list of str
-        DNA sequence(s) to reverse complement.
+        DNA sequence(s) to reverse complement. Unlike R, a missing value
+        (None) in a list is not accepted.
 
     Returns
     -------
@@ -400,6 +403,8 @@ def grevcomp(seq: str | list[str]) -> str | list[str]:
     'CAGT'
     >>> pm.grevcomp(["ACTG", "GGCC"])
     ['CAGT', 'GGCC']
+    >>> pm.grevcomp("acgtNR")
+    'RNacgt'
 
     See Also
     --------
@@ -2312,8 +2317,10 @@ def gintervals_pwm_hits(
     if len(res["start"]) == 0:
         return None
     idx = res["interval_idx"]
+    # the chromosomes by the database's names, as R's: an alias (1 for chr1) is its chromosome
+    chroms = _with_canonical_chroms(intervals[["chrom"]])["chrom"]
     out = _pandas.DataFrame({
-        "chrom": intervals["chrom"].to_numpy()[idx],
+        "chrom": chroms.to_numpy()[idx],
         "start": res["start"],
         "end": res["end"],
         "strand": res["strand"].astype(_numpy.int64),
@@ -2590,7 +2597,11 @@ def gseq_pwm_edits(
     Returns
     -------
     pandas.DataFrame
-        Long-format DataFrame with one row per edit:
+        Long-format DataFrame with one row per edit. A sequence already
+        past the threshold gives one row with ``n_edits == 0`` and
+        ``edit_num == 0``, whose ``motif_col``, ``ref``, ``alt`` and
+        ``edit_type`` are missing (NaN). A sequence that cannot reach the
+        threshold (within *max_edits*) gives no row. Columns:
 
         - ``seq_idx``: 1-based index into input sequences.
         - ``strand``: +1 (forward) or -1 (reverse).
@@ -2600,11 +2611,11 @@ def gseq_pwm_edits(
         - ``n_edits``: total edits needed.
         - ``edit_num``: which edit this row represents.
         - ``motif_col``: 1-based position within the motif.
-        - ``ref``: current base (``None`` for insertions).
-        - ``alt``: suggested replacement base (``None`` for deletions).
+        - ``ref``: current base (missing for insertions).
+        - ``alt``: suggested replacement base (missing for deletions).
         - ``gain``: score improvement from this edit.
         - ``edit_type``: ``"sub"`` (substitution), ``"ins"`` (insertion),
-          or ``"del"`` (deletion).  ``None`` for rows with ``n_edits == 0``.
+          or ``"del"`` (deletion).  Missing for rows with ``n_edits == 0``.
         - ``window_seq``: motif-length sequence at the window.
         - ``mutated_seq``: sequence with all edits applied.
 
@@ -2615,6 +2626,18 @@ def gseq_pwm_edits(
     --------
     gseq_pwm : Score sequences with a PWM.
     gvtrack_create : Create virtual tracks with edit distance functions.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import pymisha as pm
+    >>> pssm = np.full((4, 4), 0.01) + np.eye(4) * 0.96     # the motif ACGT
+    >>> res = pm.gseq_pwm_edits(["TTACGTTT", "TTAGGTTT"], pssm, score_thresh=-1,
+    ...                         bidirect=False)
+    >>> res[["seq_idx", "window_start", "n_edits", "ref", "alt", "mutated_seq"]].fillna("-")
+       seq_idx  window_start  n_edits ref alt mutated_seq
+    0        1             3        0   -   -        ACGT
+    1        2             3        1   G   C        ACGT
     """
     # Validate PSSM (before any sequence is extracted, as R)
     pssm = _coerce_pssm_matrix(pssm)

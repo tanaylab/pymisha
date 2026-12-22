@@ -595,6 +595,16 @@ def gsynth_cell_merge(
     --------
     gsynth_sample : Applies the redirect via ``cell_merge=``.
     gsynth_bin_map : Per-axis bin merging.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> model = pm.gsynth_train({"expr": "dense_track", "breaks": [0, 0.05, 0.1, 0.2, 1]},
+    ...                         iterator=200)
+    >>> pm.gsynth_cell_merge(model, [{"from": [0.15], "to": [0.07]}])
+       source_flat  target_flat  from_1  to_1
+    0            3            2       3     2
     """
     if not isinstance(model, GsynthModel):
         raise TypeError("model must be a GsynthModel")
@@ -1948,7 +1958,8 @@ def _build_log_p_from_cdf(
         probs[:, 1:] = _numpy.diff(cdf, axis=1)
         with _numpy.errstate(divide="ignore"):
             log_p = _numpy.log(probs)
-        log_p_list.append(log_p)
+        # as a float, as R misha's gsynth.score holds it
+        log_p_list.append(log_p.astype(_numpy.float32).astype(_numpy.float64))
         bin_is_sparse.append(sparse)
     return log_p_list, bin_is_sparse
 
@@ -2018,7 +2029,7 @@ def gsynth_score(
     n_policy : {"NA", "uniform"}, default "NA"
         How to score positions whose k-mer context contains an N.
         ``"NA"`` (default) or ``"uniform"`` (``log(1/4)`` per bp). The
-        predicted base itself is always NA when N -- the model has no
+        predicted base itself is always NA when N: the model has no
         ``log P`` for non-ACGT bases.
     overwrite : bool, default False
         If ``True``, replace an existing track of the same name.
@@ -2036,6 +2047,23 @@ def gsynth_score(
         If arguments are invalid (e.g. *resolution* not positive,
         ``model.iterator`` missing, *sparse_policy* / *n_policy*
         unknown).
+
+    See Also
+    --------
+    gsynth_train : Train the model.
+    gsynth_sample : Sample sequence from the model.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> model = pm.gsynth_train()
+    >>> pm.gsynth_score(model, "seq_logp", intervals=pm.gintervals("1", 0, 10000),
+    ...                 resolution=1000)
+    >>> v = pm.gextract("seq_logp", pm.gintervals("1", 0, 3000), iterator=1000)
+    >>> v["seq_logp"].round(1).tolist()      # the first bin holds the first k bases, without context
+    [nan, -1375.2, -1347.2]
+    >>> pm.gtrack_rm("seq_logp", force=True)
     """
     from .sequence import gseq_extract
     from .tracks import gtrack_create_dense_direct, gtrack_rm
@@ -2059,7 +2087,8 @@ def gsynth_score(
     resolution = int(resolution)
     sparse_uniform = sparse_policy == "uniform"
     n_uniform = n_policy == "uniform"
-    UNIFORM_LOGP = _math.log(0.25)
+    # R misha sums each position's log P as a float, in double (log P of the model, and log(1/4))
+    UNIFORM_LOGP = float(_numpy.float32(_math.log(0.25)))
 
     _checkroot()
     chrom_sizes = gintervals_all()
@@ -2723,9 +2752,12 @@ def gsynth_forbid_kmer(
     model : GsynthModel
         Trained model.
     pattern : str
-        Uppercase DNA (``ACGT`` only). Length ``<= model.k + 1``.
+        DNA over ``ACGT`` (either case; it is uppercased). Length
+        ``<= model.k + 1``.
     check : bool, default True
-        If True, prints a summary to stderr.
+        If True, prints a summary to stderr: the number of transitions
+        zeroed, of bins they were in, and of state rows left without any
+        count.
 
     Returns
     -------
@@ -2742,15 +2774,27 @@ def gsynth_forbid_kmer(
 
     Notes
     -----
-    States whose k-mer already contains ``pattern`` (reachable only via the
-    uniform-random seeding step in :func:`gsynth_sample`) fall back to
-    uniform sampling so the chain can slide the pattern out of the state
-    window. The forbid guarantee resumes once the window no longer
+    A state row whose counts are all zeroed draws uniformly from the bases
+    still allowed after it. States whose k-mer already contains ``pattern``
+    (reachable only via the uniform-random seeding step in
+    :func:`gsynth_sample`) have no allowed base and fall back to uniform
+    sampling over all four, so the chain can slide the pattern out of the
+    state window. The forbid guarantee resumes once the window no longer
     contains the pattern.
 
     See Also
     --------
     gsynth_sample, gsynth_train
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> model = pm.gsynth_forbid_kmer(pm.gsynth_train(), "CG", check=False)
+    >>> seqs = pm.gsynth_sample(model, intervals=pm.gintervals("1", 0, 5000),
+    ...                         output_format="vector", seed=60427)
+    >>> "CG" in seqs[0]
+    False
     """
     if not isinstance(model, GsynthModel):
         raise TypeError("model must be a GsynthModel")
@@ -3181,17 +3225,116 @@ def _load_gsm_from_meta_and_files(metadata: dict[str, _Any], read_file: _Any) ->
     )
 
 
+def _r_scalar(model: dict[str, _Any], name: str, default: _Any = None) -> _Any:
+    """The value of a field of length 1 of an R object read by _r_serialize, *default* for NULL."""
+    v = model.get(name)
+    if v is None:
+        return default
+    items = list(v) if isinstance(v, (list, _numpy.ndarray)) else [v]
+    if len(items) != 1:
+        raise ValueError(f"the field {name} of the model has {len(items)} values, not 1")
+    x = items[0]
+    return x.item() if isinstance(x, _numpy.generic) else x
+
+
+def _load_r_model(path: str) -> GsynthModel:
+    """A gsynth.model of R misha saved with saveRDS, loaded as gsynth_load loads the .gsm that R's
+    gsynth.save writes from it, from the values R holds (the .gsm keeps 15 digits of the breaks,
+    the pseudocount and the prior)."""
+    from ._log import user_stacklevel
+    from ._r_serialize import read as _r_read
+
+    try:
+        model = _r_read(path)
+    except Exception as e:
+        raise ValueError(f"Cannot read {path} as an R object saved with saveRDS: {e}") from e
+    data = model.get("model_data") if isinstance(model, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get("counts"), list) or not isinstance(data.get("cdf"), list):
+        raise ValueError(f"{path} is an R object saved with saveRDS but not a gsynth.model")
+    try:
+        # as R's gsynth.save reads the model (and gsynth.load an old one, which has num_bins only)
+        total_bins = int(_r_scalar(model, "total_bins", _r_scalar(model, "num_bins")))
+        n_dims = int(_r_scalar(model, "n_dims", 0))
+        k = int(_r_scalar(model, "k", 5))
+        num_kmers = int(_r_scalar(model, "num_kmers", 4 ** k))
+        dim_specs = []
+        for spec in (model.get("dim_specs") or [])[:n_dims]:
+            num_bins = int(_r_scalar(spec, "num_bins"))
+            bin_map = spec.get("bin_map")
+            if bin_map is not None:
+                bin_map = [int(x) for x in _numpy.asarray(bin_map).ravel()]
+                if bin_map == list(range(1, num_bins + 1)):
+                    bin_map = None
+            dim_specs.append({"expr": str(_r_scalar(spec, "expr")),
+                              "breaks": [float(b) for b in _numpy.asarray(spec["breaks"]).ravel()],
+                              "num_bins": num_bins, "bin_map": bin_map})
+        metadata: dict[str, _Any] = {
+            "format": "gsynth_model",
+            "version": 1 if k == 5 else 2,
+            "markov_order": k,
+            "n_dims": n_dims,
+            "dim_sizes": [int(x) for x in _numpy.asarray(model["dim_sizes"]).ravel()] if n_dims > 0 else [],
+            "total_bins": total_bins,
+            "pseudocount": float(_r_scalar(model, "pseudocount", 1.0)),
+            "prior_mode": str(_r_scalar(model, "prior_mode", "uniform")),
+            "min_obs": int(_r_scalar(model, "min_obs", 0)),
+            "total_kmers": float(_r_scalar(model, "total_kmers", 0)),
+            "total_masked": float(_r_scalar(model, "total_masked", 0)),
+            "total_n": float(_r_scalar(model, "total_n", 0)),
+            "per_bin_kmers": [float(x) for x in _numpy.asarray(model.get("per_bin_kmers", [])).ravel()],
+            "dim_specs": dim_specs,
+            "bin_map_base": 1,
+            "marginal_fallbacks": int(_r_scalar(model, "marginal_fallbacks", 0)),
+        }
+        if model.get("prior") is not None:   # a matrix of total_bins rows, column-major
+            prior = _numpy.asarray(model["prior"], dtype=_numpy.float64).ravel()
+            if prior.size != 4 * total_bins:
+                raise ValueError(f"the prior has {prior.size} values, not {4 * total_bins}")
+            metadata["prior"] = prior.reshape(4, total_bins).T.tolist()
+        it = model.get("iterator")
+        if isinstance(it, _numpy.ndarray) and it.size == 1 and it.dtype.kind in "fiu" and \
+                _math.isfinite(it.item()) and it.item() > 0:
+            metadata["iterator"] = it.item()
+        elif it is not None:
+            _warnings.warn("The model's iterator is not a bin size and is not loaded; set model.iterator "
+                           "after gsynth_load", stacklevel=user_stacklevel())
+
+        def stack(mats: list[_Any], what: str) -> bytes:
+            # each bin's num_kmers x 4 matrix, column-major in R, row-major (C order) in the .gsm
+            if len(mats) != total_bins:
+                raise ValueError(f"the model has {len(mats)} {what} matrices, not {total_bins}")
+            out = _numpy.empty((total_bins, num_kmers, 4), dtype=_numpy.float64)
+            for i, m in enumerate(mats):
+                m = _numpy.asarray(m, dtype=_numpy.float64).ravel()
+                if m.size != 4 * num_kmers:
+                    raise ValueError(f"the {what} of bin {i + 1} have {m.size} values, not {4 * num_kmers}")
+                out[i] = m.reshape(4, num_kmers).T
+            return out.tobytes()
+
+        files = {"counts.bin": stack(data["counts"], "counts"), "cdf.bin": stack(data["cdf"], "cdf")}
+        return _load_gsm_from_meta_and_files(metadata, files.__getitem__)
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"{path} is not a valid R gsynth.model: {e}") from e
+
+
 def gsynth_load(path: str) -> GsynthModel:
     """Load a trained model from disk.
 
-    Auto-detects the format: ``.gsm`` directory, ``.gsm`` ZIP archive, or
-    legacy pickle.
+    Auto-detects the format: ``.gsm`` directory, ``.gsm`` ZIP archive, a
+    ``gsynth.model`` of R misha saved with ``saveRDS``, or legacy pickle.
+
+    An R model loads as the ``.gsm`` that R's ``gsynth.save`` writes from it,
+    with its values as R holds them (the ``.gsm`` keeps 15 digits of the
+    breaks, the pseudocount and the prior) and its ``marginal_fallbacks``.
+    As ``gsynth.save``, it keeps the model's iterator only when that is a
+    bin size, and warns otherwise.
 
     Parameters
     ----------
     path : str
         Path to the saved model.  Can be a ``.gsm`` directory, a ZIP file,
-        or a legacy pickle file.
+        an ``.rds`` file (``saveRDS`` with any of its compressions), or a
+        legacy pickle file.
 
     Returns
     -------
@@ -3205,7 +3348,8 @@ def gsynth_load(path: str) -> GsynthModel:
     FileNotFoundError
         If *path* does not exist.
     ValueError
-        If the format or version is unrecognised.
+        If the format or version is unrecognised, or the R object is not a
+        ``gsynth.model``; the message names the formats read.
 
     See Also
     --------
@@ -3239,16 +3383,29 @@ def gsynth_load(path: str) -> GsynthModel:
 
         return _load_gsm_from_meta_and_files(metadata, read_file)
 
-    # File-based: try ZIP first, then legacy pickle
+    # File-based: a ZIP archive, an R model saved with saveRDS, or a legacy pickle
     if _os.path.isfile(path):
+        from ._r_serialize import looks_like_rds
+
         if _zipfile.is_zipfile(path):
             with _zipfile.ZipFile(path, "r") as zf:
                 names = zf.namelist()
                 if "metadata.yaml" in names:
                     metadata = _yaml.safe_load(zf.read("metadata.yaml"))
                     return _load_gsm_from_meta_and_files(metadata, zf.read)
-        # Fall back to legacy pickle
-        return _load_legacy_pickle(path)
+        with open(path, "rb") as fh:
+            head = fh.read(6)
+        if looks_like_rds(head):
+            return _load_r_model(path)
+        if head[:1] == b"\x80":   # a pickle (protocol 2 and later)
+            return _load_legacy_pickle(path)
+        try:
+            return _load_legacy_pickle(path)
+        except Exception as e:
+            raise ValueError(
+                f"Cannot read {path} as a gsynth model: it is not a .gsm (a directory or a ZIP "
+                f"archive with metadata.yaml), an R gsynth.model saved with saveRDS, or a pymisha "
+                f"pickle ({type(e).__name__}: {e})") from e
 
     raise FileNotFoundError(f"Path not found: {path}")
 
@@ -3256,14 +3413,16 @@ def gsynth_load(path: str) -> GsynthModel:
 def gsynth_convert(input_path: str, output_path: str, *, compress: bool = False) -> None:
     """Convert a legacy pickle model to ``.gsm`` format.
 
-    Reads a model from *input_path* (any supported format, including legacy
-    pickle) and writes it to *output_path* in the cross-platform ``.gsm``
-    format.
+    Reads a model from *input_path* (any format :func:`gsynth_load` reads,
+    including legacy pickle and a model R misha saved with ``saveRDS``) and
+    writes it to *output_path* in the cross-platform ``.gsm`` format:
+    ``gsynth_save(gsynth_load(input_path), output_path)``.
 
     Parameters
     ----------
     input_path : str
-        Path to the source model (pickle, ``.gsm`` directory, or ZIP).
+        Path to the source model (pickle, ``.gsm`` directory, ZIP, or
+        ``.rds``).
     output_path : str
         Destination path for the ``.gsm`` output.
     compress : bool, default False
@@ -3277,6 +3436,17 @@ def gsynth_convert(input_path: str, output_path: str, *, compress: bool = False)
     --------
     gsynth_save : Save a model in ``.gsm`` format.
     gsynth_load : Load a model from any supported format.
+
+    Examples
+    --------
+    >>> import os, tempfile
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> d = tempfile.mkdtemp()
+    >>> pm.gsynth_save(pm.gsynth_train(), os.path.join(d, "model.gsm"))
+    >>> pm.gsynth_convert(os.path.join(d, "model.gsm"), os.path.join(d, "model.zip"), compress=True)
+    >>> pm.gsynth_load(os.path.join(d, "model.zip")).k
+    5
     """
     model = gsynth_load(input_path)
     gsynth_save(model, output_path, compress=compress)

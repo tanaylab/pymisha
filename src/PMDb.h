@@ -22,12 +22,18 @@
 #include "GenomeTrack.h"
 #include "MmapFile.h"
 
+namespace DbCache { struct Names; }
+
 class PMDb {
 public:
     PMDb();
     ~PMDb();
 
-    // Database initialization
+    // Database initialization. init() lists the names of the working database and reload() lists
+    // them again; init() and set_datasets() take the names of the working database and of each
+    // dataset from its .db.cache when DbCache::read() can use it, and reload() always scans them.
+    // A scan is written to the database's .db.cache (DbCache::rescan), as R misha's gsetroot() and
+    // gdb.reload() do. The user root is always scanned.
     void init(const std::string &groot, const std::string &uroot);
     void reload();
     void unload();
@@ -95,7 +101,7 @@ public:
     // Returns whether the name is listed. Tracks other sessions create show at the next reload().
     bool refresh_track(const std::string &name) const;
 
-    // Dataset management
+    // Dataset management. Lists the names again only if the datasets differ from the loaded ones.
     void set_datasets(const std::vector<std::string> &datasets);
 
     // The working directory (gdir_cd), as R misha's GWD. When it is a subdirectory, not the
@@ -164,20 +170,22 @@ private:
     // none). Throws where gsetroot stops.
     static void load_chrom_sizes(const std::string &groot, GenomeChromKey &chromkey, std::string &warning);
 
-    // Scan for tracks in a database root
-    void scan_tracks(const std::string &root, bool override) const;
-
-    // Recursive track scanning helper
-    void scan_tracks_impl(const std::string &base_dir,
-                          const std::string &prefix,
-                          const std::string &root,
-                          bool override) const;
-
     // Check if a directory is a track directory
     bool is_track_dir(const std::string &path) const;
 
-    // Rebuild track cache/map based on current roots/datasets
-    void rebuild_track_cache();
+    // Lists the names of the working directory again (the user root, the working database and the
+    // datasets, or the subdirectory the working directory is). With rescan, every root is scanned;
+    // otherwise the working database and the datasets are read from their .db.cache when it can
+    // be used (DbCache::read).
+    void rebuild_track_cache(bool rescan);
+
+    // Adds the names of the database at root (when it has a tracks/ directory), which take
+    // precedence over those added before: from its .db.cache with use_cache (read unless rescan,
+    // and written by a scan), by a scan otherwise
+    void add_root(const std::string &root, bool rescan, bool use_cache);
+
+    // Lists names as those of root
+    void add_names(const DbCache::Names &names, const std::string &root) const;
 };
 
 // The rows of <groot>/chrom_sizes.txt: chromosome names and sizes, in file order.
@@ -204,6 +212,9 @@ std::string check_genome_idx(const std::string &groot, const std::vector<std::st
 // orders by bytes instead). Exact for ASCII names. R misha 5.13.1 and later sorts the
 // chromosomes of a per-chromosome database by the same fixed rule, whatever the locale.
 bool r_collate_less(const std::string &a, const std::string &b);
+
+// Sorts names by r_collate_less, the order R misha keeps the names of .db.cache in
+void r_collate_sort(std::vector<std::string> &names);
 
 // R misha's .gdb.chrom_order (db-core.R): the canonical chromosome names of the database at
 // groot, whose chrom_sizes.txt holds chrom_sizes_names, and the order of their chrom ids, as

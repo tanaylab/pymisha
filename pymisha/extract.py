@@ -15,6 +15,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,6 +38,7 @@ from ._shared import (
     _chrom_names,
     _chunk_slices,
     _config_multitasking,
+    _config_no_mt,
     _df2pymisha,
     _iterated_intervals,
     _log_one_process,
@@ -806,6 +808,47 @@ def _obj_in_band(obj: tuple[int, ...], is_points: bool, band: tuple[int, int]) -
     return (ox2 - oy1 > d1) and (ox1 - oy2 + 1 < d2)
 
 
+# A gextract called by the user, per thread (_suggest_file_output)
+_public_extract = threading.local()
+
+
+def _budget_below_half_ram() -> bool:
+    """Whether CONFIG['max_mem_usage'] keeps the processes' shared memory under half the RAM (as
+    PyMisha::ram_shm_size sizes it), so that a result over it can still fit in one process."""
+    try:
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError):
+        return False
+    return _shared._config_limit("max_mem_usage") * 1000 < ram // 2
+
+
+def _forked_2d(call: collections.abc.Callable[[], Any]) -> Any:
+    """Call a 2D binding that may compute in several processes, so that it behaves as in one.
+
+    A gextract of the user is limited by CONFIG['max_data_size']: the processes check the limit
+    before they hand over their rows, which bounds the memory of the calling process, and their
+    error is gextract's own. pymisha's functions limit their own results, so for them the processes
+    do not apply it, as one process does not. A result larger than the processes' shared memory is
+    computed again in one process, when CONFIG['max_mem_usage'] is what made that memory smaller
+    than half the RAM; a result over half the RAM raises, as one process would run out of memory.
+    """
+    limited = getattr(_public_extract, "depth", 0) > 0
+    over = False
+    try:
+        with contextlib.nullcontext() if limited else _no_max_data_size():
+            return call()
+    except RuntimeError as exc:
+        msg = str(exc)
+        over = limited and msg.startswith("Result size (at least ")
+        if not over and ("Result size exceeded the maximal allowed" not in msg or not _config_multitasking()
+                         or not _budget_below_half_ram()):
+            raise
+    if over:    # raised here, not in the handler: the processes' error is not part of it
+        _check_result_size(_shared._config_limit("max_data_size") + 1, unit="rows")
+    with _config_no_mt(True), contextlib.nullcontext() if limited else _no_max_data_size():
+        return call()
+
+
 def _gextract_2d_single_python(
     track: str, col_name: str, intervals: pd.DataFrame, band: tuple[int, int] | None
 ) -> pd.DataFrame | None:
@@ -1010,7 +1053,7 @@ def _gextract_2d_single(
         "end2":   intervals["end2"].to_numpy(dtype=_numpy.int64),
     }
 
-    result = _pymisha.pm_extract_2d(track, intervals_dict, band)
+    result = _forked_2d(lambda: _pymisha.pm_extract_2d(track, intervals_dict, band))
     if result is None:
         return None
 
@@ -1241,7 +1284,7 @@ def _apply_2d_shifts(
     if sshift1 == 0 and eshift1 == 0 and sshift2 == 0 and eshift2 == 0:
         return intervals, None
 
-    from .intervals import _chrom_sizes_for_2d_verify, _verify_2d_intervals
+    from .intervals import _add_alias_sizes, _chrom_sizes_for_2d_verify, _verify_2d_intervals
 
     np = _numpy
     start1 = _pandas.to_numeric(intervals["start1"], errors="coerce").to_numpy(dtype="float64") + sshift1
@@ -1264,6 +1307,8 @@ def _apply_2d_shifts(
     if chrom_sizes:
         # Unknown chrom label -> no upper bound, matching the boundary check in
         # _verify_2d_intervals, which is best-effort for the same reason.
+        _add_alias_sizes(chrom_sizes, [c for c in _pandas.unique(_numpy.concatenate([chrom1, chrom2]))
+                                       if c not in chrom_sizes])
         size1 = np.fromiter((chrom_sizes.get(c, np.inf) for c in chrom1), dtype="float64", count=len(chrom1))
         size2 = np.fromiter((chrom_sizes.get(c, np.inf) for c in chrom2), dtype="float64", count=len(chrom2))
         np.minimum(end1, size1, out=end1)
@@ -1545,7 +1590,7 @@ def _gextract_2d_vtrack_objects(
     }
 
     # "sample" draws as every other random draw of the C++ layer (seeded from numpy's generator)
-    result = _pymisha.pm_extract_2d_objects(track, intervals_dict, band, func, 0)
+    result = _forked_2d(lambda: _pymisha.pm_extract_2d_objects(track, intervals_dict, band, func, 0))
 
     return _pandas.DataFrame(
         {
@@ -1684,9 +1729,8 @@ def _gextract_2d_via_scanner(
 
     band_arg = (int(band[0]), int(band[1])) if band is not None else None
 
-    result = _pymisha.pm_extract_2d_scanner(
-        policy_dict, scope_dict, vars_list, colnames_list, band_arg
-    )
+    result = _forked_2d(lambda: _pymisha.pm_extract_2d_scanner(policy_dict, scope_dict, vars_list,
+                                                                colnames_list, band_arg))
 
     # Avoid formatting every ID as a string in the parent. The map uses
     # consecutive IDs in database order, with -1 for unknown chromosomes.
@@ -2260,7 +2304,8 @@ def giterator_intervals_2d(
     :func:`gextract` result (``chrom1, start1, end1, chrom2, start2, end2,
     <expr_columns...>, intervalID``).  The ``intervalID`` reflects the
     position of the interval in the original *intervals* DataFrame
-    (0-based).
+    (0-based, where :func:`gextract`'s is 1-based). R misha has no such
+    function.
 
     Parameters
     ----------
@@ -2293,11 +2338,14 @@ def giterator_intervals_2d(
 
     Examples
     --------
-    >>> import pymisha as pm                              # doctest: +SKIP
-    >>> _ = pm.gdb_init_examples()                        # doctest: +SKIP
-    >>> intervals = pm.gintervals_2d("1", 0, 5000, "1", 0, 5000)  # doctest: +SKIP
-    >>> for chunk in pm.giterator_intervals_2d("dense_track_2d", intervals):
-    ...     print(chunk.shape)                            # doctest: +SKIP
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> intervals = pm.gintervals_2d(["1", "1"], [0, 100000], [100000, 200000],
+    ...                              ["1", "1"], [0, 100000], [100000, 200000])
+    >>> for chunk in pm.giterator_intervals_2d("rects_track", intervals):
+    ...     print(len(chunk), chunk["intervalID"].iloc[0])
+    3 0
+    1 1
     """
     _checkroot()
 
@@ -2396,6 +2444,10 @@ def _apply_intervals_join(
                 f"intervals_join='intervals': column {col!r} has unsupported type "
                 f"for attach ({reason})"
             )
+
+    # The chromosomes by the database's names, as R normalizes the input intervals before it
+    # joins them: an alias (1 for chr1, or one of chrom_aliases.tsv) is attached as its chromosome.
+    input_intervals = _with_canonical_chroms(input_intervals, ("chrom1", "chrom2") if is_2d else ("chrom",))
 
     # Conflict resolution: output columns that collide with input get suffix '1'.
     output_cols = set(df.columns) - {"intervalID"}
@@ -2756,13 +2808,10 @@ def _file_extraction(progress: Any, progress_desc: str, num_parts: int) -> colle
     limit the parts, and their extractions report no progress of their own; yields the progress
     callback of the parts (None if none)."""
     cb, close = _shared._make_progress_callback(progress, total=num_parts, desc=progress_desc)
-    saved = _shared._thread_progress_cb()
-    _shared._progress_state.cb = None
     try:
-        with _no_max_data_size():
+        with _shared._thread_progress(None), _no_max_data_size():
             yield cb
     finally:
-        _shared._progress_state.cb = saved
         if close:
             close()
 
@@ -2862,16 +2911,25 @@ def _verify_2d_scope_no_overlaps(scope: pd.DataFrame) -> list[Any]:
     return cids
 
 
+# The rows of the chromosome pairs that gextract(file=) computes together: about 0.3 GB of a
+# result of a few columns
+_FILE_2D_PART_ROWS = 5_000_000
+
+
 def _extract_2d_to_file(
     extract: Any, scope: pd.DataFrame, file: Any, value_names: list[str], progress: Any, progress_desc: str,
-    exprs: list[str],
+    exprs: list[str], iterator: Any,
 ) -> None:
-    """2D gextract(file=): computes the rows a batch of chromosome pairs at a time with
-    extract(part), the 2D extraction of gextract, and appends them to the tab-delimited file as
+    """2D gextract(file=): computes the rows a part at a time with extract(part),
+    the 2D extraction of gextract, and appends them to the tab-delimited file as
     they come (see _write_tsv_parts). The pairs, and the intervals of each, are taken in the
     order R misha's scan takes them (r_2d_sort_order), in which the extraction also takes them,
     so that the rows are those of the whole extraction. The scope is checked as R checks it
-    before anything is written."""
+    before anything is written.
+
+    A part is one chromosome pair, so that memory holds one pair's rows. Where the rows of a pair
+    are known ahead (an iterator of fixed rectangles), several pairs of at most
+    _FILE_2D_PART_ROWS rows together make a part, which several processes then compute."""
     from .intervals import _verify_2d_intervals
 
     _verify_2d_intervals(scope)
@@ -2880,19 +2938,34 @@ def _extract_2d_to_file(
     c1, c2 = cids[0][order], cids[1][order]
     bounds = _numpy.r_[0, _numpy.flatnonzero((c1[1:] != c1[:-1]) | (c2[1:] != c2[:-1])) + 1, len(order)]
     num_pairs = len(bounds) - 1
-    # Only batch deterministic scanner expressions. A Python expression can
-    # depend on the length of the part, and sample draws one stream across parts.
-    batch = 1
-    if num_pairs > 1 and _config_multitasking() and _effective_max_procs(CONFIG) > 1:
+    # the first pair of each part: one pair per part, unless the rows of the pairs are known
+    starts = list(range(num_pairs))
+    grid = (isinstance(iterator, (tuple, list)) and len(iterator) == 2
+            and all(isinstance(v, numbers.Integral) and not isinstance(v, bool) and int(v) > 0 for v in iterator))
+    # Only deterministic scanner expressions share a part. A Python expression can depend on
+    # the length of the part, and sample draws one stream across parts.
+    if grid and num_pairs > 1 and _config_multitasking() and _effective_max_procs(CONFIG) > 1:
         specs = _resolve_exprs_for_scanner(exprs)
         if specs and all(spec[1] != "sample" for spec in specs):
-            batch = _effective_max_procs(CONFIG)
-    with (_one_random_stream() if batch == 1 and num_pairs > 1 else contextlib.nullcontext()), \
+            sc = scope.iloc[order]
+            # the cells, which lie on multiples of the cell size, that each rectangle meets
+            w, h = int(iterator[0]), int(iterator[1])
+            cells = ((-(-sc["end1"].to_numpy(_numpy.int64) // w) - sc["start1"].to_numpy(_numpy.int64) // w)
+                     * (-(-sc["end2"].to_numpy(_numpy.int64) // h) - sc["start2"].to_numpy(_numpy.int64) // h))
+            per_pair = _numpy.add.reduceat(cells, bounds[:-1])    # a band only leaves fewer
+            starts, rows_in, pairs_in = [0], 0, 0
+            for i, n in enumerate(per_pair):
+                if pairs_in and (rows_in + n > _FILE_2D_PART_ROWS or pairs_in >= _effective_max_procs(CONFIG)):
+                    starts.append(i)
+                    rows_in = pairs_in = 0
+                rows_in += int(n)
+                pairs_in += 1
+    serial = len(starts) == num_pairs
+    with (_one_random_stream() if serial and num_pairs > 1 else contextlib.nullcontext()), \
             _file_extraction(progress, progress_desc, num_pairs) as cb:
         def part_rows():
-            for i in range(0, num_pairs, batch):
-                done = min(i + batch, num_pairs)
-                rows = order[bounds[i]:bounds[done]]
+            for first, done in zip(starts, [*starts[1:], num_pairs], strict=True):
+                rows = order[bounds[first]:bounds[done]]
                 df = extract(scope.iloc[rows].reset_index(drop=True))
                 if cb:
                     cb(done, num_pairs, int(done * 100 / num_pairs))
@@ -3088,12 +3161,18 @@ def _suggest_file_output(func: collections.abc.Callable[..., Any]) -> collection
     The wrapped function finds its caller's variables two frames up."""
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # a 2D result is limited as R's when the caller is not pymisha's own code (the C++ path
+        # limits a 1D one; pymisha's functions limit their own results)
+        public = not str(sys._getframe(1).f_globals.get("__name__", "")).startswith("pymisha.")
         try:
-            df = func(*args, **kwargs)
-            # a 2D result is limited as R's, when the caller is not pymisha's own code (the C++
-            # path limits a 1D one; pymisha's functions limit their own results)
-            if (isinstance(df, pd.DataFrame) and "chrom1" in df.columns
-                    and not str(sys._getframe(1).f_globals.get("__name__", "")).startswith("pymisha.")):
+            if public:
+                _public_extract.depth = getattr(_public_extract, "depth", 0) + 1
+            try:
+                df = func(*args, **kwargs)
+            finally:
+                if public:
+                    _public_extract.depth -= 1
+            if public and isinstance(df, pd.DataFrame) and "chrom1" in df.columns:
                 _check_result_size(len(df), unit="rows")
             return df
         except _pymisha.error as exc:
@@ -3183,6 +3262,9 @@ def gextract(
         - ``"intervals"``: drop ``intervalID`` and attach every column
           of the input *intervals* DataFrame to each output row.
           Conflicting names get a ``"1"`` suffix (``chrom`` -> ``chrom1``).
+          The attached chromosome columns hold the database's names, as in R:
+          an alias (``1`` for ``chr1``, or one of ``chrom_aliases.tsv``) is
+          attached as its chromosome.
           Not supported with ``file=`` or ``intervals_set_out=``.
           Supported attach dtypes: numeric, bool, string, category.
         - ``"none"``: drop ``intervalID``, attach nothing.
@@ -3204,7 +3286,8 @@ def gextract(
           to. When provided, the result is written to the file and ``None``
           is returned instead of a DataFrame. The rows are computed and
           written a part of the scope at a time (a 2D extraction a
-          chromosome pair at a time), as R misha writes them, so the whole
+          chromosome pair at a time, or a few pairs of at most 5 million rows
+          together with a fixed-rectangle iterator), as R misha writes them, so the whole
           result is never held in memory, and ``CONFIG['max_data_size']``
           does not limit it. A name ending in ``.parquet``
           (in any case) writes a GZIP-compressed Parquet file: columns
@@ -3390,12 +3473,12 @@ def gextract(
         if colnames is not None and len(colnames) != len(exprs):
             raise ValueError(f"colnames length ({len(colnames)}) must match number of expressions ({len(exprs)})")
         if file is not None:
-            # Write successive batches in chromosome-pair order.
+            # Write the parts one after another, in chromosome-pair order.
             _extract_2d_to_file(
                 lambda part: _gextract_2d(exprs, part, iterator=iterator, colnames=colnames, band=band,
                                           caller_ns=caller_ns),
                 intervals, file, list(colnames) if colnames is not None else exprs, kwargs.get("progress"),
-                kwargs.get("progress_desc", "gextract"), exprs,
+                kwargs.get("progress_desc", "gextract"), exprs, iterator,
             )
             return None
         df = _gextract_2d(
@@ -4328,6 +4411,15 @@ def gscreen(
     _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
 
     _check_kwargs("gscreen", kwargs, ("progress", "progress_desc", "band", "intervals_set_out", "iterator"))
+    # R misha's gscreen(expr, intervals, iterator, band): an iterator passed 3rd lands on vars, a band
+    # passed 4th on device
+    r_order = ("R misha's gscreen(expr, intervals, iterator, band) takes iterator 3rd and band 4th; here pass "
+               "them as iterator= and band=")
+    if _shared._not_vars(vars):
+        raise TypeError(f"gscreen(): vars must be a dict, not {type(vars).__name__}. {r_order}")
+    if isinstance(device, (list, tuple, _numpy.ndarray, pd.Series)):
+        raise TypeError(f"gscreen(): device must be a torch device or its name, not {type(device).__name__}. "
+                        f"{r_order}")
     intervals = _check_scope_arg(intervals)
     _checkroot()
 

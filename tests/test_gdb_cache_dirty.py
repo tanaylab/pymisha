@@ -96,6 +96,20 @@ def _dirty_sentinel_path(groot: str) -> str:
     return os.path.join(groot, ".db.cache.dirty")
 
 
+def _r_session_would_list(groot: str):
+    """The track names a fresh R ``gsetroot()`` of *groot* would list without rescanning:
+    those in its ``.db.cache``, or None when the cache is marked dirty (or missing), as R
+    then rescans the directories."""
+    from pymisha import _r_serialize
+
+    if any(f.startswith(".db.cache.dirty") for f in os.listdir(groot)):
+        return None
+    cache = os.path.join(groot, ".db.cache")
+    if not os.path.exists(cache):
+        return None
+    return list(_r_serialize.read(cache)[0])
+
+
 def _reset_dirty(dirty_path: str) -> None:
     """Remove the sentinel if present, so a test starts from a known state.
 
@@ -259,7 +273,9 @@ class TestDbCacheDirtyGapFixes:
     def test_gdir_rm_recursive_marks_db_cache_dirty(self):
         """gdir_rm(recursive=True) can sweep away tracks/interval sets nested
         under the removed directory without going through gtrack_rm /
-        gintervals_rm at all, and must mark the sentinel itself."""
+        gintervals_rm at all, and must not leave R sessions a cache that lists
+        them. It marks the sentinel, then rescans (as R's gdir.rm does), which
+        writes the cache without them and clears the sentinel."""
         pm.gdb_init_examples()
         try:
             groot = pm._shared._GROOT
@@ -269,7 +285,8 @@ class TestDbCacheDirtyGapFixes:
 
             pm.gdir_rm("dirty_subdir", recursive=True, force=True)
 
-            assert os.path.exists(dirty_path)
+            listed = _r_session_would_list(groot)
+            assert listed is None or "dirty_subdir.nested_track" not in listed
             assert "dirty_subdir.nested_track" not in pm.gtrack_ls()
         finally:
             pm.gdb_init(str(pm.gdb_examples_path()))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import shutil
 from pathlib import Path
 
@@ -122,7 +123,7 @@ def gdir_cd(dir: str) -> None:
 
 
 @_with_umask()   # database writes carry misha's permissions
-def gdir_create(dir: str, show_warnings: bool = True) -> None:
+def gdir_create(dir: str, show_warnings: bool = True, mode: int | str = 0o777) -> None:
     """
     Create a new directory in the genomic database.
 
@@ -137,6 +138,11 @@ def gdir_create(dir: str, show_warnings: bool = True) -> None:
         Directory path relative to the current working directory.
     show_warnings : bool, default True
         If True, show warnings (currently unused; kept for R parity).
+    mode : int or str, default 0o777
+        Permissions of the new directory, as R's ``mode =``: an integer
+        (``0o750``) or a string of octal digits (``"0750"``). As with
+        ``os.mkdir``, the bits of the umask held around database writes
+        (``CONFIG['permissions_umask']``) are cleared from it.
 
     Returns
     -------
@@ -148,7 +154,7 @@ def gdir_create(dir: str, show_warnings: bool = True) -> None:
         If the parent directory does not exist.
     ValueError
         If the target is inside a ``.track`` directory or the name ends
-        with ``.track``.
+        with ``.track``, or *mode* is not a permission mode.
 
     See Also
     --------
@@ -165,6 +171,12 @@ def gdir_create(dir: str, show_warnings: bool = True) -> None:
     _checkroot()
     _shared._check_writable("create directories")
     assert _shared._GWD is not None
+    try:
+        mode_bits = int(mode, 8) if isinstance(mode, str) else operator.index(mode)
+    except (TypeError, ValueError):
+        raise ValueError(f"mode must be an integer or a string of octal digits, not {mode!r}") from None
+    if not 0 <= mode_bits <= 0o7777:
+        raise ValueError(f"mode {mode!r} is not a permission mode (0 to 0o7777)")
 
     base = Path(_shared._GWD).resolve()
     target, tracks_root = _resolve_within_tracks(base, dir)
@@ -184,7 +196,7 @@ def gdir_create(dir: str, show_warnings: bool = True) -> None:
     if target.name.endswith(".track"):
         raise ValueError("gdir_create cannot create track directories")
 
-    target.mkdir(exist_ok=False)
+    target.mkdir(mode=mode_bits, exist_ok=False)
 
 
 def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:

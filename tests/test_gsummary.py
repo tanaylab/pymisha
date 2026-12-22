@@ -235,3 +235,23 @@ def test_gsummary_vtrack_on_sparse_track_iterates_its_intervals():
         pd.testing.assert_series_equal(pm.gsummary("gsummary_sparse_vt * k", scope, vars={"k": 1}), expected)
     finally:
         pm.gvtrack_rm("gsummary_sparse_vt")
+
+
+def test_gsummary_r_positional_band_says_to_pass_band_by_keyword():
+    """R's gsummary(expr, intervals, iterator, band): a band passed 4th lands on vars, which says to
+    pass it as band= (it raised "cannot convert dictionary update sequence element")."""
+    scope = pm.gintervals_2d("chr1", 0, 100000, "chr1", 0, 100000)
+    for band in ((-50000, 0), [-50000, 0], np.array([-50000, 0])):
+        with pytest.raises(TypeError, match=r"vars must be a dict.*band 4th.*band="):
+            pm.gsummary("rects_track", scope, None, band)
+    # vars given 4th as a dict still works
+    scope1d = pm.gintervals("chr1", 0, 1000)
+    pd.testing.assert_series_equal(pm.gsummary("dense_track + k", scope1d, 100, {"k": 1}),
+                                   pm.gsummary("dense_track + k", scope1d, iterator=100, vars={"k": 1}))
+
+
+def test_gsummary_vars_takes_what_dict_takes():
+    plain = pm.gsummary("dense_track", pm.gintervals("chr1", 0, 1000))
+    for v in (pd.Series({"k": 2.0}), [("k", 2.0)]):
+        scaled = pm.gsummary("dense_track * k", pm.gintervals("chr1", 0, 1000), vars=v)
+        assert scaled["Mean"] == pytest.approx(2 * plain["Mean"])

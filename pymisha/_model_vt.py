@@ -4,8 +4,9 @@ A window is ``seq_len`` bp of sequence fed to the model; its output span is the 
 ``span`` bp, cut into bins of ``bin_size``. Only numpy planning lives here.
 
 On a fixed-bin iterator (:func:`plan_grid`) the windows follow tgseq2f's inference: the
-chromosome end is rounded down to a whole bin, output spans start at 0 and step by ``stride``,
-the last one is cut at the end and its window re-centred on the shortened span.
+chromosome end is rounded down to a whole bin, output spans start at ``offset`` (tgseq2f's
+``tile_offset``, 0 by default) and step by ``stride``, the last one is cut at the end and its
+window re-centred on the shortened span. The bins before ``offset`` are in no window.
 
 On an intervals iterator (:func:`plan_frames`) each interval is a frame: one window centred on
 the frame if it is no longer than ``stride``, else an odd number of windows whose centres step by
@@ -82,20 +83,21 @@ def _ranges(lo: np.ndarray, n: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def plan_grid(chrom, start, end, chrom_size, seq_len: int, span: int, stride: int,
-              bin_size: int) -> Windows:
-    """Windows of the chromosome-origin grid whose output span meets a scope piece.
+              bin_size: int, offset: int = 0) -> Windows:
+    """Windows of the chromosome grid whose output span meets a scope piece.
 
+    The output spans start at ``offset + k * stride`` (k = 0, 1, ...) on each chromosome.
     ``chrom``, ``start`` and ``end`` are the scope pieces (chromosome index into
     ``chrom_size``). Windows are unique and sorted by chromosome and span start.
     """
     chrom, start, end = _i64(chrom), _i64(start), _i64(end)
     chrom_end = _i64(chrom_size)[chrom] // bin_size * bin_size
     hi = np.minimum(end, chrom_end)
-    k_lo = np.maximum(np.floor_divide(start - span, stride) + 1, 0)
-    k_hi = -np.floor_divide(-hi, stride)            # first k with k * stride >= hi
+    k_lo = np.maximum(np.floor_divide(start - span - offset, stride) + 1, 0)
+    k_hi = -np.floor_divide(offset - hi, stride)    # first k with offset + k * stride >= hi
     owner, k = _ranges(k_lo, k_hi - k_lo)
     c = chrom[owner]
-    ps = k * stride
+    ps = offset + k * stride
     pe = np.minimum(ps + span, chrom_end[owner])
     meets = pe > start[owner]
     c, ps, pe = c[meets], ps[meets], pe[meets]
@@ -318,6 +320,20 @@ def resolve_stride(cfg: dict, span: int, bin_size: int, name: str) -> int:
         raise ValueError(f"Virtual track {name}: stride {stride} is larger than the model's "
                          f"output span ({span} bp)")
     return int(stride)
+
+
+def resolve_offset(cfg: dict, stride: int, bin_size: int, name: str) -> int:
+    """The offset of a model virtual track's grid (0 if it has none), checked against the
+    model's current ``bin_size`` and the stride (:func:`resolve_stride`) on every query on a
+    bin-size iterator (an intervals iterator has no grid)."""
+    offset = int(cfg.get("offset") or 0)
+    if offset % bin_size:
+        raise ValueError(f"Virtual track {name}: offset {offset} is not a multiple of the model's "
+                         f"bin_size ({bin_size})")
+    if offset >= stride:
+        raise ValueError(f"Virtual track {name}: offset {offset} must be smaller than the stride "
+                         f"({stride} bp)")
+    return offset
 
 
 def window_codes(w: Windows, chrom_names: list[str], seq_len: int) -> np.ndarray:
@@ -1242,11 +1258,11 @@ def prepared(exprs: list[str], intervals: Any, iterator: Any, device: Any = None
     values of both; its entry stays a model or function entry (with a ``runs`` cache shared in
     this call), which sends the query to the Python path and :func:`frame_values`.
 
-    Virtual tracks that share a model, stride and shifts share one plan of windows; a virtual
-    track with edits takes the windows that touch none of them from the plan's reference run, and
-    only the others are scored on edited sequence (:func:`run_plan`). When one of them goes to
-    the Python path on an intervals iterator, those that :func:`frame_values` can evaluate go
-    with it and share its run.
+    Virtual tracks that share a model, stride, shifts and (on a bin-size iterator) offset share
+    one plan of windows; a virtual track with edits takes the windows that touch none of them
+    from the plan's reference run, and only the others are scored on edited sequence
+    (:func:`run_plan`). When one of them goes to the Python path on an intervals iterator, those
+    that :func:`frame_values` can evaluate go with it and share its run.
 
     ``row_tables``: the query gives each row of its iterator once, numbered by its position (gextract
     with the iterator as its intervals), so a virtual track whose edits address iterator rows
@@ -1324,7 +1340,7 @@ def prepared(exprs: list[str], intervals: Any, iterator: Any, device: Any = None
                          "end": pd.Series([], dtype=np.int64), "value": pd.Series([], dtype=np.float64)})
     if not len(ic):     # nothing to evaluate
         cfgs = {}
-    # plan every model run (one per model, stride and shifts) before running any
+    # plan every model run (one per model, stride, shifts and offset) before running any
     geometry: dict[int, tuple[int, int, int, int]] = {}
     plans: dict[tuple, Any] = {}
     python: set[str] = set()    # overlapping frames: evaluated per frame by frame_values
@@ -1352,18 +1368,20 @@ def prepared(exprs: list[str], intervals: Any, iterator: Any, device: Any = None
             geometry[id(model)] = model_geometry(model, name)
         seq_len, bin_size, bins, span = geometry[id(model)]
         stride = resolve_stride(cfg, span, bin_size, name)
-        key = run_of[name] = (id(model), stride, ss, es)
+        offset = resolve_offset(cfg, stride, bin_size, name) if grid else 0     # frames have no grid
+        key = run_of[name] = (id(model), stride, ss, es, offset)
         if name in row_edits or (not grid and _overlap(fc, fs, fe)):
             python.add(name)    # a frame of its own per iterator row, each with its row's edits
         if key in plans:
             continue
         if grid:
-            w = plan_grid(fc, fs, fe, chrom_size, seq_len, span, stride, bin_size)
+            w = plan_grid(fc, fs, fe, chrom_size, seq_len, span, stride, bin_size, offset)
             b = bins_of(w, span, bin_size, chrom_size)
         else:
             w, _, b = _frame_bins(fc, fs, fe, chrom_size, geometry[id(model)], stride)
         _check_bins(name, len(b[0]))
-        plans[key] = [model, w, b, bins, None, _tails(fc, fs, fe, chrom_size, bin_size, None if grid else b[5])]
+        plans[key] = [model, w, b, bins, None,
+                      _tails(fc, fs, fe, chrom_size, bin_size, None if grid else b[5], offset)]
 
     # a run with a virtual track on the Python path takes there the others that can be evaluated
     # there (frame_values: its funcs, no filter), so that the run's windows are scored once
@@ -1413,15 +1431,19 @@ def prepared(exprs: list[str], intervals: Any, iterator: Any, device: Any = None
         _shared._VT_OVERLAY.entries = prev
 
 
-def _tails(fc, fs, fe, chrom_size, bin_size: int, frame_of_bin: np.ndarray | None):
+def _tails(fc, fs, fe, chrom_size, bin_size: int, frame_of_bin: np.ndarray | None, offset: int = 0):
     """NaN intervals for the overlay where a row would otherwise have no bin, so it has no value
     for any func (nearest included) instead of the nearest bin elsewhere: on a bin-size iterator
-    (``frame_of_bin`` None) each scoped chromosome past its end rounded down to a whole bin; on
-    an intervals iterator each whole frame without a kept bin (``frame_of_bin``: the frame of
-    each kept bin). Returns (chrom, start, end)."""
+    (``frame_of_bin`` None) each scoped chromosome past its end rounded down to a whole bin, and
+    before the grid's first window (``offset``); on an intervals iterator each whole frame
+    without a kept bin (``frame_of_bin``: the frame of each kept bin). Returns (chrom, start,
+    end)."""
     if frame_of_bin is None:
         c = np.unique(fc)
-        s, e = chrom_size[c] // bin_size * bin_size, chrom_size[c]
+        whole = chrom_size[c] // bin_size * bin_size
+        s = np.r_[whole, np.zeros_like(whole)]
+        e = np.r_[chrom_size[c], np.minimum(whole, offset)]
+        c = np.r_[c, c]
         k = e > s
         return c[k], s[k], e[k]
     k = np.ones(len(fc), dtype=bool)
@@ -1432,7 +1454,7 @@ def _tails(fc, fs, fe, chrom_size, bin_size: int, frame_of_bin: np.ndarray | Non
 def _overlay_entry(cfg: dict, src) -> dict[str, Any]:
     """The registry entry of a model or function virtual track as a DataFrame value source (the
     values already hold a model's edits)."""
-    drop = {"kind", "head", "head_name", "stride", "edits", "edits_by", "anchor"}
+    drop = {"kind", "head", "head_name", "stride", "offset", "edits", "edits_by", "anchor"}
     return {**{k: v for k, v in cfg.items() if k not in drop}, "src": src}
 
 

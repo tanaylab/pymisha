@@ -203,6 +203,12 @@ public:
     // Returns buffer size of the numpy arrays used within PyEval_EvalCode
     int eval_buf_size() const { return m_eval_buf_size; }
 
+    // Whether the call may report progress as text on stderr ("N%...") where no callback reports it,
+    // and the interval (ms) of progress reports (_shared._config_progress_text and
+    // _shared._PROGRESS_INTERVAL_MS, read by load_options)
+    bool progress_text() const { return m_progress_text; }
+    int progress_interval() const { return m_progress_interval; }
+
     void set_dicts4regression_tests(PyObject *gdict, PyObject *c_dict, PyObject *py_dict);
 
     static void handle_error(const char *msg);
@@ -264,9 +270,11 @@ public:
     // returns false if all the child processes have ended or true if the timeout has elapsed
     static bool wait_for_kids(int millisecs);
 
-    // Waits for all the kids and reports their progress as R misha does: every 3 s the mean of the
-    // percentages they reported (update_progress), to progress_cb(pct, 100, pct) or, without one, as
-    // text on stderr, as a scan in one process reports; and 100% once they are done
+    // Waits for all the kids and reports their progress as R misha does: every 3 s
+    // (progress_interval()) the mean of the percentages they reported (update_progress), to
+    // progress_cb(pct, 100, pct) or, without one, as text on stderr, as a scan in one process reports
+    // (where the call may report text, progress_text()); and 100% once they are done. With Py_None
+    // for progress_cb, nothing is reported.
     static void wait_for_kids_reporting(PyObject *progress_cb);
 
     // In a kid: its progress in percent, for its parent to report (R misha's kid_progress)
@@ -350,6 +358,8 @@ protected:
     // CONFIG['min_scope4process'] (see plan_kids())
     uint64_t                    m_min_scope4process{10000};
     int                         m_eval_buf_size{1000};
+    bool                        m_progress_text{true};
+    int                         m_progress_interval{3000};
     static bool                 s_multitasking_stdout;
 
     // Database paths (static so they persist across PyMisha instances)

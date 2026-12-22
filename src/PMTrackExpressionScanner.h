@@ -121,7 +121,7 @@ public:
     // intervals of track_path (Sparse or Array), or -1 for the scope intervals
     int64_t implicit_iterator(std::string &track_path);
 
-    // Enable/disable progress reporting
+    // Enable/disable progress reporting as text on stderr (a callback reports regardless)
     void report_progress(bool do_report) { m_do_report_progress = do_report; }
     void set_progress_callback(PyObject *cb);
 
@@ -151,6 +151,8 @@ private:
 
     // whether eval_next() fills the buffers with fill_bins_bulk() (see can_fill_bins_bulk())
     bool m_bulk_bins{false};
+    // fill_bins_bulk(): the scope pieces of the buffer being filled, read ahead a chromosome at a time
+    std::vector<GInterval> m_ahead;
     // whether eval_next() sets a batch's values after its intervals (see can_fill_intervals_bulk())
     bool m_bulk_intervals{false};
 
@@ -222,6 +224,7 @@ private:
     bool can_fill_intervals_bulk() const;
     void fill_bins_bulk();
     void report_progress_impl();
+    bool reports_text() const;
     void call_progress_callback(int progress, bool final);
 
     // Create expression iterator based on policy

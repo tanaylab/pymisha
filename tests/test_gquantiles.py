@@ -66,3 +66,12 @@ def test_gquantiles_vtrack_on_intervals_alone_needs_iterator():
             pm.gquantiles("gquantiles_cov_vt * k", 0.5, scope, vars={"k": 1})
     finally:
         pm.gvtrack_rm("gquantiles_cov_vt")
+
+
+def test_gquantiles_r_positional_band_says_to_pass_band_by_keyword():
+    """R's gquantiles(expr, percentiles, intervals, iterator, band): a band passed 5th lands on vars,
+    which says to pass it as band= (it raised "cannot convert dictionary update sequence element")."""
+    scope = pm.gintervals_2d("chr1", 0, 100000, "chr1", 0, 100000)
+    for band in ((-50000, 0), [-50000, 0], np.array([-50000, 0])):
+        with pytest.raises(TypeError, match=r"vars must be a dict.*band 5th.*band="):
+            pm.gquantiles("rects_track", 0.5, scope, None, band)

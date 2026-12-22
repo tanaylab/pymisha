@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math as _math
 import os
 import warnings
 from typing import Any
@@ -554,12 +555,268 @@ class _Spec(dict):
         return text
 
 
+_Signals = _numpy.ndarray | dict[int, _numpy.ndarray] | None
+"""A batch's signals: one array, or one array per bin size when *binsize* names the tracks."""
+
+
+def _select(y: _Signals, rows: _numpy.ndarray) -> _Signals:
+    if y is None:
+        return None
+    return {size: array[rows] for size, array in y.items()} if isinstance(y, dict) else y[rows]
+
+
+def _copy(y: _Signals) -> _Signals:
+    if y is None:
+        return None
+    return {size: array.copy() for size, array in y.items()} if isinstance(y, dict) else y.copy()
+
+
+def _track_names(values: Any, tracks: dict[str, str], what: str) -> list[str]:
+    """The track names *values* holds, each given as a name or as a 0-based position in *tracks*."""
+    names = list(tracks)
+    out = []
+    for value in values:
+        if isinstance(value, str):
+            if value not in tracks:
+                raise ValueError(f"{what} names a track the dataset does not have: {value}")
+            out.append(value)
+        else:
+            i = _whole(value, f"{what} (a track name or its position)", 0)
+            if i >= len(names):
+                raise ValueError(f"{what} has position {i}, past the {len(names)} tracks")
+            out.append(names[i])
+    return out
+
+
+def _signal_groups(
+    tracks: dict[str, str] | None, binsize: int | dict[str, int], shift_tracks: Any, signal_width: int
+) -> list[tuple[int, dict[str, str], bool]]:
+    """The tracks of one bin size, read in one call: (bin size, {name: expression}, moves with the
+    sequence shift), in the order the tracks were given."""
+    if tracks is None:
+        if isinstance(binsize, dict):
+            raise ValueError("binsize names tracks, but the dataset has none")
+        if shift_tracks:
+            raise ValueError("shift_tracks needs tracks")
+        return []
+    sizes = binsize if isinstance(binsize, dict) else dict.fromkeys(tracks, binsize)
+    unknown = [n for n in sizes if n not in tracks]
+    if unknown:
+        raise ValueError(f"binsize names tracks the dataset does not have: {', '.join(unknown)}")
+    missing = [n for n in tracks if n not in sizes]
+    if missing:
+        raise ValueError(f"binsize gives no bin size for {', '.join(missing)}")
+    follow = set(_track_names(shift_tracks or [], tracks, "shift_tracks"))
+    groups: dict[int, tuple[dict[str, str], bool]] = {}
+    for name, expr in tracks.items():
+        size = sizes[name]
+        if signal_width % size:
+            raise ValueError(f"binsize ({size}) does not divide signal_width ({signal_width})")
+        group, follows = groups.setdefault(size, ({}, name in follow))
+        if follows != (name in follow):
+            raise ValueError(f"the tracks read at bin size {size} must either all or none be in shift_tracks")
+        group[name] = expr
+    return [(size, group, follows) for size, (group, follows) in groups.items()]
+
+
+def _strand_perms(
+    tracks: dict[str, str] | None, groups: list[tuple[int, dict[str, str], bool]], strand_pairs: Any
+) -> tuple[list[list[str]] | None, dict[int, _numpy.ndarray | None]]:
+    """The pairs as names, and the order the tracks of each group take when a window is flipped."""
+    if not strand_pairs:
+        return None, {size: None for size, _, _ in groups}
+    if tracks is None:
+        raise ValueError("strand_pairs needs tracks")
+    pairs, seen = [], set()
+    for pair in strand_pairs:
+        two = _track_names(list(pair), tracks, "strand_pairs")
+        if len(two) != 2 or two[0] == two[1]:
+            raise ValueError("every entry of strand_pairs must be two different tracks")
+        for name in two:
+            if name in seen:
+                raise ValueError(f"{name} is in more than one strand pair")
+            seen.add(name)
+        pairs.append(two)
+    perms = {}
+    for size, group, _ in groups:
+        at = {name: i for i, name in enumerate(group)}
+        perm = _numpy.arange(len(group))
+        for a, b in pairs:
+            if (a in at) != (b in at):
+                raise ValueError(f"the strand pair {a}, {b} must be read at one bin size")
+            if a in at:
+                perm[at[a]], perm[at[b]] = at[b], at[a]
+        perms[size] = None if (perm == _numpy.arange(len(group))).all() else perm
+    return pairs, perms
+
+
+# ----------------------------------------------------------------- targets written by gextract_to_npy
+
+
+def _targets_metadata(path: str) -> dict[str, Any]:
+    """The ``metadata.json`` of a directory :func:`gextract_to_npy` wrote."""
+    if path.rstrip("/").endswith(".zarr"):
+        raise ValueError("targets reads the .npy directory of gextract_to_npy, not a zarr group")
+    manifest = os.path.join(path, "metadata.json")
+    try:
+        with open(manifest) as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"{manifest} is missing: targets takes a directory written by gextract_to_npy"
+        ) from None
+    if not isinstance(meta, dict) or meta.get("format") != "npy-dir-v1":
+        raise ValueError(f"{manifest} does not describe a gextract_to_npy directory "
+                         f"(format {meta.get('format') if isinstance(meta, dict) else None!r})")
+    if not meta.get("track_names") or not meta.get("bin_size"):
+        raise ValueError(f"{manifest} names no tracks or no bin size")
+    return meta
+
+
+def _targets_chroms(path: str, meta: dict[str, Any]) -> dict[str, str]:
+    """Every name that stands for a chromosome of the targets -> the name the targets give it.
+    A chromosome the database knows is also listed under the database's own name, so targets
+    written for ``chr1`` serve a database that calls it ``1``."""
+    chroms = [str(c) for c in meta.get("chromosomes") or []]
+    if not chroms:
+        chroms = sorted(f[:-4] for f in os.listdir(path) if f.endswith(".npy"))
+    canonical = _shared._with_canonical_chroms(_pandas.DataFrame({"chrom": chroms}))["chrom"]
+    known = {c: c for c in chroms}
+    for c, name in zip(chroms, canonical.astype(str), strict=True):
+        known.setdefault(name, c)
+    return known
+
+
+def _targets_columns(meta: dict[str, Any], tracks: dict[str, str]) -> _numpy.ndarray:
+    """The column of each track in the arrays, by the names ``metadata.json`` gives the columns."""
+    names = [str(n) for n in meta["track_names"]]
+    column = {n: i for i, n in enumerate(names)}
+    missing = [c for c in tracks.values() if c not in column]
+    if missing:
+        listed = ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+        raise ValueError(f"The targets have no column(s) {', '.join(missing)}. Their columns are: {listed}")
+    return _numpy.array([column[c] for c in tracks.values()], dtype=_numpy.int64)
+
+
+@dataclasses.dataclass
+class _TargetDir:
+    """The directory of targets the tracks of one bin size are read from."""
+
+    path: str
+    chroms: dict[str, str]          # _targets_chroms
+    sizes: dict[str, int]           # the chromosome sizes metadata.json gives, by the targets' names
+    columns: _numpy.ndarray         # the column of each track of the bin size (_targets_columns)
+
+
+# --------------------------------------------------------------------------- virtual tracks in a spec
+
+
+def _jsonable(value: Any) -> Any:
+    """*value* as JSON data: arrays and DataFrames become lists and columns of lists. Anything
+    else that JSON cannot hold (a model, a function) raises TypeError."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, _numpy.generic):
+        return value.item()
+    if isinstance(value, _numpy.ndarray):
+        return [_jsonable(v) for v in value.tolist()]
+    if isinstance(value, _pandas.DataFrame):
+        return {str(c): [_jsonable(v) for v in value[c].tolist()] for c in value.columns}
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    raise TypeError(f"{type(value).__name__} cannot be written as JSON")
+
+
+def _vtrack_spec(name: str) -> dict[str, Any] | None:
+    """The definition of a virtual track (:func:`gvtrack_info`) as JSON data, without the fields
+    that are derived from it. None for a definition JSON cannot hold, such as a model or a
+    function source."""
+    from .vtracks import gvtrack_info
+
+    info = gvtrack_info(name)
+    for key in ("filter_key", "filter_stats", "kind"):
+        info.pop(key, None)
+    try:
+        # anchor=None (edits that keep the length) is not the default anchor
+        return {k: _jsonable(v) for k, v in info.items() if v is not None or k == "anchor"}
+    except TypeError:
+        return None
+
+
+def _create_vtrack(name: str, definition: dict[str, Any] | None) -> None:
+    """Create the virtual track a spec records, and check that it has the recorded definition.
+    A definition of None means the spec could not hold it, so the virtual track must already
+    exist."""
+    from .vtracks import (
+        gvtrack_array_slice,
+        gvtrack_create,
+        gvtrack_filter,
+        gvtrack_iterator,
+        gvtrack_iterator_2d,
+        gvtrack_rm,
+    )
+
+    if definition is None:
+        if name in _shared._VTRACKS:
+            return
+        raise ValueError(f"The spec records virtual track {name!r} without its definition: its source "
+                         "is a model or a function, which a spec cannot hold. Create it before from_spec.")
+    rest = dict(definition)
+    src = rest.pop("src", None)
+    if isinstance(src, dict):
+        src = _pandas.DataFrame(src)
+    func = rest.pop("func", None)
+    params = rest.pop("params", None)
+    sshift, eshift = rest.pop("sshift", 0), rest.pop("eshift", 0)
+    mask = rest.pop("filter", None)
+    dim = rest.pop("dim", None)
+    columns = rest.pop("slice", None)
+    shifts_2d = {k: rest.pop(k) for k in ("sshift1", "eshift1", "sshift2", "eshift2") if k in rest}
+    two_d = rest.pop("itr_type", None) == "2d"
+    for key, value in rest.items():
+        if isinstance(value, dict):      # a DataFrame: the edits, a pssm with named columns
+            rest[key] = _pandas.DataFrame(value)
+        elif isinstance(value, list) and value and isinstance(value[0], list):
+            rest[key] = _numpy.array(value)   # a matrix: a pssm, the couplings of a potts model
+    # gvtrack_create turns the 1-based spat_min and spat_max into the first and last anchor of
+    # the motif (vtracks._convert_spat_range); give it the positions it was given
+    if rest.get("spat_min") is not None:
+        rest["spat_min"] += 1
+    if rest.get("spat_max") is not None:
+        rest["spat_max"] += len(rest["pssm"])
+    # edits of the genome are kept as the bases they write
+    edits = rest.get("edits")
+    if isinstance(edits, _pandas.DataFrame) and "op" not in edits.columns:
+        rest["edits"] = edits.assign(op="seq")
+    gvtrack_create(name, src, func, params, sshift, eshift, **rest)
+    if dim is not None:
+        gvtrack_iterator(name, dim=dim, sshift=sshift, eshift=eshift)
+    if two_d:
+        gvtrack_iterator_2d(name, **shifts_2d)
+    if mask is not None:
+        gvtrack_filter(name, _pandas.DataFrame(mask))
+    if columns is not None:
+        gvtrack_array_slice(name, slice=columns.get("slice"), func=columns.get("func", "avg"),
+                            params=columns.get("params"))
+
+    made = _vtrack_spec(name) or {}
+    differ = [k for k, v in definition.items()
+              if json.dumps(made.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)]
+    if differ:
+        gvtrack_rm(name)
+        raise ValueError(f"Virtual track {name!r} was not created as the spec records it: "
+                         f"{', '.join(differ)} differ")
+
+
 class WindowDataset:
     """Batches of one-hot sequence and track signals over fixed-width windows.
 
     One item is one batch: ``ds[i]`` returns ``(x, y, meta)`` with ``x`` the
     one-hot sequences ``(B, 4, width)`` uint8, ``y`` the signals
-    ``(B, T, signal_width // binsize)`` float32 (None without *tracks*) and
+    ``(B, T, signal_width // binsize)`` float32 (None without *tracks*, a
+    dict of one such array per bin size when *binsize* names the tracks) and
     ``meta`` a DataFrame with one row per window. By default the arrays match
     :func:`gextract_windows` for the windows in ``meta``, and are
     C-contiguous, so ``torch.from_numpy`` takes them without a copy. The
@@ -581,7 +838,8 @@ class WindowDataset:
     interval as in :func:`gextract_windows`
     (``mid = start + (end - start) // 2``); with *tracks*, the centre is
     then moved left by less than *binsize* so that the signal window starts
-    at a multiple of *binsize*, and the sequence window moves with it. Bins
+    at a multiple of *binsize* (of the least common multiple of the bin
+    sizes, when there are several), and the sequence window moves with it. Bins
     on the grid are read several times faster than bins off it, and they are
     the bins of a track made with the same bin size. An interval that is
     already a window on the grid (as :func:`gsample_tiles` gives with a
@@ -599,6 +857,14 @@ class WindowDataset:
     Read batches with the same database and user root used to create the dataset.
     When reading tracks, use the original working directory too.
 
+    With *world_size* ranks the windows of an epoch are shared out between
+    them: every rank draws the same order from (seed, epoch) and reads every
+    *world_size*-th window of it, from its own *rank*. The shares are
+    disjoint and together they are the whole epoch, so a window is read once
+    per epoch over all the ranks. A window keeps the crop, shift and flip it
+    would have in a dataset of one rank. The ranks' numbers of batches differ
+    by at most one; use ``drop_last=True`` where they must agree.
+
     Parameters
     ----------
     intervals : DataFrame, str or dict
@@ -607,12 +873,18 @@ class WindowDataset:
         whose rows are concatenated and labelled by a ``set`` column.
     tracks : str, list of str or dict, optional
         Track expressions for ``y``; a dict maps names to expressions.
-        Virtual tracks must exist when a batch is read. None for sequence
-        only.
+        Virtual tracks must exist when a batch is read. With *targets*, the
+        names of columns of the arrays instead, and a dict renames them.
+        None for sequence only, or, with *targets*, for every column.
     width : int
         Width of the sequence window.
-    binsize : int, default 1
-        Bin size of the signals; it must divide *signal_width*.
+    binsize : int or dict, default 1
+        Bin size of the signals; it must divide *signal_width*. A dict maps
+        every track name to its own bin size, and ``y`` is then a dict of
+        one ``(B, T, signal_width // binsize)`` array per bin size, holding
+        the tracks of that bin size in the order of *tracks*. With
+        *targets*, every bin size must be that of a directory of the
+        targets.
     signal_width : int, optional
         Width of the signal window; defaults to *width*.
     batch_size : int, default 64
@@ -633,6 +905,20 @@ class WindowDataset:
     split : ChromSplit, optional
         The split the intervals come from, to be recorded in ``spec``. It
         does not filter the intervals.
+    targets : str, path or list of them, optional
+        A directory of ``.npy`` files :func:`gextract_to_npy` wrote: ``y``
+        is taken from its memory-mapped arrays instead of read from the
+        tracks, and *tracks* names their columns. The windows, bins,
+        padding, crops, shifts, flips and order are those of a dataset that
+        reads the tracks, and the values are the ones the files hold. A bin
+        the chromosome covers only in part, or past the rows of an array,
+        is NaN. *binsize* must be the bin size of the export, and every
+        chromosome of the intervals must be in it. The sequence is still
+        read from the database. With a *binsize* dict of several bin sizes,
+        a list of directories, one per bin size: each track is a column of
+        the directory of its bin size, and *tracks* must then be given. The
+        tracks of *shift_tracks* are read from targets only at bin size 1,
+        since a shifted window is off the bin grid.
     samples_per_region : int, optional
         Draw this many crops per region with replacement each epoch. The
         signal must fit inside the region on the bin grid. Without tracks
@@ -648,14 +934,34 @@ class WindowDataset:
         Shift sequence only by a uniform integer from -shift_max through
         shift_max. Clip to keep the displaced target span in its crop
         region and, without padding, the sequence on the chromosome.
-        Batch start and end include the shift. Signal coordinates stay fixed.
+        Batch start and end include the shift. Signal coordinates stay
+        fixed, except for the tracks of *shift_tracks*, whose window moves
+        with the sequence and so begins at
+        ``start + width // 2 - signal_width // 2``.
     reverse_complement : bool, default False
         Independently flip each window with probability one half. Reverse
-        and complement sequence and reverse signal bins in each track;
-        paired plus and minus tracks are not swapped. When ``width -
+        and complement sequence and reverse signal bins in each track, and
+        swap the tracks of each pair of *strand_pairs*. When ``width -
         signal_width`` is odd the signal is one base off centre, on the
         other side after a flip. Batch strand gives the resulting
         orientation as 1 or -1.
+    strand_pairs : list of pairs, optional
+        Tracks (names or their 0-based positions in *tracks*) that hold the
+        two strands of one signal, as in :class:`GpuWindows`'s ``batches``. The two
+        are swapped wherever a window is flipped: a row of strand -1 and a
+        flip drawn by *reverse_complement* (both: no swap). A track is in at
+        most one pair, and the two tracks of a pair are read at one bin size.
+    shift_tracks : list of str, optional
+        Tracks whose signal window moves with the sequence shift (see
+        *shift_max*), for labels that follow the bases, such as a track read
+        at ``binsize`` 1. The other tracks keep the fixed signal window. The
+        tracks read at one bin size must either all or none be named here,
+        and a shifted window starts on the bin grid only where the bin size
+        is 1 or divides the shift.
+    rank : int, default 0
+        The rank of this process, from 0 to ``world_size - 1``.
+    world_size : int, default 1
+        Number of ranks reading the dataset, each its own share of the epoch.
 
     Attributes
     ----------
@@ -666,9 +972,15 @@ class WindowDataset:
         ``index`` (the 0-based row of the input) and, for a dict, ``set``.
     dropped : DataFrame
         ``index`` and ``reason`` of the rows left out.
+    targets : str, list of str or None
+        The absolute path of the directory the signals are read from, or
+        the list of them, as *targets* was given; None without targets.
     spec : dict
-        Tracks, widths, bin size, batch settings, the split and the pymisha
-        version, with ``to_json(path=None)``. Save it with the model.
+        Tracks, the definition of every virtual track they use, the targets,
+        widths, bin size, batch settings, the split and the pymisha version,
+        with ``to_json(path=None)``. ``n_windows`` counts the whole epoch,
+        over all the ranks. Save it with the model and rebuild the dataset
+        with :meth:`from_spec`.
 
     See Also
     --------
@@ -686,6 +998,20 @@ class WindowDataset:
     >>> x, y, meta = ds[0]
     >>> x.shape, y.shape, len(meta)
     ((32, 4, 2000), (32, 1, 40), 32)
+    >>> both = ml.WindowDataset(tiles, {"binned": "dense_track", "per_base": "dense_track"},
+    ...                         width=2000, binsize={"binned": 50, "per_base": 1}, batch_size=32)
+    >>> {size: signals.shape for size, signals in both[0][1].items()}
+    {50: (32, 1, 40), 1: (32, 1, 2000)}
+
+    The same signals read from a genome-wide export instead of the track:
+
+    >>> import os, tempfile
+    >>> import numpy as np
+    >>> out = pm.gextract_to_npy(["dense_track"], 50, os.path.join(tempfile.mkdtemp(), "arrays"))
+    >>> cached = ml.WindowDataset(tiles, {"dense": "dense_track"}, width=2000, binsize=50,
+    ...                           batch_size=32, targets=out)
+    >>> np.array_equal(cached[0][1], y, equal_nan=True)
+    True
     """
 
     def __init__(
@@ -693,7 +1019,7 @@ class WindowDataset:
         intervals: _pandas.DataFrame | str | dict,
         tracks: str | list[str] | dict[str, str] | None = None,
         width: int | None = None,
-        binsize: int = 1,
+        binsize: int | dict[str, int] = 1,
         signal_width: int | None = None,
         batch_size: int = 64,
         shuffle: bool = False,
@@ -702,10 +1028,15 @@ class WindowDataset:
         prefetch: int | None = None,
         split: ChromSplit | None = None,
         *,
+        targets: str | os.PathLike[str] | list[str | os.PathLike[str]] | None = None,
         samples_per_region: int | None = None,
         pad: bool = False,
         shift_max: int = 0,
         reverse_complement: bool = False,
+        strand_pairs: list | None = None,
+        shift_tracks: list[str] | None = None,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
         if intervals is None or width is None:
             raise ValueError("Usage: WindowDataset(intervals, tracks, width=..., binsize=..., ...)")
@@ -713,11 +1044,18 @@ class WindowDataset:
         self._db = (_shared._GROOT, _shared._UROOT)
         self._gwd = _shared._GWD
         self.width = _whole(width, "width", 1)
-        self.binsize = _whole(binsize, "binsize", 1)
+        self.binsize: int | dict[str, int] = (
+            {str(k): _whole(v, f"binsize[{k!r}]", 1) for k, v in binsize.items()}
+            if isinstance(binsize, dict) else _whole(binsize, "binsize", 1)
+        )
         self.batch_size = _whole(batch_size, "batch_size", 1)
         self.shuffle = bool(shuffle)
         self.seed = _whole(seed, "seed", 0)
         self.drop_last = bool(drop_last)
+        self.world_size = _whole(world_size, "world_size", 1)
+        self.rank = _whole(rank, "rank", 0)
+        if self.rank >= self.world_size:
+            raise ValueError(f"rank ({self.rank}) must be below world_size ({self.world_size})")
         self.epoch = 0
         for name, value in (("pad", pad), ("reverse_complement", reverse_complement)):
             if not isinstance(value, (bool, _numpy.bool_)):
@@ -729,6 +1067,21 @@ class WindowDataset:
             samples_per_region, "samples_per_region", 1
         )
 
+        self.targets: str | list[str] | None = None
+        metas: dict[str, dict[str, Any]] = {}       # metadata.json of each directory of the targets
+        if targets is not None:
+            several = isinstance(targets, (list, tuple))
+            given = list(targets) if isinstance(targets, (list, tuple)) else [targets]
+            paths = [os.path.abspath(os.fspath(t)) for t in given]
+            if not paths:
+                raise ValueError("targets is an empty list")
+            self.targets = paths if several else paths[0]
+            metas = {path: _targets_metadata(path) for path in paths}
+            if tracks is None:
+                if len(metas) > 1:
+                    raise ValueError("With several directories of targets, tracks must name the columns to read")
+                tracks = [str(n) for n in metas[paths[0]]["track_names"]]
+
         if isinstance(tracks, str):
             tracks = [tracks]
         if tracks is not None and not isinstance(tracks, dict):
@@ -739,8 +1092,36 @@ class WindowDataset:
         self.signal_width = 0
         if self.tracks is not None:
             self.signal_width = _whole(self.width if signal_width is None else signal_width, "signal_width", 1)
-            if self.signal_width % self.binsize:
-                raise ValueError(f"binsize ({self.binsize}) does not divide signal_width ({self.signal_width})")
+        self._groups = _signal_groups(self.tracks, self.binsize, shift_tracks, self.signal_width)
+        self.shift_tracks = [name for _, group, follows in self._groups if follows for name in group] or None
+        self.strand_pairs, self._perms = _strand_perms(self.tracks, self._groups, strand_pairs)
+
+        # the directory of the targets that each bin size is read from, and its arrays once mapped
+        self._target_dirs: dict[int, _TargetDir] = {}
+        self._target_arrays: dict[tuple[int, str], _numpy.ndarray] = {}
+        if metas:
+            by_size: dict[int, str] = {}
+            for path, meta in metas.items():
+                size = int(meta["bin_size"])
+                if size in by_size:
+                    raise ValueError(f"The targets at {by_size[size]} and at {path} both hold bins of {size} bp")
+                by_size[size] = path
+            for size, group, follows in self._groups:
+                if size not in by_size:
+                    sizes_held = ", ".join(str(int(m["bin_size"])) for m in metas.values())
+                    raise ValueError(f"The targets hold bins of {sizes_held} bp, not binsize ({size})")
+                if follows and size > 1 and self.shift_max:
+                    raise ValueError(f"The tracks of shift_tracks are read at bin size {size}, but targets hold only "
+                                     "the bins of the grid: read them at bin size 1")
+                path = by_size.pop(size)
+                meta = metas[path]
+                self._target_dirs[size] = _TargetDir(
+                    path, _targets_chroms(path, meta),
+                    {str(c): int(n) for c, n in (meta.get("chrom_sizes") or {}).items()},
+                    _targets_columns(meta, group),
+                )
+            if by_size:
+                raise ValueError(f"No track is read at the bin size of the targets at {', '.join(by_size.values())}")
 
         set_labels = None
         if isinstance(intervals, dict):
@@ -760,10 +1141,26 @@ class WindowDataset:
         if (ends <= starts).any():
             raise ValueError("Interval start must be lesser than end")
         names, codes = _chrom_codes(iv["chrom"])
-        chrom_lens = _chrom_sizes(names)[codes]
+        sizes = _chrom_sizes(names)
+        chrom_lens = sizes[codes]
         _minus_strand(iv)  # checks the strand column
+        for bin_size, target in self._target_dirs.items():
+            missing = [c for c in names if c not in target.chroms]
+            if missing:
+                raise ValueError(f"The targets at {target.path} have no array for "
+                                 f"{', '.join(missing)}. Keep the windows of the chromosomes they hold.")
+            for name, size in zip(names, sizes, strict=True):
+                written = target.sizes.get(target.chroms[name])
+                held = None
+                if written is not None and written != int(size):
+                    held = f"a {written} bp {name}"
+                elif self._array(bin_size, name).shape[0] > -(-int(size) // bin_size):
+                    held = f"{self._array(bin_size, name).shape[0]} bins of {name}"
+                if held is not None:
+                    raise ValueError(f"The targets hold {held}, but this database's {name} is {int(size)} bp. "
+                                     "They come from another genome.")
 
-        self._grid = self.binsize if self.tracks is not None else 1
+        self._grid = _math.lcm(*[size for size, _, _ in self._groups]) if self._groups else 1
         if self.samples_per_region is not None:
             # Limit target starts so the surrounding sequence also fits.
             span = self.signal_width or self.width
@@ -783,7 +1180,7 @@ class WindowDataset:
         else:
             mids = starts + (ends - starts) // 2
             if self.tracks is not None:  # the signal window starts on the bin grid
-                mids -= (mids - self.signal_width // 2) % self.binsize
+                mids -= (mids - self.signal_width // 2) % self._grid
             seq_start = mids - self.width // 2
             sig_start = mids - self.signal_width // 2
             seq_end = seq_start + self.width
@@ -817,6 +1214,8 @@ class WindowDataset:
         reason = "no_crop" if self.samples_per_region is not None else "off_chrom"
         self.dropped = _pandas.DataFrame({"index": off, "reason": _numpy.full(len(off), reason, dtype=object)})
         self._n = len(keep) * (self.samples_per_region or 1)
+        if self.world_size > self._n:
+            raise ValueError(f"world_size ({self.world_size}) is more than the number of windows ({self._n})")
         self._mids = mids[keep]
         self._codes = codes[keep]
         self._lengths = chrom_lens[keep]
@@ -833,12 +1232,30 @@ class WindowDataset:
         if self._db != (_shared._GROOT, _shared._UROOT):
             raise RuntimeError("WindowDataset requires the database and user root it was created with. "
                                "Restore them or create a new WindowDataset.")
-        if self.tracks is not None and os.path.realpath(self._gwd or "") != os.path.realpath(_shared._GWD or ""):
+        if (self.tracks is not None and self.targets is None
+                and os.path.realpath(self._gwd or "") != os.path.realpath(_shared._GWD or "")):
             raise RuntimeError("WindowDataset requires the working directory it was created with. "
                                "Restore it or create a new WindowDataset.")
 
+    def __getstate__(self) -> dict[str, Any]:
+        """The arrays of the targets are left out: each process maps the files itself."""
+        return {**self.__dict__, "_target_arrays": {}}
+
+    def _array(self, size: int, chrom: str) -> _numpy.ndarray:
+        """The memory-mapped array of a chromosome in the targets of bin size *size*."""
+        arr = self._target_arrays.get((size, chrom))
+        if arr is None:
+            target = self._target_dirs[size]
+            path = os.path.join(target.path, f"{target.chroms[chrom]}.npy")
+            arr = _numpy.load(path, mmap_mode="r")
+            if arr.ndim != 2 or arr.shape[1] <= int(target.columns.max()):
+                raise ValueError(f"{path} holds an array of shape {arr.shape}, not one row per bin with "
+                                 "the columns metadata.json names")
+            self._target_arrays[(size, chrom)] = arr
+        return arr
+
     def __len__(self) -> int:
-        n = self._n
+        n = self._n // self.world_size + (self.rank < self._n % self.world_size)
         return n // self.batch_size if self.drop_last else -(-n // self.batch_size)
 
     def set_epoch(self, epoch: int) -> None:
@@ -849,14 +1266,31 @@ class WindowDataset:
         workers)."""
         self.epoch = _whole(epoch, "epoch", 0)
 
+    def _vtracks(self) -> dict[str, dict[str, Any] | None]:
+        """The definition of every virtual track the track expressions use, in the order they
+        were created (:func:`gvtrack_info`); None where a spec cannot hold it."""
+        if self.tracks is None or self.targets is not None:
+            return {}
+        from .expr import _find_vtracks_in_expr
+
+        used = {name for expr in self.tracks.values() for name in _find_vtracks_in_expr(expr)}
+        return {name: _vtrack_spec(name) for name in _shared._VTRACKS if name in used}
+
     @property
     def spec(self) -> _Spec:
         from . import __version__
 
-        keys = ("samples_per_region", "pad", "shift_max", "reverse_complement")
-        options = {key: getattr(self, key) for key in keys if getattr(self, key)}
-        return _Spec(
-            tracks=self.tracks,
+        keys = ("samples_per_region", "pad", "shift_max", "reverse_complement", "strand_pairs", "shift_tracks")
+        options: dict[str, Any] = {key: getattr(self, key) for key in keys if getattr(self, key)}
+        if self.world_size > 1:
+            options["rank"], options["world_size"] = self.rank, self.world_size
+        spec = _Spec(tracks=self.tracks)
+        if self.targets is not None:
+            spec["targets"] = self.targets
+        vtracks = self._vtracks()
+        if vtracks:
+            spec["vtracks"] = vtracks
+        spec.update(
             width=self.width,
             signal_width=self.signal_width if self.tracks is not None else None,
             binsize=self.binsize,
@@ -869,19 +1303,100 @@ class WindowDataset:
             split=None if self.split is None else self.split.to_dict(),
             pymisha_version=__version__,
         )
+        return spec
+
+    @classmethod
+    def from_spec(cls, spec: dict[str, Any] | str | os.PathLike[str], intervals: Any,
+                  **overrides: Any) -> WindowDataset:
+        """Rebuild a dataset from a saved :attr:`spec`.
+
+        Takes the spec itself or the path of the JSON file
+        ``spec.to_json(path)`` wrote, creates the virtual tracks it records
+        (:func:`gvtrack_create`, overwriting a virtual track of the same
+        name) and returns the dataset over *intervals*. The spec holds no
+        windows, so the intervals are given here; *overrides* replace any
+        argument of :class:`WindowDataset`, for example to read the
+        validation windows in another batch size. A spec of a dataset that
+        reads *targets* reads the same directories, and the spec of one of
+        several ranks rebuilds that rank's share (pass ``rank=`` for
+        another's).
+
+        A virtual track whose definition the spec could not hold (a model
+        or a function source) is named with no definition: the one this
+        session has created is used. A spec written by pymisha 0.36 or
+        earlier records no virtual tracks; create them before calling
+        ``from_spec``.
+
+        Parameters
+        ----------
+        spec : dict or path
+            The spec, or the path of the file it was written to.
+        intervals : DataFrame, str or dict
+            The loci, as for :class:`WindowDataset`.
+        **overrides
+            Arguments of :class:`WindowDataset` that replace those of the
+            spec.
+
+        Returns
+        -------
+        WindowDataset
+
+        Raises
+        ------
+        ValueError
+            If *spec* is not a spec, if it names a virtual track without
+            its definition and no virtual track of that name exists, or if
+            a virtual track it records cannot be created with that
+            definition in this database.
+
+        Examples
+        --------
+        >>> import pymisha as pm
+        >>> from pymisha import ml
+        >>> _ = pm.gdb_init_examples()
+        >>> pm.gvtrack_create("atac_sum", "dense_track", func="sum")
+        >>> tiles = pm.gsample_tiles(2000, chroms=["chr1"])
+        >>> spec = ml.WindowDataset(tiles, {"atac": "atac_sum"}, width=2000, binsize=50).spec
+        >>> pm.gvtrack_clear()
+        >>> ds = ml.WindowDataset.from_spec(spec, tiles, batch_size=16)
+        >>> pm.gvtrack_info("atac_sum")["func"], ds.batch_size
+        ('sum', 16)
+        >>> pm.gvtrack_clear()
+        """
+        if isinstance(spec, (str, os.PathLike)):
+            with open(os.fspath(spec)) as f:
+                spec = json.load(f)
+        if not isinstance(spec, dict) or "width" not in spec:
+            raise ValueError("spec must be the dict WindowDataset.spec returns, or the path of its JSON file")
+        for name, definition in (spec.get("vtracks") or {}).items():
+            _create_vtrack(str(name), definition)
+        kwargs: dict[str, Any] = {
+            key: spec[key] for key in
+            ("tracks", "targets", "width", "binsize", "signal_width", "batch_size", "shuffle", "seed",
+             "drop_last", "samples_per_region", "pad", "shift_max", "reverse_complement", "strand_pairs",
+             "shift_tracks", "rank", "world_size")
+            if spec.get(key) is not None
+        }
+        if spec.get("split") is not None:
+            kwargs["split"] = ChromSplit.from_dict(spec["split"])
+        kwargs.update(overrides)
+        return cls(intervals, **kwargs)
 
     def _order(self) -> _numpy.ndarray:
+        """The windows of the epoch, in the order they are read; with ``world_size`` ranks, every
+        ``world_size``-th window of the same order, from this rank's position in it."""
         n = self._n
-        if not self.shuffle:
-            return _numpy.arange(n)
-        return _numpy.random.default_rng([self.seed, self.epoch]).permutation(n)
+        order = (_numpy.random.default_rng([self.seed, self.epoch]).permutation(n) if self.shuffle
+                 else _numpy.arange(n))
+        return order[self.rank::self.world_size] if self.world_size > 1 else order
 
-    def _plan(self, indices: _numpy.ndarray) -> tuple[_pandas.DataFrame, _numpy.ndarray, _numpy.ndarray]:
+    def _plan(self, indices: _numpy.ndarray) -> tuple[_pandas.DataFrame, _numpy.ndarray, _numpy.ndarray,
+                                                       _numpy.ndarray]:
         rows = indices % len(self.intervals) if self.samples_per_region else indices
         meta = self.intervals.iloc[rows].reset_index(drop=True)
         mids = self._mids[rows]
+        shifts = _numpy.zeros(len(rows), dtype=_numpy.int64)
         if self.samples_per_region or self.shift_max or self.reverse_complement:
-            shifts = _numpy.zeros(len(rows), dtype=_numpy.int64)
             flips = _numpy.zeros(len(rows), dtype=bool)
             for i, (index, row) in enumerate(zip(indices, rows, strict=True)):
                 rng = _numpy.random.default_rng([self.seed, self.epoch, int(index), 1])
@@ -909,31 +1424,70 @@ class WindowDataset:
             if self.reverse_complement:
                 meta["strand"] = _numpy.where(_minus_strand(meta) ^ flips, -1, 1)
         order = _numpy.lexsort((mids, self._codes[rows]))
-        return meta, order, self._lengths[rows[order]]
+        return meta, order, self._lengths[rows[order]], shifts[order]
 
-    def _signals(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray) -> _numpy.ndarray | None:
-        """Read equal stretches of complete bins together and preserve their offsets."""
+    def _signals(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray,
+                 shifts: _numpy.ndarray) -> _Signals:
+        """One array per bin size, each read at its own signal window."""
         if self.tracks is None:
             return None
-        size = self.binsize
-        n = self.signal_width // size
-        start = loci["signal_start"].to_numpy() // size
-        left = _numpy.maximum(0, -start)
-        right = _numpy.minimum(n, lengths // size - start)
-        if (left == 0).all() and (right == n).all():
-            iv = loci.assign(start=loci["signal_start"], end=loci["signal_end"])
-            return gextract_windows(iv, self.tracks, width=self.signal_width, binsize=size,
-                                    sequence=False, vars={}).y
+        start = loci["signal_start"].to_numpy()
+        out = {size: self._group_signals(loci, lengths, start + shifts if follows else start, size, tracks)
+               for size, tracks, follows in self._groups}
+        return out if isinstance(self.binsize, dict) else out[self._groups[0][0]]
 
-        y = _numpy.full((len(loci), len(self.tracks), n), _numpy.nan, dtype=_numpy.float32)
+    def _target_signals(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray, start: _numpy.ndarray,
+                        size: int) -> _numpy.ndarray:
+        """The bins of each signal window, which starts at *start* (on the grid of *size*, or any
+        base for a size of 1), taken from the arrays of the targets of bin size *size*. A bin
+        outside the chromosome, or past the rows the targets hold, is NaN, as it is when the tracks
+        are read."""
+        n = self.signal_width // size
+        start = start // size
+        whole = lengths // size     # the bins the chromosome covers whole, the ones _group_signals reads
+        chroms = loci["chrom"].to_numpy()
+        cols = self._target_dirs[size].columns
+        y = _numpy.full((len(loci), len(cols), n), _numpy.nan, dtype=_numpy.float32)
+        for chrom in _pandas.unique(chroms):
+            arr = self._array(size, str(chrom))
+            # every column of the array, in its own order: read the rows without selecting columns
+            all_columns = len(cols) == arr.shape[1] and bool((cols == _numpy.arange(len(cols))).all())
+            rows = _numpy.flatnonzero(chroms == chrom)
+            last = _numpy.minimum(whole[rows], arr.shape[0])
+            for row, bins in zip(rows, last, strict=True):
+                first = int(start[row])
+                lo, hi = max(0, -first), min(n, int(bins) - first)
+                if hi > lo:
+                    block = arr[first + lo:first + hi]
+                    y[row, :, lo:hi] = (block if all_columns else block[:, cols]).T
+        minus = _minus_strand(loci)
+        y[minus] = y[minus, :, ::-1]
+        return y
+
+    def _group_signals(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray, start: _numpy.ndarray,
+                       size: int, tracks: dict[str, str]) -> _numpy.ndarray:
+        """Read equal stretches of complete bins together and preserve their offsets."""
+        if self._target_dirs:
+            return self._target_signals(loci, lengths, start, size)
+        n = self.signal_width // size
+        left = _numpy.clip(-(start // size), 0, n)      # bins before the chromosome
+        right = _numpy.clip((lengths - start) // size, 0, n)
+        if (left == 0).all() and (right == n).all():
+            iv = loci.assign(start=start, end=start + self.signal_width)
+            y = gextract_windows(iv, tracks, width=self.signal_width, binsize=size,
+                                 sequence=False, vars={}).y
+            assert y is not None
+            return y
+
+        y = _numpy.full((len(loci), len(tracks), n), _numpy.nan, dtype=_numpy.float32)
         for lo, hi in _numpy.unique(_numpy.column_stack((left, right)), axis=0):
             if hi <= lo:
                 continue
             rows = _numpy.flatnonzero((left == lo) & (right == hi))
             iv = loci.iloc[rows][["chrom"]].copy()
-            iv["start"] = (start[rows] + lo) * size
-            iv["end"] = (start[rows] + hi) * size
-            w = gextract_windows(iv, self.tracks, width=int(hi - lo) * size, binsize=size,
+            iv["start"] = start[rows] + lo * size
+            iv["end"] = start[rows] + hi * size
+            w = gextract_windows(iv, tracks, width=int(hi - lo) * size, binsize=size,
                                  sequence=False, vars={})
             assert w.y is not None
             y[rows, :, lo:hi] = w.y
@@ -941,23 +1495,41 @@ class WindowDataset:
         y[minus] = y[minus, :, ::-1]
         return y
 
-    def _extract(self, loci: _pandas.DataFrame,
-                 lengths: _numpy.ndarray) -> tuple[_numpy.ndarray, _numpy.ndarray | None]:
+    def _extract(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray,
+                 shifts: _numpy.ndarray) -> tuple[_numpy.ndarray, _Signals]:
+        y: _Signals
         with gwith_config(multitasking=False, progress=False):
-            if self.pad or self.shift_max:
-                return gseq_onehot(loci, pad=self.pad), self._signals(loci, lengths)
-            w = gextract_windows(
-                loci, self.tracks, width=self.width, binsize=self.binsize,
-                signal_width=self.signal_width if self.tracks is not None else None, vars={},
-            )
-        if len(w.intervals) != len(loci):
-            raise RuntimeError("gextract_windows dropped windows of the dataset")
-        assert w.x is not None
-        return w.x, w.y
+            if self.targets is not None or self.pad or self.shift_max or len(self._groups) > 1:
+                x, y = gseq_onehot(loci, pad=self.pad), self._signals(loci, lengths, shifts)
+            else:
+                w = gextract_windows(
+                    loci, self.tracks, width=self.width, binsize=self._grid,
+                    signal_width=self.signal_width if self.tracks is not None else None, vars={},
+                )
+                if len(w.intervals) != len(loci):
+                    raise RuntimeError("gextract_windows dropped windows of the dataset")
+                assert w.x is not None
+                x, y = w.x, ({self._groups[0][0]: w.y} if isinstance(self.binsize, dict) and w.y is not None
+                             else w.y)
+        if y is not None and any(perm is not None for perm in self._perms.values()):
+            minus = _minus_strand(loci)
+            if minus.any():
+                for size, array in self._arrays(y):
+                    perm = self._perms[size]
+                    if perm is not None:
+                        array[minus] = array[minus][:, perm]
+        return x, y
 
-    def __getitem__(self, i: int) -> tuple[_numpy.ndarray, _numpy.ndarray | None, _pandas.DataFrame]:
+    def _arrays(self, y: _Signals) -> list[tuple[int, _numpy.ndarray]]:
+        """The signals of a batch as (bin size, array), whether one array or one per bin size."""
+        if y is None:
+            return []
+        return list(y.items()) if isinstance(y, dict) else [(self._groups[0][0], y)]
+
+    def __getitem__(self, i: int) -> tuple[_numpy.ndarray, _Signals, _pandas.DataFrame]:
         db_generation = _shared._DB_GEN
-        track_generations = (_shared._VTRACK_GEN, _shared._TRACK_GEN) if self.tracks is not None else (0, 0)
+        reads_tracks = self.tracks is not None and self.targets is None
+        track_generations = (_shared._VTRACK_GEN, _shared._TRACK_GEN) if reads_tracks else (0, 0)
         self._check_db()
         n_batches = len(self)
         i = int(i)
@@ -971,24 +1543,24 @@ class WindowDataset:
             last = min(first + self.prefetch, n_batches)
             b = self.batch_size
             rows = self._order()[first * b:last * b]
-            windows, order, lengths = self._plan(rows)
-            x, y = self._extract(windows.iloc[order], lengths)
+            windows, order, lengths, shifts = self._plan(rows)
+            x, y = self._extract(windows.iloc[order], lengths, shifts)
             back = _numpy.empty(len(rows), dtype=_numpy.int64)
             back[order] = _numpy.arange(len(rows))
             self._check_db()
             if db_generation != _shared._DB_GEN:
                 raise RuntimeError("The database changed while reading a WindowDataset batch. Retry the read.")
-            if self.tracks is not None and track_generations != (_shared._VTRACK_GEN, _shared._TRACK_GEN):
+            if reads_tracks and track_generations != (_shared._VTRACK_GEN, _shared._TRACK_GEN):
                 raise RuntimeError("Tracks changed while reading a WindowDataset batch. Retry the read.")
             batches = []
             for k in range(last - first):
                 sel = back[k * b:(k + 1) * b]
                 meta = windows.iloc[k * b:(k + 1) * b].reset_index(drop=True)
-                batches.append((x[sel], None if y is None else y[sel], meta))
+                batches.append((x[sel], _select(y, sel), meta))
             self._cache = (key, batches)
         # In-place augmentation must not mutate a prefetched batch.
         bx, by, metadata = self._cache[1][i - key[1] * self.prefetch]
-        return bx.copy(), None if by is None else by.copy(), metadata.copy()
+        return bx.copy(), _copy(by), metadata.copy()
 
     def __iter__(self):
         return (self[i] for i in range(len(self)))
@@ -1005,14 +1577,21 @@ def _worker_init(worker_id: int = 0) -> None:
 
 def _touch_tracks(ds: WindowDataset) -> None:
     """Read one window of every track, so that the database is open and the track directories
-    are known before worker processes are forked."""
+    are known before worker processes are forked. With targets, the arrays are mapped instead,
+    so that the forked workers inherit the mappings."""
     ds._check_db()
     if ds.tracks is None:
         return
+    if ds.targets is not None:
+        for size in ds._target_dirs:
+            for chrom in _pandas.unique(ds.intervals["chrom"].to_numpy()):
+                ds._array(size, str(chrom))
+        return
     loc = _pandas.DataFrame({"chrom": [ds.intervals["chrom"].iloc[0]], "start": ds._mids[:1], "end": ds._mids[:1] + 1})
     with gwith_config(multitasking=False, progress=False):
-        for expr in ds.tracks.values():
-            gextract_windows(loc, [expr], width=ds.signal_width, binsize=ds.binsize, sequence=False, vars={})
+        for size, tracks, _ in ds._groups:
+            for expr in tracks.values():
+                gextract_windows(loc, [expr], width=ds.signal_width, binsize=size, sequence=False, vars={})
 
 
 def _worker_order(n_batches: int, prefetch: int, num_workers: int) -> list[int]:
@@ -1049,7 +1628,8 @@ def torch_loader(ds: WindowDataset, num_workers: int = 0, **kwargs: Any) -> Any:
 
     The loader is made with ``batch_size=None`` (the dataset already returns
     batches), so one item of the loader is ``(x, y, meta)`` with ``x`` and
-    ``y`` as tensors and ``meta`` the DataFrame of the batch. Worker
+    ``y`` as tensors (``y`` a dict of tensors when the dataset's *binsize*
+    names the tracks) and ``meta`` the DataFrame of the batch. Worker
     processes are forked: they inherit the open database and the virtual
     tracks, and each sets ``CONFIG['multitasking']`` and
     ``CONFIG['progress']`` off. Before the loader is made, one window of

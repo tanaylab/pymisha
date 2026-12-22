@@ -527,11 +527,10 @@ def _python_path_chunks(exprs: list[str], intervals: pd.DataFrame, iterator: Any
         it = iterator
         if it is None and len(intervals):
             it = _pymisha.pm_implicit_iterator(track_exprs)
-        cfg = {**CONFIG, "_progress_cb": None}   # progress is reported here
-
         def read(piece):
-            with _no_max_data_size():   # the values are reduced in chunks; the result is small
-                df = _pymisha2df(_pymisha.pm_extract(track_exprs, _df2pymisha(piece), iterator, cfg))
+            # the values are reduced in chunks, so the result is small; progress is reported here
+            with _no_max_data_size(), _shared._thread_progress(None):
+                df = _pymisha2df(_pymisha.pm_extract(track_exprs, _df2pymisha(piece), iterator, CONFIG))
             if df is None or len(df) == 0:
                 return None
             return df, {t: df[t].to_numpy(dtype=float, copy=False) for t in track_exprs}
@@ -1008,6 +1007,10 @@ def gsummary(
     _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
 
     _check_kwargs("gsummary", kwargs, ("progress", "progress_desc", "band"))
+    if _shared._not_vars(vars):
+        # R misha's gsummary(expr, intervals, iterator, band): a band passed 4th lands on vars
+        raise TypeError(f"gsummary(): vars must be a dict, not {type(vars).__name__}. R misha's "
+                        "gsummary(expr, intervals, iterator, band) takes band 4th; here pass it as band=")
     intervals = _check_scope_arg(intervals)
     if expr is None:
         raise ValueError("Usage: gsummary(expr, intervals=None, iterator=None)")
@@ -1181,6 +1184,11 @@ def gquantiles(
     _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
 
     _check_kwargs("gquantiles", kwargs, ("progress", "progress_desc", "band", "percentile"))
+    if _shared._not_vars(vars):
+        # R misha's gquantiles(expr, percentiles, intervals, iterator, band): a band passed 5th lands on vars
+        raise TypeError(f"gquantiles(): vars must be a dict, not {type(vars).__name__}. R misha's "
+                        "gquantiles(expr, percentiles, intervals, iterator, band) takes band 5th; here pass it "
+                        "as band=")
     intervals = _check_scope_arg(intervals)
     if expr is None:
         raise ValueError("Usage: gquantiles(expr, percentiles=0.5, intervals=None, iterator=None)")
