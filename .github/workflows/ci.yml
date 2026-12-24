@@ -176,7 +176,8 @@ jobs:
       - name: Run tests
         env:
           PYTHONPATH: "."
-        run: pytest tests/ -q --override-ini="addopts=" --tb=line -n auto --dist loadscope -p no:cacheprovider -o faulthandler_timeout=600
+        run: pytest tests/ -q --override-ini="addopts=" --tb=line -n auto --dist loadscope -p no:cacheprovider
+          -o faulthandler_timeout=600 -m "not slow"
 
       - name: Collect C++ coverage
         run: |
@@ -188,8 +189,11 @@ jobs:
   cpp-coverage:
     runs-on: ubuntu-latest
     if: github.repository == 'tanaylab/pymisha' && github.event_name == 'pull_request'
-    # one process and an unoptimized build: 41 minutes for v0.37.0, longer since
-    timeout-minutes: 240
+    # An unoptimized build: 1 h 46 in one process for v0.38.0 (41 minutes for v0.37.0). The runner's
+    # 4 CPUs and leaving out the tests marked slow (minutes each on such a build) bring it back under
+    # 40 minutes, and cover the same lines: a process of its own writes its own counts into the
+    # .gcda files, which gcc locks.
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -204,17 +208,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq lcov tabix
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install numpy pandas pyyaml pytest pyreadr pyarrow
+          python -m pip install numpy pandas pyyaml pytest pytest-xdist pyreadr pyarrow
 
       - name: Build with coverage instrumentation
         run: PYMISHA_COVERAGE=1 python setup.py build_ext --inplace
 
-      # The stacks of a test that takes 10 minutes are printed, but it goes on: groups of 72
-      # tests have taken 11 to 18 minutes here, perhaps by one slow test.
+      # The stacks of a test that takes 10 minutes are printed, but it goes on.
       - name: Run tests
         env:
           PYTHONPATH: "."
-        run: pytest tests/ -x -q --override-ini="addopts=" --tb=line -o faulthandler_timeout=600
+        run: pytest tests/ -x -q --override-ini="addopts=" --tb=line
+          -o faulthandler_timeout=600 -m "not slow"
 
       - name: Collect C++ coverage
         run: |

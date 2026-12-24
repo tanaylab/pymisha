@@ -5832,9 +5832,10 @@ def _prefetch_read(tasks: list[tuple[str, int, int]], threads: int,
     """Reads the (file, offset, length) *tasks* with *threads* threads, each into a buffer of
     _PREFETCH_BUF bytes, and returns the bytes read. *on_read* is called with the bytes read so
     far after each task; a task that starts once *stop* returns True reads nothing."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ThreadPoolExecutor
 
     local = threading.local()
+    ended = threading.Event()       # an error or Ctrl-C: the reads that run end at their next buffer
 
     def read(task: tuple[str, int, int]) -> int:
         if stop is not None and stop():
@@ -5846,7 +5847,7 @@ def _prefetch_read(tasks: list[tuple[str, int, int]], threads: int,
         done = 0
         with open(path, "rb", buffering=0) as f:
             f.seek(off)
-            while done < left:
+            while done < left and not ended.is_set():
                 n = f.readinto(buf[:min(left - done, len(buf))])
                 if not n:
                     break
@@ -5856,11 +5857,12 @@ def _prefetch_read(tasks: list[tuple[str, int, int]], threads: int,
     done = 0
     pool = ThreadPoolExecutor(min(threads, len(tasks)))
     try:
-        for fut in as_completed([pool.submit(read, t) for t in tasks]):
+        for fut in _shared._each_finished([pool.submit(read, t) for t in tasks]):
             done += fut.result()
             if on_read:
                 on_read(done)
     finally:
+        ended.set()
         pool.shutdown(wait=True, cancel_futures=True)
     return done
 

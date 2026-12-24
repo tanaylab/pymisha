@@ -409,3 +409,77 @@ def test_a_call_whose_shared_memory_cannot_be_mapped_runs_in_one_process():
     assert all(v == "True" for v in forks.values()), forks   # they multitask otherwise
     assert no_shm.pop("gquantiles") == ["True", "True"]
     assert all(v == ["False", "True"] for v in no_shm.values()), no_shm   # one process, the same result
+
+
+# The same for the calls that wait for processes or threads of a pool: each waits for work of 20 s,
+# or for a thread that ends only once the interrupt stops the call. Run from a file, whose functions
+# the spawned processes of gpileup can import.
+_CTRL_C_POOL_SCRIPT = """
+import multiprocessing, signal, sys, threading, time
+import numpy as np
+import pymisha as pm
+from pymisha import _gpu, _model_score, _shared, pileup, tracks
+
+
+def slow_chromosome(args):
+    time.sleep(20)
+
+
+class SlowFile:
+    def __init__(self, *args, **kwargs):
+        pass
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        pass
+    def seek(self, off):
+        pass
+    def readinto(self, buf):
+        time.sleep(0.1)
+        return 1
+
+
+def gpileup():
+    pileup._chromosome = slow_chromosome
+    pm.gdb_init(sys.argv[2])
+    pm.gpileup("track", pm.gintervals(["chr1", "chr2"], [1000, 1000], [1001, 1001]), 1000, 1000, workers=2)
+
+def prefetch():
+    tracks.open = SlowFile
+    tracks._prefetch_read([("file", 0, 200)] * 3, 2)
+
+def map_threads():
+    _shared._map_threads(lambda _: time.sleep(4), range(5), 1)
+
+def model_writer():
+    stop, ended = threading.Event(), threading.Event()
+    threading.Thread(target=lambda: (stop.wait(20), ended.set()), daemon=True).start()
+    _model_score._wait(ended, stop)
+
+def models():
+    _model_score._score_chrom = lambda *args, **kwargs: time.sleep(20)
+    _model_score._score_genome([object(), object()], None, {"fn": "test"}, [0, 1])
+
+
+if __name__ == "__main__":
+    other = threading.Thread(target=threading.Event().wait, daemon=True)
+    other.start()
+    threading.Timer(3, lambda: signal.pthread_kill(other.ident, signal.SIGINT)).start()
+    t0 = time.monotonic()
+    try:
+        globals()[sys.argv[1]]()
+        print("no interrupt")
+    except KeyboardInterrupt:
+        print("KeyboardInterrupt", time.monotonic() - t0 < 12, len(multiprocessing.active_children()))
+"""
+
+
+@pytest.mark.parametrize("call", ["gpileup", "prefetch", "map_threads", "model_writer", "models"])
+def test_ctrl_c_stops_a_call_that_waits_for_a_pool_at_once(call, tmp_path):
+    script = tmp_path / "interrupted.py"
+    script.write_text(_CTRL_C_POOL_SCRIPT)
+    root = str(Path(__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [root, os.environ.get("PYTHONPATH")]))}
+    res = subprocess.run([sys.executable, "-W", "ignore", str(script), call, str(TESTDB_ROOT)],
+                         capture_output=True, text=True, timeout=120, env=env)
+    assert res.stdout == "KeyboardInterrupt True 0\n", res.stdout + res.stderr

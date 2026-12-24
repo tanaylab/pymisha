@@ -8,7 +8,10 @@ intact.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -712,3 +715,104 @@ def test_a_blacklist_line_that_is_not_a_bed_line_stops_the_call_up_front(install
         with pytest.raises(ValueError, match=f"Line {no} of the blacklist .* is not a BED line"):
             install()
         nothing_done()
+
+
+@pytest.fixture
+def rmsk_db(tmp_path, monkeypatch):
+    """A database of its own, and install(rmsk bytes): the RepeatMasker sets of the file, over
+    those there."""
+    fasta = tmp_path / "g.fa"
+    fasta.write_text(">1\n" + "A" * 5000 + "\n>2\n" + "C" * 3000 + "\n")
+    groot = str(tmp_path / "db")
+    pm.gdb_create(groot, str(fasta), verbose=False)
+    pm.gdb_init(groot)
+
+    def install(rmsk, **kwargs):
+        monkeypatch.setattr("pymisha.genome._ucsc._ucsc_fetch_assets",
+                            lambda recipe, sets, gtf_priority=(): _make_assets(rmsk=rmsk))
+        return gdb_install_intervals(groot, source={"source": "ucsc", "assembly": "hg38"}, sets=("rmsk",),
+                                     **{"overwrite": True, **kwargs})
+    yield install
+    pm.gdb_init(str(TEST_DB))
+
+
+def _rmsk_file(*classes):
+    lines = RMSK_BYTES.decode().splitlines(keepends=True)
+    kept = [line for line in lines[3:] if line.split() and line.split()[10].partition("/")[0] in classes]
+    return "".join(lines[:3] + kept).encode()
+
+
+@pytest.mark.parametrize("prefix", ["", "hg.x."])
+def test_overwrite_removes_the_rmsk_sets_of_classes_the_file_no_longer_has(rmsk_db, prefix):
+    rmsk_db(_rmsk_file("SINE", "LINE", "DNA"), prefix=prefix)
+    line = pm.gintervals_load(f"{prefix}rmsk_line")
+    pm.gintervals_save(line, f"{prefix}rmsk_LTR")       # not of the class of its name
+    pm.gintervals_save(line, f"{prefix}rmsk_mine")      # a user's sets
+    pm.gintervals_save(line[["chrom", "start", "end"]], f"{prefix}rmsk_dna_regions")
+    own = {f"{prefix}rmsk_{n}" for n in ("LTR", "mine", "dna_regions")}
+
+    # without overwrite nothing is removed
+    before = set(pm.gintervals_ls())
+    with pytest.raises((ValueError, pm.error)):
+        rmsk_db(_rmsk_file("SINE"), prefix=prefix, overwrite=False)
+    assert set(pm.gintervals_ls()) == before
+
+    out = rmsk_db(_rmsk_file("SINE"), prefix=prefix)
+    assert set(out["installed"]) == {f"{prefix}rmsk", f"{prefix}rmsk_sine"}
+    assert set(pm.gintervals_ls()) == set(out["installed"]) | own
+
+
+def test_overwrite_removes_the_rmsk_sets_when_the_file_has_no_interval_left(rmsk_db):
+    rmsk_db(RMSK_BYTES)
+    assert "rmsk" in pm.gintervals_ls()
+    assert rmsk_db(_rmsk_file(), overwrite=False)["installed"] == {}
+    assert "rmsk" in pm.gintervals_ls()
+    assert rmsk_db(_rmsk_file())["installed"] == {}
+    assert not [n for n in pm.gintervals_ls() if n.startswith("rmsk")]
+
+
+@pytest.fixture(params=[False, True], ids=["the file system's case", "case ignored"])
+def ignore_case(request, monkeypatch, tmp_path):
+    """The second time, paths under tmp_path are looked up whatever the case of the file's name, as
+    macOS's default file system does. (On macOS the first run is of that kind too.)"""
+    if not request.param:
+        return
+    if sys.version_info < (3, 11):
+        pytest.skip("pathlib of Python 3.10 keeps the os functions it was imported with")
+    root = str(tmp_path)
+
+    def on_disk(path):
+        text = os.fspath(path) if isinstance(path, (str, os.PathLike)) else path
+        if not isinstance(text, str) or not text.startswith(root):
+            return path
+        folder, name = os.path.split(text)
+        names = os.listdir(folder)
+        return path if name in names else os.path.join(
+            folder, next((n for n in names if n.lower() == name.lower()), name))
+
+    def ignoring_case(real):
+        def call(path, *args, **kwargs):
+            with contextlib.suppress(OSError):      # no such directory: the call says so
+                path = on_disk(path)
+            return real(path, *args, **kwargs)
+        return call
+
+    for name in ("stat", "lstat", "unlink"):
+        monkeypatch.setattr(os, name, ignoring_case(getattr(os, name)))
+    probe = tmp_path / "Case"
+    probe.write_text("")
+    assert (tmp_path / "cASE").exists() and os.path.lexists(tmp_path / "cASE")
+
+
+def test_overwrite_replaces_the_sets_named_with_the_class_s_case(rmsk_db, ignore_case):
+    rmsk_db(_rmsk_file("SINE", "LINE", "LTR"))
+    for new, old in (("rmsk_line", "rmsk_LINE"), ("rmsk_ltr", "rmsk_LTR")):     # as earlier releases named them
+        rows = pm.gintervals_load(new)
+        pm.gintervals_rm(new)
+        pm.gintervals_save(rows, old)
+    rmsk_db(_rmsk_file("SINE", "LINE"))
+    listed = pm.gintervals_ls()
+    assert listed == ["rmsk", "rmsk_line", "rmsk_sine"]
+    pm.gdb_reload()
+    assert pm.gintervals_ls() == listed
+    assert set(pm.gintervals_load("rmsk_line")["class"]) == {"LINE"}

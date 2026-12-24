@@ -39,7 +39,6 @@ import struct
 import tempfile
 import types
 import weakref
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -176,8 +175,9 @@ def _chrom_blobs(d: Path, names: list[str], data_file: str, idx_file: str, magic
         def one(i):
             return paths[i].read_bytes() if paths[i] is not None else None
         files = [p for p in paths if p is not None]
-    with ThreadPoolExecutor(max(1, threads)) as ex:
-        return list(ex.map(one, range(len(names)))), files
+    from ._shared import _map_threads
+
+    return _map_threads(one, range(len(names)), threads), files
 
 
 def _cache_key(kind: str, files: list[Path], extra: str = "") -> str:
@@ -502,7 +502,7 @@ def _genome_blobs(st: _SeqState, names: list[str], threads: int, held: list | No
     """The bytes of each chromosome, as many as its size (``_fit``), from the files of ``st``.
     ``held``, if given, receives the number of bases each file holds (its size or less); ``bad``
     the chromosomes of a FASTA that cannot be read, with their error (``_fasta_blobs``)."""
-    from ._shared import _pymisha
+    from ._shared import _map_threads, _pymisha
 
     d, files = st.d, st.files
     if files[0].name == "genome.fa":
@@ -520,8 +520,7 @@ def _genome_blobs(st: _SeqState, names: list[str], threads: int, held: list | No
                 return files[i].read_bytes()
             except OSError as ex:
                 raise _pymisha.error(f"Reading sequence file {files[i]} failed: {ex.strerror}") from None
-        with ThreadPoolExecutor(max(1, threads)) as ex:
-            blobs = list(ex.map(one, range(len(files))))
+        blobs = _map_threads(one, range(len(files)), threads)
     fits = [_fit(b, n) for b, n in zip(blobs, st.sizes, strict=True)]
     if held is not None:
         held.extend(x[1] for x in fits)

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymisha"
-version = "0.38.0"
+version = "0.38.1"
 description = "Python interface for misha genomic databases with C++ streaming backends"
 readme = "README.md"
 license = {text = "MIT"}
@@ -120,6 +120,7 @@ markers = [
     "benchmark: mark test as a benchmark",
     "network: mark test as requiring network access (skipped by default)",
     "r_parity: mark test as an R misha baseline-parity test (needs lab NFS DB; skipped if absent)",
+    "slow: a test of many minutes on an unoptimized build, which the C++ coverage job leaves out (-m 'not slow'); every other job runs it",
 ]
 
 [tool.coverage.run]

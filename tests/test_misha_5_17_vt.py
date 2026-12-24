@@ -780,6 +780,7 @@ def _bulk_random_scope(rng, num=12):
     return scope[scope["end"] > scope["start"]].reset_index(drop=True)
 
 
+@pytest.mark.slow     # 12 minutes on the coverage build: 9 shifts x 20 vtracks x 5 iterators, both paths
 @pytest.mark.parametrize("binsize", [7, 20, 32, 50, 100])
 def test_sum_and_avg_virtual_tracks_of_dense_tracks_read_the_same_in_bulk(same_both_paths, binsize):
     check = same_both_paths

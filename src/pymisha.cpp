@@ -1094,6 +1094,11 @@ void PyMisha::load_options()
     if (PyErr_Occurred())
         python_error();
     if (m_memory_limit && m_max_mem_usage != ~(uint64_t)0) {
+        // The memory that earlier calls freed is given back to the system first: the heap keeps it,
+        // and the private memory of the process counts it as held (0.4 to 5 ms, under a limit only)
+        PMPY released(PyObject_CallMethod(shared, "_release_freed_memory", NULL), true);
+        if (!released)
+            python_error();
         m_memory_held = private_memory();
         m_memory_budget = max(m_max_mem_usage - min(m_memory_held, m_max_mem_usage), MIN_MEMORY_BUDGET);
     }

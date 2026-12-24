@@ -29,6 +29,15 @@ namespace {
 
 constexpr float kLogZeroThreshold = std::numeric_limits<float>::lowest() * 0.5f;
 
+// What a substitution at a column takes off the score ("below") or adds to it ("above"): the
+// difference of the base's score and the column's target. A zero of the PSSM scores -Inf, so a
+// base that is a zero already drops nothing (-Inf - -Inf), and a substitution to a zero drops
+// everything (a finite score - -Inf is +Inf, which is kept).
+inline float delta_towards(float score, float target, bool below) {
+    const float d = below ? score - target : target - score;
+    return std::isnan(d) || d < 0.0f ? 0.0f : d;
+}
+
 struct EditInfo {
     int motif_col;        // 1-based motif column (0 for deletions - will be NA in R)
     char ref_base;        // current/deleted base ('\0' for insertions)
@@ -150,7 +159,7 @@ WindowResult compute_window_edits_detailed(
                 p.mandatory = false;  // no mandatory edits for "below"
                 p.base_score = mean_logp;
                 // loss = current - worst (positive means switching helps)
-                p.gain = mean_logp - col_min_scores[i];
+                p.gain = delta_towards(mean_logp, col_min_scores[i], true);
                 p.output_gain = -(p.gain);  // negative in output
                 true_score += static_cast<double>(mean_logp);
                 adjusted_score += static_cast<double>(mean_logp);
@@ -158,7 +167,7 @@ WindowResult compute_window_edits_detailed(
                 float score = pssm[i].get_log_prob_from_code(p.ref_idx);
                 p.mandatory = false;
                 p.base_score = score;
-                p.gain = score - col_min_scores[i];  // loss from switching to worst
+                p.gain = delta_towards(score, col_min_scores[i], true);  // loss from switching to worst
                 p.output_gain = -(p.gain);  // negative in output
                 true_score += static_cast<double>(score);
                 adjusted_score += static_cast<double>(score);
@@ -394,8 +403,8 @@ WindowResult compute_window_edits_detailed_both(
         result.window_seq[i] = base;
         fwd_fixed[i] = score[i][b];
         rev_fixed[i] = score[L - 1 - i][3 - b];
-        fwd_drop[i] = fwd_fixed[i] - (double)col_min_scores[i];
-        rev_drop[i] = rev_fixed[i] - (double)col_min_scores[L - 1 - i];
+        fwd_drop[i] = delta_towards((float)fwd_fixed[i], col_min_scores[i], true);
+        rev_drop[i] = delta_towards((float)rev_fixed[i], col_min_scores[L - 1 - i], true);
         fwd0 += fwd_fixed[i];
         rev0 += rev_fixed[i];
     }
@@ -1294,7 +1303,7 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
             for (int b = 0; b < 4; b++) {
                 float s = pssm[i].get_log_prob_from_code(b);
                 if (s > max_score) max_score = s;
-                if (s < min_score && std::isfinite(s)) min_score = s;
+                if (s < min_score) min_score = s;        // a zero of the PSSM scores -Inf, and is a target
             }
             col_max_scores[i] = max_score;
             col_min_scores[i] = min_score;
@@ -1309,14 +1318,10 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
             bin_idx[i].resize(5);
             for (int b = 0; b < 4; b++) {
                 float s = pssm[i].get_log_prob_from_code(b);
-                float g = below ? (s - col_min_scores[i]) : (col_max_scores[i] - s);
-                if (!std::isfinite(g) || g < 0.0f) g = 0.0f;
-                unique_gains.insert(g);
+                unique_gains.insert(delta_towards(s, below ? col_min_scores[i] : col_max_scores[i], below));
             }
             // Unknown base (index 4): use max delta
-            float max_delta = col_max_scores[i] - col_min_scores[i];
-            if (!std::isfinite(max_delta) || max_delta < 0.0f) max_delta = 0.0f;
-            unique_gains.insert(max_delta);
+            unique_gains.insert(delta_towards(col_max_scores[i], col_min_scores[i], true));
         }
         std::vector<float> gain_values(unique_gains.begin(), unique_gains.end());
         for (int i = 0; i < w; i++) {
@@ -1340,8 +1345,7 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
                         }
                     }
                 }
-                float g = below ? (score - col_min_scores[i]) : (col_max_scores[i] - score);
-                if (!std::isfinite(g) || g < 0.0f) g = 0.0f;
+                const float g = delta_towards(score, below ? col_min_scores[i] : col_max_scores[i], below);
                 auto it = std::lower_bound(gain_values.begin(), gain_values.end(),
                                            g, std::greater<float>());
                 bin_idx[i][b] = static_cast<uint8_t>(std::distance(gain_values.begin(), it));

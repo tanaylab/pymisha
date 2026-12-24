@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.38.1 (2026-12-24)
+
+### Fixes
+
+* `gseq_pwm_edits(direction="below")` counts the substitutions to a base the PSSM gives probability 0, which brings any window below the threshold: the counts were too high, or the window was reported as unreachable.
+* `pwm.n_mutations`, `pwm.edit_distance.lse` and `pwm.edit_distance.lse.pos` are right for a PSSM that holds zeros with `prior=0`, in both directions: a window holding such a base scores minus infinity.
+* A filtered virtual track of a DataFrame reads infinity and minus infinity as values: a window part holding both gave NaN for every function, and 0 for `size`. `min` of values that are all infinity is infinity, and `max` of values that are all minus infinity is minus infinity, with their positions.
+* `gdb_install_intervals(overwrite=True)` removes the `rmsk_<class>` sets of classes the new file no longer has, and the `rmsk` sets of a file that leaves no interval.
+* Under a memory limit of the job, memory that earlier calls freed no longer counts as held, so a call that fits is no longer refused.
+* Ctrl-C ends `gdb_convert_to_indexed`; it was reported as the failure of one track and the conversion went on.
+* Ctrl-C stops `gpileup(workers=)`, `gtrack_prefetch`, `gtrack_create_from_model` and `device=` genome reads at once, instead of when the work they wait for ends.
+
 ## v0.38.0 (2026-12-23)
 
 Several results change; recompute anything that depends on them.

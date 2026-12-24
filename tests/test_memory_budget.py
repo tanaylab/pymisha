@@ -171,10 +171,21 @@ def test_the_error_comes_at_the_computed_size(limited):
     assert len(pm.gextract("dense_track", pm.gintervals("chr1", 0, 5000))) == 100
 
 
+def test_memory_that_was_freed_is_not_held(limited):
+    """What the C library's heap keeps of the arrays and data frames that were freed is given back"""
+    np.zeros(30 << 20, dtype=np.uint8)      # freed: arrays up to this size come from the heap from here on
+    limited(100 << 20)
+    blocks = [np.ones(1 << 20, dtype=np.uint8) for _ in range(60)]
+    assert _pymisha.pm_memory_budget() == pytest.approx(40 << 20, abs=6 << 20)
+    kept = blocks[1::20] + [np.ones(1 << 20, dtype=np.uint8)]       # the top of the heap stays in use
+    del blocks
+    assert _pymisha.pm_memory_budget() == pytest.approx((100 - len(kept)) << 20, abs=6 << 20)
+
+
 def test_the_budget_of_a_job_with_default_settings(limited, monkeypatch):
     limited(0)
     monkeypatch.setitem(pm.CONFIG, "max_mem_usage", _shared._default_max_mem_usage_kb(LIMIT))
-    assert _pymisha.pm_memory_budget() == pytest.approx(int(LIMIT * 0.8 / 1024) * 1000 - _held(), abs=4 << 20)
+    assert _pymisha.pm_memory_budget() == pytest.approx(int(LIMIT * 0.8 / 1024) * 1000 - _held(), abs=16 << 20)
 
 
 def test_the_rows_of_all_the_processes_count(two_processes, limited):

@@ -610,6 +610,8 @@ def _convert_one_track_worker(
         try:
             info = _track_core_info(track, brief=True)
         except Exception as exc:
+            if _shared._is_interrupt(exc):
+                raise
             # Runs in a forked pool worker: the parent only gets str(exc) back
             # (and warns with it), so the traceback is logged here or nowhere.
             _logger.warning("could not read info for track %r", track, exc_info=True)
@@ -623,6 +625,8 @@ def _convert_one_track_worker(
             return (track, "converted_2d", None)
         return (track, "skipped", None)
     except Exception as exc:
+        if _shared._is_interrupt(exc):
+            raise       # Ctrl-C ends the conversion; it is not the failure of one track
         _logger.warning("could not convert track %r to indexed format", track, exc_info=True)
         return (track, "failed", str(exc))
 
@@ -712,6 +716,8 @@ def _convert_one_intervals_worker(
             )
         return (intervals_set, "converted", None)
     except Exception as exc:
+        if _shared._is_interrupt(exc):
+            raise       # Ctrl-C ends the conversion; it is not the failure of one set
         _logger.warning("could not convert intervals set %r to indexed format", intervals_set,
                         exc_info=True)
         return (intervals_set, "failed", str(exc))

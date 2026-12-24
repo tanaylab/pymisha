@@ -264,6 +264,7 @@ def _seq_specs():
     ]
 
 
+@pytest.mark.slow     # 10 minutes on the coverage build: 17 sequence functions over random masks
 @pytest.mark.parametrize("kind", MASK_KINDS)
 def test_sequence_funcs(kind, python_path):
     rng = np.random.default_rng(MASK_KINDS.index(kind) + 50)

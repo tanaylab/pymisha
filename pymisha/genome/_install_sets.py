@@ -18,8 +18,11 @@ from io import BytesIO
 
 import pandas as pd
 
+from .._log import get_logger
 from ._gtf import _gtf_to_dataframe
 from ._http import _gunzip_bytes
+
+_logger = get_logger(__name__)
 
 _DEFAULT_GENE_SETS: dict[str, str] = {
     "tss": "tss",
@@ -172,6 +175,37 @@ def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
     return df.astype({"start": "int64", "end": "int64", "strand": "int32"})
 
 
+def _rmsk_class_suffix(cls: str) -> str:
+    """The class in the name of its set, before it is put in lower case."""
+    return re.sub(r"\?$", "_qmark", cls)
+
+
+def _installed_class_sets(prefix: str) -> list[str]:
+    """The `<prefix>rmsk_<class>` sets of the database that an earlier install wrote: those whose
+    rows are all of the class of the name (the class in lower case, or, by earlier pymisha releases,
+    in its own). Another set named rmsk_... is the user's."""
+    import pymisha as pm
+
+    start = f"{prefix}rmsk_"
+    found = []
+    for name in pm.gintervals_ls():
+        if not name.startswith(start):
+            continue
+        try:
+            rows = pm.gintervals_load(name)
+        except (pm.error, OSError, RuntimeError, ValueError):
+            _logger.warning("could not read the interval set %r, which is left in place", name, exc_info=True)
+            continue
+        if rows is None or not {"strand", "name", "class", "family"} <= set(rows.columns):
+            continue
+        classes = rows["class"].dropna().unique()
+        if len(classes) == 1 and rows["class"].notna().all():
+            suffix = _rmsk_class_suffix(str(classes[0]))
+            if name[len(start):] in (suffix, suffix.lower()):
+                found.append(name)
+    return found
+
+
 def _install_rmsk(
     rmsk_bytes: bytes,
     translator: Callable[[str], str | None],
@@ -183,20 +217,22 @@ def _install_rmsk(
     subset `<prefix>rmsk_<class>` for every class of the file, as R does: the
     class in lower case, a trailing "?" written as "_qmark". Every set has
     the columns chrom, start, end, strand, name, class, family. `remove`, if
-    given, is called before the sets are written with their names and the
-    names earlier pymisha releases gave them (the class's case kept).
+    given, is called before the sets are written with their names, the
+    names earlier pymisha releases gave them (the class's case kept) and the
+    sets of an earlier install whose class the file no longer has
+    (_installed_class_sets); of a file that leaves no row, with those of
+    `<prefix>rmsk` and all its classes.
 
     Returns dict of installed_set_name -> row_count.
     """
     import pymisha as pm
 
     df = _parse_rmsk_out(rmsk_bytes)
-    if df.empty:
-        return {}
-
     df["chrom"] = df["chrom"].map(translator)
     df = df[df["chrom"].notna()].reset_index(drop=True)
     if df.empty:
+        if remove is not None:
+            remove([f"{prefix}rmsk", *_installed_class_sets(prefix)])
         return {}
 
     from .._name_validation import validate_dotted_name
@@ -205,7 +241,7 @@ def _install_rmsk(
     old_names = []
     classes: dict[str, list[str]] = {}
     for cls, sub in df[df["class"] != ""].groupby("class", sort=True):
-        suffix = re.sub(r"\?$", "_qmark", cls)
+        suffix = _rmsk_class_suffix(cls)
         name = f"{prefix}rmsk_{suffix.lower()}"
         classes.setdefault(name, []).append(cls)
         sets[name] = sub
@@ -224,7 +260,10 @@ def _install_rmsk(
                              "installed from the RepeatMasker file") from None
 
     if remove is not None:
-        remove(list(sets) + sorted(set(old_names) - set(sets)))
+        # the names of earlier installs first: where the file system ignores case (macOS), rmsk_line
+        # is the file of the rmsk_LINE that is listed, which would be removed and stay listed
+        old = {*old_names, *_installed_class_sets(prefix)}
+        remove([*sorted(old - set(sets)), *sets])
     installed: dict[str, int] = {}
     for name, sub in sets.items():
         pm.gintervals_save(sub.reset_index(drop=True), name)

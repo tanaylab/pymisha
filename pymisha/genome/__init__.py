@@ -169,7 +169,8 @@ def gdb_install_intervals(
         (1 or -1), ``name``, ``class`` and ``family`` (missing when the
         class has no family) after the coordinates. With ``overwrite``,
         a set named with the class's case (``rmsk_LINE``, the name earlier
-        pymisha releases used) is removed as well.
+        pymisha releases used) is removed as well, and so is a set of an
+        earlier install whose class the file no longer has.
         ``"cgi"`` has the columns ``name``, ``length``, ``cpgNum``,
         ``perCpg``, ``perGc`` and ``obsExp`` after the coordinates, and
         ``"cytoband"`` has ``name`` (the band) and ``stain``.
@@ -206,7 +207,8 @@ def gdb_install_intervals(
         Order in which to try GTF sources under UCSC's ``bigZips/genes/``.
     overwrite : bool, default False
         If True, pre-existing interval sets with the to-be-created names
-        are deleted before installation.
+        are deleted before installation. A set for which the source has no
+        interval any more is deleted too, and not written.
     registry : str, optional
         Explicit registry YAML path forwarded to ``_resolve_genome``.
     target_chroms, target_lengths : list, optional
@@ -412,7 +414,7 @@ def gdb_install_intervals(
 
     if "rmsk" in available:
         installed.update(
-            _install_rmsk(assets["rmsk"], translator, prefix=prefix, remove=_maybe_remove)
+            _install_rmsk(assets["rmsk"], translator, prefix=prefix, remove=_maybe_remove if overwrite else None)
         )
 
     if "cgi" in available:

@@ -568,10 +568,11 @@ static void value_var_track(GenomeTrackInMemory &track, const std::vector<GInter
     }
     track.init_from_data(sorted_intervals, sorted_values, sorted_intervals.empty() ? 0 : sorted_intervals.front().chromid);
 
-    if (func == "avg" || func == "mean") {
+    // the value count: with a filter, which parts hold a value and the weight of each
+    track.register_function(GenomeTrack1D::SIZE);
+    if (func == "avg" || func == "mean")
         track.register_function(GenomeTrack1D::AVG);
-        track.register_function(GenomeTrack1D::SIZE);
-    } else if (func == "min")
+    else if (func == "min")
         track.register_function(GenomeTrack1D::MIN);
     else if (func == "max")
         track.register_function(GenomeTrack1D::MAX);
@@ -579,36 +580,30 @@ static void value_var_track(GenomeTrackInMemory &track, const std::vector<GInter
         track.register_function(GenomeTrack1D::SUM);
     else if (func == "lse")
         track.register_function(GenomeTrack1D::LSE);
-    else if (func == "stddev" || func == "std") {
+    else if (func == "stddev" || func == "std")
         track.register_function(GenomeTrack1D::STDDEV);
-        track.register_function(GenomeTrack1D::SIZE);
-    } else if (func == "quantile")
+    else if (func == "quantile")
         track.register_quantile(g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE,
                                 PyMisha::QUANTILE_EDGE_DATA_SIZE);
-    else if (func == "nearest") {
+    else if (func == "nearest")
         track.register_function(GenomeTrack1D::NEAREST);
-        // with a filter the parts' means are merged through their value counts
-        track.register_function(GenomeTrack1D::SIZE);
-    } else if (func == "exists")
+    else if (func == "exists")
         track.register_function(GenomeTrack1D::EXISTS);
     else if (func == "size")
-        track.register_function(GenomeTrack1D::SIZE);
+        ;
     else if (func == "first")
         track.register_function(GenomeTrack1D::FIRST);
     else if (func == "last")
         track.register_function(GenomeTrack1D::LAST);
-    else if (func == "sample") {
+    else if (func == "sample")
         track.register_function(GenomeTrack1D::SAMPLE);
-        // with a filter one part's draw is kept with chance proportional to the part's value count
-        track.register_function(GenomeTrack1D::SIZE);
-    } else if (func == "first.pos.abs" || func == "first.pos.relative")
+    else if (func == "first.pos.abs" || func == "first.pos.relative")
         track.register_function(GenomeTrack1D::FIRST_POS);
     else if (func == "last.pos.abs" || func == "last.pos.relative")
         track.register_function(GenomeTrack1D::LAST_POS);
-    else if (func == "sample.pos.abs" || func == "sample.pos.relative") {
+    else if (func == "sample.pos.abs" || func == "sample.pos.relative")
         track.register_function(GenomeTrack1D::SAMPLE_POS);
-        track.register_function(GenomeTrack1D::SIZE);
-    } else if (func == "min.pos.abs" || func == "min.pos.relative")
+    else if (func == "min.pos.abs" || func == "min.pos.relative")
         track.register_function(GenomeTrack1D::MIN_POS);
     else if (func == "max.pos.abs" || func == "max.pos.relative")
         track.register_function(GenomeTrack1D::MAX_POS);
@@ -687,6 +682,12 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
 {
     const double nan = std::numeric_limits<double>::quiet_NaN();
 
+    // Does the part just read hold a value? Its sum is NaN without one, and also over both Inf and
+    // -Inf, which are values of a DataFrame source: then its value count tells
+    auto holds_value = [&track](double sum) {
+        return !std::isnan(sum) || (track.has_function(GenomeTrack1D::SIZE) && track.last_size() > 0);
+    };
+
     if (func == "weighted.sum") {
         // the parts do not overlap, so each unmasked bp of an interval counts once
         double total = 0;
@@ -694,7 +695,7 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
         for (const auto &part : parts) {
             track.read_interval(part);
             const double part_wsum = track.last_weighted_sum();
-            if (!std::isnan(part_wsum)) {
+            if (holds_value(part_wsum)) {
                 total += part_wsum;
                 has_value = true;
             }
@@ -716,14 +717,15 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
     double min_val = nan, max_val = nan, first_val = nan, last_val = nan;
     double min_pos = nan, max_pos = nan, first_pos = nan, last_pos = nan;
     double lse_val = -std::numeric_limits<double>::infinity();
-    bool exists = false, has_value = false;
+    bool exists = false, has_value = false, infinite = false;
 
     for (const auto &part : parts) {
         track.read_interval(part);
         const double part_avg = track.last_avg();
         const double part_sum = track.last_sum();
-        if (std::isnan(part_avg) || std::isnan(part_sum))
+        if (!holds_value(part_sum))
             continue;
+        infinite = infinite || !std::isfinite(part_avg);
 
         const double part_size = track.last_size();
         const double part_stddev = track.last_stddev();
@@ -802,9 +804,9 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
     if (func == "avg" || func == "mean" || func == "nearest")
         return total_size > 0 ? total_sum / total_size : nan;
     if (func == "stddev" || func == "std")
-        return total_size > 1 ? std::sqrt(sd_m2 / (total_size - 1)) : nan;
+        return total_size > 1 && !infinite ? std::sqrt(sd_m2 / (total_size - 1)) : nan;
     if (func == "sum") return total_sum;
-    if (func == "lse") return std::isfinite(lse_val) ? lse_val : nan;
+    if (func == "lse") return lse_val;
     if (func == "min") return min_val;
     if (func == "max") return max_val;
     if (func == "exists") return exists ? 1.0 : 0.0;
@@ -1017,7 +1019,8 @@ double PMIntervalsVtrack::eval_filtered(const GInterval &interval, const std::ve
     switch (m_kind) {
     case VALUE: {
         const double v = value_var_filtered(m_track, m_func, parts, interval.start, m_percentile);
-        if (m_func != "nearest" || !std::isnan(v))
+        if (m_func != "nearest" || !std::isnan(v) ||
+            value_var_filtered(m_track, "size", parts, interval.start, m_percentile) > 0)
             return v;
         // no value in the parts: the value whose unmasked stretch is nearest to them
         size_t begin, end;

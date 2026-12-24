@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from . import _ranks, _seq_source
+from ._shared import _FORKED_WAIT
 
 _FN = "gseq_model_score"
 
@@ -197,7 +198,7 @@ def _wait(ended: threading.Event, stop: threading.Event) -> None:
     interrupt: BaseException | None = None
     while not ended.is_set():
         try:
-            ended.wait()
+            ended.wait(_FORKED_WAIT)    # not without a limit: see _FORKED_WAIT
         except BaseException as exc:        # noqa: BLE001 - raised below
             stop.set()
             interrupt = interrupt or exc
@@ -319,7 +320,8 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
                             _BUSY.discard(id(m))
                     raise
             for t in workers:   # a worker checks for the stop between chromosomes, not inside one
-                t.join()
+                while t.is_alive():
+                    t.join(_FORKED_WAIT)
     except BaseException:       # an interrupt or the one model failing: the workers stop after
         stop.set()              # the chromosome they are on
         raise
