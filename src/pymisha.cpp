@@ -22,6 +22,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include "PMDb.h"
 #include "pymisha.h"
 #include "pmutils.h"
 #include "GenomeTrackFixedBin.h"
@@ -47,9 +48,11 @@ int                      PyMisha::s_ref_count = 0;
 int                      PyMisha::s_sigint_fired = 0;
 bool                     PyMisha::s_sigalrm_fired = false;
 bool                     PyMisha::s_is_kid = false;
+PyObject                *PyMisha::s_kept_error = NULL;
 pid_t                    PyMisha::s_parent_pid = 0;
 sem_t                   *PyMisha::s_shm_sem = SEM_FAILED;
 int                      PyMisha::s_kid_index;
+uint64_t         PyMisha::s_kid_num_records = 0;
 vector<pid_t>            PyMisha::s_running_pids;
 PyMisha::Shm            *PyMisha::s_shm = (PyMisha::Shm *)MAP_FAILED;
 char                   *PyMisha::s_res = (char *)MAP_FAILED;
@@ -391,6 +394,17 @@ void PyMisha::prepare4multitasking(unsigned num_kids)
 // MIN_RAM_SHM_SIZE)
 static const uint64_t MIN_RAM_SHM_SIZE = (uint64_t)16 << 20;
 
+// The error for results of the kids that do not fit into an arena of ram_shm_size() bytes
+static void res_over_ram_error()
+{
+    const bool limited = g_pymisha->memory_limit();
+    verror("Result size exceeded the maximal allowed.\n"
+           "Try to bound the scope of the function.\n"
+           "Note: CONFIG['max_data_size'] sets no limit or more than %s, so the result had to fit\n"
+           "into half the %s, at most CONFIG['max_mem_usage'].",
+           limited ? "the job's memory limit allows" : "can be mapped", limited ? "memory limit" : "RAM");
+}
+
 uint64_t PyMisha::ram_shm_size()
 {
     // Half the RAM: once the kids are done the parent copies their results out of the arena into
@@ -398,14 +412,10 @@ uint64_t PyMisha::ram_shm_size()
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_size = sysconf(_SC_PAGE_SIZE);
     uint64_t ram = pages > 0 && page_size > 0 ? (uint64_t)pages * (uint64_t)page_size : (uint64_t)8e9;
+    // the memory limit of the process's cgroup, which the arena's pages are charged to
+    if (g_pymisha->memory_limit())
+        ram = min(ram, g_pymisha->memory_limit());
     return max(min(ram / 2, g_pymisha->max_mem_usage()), MIN_RAM_SHM_SIZE);
-}
-
-uint64_t PyMisha::kid_buf_size(unsigned num_kids, uint64_t record_size)
-{
-    if (g_pymisha->max_data_size() < MAX_DATA_SIZE_NO_LIMIT)
-        return (uint64_t)ceil(g_pymisha->max_data_size() / (double)num_kids);
-    return max(ram_shm_size() / ((uint64_t)max(num_kids, 1u) * record_size), (uint64_t)1);
 }
 
 bool PyMisha::prepare4multitasking(unsigned num_kids, uint64_t res_const_size, uint64_t res_record_size,
@@ -435,13 +445,17 @@ bool PyMisha::prepare4multitasking(unsigned num_kids, uint64_t res_const_size, u
         size = cap;
     size = max(size, (uint64_t)8);
 
-    s_res_size_from_ram = false;
+    // Under a cgroup's memory limit an arena larger than that allows is mapped all the same, and the
+    // kernel kills a process that writes too much of it: it is sized from the limit from the start
+    const uint64_t ram_size = ram_shm_size();
+    s_res_size_from_ram = g_pymisha->memory_limit() && size > ram_size && const_size <= ram_size;
+    if (s_res_size_from_ram)
+        size = ram_size;
     s_res = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (s_res == (char *)MAP_FAILED) {
         // No limit, or a limit larger than can be mapped: map one sized from the RAM instead, if
         // the kids' fixed-size parts fit in it (as R misha). A result that exceeds it fails in
         // allocate_res().
-        uint64_t ram_size = ram_shm_size();
         if (size > ram_size && const_size <= ram_size) {
             size = ram_size;
             s_res_size_from_ram = true;
@@ -478,6 +492,8 @@ void PyMisha::verify_kids_records(uint64_t num_records)
     // Over num_results results, the largest holds at least num_records / num_results records, more
     // than the limit when num_records is more than num_results times it
     g_pymisha->verify_max_data_size((num_records + s_res_num_results - 1) / s_res_num_results, "Result");
+    // the memory holds the records of all the results
+    g_pymisha->verify_memory(num_records);
 }
 
 void *PyMisha::allocate_res(uint64_t num_records)
@@ -509,17 +525,14 @@ void *PyMisha::allocate_res(uint64_t num_records)
     if (overflow) {
         // an arena sized by the limit overflows when the kids' records exceed it: the error the
         // parent gives for that, whoever comes first
-        if (!s_res_size_from_ram) {
-            uint64_t total = 0;
-            for (unsigned i = 0; i < s_shm->num_kids; ++i)
-                total += s_shm->kid_res_num_records[i];
+        uint64_t total = 0;
+        for (unsigned i = 0; i < s_shm->num_kids; ++i)
+            total += s_shm->kid_res_num_records[i];
+        if (!s_res_size_from_ram)
             verify_kids_records(total);
-        }
+        g_pymisha->verify_memory(total);
         if (s_res_size_from_ram)
-            verror("Result size exceeded the maximal allowed.\n"
-                   "Try to bound the scope of the function.\n"
-                   "Note: CONFIG['max_data_size'] sets no limit or more than can be mapped, so the result had to fit\n"
-                   "into half the RAM, at most CONFIG['max_mem_usage'].");
+            res_over_ram_error();
         verror("Result size exceeded the maximal allowed.\n"
                "Try to bound the scope of the function.\n"
                "Note: the maximum data size is controlled via CONFIG['max_data_size'].");
@@ -732,6 +745,10 @@ bool PyMisha::wait_for_kids(int millisecs)
             for (int i = 0; i < s_kid_index; ++i)
                 num_records += s_shm->kid_res_num_records[i];
             verify_kids_records(num_records);
+            // the kids hold these records in memory of their own until they are done: under a
+            // cgroup's memory limit they are stopped once the arena cannot take them
+            if (s_res_size_from_ram && g_pymisha->memory_limit() && num_records > s_res_size / s_res_record_size)
+                res_over_ram_error();
         }
 
         if (s_running_pids.empty()) {
@@ -840,8 +857,38 @@ void PyMisha::handle_error(const char *msg)
         set_error(msg);
 }
 
+void PyMisha::keep_py_error()
+{
+    Py_CLEAR(s_kept_error);
+    PyObject *type, *value, *traceback;
+    PyErr_Fetch(&type, &value, &traceback);
+    PyErr_NormalizeException(&type, &value, &traceback);
+    if (value) {
+        if (traceback)
+            PyException_SetTraceback(value, traceback);
+        Py_INCREF(value);
+        s_kept_error = value;
+    }
+    PyErr_Restore(type, value, traceback);
+}
+
 void PyMisha::set_error(const char *msg)
 {
+    if (s_kept_error) {
+        PyObject *kept = s_kept_error;
+        s_kept_error = NULL;
+        PyObject *type, *value, *traceback;
+        PyErr_Fetch(&type, &value, &traceback);
+        const bool same = value && value == kept;
+        Py_DECREF(kept);
+        if (same) {
+            PyErr_Restore(type, value, traceback);
+            return;
+        }
+        Py_XDECREF(type);
+        Py_XDECREF(value);
+        Py_XDECREF(traceback);
+    }
     PyObject *s = PyUnicode_DecodeUTF8(msg, strlen(msg), NULL);
     if (!s) {
         PyErr_Clear();
@@ -853,8 +900,81 @@ void PyMisha::set_error(const char *msg)
     }
 }
 
+void PyMisha::set_record_bytes(const char *func, uint64_t record_bytes, const char *unit, bool has_chroms,
+                               bool str_per_record)
+{
+    if (!m_memory_budget)
+        return;
+    m_record_func = func;
+    m_record_unit = unit;
+    // A letter more takes 1 to 2 bytes a row: names of 20 letters took 16 bytes more of 128 in gextract
+    // and 34 of 104 in gscreen. The length is the genome's mean, by the chromosomes' sizes. The str
+    // object of a name takes 48 bytes, and Python keeps one of each letter: gscreen took 60 bytes
+    // with names of one.
+    if (has_chroms && g_pmdb && g_pmdb->is_initialized()) {
+        const GenomeChromKey &chromkey = g_pmdb->chromkey();
+        double letters = 0, size = 0, one_letter = 0;
+        for (uint64_t id = 0; id < chromkey.get_num_chroms(); ++id) {
+            letters += (double)chromkey.id2chrom(id).size() * chromkey.get_chrom_size(id);
+            size += chromkey.get_chrom_size(id);
+            if (chromkey.id2chrom(id).size() == 1)
+                one_letter += chromkey.get_chrom_size(id);
+        }
+        if (letters > 5 * size)
+            record_bytes += (uint64_t)(2 * (letters / size - 5));
+        if (str_per_record && size > 0)
+            record_bytes -= std::min(record_bytes, (uint64_t)(44 * one_letter / size));
+    }
+    m_record_bytes = std::max(record_bytes, (uint64_t)1);
+    limit_records();
+}
+
+void PyMisha::limit_records()
+{
+    if (!m_memory_budget || !m_record_bytes)
+        return;
+    m_max_records = m_memory_budget / m_record_bytes;
+    if (m_scan_held) {
+        // (at least as in a session that holds more than it may: MIN_MEMORY_BUDGET)
+        const uint64_t left = max(m_memory_budget - min(m_scan_held, m_memory_budget), (uint64_t)MIN_MEMORY_BUDGET);
+        m_max_records = min(m_max_records, (uint64_t)(left / (0.65 * m_record_bytes)));
+    }
+}
+
+// num_records is often the number reached so far, not the final one
+void PyMisha::memory_error(uint64_t num_records) const
+{
+    const double GB = (double)(1 << 30);
+    verror("%s: the result (at least %llu %s, which take about %llu bytes each while it is made) needs more memory "
+           "than is left under the memory limit of the job.\n"
+           "The limit is %.2f GB, of which pymisha uses at most CONFIG['max_mem_usage'] (%.2f GB); the session "
+           "already holds %.2f GB.\n\n"
+           "Suggestions:\n"
+           "  - Reduce scope (use smaller genomic regions or filters), or process data in smaller chunks\n"
+           "  - Run in a job with more memory, or free large objects of the session\n"
+           "  - Raise CONFIG['max_mem_usage'] (in KB; None for no check) where you know that the result fits: "
+           "a job that exceeds its limit is killed",
+           m_record_func.c_str(), (unsigned long long)num_records, m_record_unit.c_str(),
+           (unsigned long long)m_record_bytes,
+           m_memory_limit / GB, m_max_mem_usage / GB, (m_memory_held + m_scan_held) / GB);
+}
+
+// The private memory of this process in bytes (anonymous pages); 0 where it cannot be read
+static uint64_t private_memory()
+{
+    unsigned long long resident = 0, shared = 0;
+    if (FILE *f = fopen("/proc/self/statm", "r")) {
+        if (fscanf(f, "%*u %llu %llu", &resident, &shared) != 2)
+            resident = shared = 0;
+        fclose(f);
+    }
+    const long page_size = sysconf(_SC_PAGESIZE);
+    return resident > shared && page_size > 0 ? (resident - shared) * (uint64_t)page_size : 0;
+}
+
 void PyMisha::verify_max_data_size(uint64_t data_size, const char *data_name, const char *unit)
 {
+    verify_memory(data_size);
     // CONFIG['max_data_size'] is a number of records (rows of a result, values, bases), not of
     // bytes. data_size is often the number reached so far, not the final one: no value to suggest.
     if (data_size > max_data_size())
@@ -943,7 +1063,7 @@ void PyMisha::load_options()
     if (*opt.assign(PyDict_GetItem(opts, PMPY(PyUnicode_FromString("debug"), true)), false) && PyBool_Check(opt))
         m_debug = opt == Py_True;
 
-    // multitasking, max_data_size and max_mem_usage are read by the functions the Python side
+    // multitasking, max_data_size, max_mem_usage, max_processes and eval_buf_size are read by the functions the Python side
     // reads them with, which reject an invalid value as R misha does
     PMPY name(PyUnicode_FromString("pymisha._shared"), true);
     PMPY shared(PyImport_GetModule(name), true);   // imported with pymisha, whose CONFIG is read
@@ -967,21 +1087,31 @@ void PyMisha::load_options()
     if (PyErr_Occurred())
         python_error();
     m_max_mem_usage = max_mem_usage_kb >= MAX_DATA_SIZE_NO_LIMIT ? ~(uint64_t)0 : max_mem_usage_kb * 1000;
+    PMPY memory_limit(PyObject_CallMethod(shared, "_memory_limit", NULL), true);
+    if (!memory_limit)
+        python_error();
+    m_memory_limit = PyLong_AsUnsignedLongLong(memory_limit);
+    if (PyErr_Occurred())
+        python_error();
+    if (m_memory_limit && m_max_mem_usage != ~(uint64_t)0) {
+        m_memory_held = private_memory();
+        m_memory_budget = max(m_max_mem_usage - min(m_memory_held, m_max_mem_usage), MIN_MEMORY_BUDGET);
+    }
 
     if (*opt.assign(PyDict_GetItem(opts, PMPY(PyUnicode_FromString("multitasking_stdout"), true)), false) && PyBool_Check(opt))
         s_multitasking_stdout = opt == Py_True;
 
-    if (*opt.assign(PyDict_GetItem(opts, PMPY(PyUnicode_FromString("max_processes"), true)), false) &&
-        as_long("max_processes", v))
-        m_max_processes = max((int)v, 1);
+    auto count = [&](const char *name) {
+        if (!opt.assign(PyObject_CallMethod(shared, "_config_count", "s", name), true))
+            python_error();
+        return PyLong_AsLong(opt);
+    };
+    m_max_processes = (int)count("max_processes");
+    m_eval_buf_size = count("eval_buf_size");
 
     if (*opt.assign(PyDict_GetItem(opts, PMPY(PyUnicode_FromString("min_scope4process"), true)), false) &&
         as_long("min_scope4process", v))
         m_min_scope4process = (uint64_t)max(v, 0L);
-
-    if (*opt.assign(PyDict_GetItem(opts, PMPY(PyUnicode_FromString("eval_buf_size"), true)), false) &&
-        as_long("eval_buf_size", v))
-        m_eval_buf_size = max(v, 1L);
 
     // the buffer asked for the calls of this thread, if any (_shared._eval_buf_size)
     if (!opt.assign(PyObject_CallMethod(shared, "_config_eval_buf_size", NULL), true))

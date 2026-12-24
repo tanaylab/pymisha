@@ -24,6 +24,12 @@ uint64_t page_size()
 	return page;
 }
 
+void count(uint64_t bytes)
+{
+	s_calls.fetch_add(1, std::memory_order_relaxed);
+	s_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 uint64_t buffer_bytes()
@@ -69,27 +75,35 @@ void ask(std::vector<Range> &ranges, const unsigned char *base, int fd, Last &la
 	for (const Range &r : ranges) {
 		const Range &prev = last.range;
 		const bool continues = prev.end > prev.start && r.start >= prev.start && r.start <= prev.end + page;
-		const bool sequential = continues && last.continued;
+		// the start of a mapping is the kernel's (ReadAhead.h)
+		const bool file_start = base && r.start < PIECE;
+		const bool sequential = (continues && last.continued) || file_start;
 		last.range = r;
-		last.continued = continues;
+		last.continued = continues || file_start;
 		if (sequential)
 			continue;
 		for (uint64_t a = r.start; a < r.end && budget; ) {
 			const uint64_t len = std::min(std::min(r.end - a, PIECE), budget);
 			if (base)
-				madvise((void *)(base + a), len, MADV_WILLNEED);
+				ask_mapped(base, a, len);
+			else {
 #ifdef POSIX_FADV_WILLNEED
-			else
 				posix_fadvise(fd, (off_t)a, (off_t)len, POSIX_FADV_WILLNEED);
 #else
-			(void)fd;
+				(void)fd;
 #endif
-			s_calls.fetch_add(1, std::memory_order_relaxed);
-			s_bytes.fetch_add(len, std::memory_order_relaxed);
+				count(len);
+			}
 			budget -= len;
 			a += len;
 		}
 	}
+}
+
+void ask_mapped(const unsigned char *base, uint64_t start, uint64_t len)
+{
+	madvise((void *)(base + start), len, MADV_WILLNEED);
+	count(len);
 }
 
 void stats(uint64_t &calls, uint64_t &bytes, bool reset)

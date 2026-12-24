@@ -55,3 +55,55 @@ def test_sequence_vtrack_without_iterator_is_an_error(vt, call):
 def test_sequence_vtrack_with_iterator_works(vt):
     res = pm.gextract("vt_seq", pm.gintervals("chr1", 0, 1000), iterator=500)
     assert len(res) == 2
+
+
+FORMATS = {
+    "gextract": lambda e, iv, **kw: pm.gextract(e, iv, **kw),
+    "gscreen": lambda e, iv, **kw: pm.gscreen(f"({e}) > 0", iv, **kw),
+    "gsummary": lambda e, iv, **kw: pm.gsummary(e, iv, **kw),
+    "gquantiles": lambda e, iv, **kw: pm.gquantiles(e, 0.5, iv, **kw),
+    "gdist": lambda e, iv, **kw: pm.gdist(e, [0, 1, 1000], intervals=iv, **kw),
+    "gsample": lambda e, iv, **kw: pm.gsample(e, 1, iv, **kw),
+    "gpartition": lambda e, iv, **kw: pm.gpartition(e, [0, 1, 1000], iv, **kw),
+    "gcor": lambda e, iv, **kw: pm.gcor(e, e, intervals=iv, **kw),
+    "giterator_intervals": lambda e, iv, **kw: pm.giterator_intervals(e, iv, **kw),
+}
+
+
+@pytest.fixture
+def formats():
+    for name, src in (("vt_d", "dense_track"), ("vt_s", "sparse_track"), ("vt_a", "array_track"),
+                      ("vt_s2", "sparse_track")):
+        pm.gvtrack_create(name, src, "avg")
+    yield
+    pm.gvtrack_clear()
+
+
+@pytest.mark.parametrize("func", FORMATS)
+def test_tracks_of_different_formats_need_an_iterator(formats, func):
+    """R's error, for the tracks an expression names and the sources of its virtual tracks. An
+    expression of virtual tracks gave one value over each scope interval."""
+    iv = pm.gintervals("chr1", 0, 2000)
+    for expr in ("vt_s + vt_d", "vt_s + vt_a", "vt_d + vt_a", "dense_track + vt_s", "sparse_track + vt_d",
+                 "dense_track + vt_a", "array_track + vt_s"):
+        with pytest.raises(ValueError, match="implicitly determine iterator policy(.|\n)*different formats"):
+            FORMATS[func](expr, iv)
+        FORMATS[func](expr, iv, iterator=100)
+    FORMATS[func]("vt_s + vt_s2", iv)
+    FORMATS[func]("sparse_track + vt_s", iv)
+
+
+def test_expressions_of_different_formats_need_an_iterator(formats):
+    iv = pm.gintervals("chr1", 0, 2000)
+    msg = "track expressions contain tracks in different formats"
+    with pytest.raises(ValueError, match=msg):
+        pm.gextract(["vt_s", "vt_d"], iv)
+    with pytest.raises(ValueError, match=msg):
+        pm.gcor("vt_s", "vt_d", intervals=iv)
+    assert len(pm.gextract(["vt_s", "vt_d"], iv, iterator=100)) == 20
+
+
+def test_track_create_of_different_formats_needs_an_iterator(formats):
+    with pytest.raises(ValueError, match="different formats"):
+        pm.gtrack_create("test.vt_formats", "", "vt_s + vt_d")
+    assert not pm.gtrack_exists("test.vt_formats")

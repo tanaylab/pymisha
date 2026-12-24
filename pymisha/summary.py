@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
 from typing import Any
 
@@ -22,6 +23,7 @@ from ._shared import (
     _checkroot,
     _config_limit,
     _df2pymisha,
+    _memory_rows,
     _no_max_data_size,
     _numpy,
     _pandas,
@@ -29,6 +31,7 @@ from ._shared import (
     _progress_context,
     _pymisha,
     _pymisha2df,
+    _quantile_interpolate,
     _refuse_unsupported_2d_iterator,
     _track_names_set,
 )
@@ -40,6 +43,8 @@ from .extract import (
     _is_2d_intervals,
     _maybe_load_2d_intervals_set,
     _maybe_load_intervals_set,
+    _scan_2d_parts,
+    _scan_order,
     gextract,
 )
 from .intervals import gintervals_all
@@ -196,7 +201,10 @@ def gdist(
         If dataframe=False: N-dimensional array where N is the number of
         expr-breaks pairs. The shape is (n_bins_1, n_bins_2, ..., n_bins_N).
         If dataframe=True: DataFrame with columns for each track expression
-        (bin labels) and an 'n' column with counts.
+        (bin labels such as ``(0.0, 0.2]``) and an 'n' column with counts, one
+        row per cell, empty cells included. The last expression varies fastest,
+        the order of ``array.ravel()``; in R misha the first one does, and the
+        labels are written ``(0,0.2]``.
 
     Examples
     --------
@@ -242,6 +250,20 @@ def gdist(
         caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
     _str_args = [a for a in args[::2] if isinstance(a, str)]
     if device is None and _model_vt.needs_prepare(_str_args):
+        parts = None if band is not None else _model_vt.scope_pieces(_str_args, intervals, iterator,
+                                                                      canonic_scope=True)
+        if parts is not None:
+            # the counts of the pieces added
+            result: Any = 0
+            with _model_vt.run_pieces(_str_args, *parts, canonic_scope=True, progress=kwargs.get("progress"),
+                                      progress_desc=kwargs.get("progress_desc", "gdist")) as each:
+                for piece, it in each:
+                    result = result + gdist(*args, intervals=piece, include_lowest=include_lowest, iterator=it,
+                                            band=band, vars=caller_ns, progress=False)
+            if dataframe:
+                return _array_to_dataframe(result, [_numpy.asarray(b, dtype=float).tolist() for b in args[1::2]],
+                                           [str(e) for e in args[::2]], names, include_lowest)
+            return result
         with _model_vt.prepared(_str_args, intervals, iterator, canonic_scope=True) as it:
             return gdist(*args, intervals=intervals, include_lowest=include_lowest, iterator=it, band=band,
                          dataframe=dataframe, names=names, vars=caller_ns, **kwargs)
@@ -303,7 +325,7 @@ def gdist(
         try:
             _validate_expr_security(expr, track_names=track_names, vtrack_names=vtrack_names, user_vars=all_user_vars)
         except UnsafeExpressionError as exc:
-            raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
+            raise _shared._unsafe_expression_error(expr, exc) from exc
 
     # Calculate number of bins for each dimension
     n_bins = [len(b) - 1 for b in breaks_list]
@@ -493,12 +515,12 @@ def _scope_pieces(scope: pd.DataFrame, binsize: int | None, max_rows: int = _PIE
 
 
 def _python_path_chunks(exprs: list[str], intervals: pd.DataFrame, iterator: Any, user_vars: dict[str, Any],
-                        progress: Any = None, progress_desc: str | None = None):
+                        progress: Any = None, progress_desc: str | None = None, logical: bool = False):
     """The values of exprs over the iterator intervals of the scope *intervals* (as the C++ scan
     takes it: sorted and merged), evaluated in Python: yields (chrom, start, end, [values of each
     expression]) a chunk of CONFIG['eval_buf_size'] iterator intervals at a time, in the order of
     the scan. The tracks are read a piece of the scope at a time (_scope_pieces), so that memory
-    does not grow with the scope."""
+    does not grow with the scope. logical: see compile_safe_expression."""
     from ._shared import _check_intervals_strand, _iterated_intervals
     from .extract import _check_dense_bin_sizes, _check_df_vtrack_iterator, _default_vtrack_iterator
 
@@ -515,9 +537,9 @@ def _python_path_chunks(exprs: list[str], intervals: pd.DataFrame, iterator: Any
         allowed_names = {"np", "numpy", "CHROM", "START", "END", *(_expr_safe_name(t) for t in expr_tracks),
                          *(_expr_safe_name(vt) for vt in expr_vtracks), *user_vars}
         try:
-            compiled.append(compile_safe_expression(expr_eval, allowed_names))
+            compiled.append(compile_safe_expression(expr_eval, allowed_names, logical=logical))
         except UnsafeExpressionError as exc:
-            raise ValueError(f"Unsafe expression '{e}': {exc}") from exc
+            raise _shared._unsafe_expression_error(e, exc) from exc
 
     track_exprs = list(used_tracks)
     if track_exprs:
@@ -550,11 +572,11 @@ def _python_path_chunks(exprs: list[str], intervals: pd.DataFrame, iterator: Any
     if isinstance(it, (int, float, _numpy.integer, _numpy.floating)) and not isinstance(it, bool) and it >= 1:
         binsize = int(it)
     if (iterator is not None and binsize is None) or intervals is None:
-        pieces = [intervals]    # an intervals iterator (iterator=-1) keeps the scope as it is
+        pieces = [intervals]    # an intervals iterator (_SCOPE_ITERATOR) keeps the scope as it is
     else:
         pieces = list(_scope_pieces(intervals, binsize))
 
-    chunk_size = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
+    chunk_size = _shared._config_count("eval_buf_size")
     if chunk_size <= 0:
         chunk_size = 1 << 62
 
@@ -674,6 +696,67 @@ def _array_to_dataframe(
     return df
 
 
+_SUMMARY_INDEX = ["Total intervals", "NaN intervals", "Min", "Max", "Sum", "Mean", "Std dev"]
+
+
+class _SummaryMerge:
+    """gsummary's statistics of values given in parts (the chunks of the Python path, the pieces
+    of a query in pieces): the counts added, the minimum and the maximum over the parts, the sums
+    added part after part, and the squared deviations from the mean combined pairwise (Chan et
+    al.) from each part's count, mean and squared deviations."""
+
+    def __init__(self) -> None:
+        self.total = 0.0
+        self.nan = 0.0
+        self.sum = 0.0
+        self.min = _numpy.inf
+        self.max = -_numpy.inf
+        self.n = 0      # values that are not NaN
+        self.mean = 0.0
+        self.m2 = 0.0
+
+    def add(self, total: Any, nan: Any, n: int, vmin: float, vmax: float, vsum: Any, mean: float,
+            m2: float) -> None:
+        """A part of *total* values, *nan* of them NaN; the others, *n*, have these minimum,
+        maximum, sum, mean and sum of squared deviations from the mean."""
+        self.total += total
+        self.nan += nan
+        if not n:
+            return
+        self.sum += vsum
+        self.min = min(self.min, vmin)
+        self.max = max(self.max, vmax)
+        if self.n == 0:
+            self.n, self.mean, self.m2 = n, mean, m2
+        else:
+            both = self.n + n
+            delta = mean - self.mean
+            self.mean += delta * (n / both)
+            self.m2 += m2 + (delta * delta) * (self.n * n / both)
+            self.n = both
+
+    def add_summary(self, part: pd.Series) -> None:
+        """A part given by its gsummary: its sum of squared deviations is the variance (the
+        square of Std dev) times one less than the count, 0 for a single finite value, NaN with
+        an infinite value (Std dev is NaN then, as R's sd())."""
+        n = int(part["Total intervals"] - part["NaN intervals"])
+        vsum = part["Sum"]
+        std = float(part["Std dev"])
+        if n == 1:      # Std dev is NaN for one value
+            std = 0.0 if _numpy.isfinite(vsum) else _numpy.nan
+        self.add(part["Total intervals"], part["NaN intervals"], n, float(part["Min"]), float(part["Max"]), vsum,
+                 float(part["Mean"]), std * std * (n - 1))
+
+    def series(self) -> pd.Series:
+        if self.total - self.nan == 0:
+            vmin = vmax = vsum = mean = std = _numpy.nan
+        else:
+            vmin, vmax, vsum = self.min, self.max, self.sum
+            mean = vsum / self.n   # as the C++ path: inf for an infinite value
+            std = _numpy.sqrt(self.m2 / (self.n - 1)) if self.n > 1 else _numpy.nan
+        return _pandas.Series([self.total, self.nan, vmin, vmax, vsum, mean, std], index=_SUMMARY_INDEX)
+
+
 def _gsummary_vtrack_streaming(
     expr: str,
     intervals: pd.DataFrame,
@@ -684,62 +767,22 @@ def _gsummary_vtrack_streaming(
 ) -> pd.Series:
     """gsummary in the Python path (virtual tracks or user variables): the statistics accumulated
     over the chunks of _python_path_chunks."""
-    total_count = 0.0
-    nan_count = 0.0
-    val_sum = 0.0
-    running_mean = 0.0
-    running_m2 = 0.0
-    valid_count = 0
-    val_min = _numpy.inf
-    val_max = -_numpy.inf
-
+    stats = _SummaryMerge()
     for _, _, _, (vals,) in _python_path_chunks([expr], intervals, iterator, user_vars or {}, progress,
                                                 progress_desc or "gsummary"):
         vals = _numpy.asarray(vals, dtype=float)
-        total_count += vals.size
         nan_mask = _numpy.isnan(vals)
         n_nans = _numpy.count_nonzero(nan_mask)
-        nan_count += n_nans
-
-        if n_nans < vals.size:
-            valid = vals[~nan_mask]
-            val_sum += _numpy.sum(valid)
-            val_min = min(val_min, float(_numpy.min(valid)))
-            val_max = max(val_max, float(_numpy.max(valid)))
-
-            # Parallel Welford merge: combine chunk stats with global stats.
-            chunk_count = int(valid.size)
-            chunk_mean = float(_numpy.mean(valid))
-            with _numpy.errstate(invalid="ignore"):  # an infinite value: inf - inf, a NaN sd as R
-                chunk_m2 = float(_numpy.sum((valid - chunk_mean) ** 2))
-            if valid_count == 0:
-                valid_count = chunk_count
-                running_mean = chunk_mean
-                running_m2 = chunk_m2
-            else:
-                total_count_non_nan = valid_count + chunk_count
-                delta = chunk_mean - running_mean
-                running_mean += delta * (chunk_count / total_count_non_nan)
-                running_m2 += chunk_m2 + (delta * delta) * (valid_count * chunk_count / total_count_non_nan)
-                valid_count = total_count_non_nan
-
-    # Compute final stats
-    num_non_nan = total_count - nan_count
-
-    if num_non_nan == 0:
-        mean_val = _numpy.nan
-        stdev_val = _numpy.nan
-        val_min = _numpy.nan
-        val_max = _numpy.nan
-        val_sum = _numpy.nan
-    else:
-        mean_val = val_sum / valid_count   # as the C++ path: inf for an infinite value
-        stdev_val = _numpy.sqrt(running_m2 / (valid_count - 1)) if valid_count > 1 else _numpy.nan
-
-    return _pandas.Series(
-        [total_count, nan_count, val_min, val_max, val_sum, mean_val, stdev_val],
-        index=["Total intervals", "NaN intervals", "Min", "Max", "Sum", "Mean", "Std dev"],
-    )
+        if n_nans == vals.size:
+            stats.add(vals.size, n_nans, 0, _numpy.nan, _numpy.nan, _numpy.nan, _numpy.nan, _numpy.nan)
+            continue
+        valid = vals[~nan_mask]
+        chunk_mean = float(_numpy.mean(valid))
+        with _numpy.errstate(invalid="ignore"):  # an infinite value: inf - inf, a NaN sd as R
+            chunk_m2 = float(_numpy.sum((valid - chunk_mean) ** 2))
+        stats.add(vals.size, n_nans, int(valid.size), float(_numpy.min(valid)), float(_numpy.max(valid)),
+                  _numpy.sum(valid), chunk_mean, chunk_m2)
+    return stats.series()
 
 
 def _reservoir_merge_chunk(
@@ -749,8 +792,11 @@ def _reservoir_merge_chunk(
     chunk_values: np.ndarray,
     sample_cap: int,
     rng: np.random.Generator,
+    in_place: bool = False,
 ) -> tuple[int, int]:
-    """Merge a chunk of values into a fixed-size uniform reservoir."""
+    """Merge a chunk of values into a fixed-size uniform reservoir. in_place: the values that leave the
+    reservoir are drawn, not those that stay, in memory and time of the chunk's size rather than
+    the reservoir's (other draws than without it, from the same distribution)."""
     if chunk_values.size == 0:
         return sample_size, stream_count
 
@@ -773,6 +819,11 @@ def _reservoir_merge_chunk(
     if take_from_chunk == 0:
         return sample_size, new_total
 
+    if in_place:
+        chunk_idx = rng.choice(remaining.size, size=take_from_chunk, replace=False)
+        samples[rng.choice(sample_cap, size=take_from_chunk, replace=False)] = remaining[chunk_idx]
+        return sample_cap, new_total
+
     take_from_old = sample_cap - take_from_chunk
     merged = _numpy.empty(sample_cap, dtype=float)
 
@@ -785,11 +836,12 @@ def _reservoir_merge_chunk(
     return sample_cap, new_total
 
 
-def _quantiles_of_values(values: np.ndarray, pct: np.ndarray) -> np.ndarray:
+def _quantiles_of_values(values: np.ndarray, pct: np.ndarray, in_place: bool = False) -> np.ndarray:
     """The quantiles of values (no NaN) as misha's StreamPercentiler gives them when it holds
     every value: v[i1] * (1 - w) + v[i2] * w of the sorted values v, at i1 and i2 the floor and the
-    ceiling of (N - 1) * percentile and w its fraction. An infinite value is kept: inf * 0 is NaN,
-    as in C++. No value gives NaN quantiles."""
+    ceiling of (N - 1) * percentile and w its fraction, infinite ones as limits
+    (_quantile_interpolate). No value gives NaN quantiles. in_place: values, an array of floats
+    that is not read afterwards, is reordered instead of a copy of it."""
     values = _numpy.asarray(values, dtype=float)
     if values.size == 0:
         return _numpy.full(_numpy.shape(pct), _numpy.nan)
@@ -797,10 +849,126 @@ def _quantiles_of_values(values: np.ndarray, pct: np.ndarray) -> np.ndarray:
     i1 = _numpy.floor(idx).astype(_numpy.int64)
     i2 = _numpy.ceil(idx).astype(_numpy.int64)
     w = idx - i1
-    part = _numpy.partition(values, _numpy.unique(_numpy.r_[i1, i2]))
-    with _numpy.errstate(invalid="ignore"):
-        q: np.ndarray = part[i1] * (1.0 - w) + part[i2] * w
+    part = values if in_place else values.copy()
+    part.partition(_numpy.unique(_numpy.r_[i1, i2]))
+    q: np.ndarray = _quantile_interpolate(part[i1], part[i2], w)
     return q
+
+
+# The lowest and the highest values a sample is kept with, this many of each (the C++ side's
+# QUANTILE_EDGE_DATA_SIZE, the default of R misha's gquantile.edge.data.size)
+_QUANTILE_EDGE_DATA_SIZE = 100_000
+
+
+# What a value held in a _ValueSample takes at the peak: the values, joined, and the copy the quantiles
+# are taken of. Measured in gquantiles' Python path: 28 to 30 bytes at 3M to 17M values.
+_SAMPLE_VALUE_BYTES = 30
+
+
+class _ValueSample:
+    """The non-NaN values of a query as gquantiles keeps them, given in parts: all of them up to
+    *cap* (CONFIG['max_data_size']), beyond it a uniform sample of that size (a reservoir, see
+    _reservoir_merge_chunk) and the _QUANTILE_EDGE_DATA_SIZE lowest and highest values, whose
+    quantiles are exact, as C++'s StreamPercentiler. Its random generator is seeded from numpy's global one when it is
+    made, so that numpy.random.seed() reproduces the sample. Under a memory limit of the job, *cap*
+    is at most the values the job can hold."""
+
+    def __init__(self, cap: int) -> None:
+        self.cap = _memory_rows(cap, _SAMPLE_VALUE_BYTES)
+        self.in_place = self.cap < cap
+        self.held: list[np.ndarray] | None = []
+        self.n_held = 0
+        self.samples: np.ndarray = _numpy.empty(0, dtype=float)
+        self.sample_size = 0
+        self.stream_count = 0
+        self.lowest: np.ndarray = self.samples
+        self.highest: np.ndarray = self.samples
+        self.rng = _numpy.random.default_rng(_numpy.random.randint(0, 2**32, dtype=_numpy.uint64))
+
+    def add(self, valid: np.ndarray) -> None:
+        if self.held is not None:
+            if self.n_held + valid.size <= self.cap:
+                self.held.append(valid)
+                self.n_held += valid.size
+                return
+            # more values than the limit: a reservoir of that size from now on
+            self.samples = _numpy.empty(self.cap, dtype=float)
+            pos = 0
+            for part in self.held:
+                self.samples[pos:pos + part.size] = part
+                pos += part.size
+            self.sample_size = self.stream_count = self.n_held
+            self.held = None
+            for a in range(0, self.n_held, 1 << 22):    # in parts: each takes a few copies
+                self._add_edges(self.samples[a:min(a + (1 << 22), self.n_held)])
+        self._add_edges(valid)
+        self.sample_size, self.stream_count = _reservoir_merge_chunk(
+            self.samples, self.sample_size, self.stream_count, valid, self.cap, self.rng, self.in_place)
+
+    def _add_edges(self, values: np.ndarray) -> None:
+        n = _QUANTILE_EDGE_DATA_SIZE
+        # once there are n of each, only a value past the last of them can be one
+        low = values[values < self.lowest.max()] if len(self.lowest) == n else values
+        high = values[values > self.highest.min()] if len(self.highest) == n else values
+        low, high = _numpy.r_[self.lowest, low], _numpy.r_[self.highest, high]
+        if len(low) > n:
+            low = _numpy.partition(low, n - 1)[:n]
+        if len(high) > n:
+            high = _numpy.partition(high, len(high) - n)[-n:]
+        self.lowest, self.highest = low, high
+
+    def quantiles(self, pct: np.ndarray) -> tuple[np.ndarray, bool]:
+        """The quantiles of the values (see _quantiles_of_values; NaN for none), and whether any
+        is estimated from a sample."""
+        if self.held is not None:
+            self.samples = _numpy.concatenate(self.held) if self.held else self.samples
+            self.sample_size = self.stream_count = self.n_held
+        if self.sample_size == 0:
+            return _numpy.full(pct.shape, _numpy.nan, dtype=float), False
+        if self.stream_count <= self.cap:
+            return _quantiles_of_values(self.samples[:self.sample_size], pct), False
+
+        # as StreamPercentiler::get_percentile: a rank among the lowest or the highest values takes
+        # its value, any other is estimated by the sample's at the same percentile
+        samples, low, high = _numpy.sort(self.samples), _numpy.sort(self.lowest), _numpy.sort(self.highest)
+        order = _numpy.argsort(pct, kind="stable")
+        p = pct[order]
+        idx = (self.stream_count - 1) * p
+        first_high = self.stream_count - len(high)
+        estimated = _numpy.zeros(len(p), dtype=bool)
+
+        def value(rank: np.ndarray, sample_rank: np.ndarray) -> np.ndarray:
+            rank, sample_rank = rank.astype(_numpy.int64), sample_rank.astype(_numpy.int64)
+            is_low, is_high = rank < len(low), rank >= first_high
+            estimated[:] |= ~(is_low | is_high)
+            res: np.ndarray = samples[sample_rank]
+            res = _numpy.where(is_high, high[_numpy.maximum(rank - first_high, 0)], res)
+            return _numpy.where(is_low, low[_numpy.minimum(rank, len(low) - 1)], res)
+
+        v1 = value(_numpy.floor(idx), _numpy.floor((self.cap - 1) * p))
+        v2 = value(_numpy.ceil(idx), _numpy.ceil((self.cap - 1) * p))
+        w = idx - _numpy.floor(idx)
+        q = _quantile_interpolate(v1, v2, w)
+        # an estimated quantile is kept between its neighbours
+        for i in range(1, len(q)):
+            if estimated[i] and q[i] < q[i - 1]:
+                q[i] = q[i - 1]
+        for i in range(len(q) - 1, 0, -1):
+            if estimated[i - 1] and q[i - 1] > q[i]:
+                q[i - 1] = q[i]
+        res = _numpy.empty_like(q)
+        res[order] = q
+        return res, bool(estimated.any())
+
+
+def _sampled_warning() -> str:
+    """The warning of quantiles computed from a sample, as the C++ side's (warn_sampled)."""
+    cap = _config_limit("max_data_size")
+    if _memory_rows(cap, _SAMPLE_VALUE_BYTES) < cap:
+        return ("The memory limit of the job does not hold all the values; quantiles are approximate. "
+                "Run in a job with more memory for exact ones.")
+    return ("Data size exceeds the limit; quantiles are approximate. "
+            "Adjust CONFIG['max_data_size'] to increase the limit.")
 
 
 def _gquantiles_vtrack_streaming(
@@ -813,39 +981,53 @@ def _gquantiles_vtrack_streaming(
     user_vars: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """gquantiles in the Python path (virtual tracks or user variables): the values of the chunks
-    of _python_path_chunks, all of them up to CONFIG['max_data_size'], beyond it a uniform sample
-    of that size, as the C++ path keeps them."""
-    sample_cap = _config_limit("max_data_size")
-    held: list[np.ndarray] | None = []
-    n_held = 0
-    samples = _numpy.empty(0, dtype=float)
-    sample_size = 0
-    stream_count = 0
-    # seeded from numpy's global generator, so that numpy.random.seed() reproduces the sample
-    rng = _numpy.random.default_rng(_numpy.random.randint(0, 2**32, dtype=_numpy.uint64))
-
+    of _python_path_chunks, kept as _ValueSample keeps them, which is as the C++ path does."""
+    sample = _ValueSample(_config_limit("max_data_size"))
     for _, _, _, (vals,) in _python_path_chunks([expr], intervals, iterator, user_vars or {}, progress,
                                                 progress_desc or "gquantiles"):
         vals = _numpy.asarray(vals, dtype=float)
-        valid = vals[~_numpy.isnan(vals)]
-        if held is not None:
-            if n_held + valid.size <= sample_cap:
-                held.append(valid)
-                n_held += valid.size
-                continue
-            # more values than the limit: a reservoir of that size from now on
-            samples = _numpy.empty(sample_cap, dtype=float)
-            samples[:n_held] = _numpy.concatenate(held) if held else samples[:0]
-            sample_size = stream_count = n_held
-            held = None
-        sample_size, stream_count = _reservoir_merge_chunk(samples, sample_size, stream_count, valid, sample_cap, rng)
+        sample.add(vals[~_numpy.isnan(vals)])
+    return sample.quantiles(pct)
 
-    if held is not None:
-        samples = _numpy.concatenate(held) if held else samples
-        sample_size = stream_count = n_held
-    if sample_size == 0:
-        return _numpy.full(pct.shape, _numpy.nan, dtype=float), False
-    return _quantiles_of_values(samples[:sample_size], pct), stream_count > sample_cap
+
+def _gquantiles_pieces(expr: str, pct: np.ndarray, caller_ns: dict[str, Any], kwargs: dict[str, Any],
+                       pieces: list[pd.DataFrame], iterator: Any) -> tuple[np.ndarray, bool]:
+    """gquantiles over the scope in pieces (see _model_vt.scope_pieces): the values of each piece,
+    kept as _ValueSample keeps them. A piece is read by gextract about MAX_BINS iterator intervals
+    at a time (a call reads all the values of the piece's model, as many), and its values are
+    kept together (a sample takes values in time that grows with the sample, not the values).
+    Returns the quantiles and whether they are those of a sample."""
+    from .extract import _file_parts
+
+    sample = _ValueSample(_config_limit("max_data_size"))
+    with _model_vt.run_pieces([expr], pieces, iterator, canonic_scope=True, progress=kwargs.get("progress"),
+                              progress_desc=kwargs.get("progress_desc", "gquantiles")) as each:
+        for piece, it in each:
+            parts = []
+            for part, _ in _file_parts(piece, iterator, iterator if iterator != -1 else None, None, piece,
+                                       part_rows=_memory_rows(_model_vt.MAX_BINS, 130, 0.5)):
+                with _no_max_data_size():   # the values are kept above, not returned
+                    vals = _extract_expr_values(expr, part, iterator=it, progress=False, vars=caller_ns)
+                parts.append(vals[~_numpy.isnan(vals)])
+            sample.add(_numpy.concatenate(parts) if parts else _numpy.empty(0))
+    return sample.quantiles(pct)
+
+
+def _joined_values(parts: Iterable[np.ndarray]) -> np.ndarray:
+    """The values of parts one after another, in an array that grows in place: concatenating a
+    list of them would hold every value twice. Under a memory limit of the job, values that do not
+    fit are gextract's error."""
+    values = _numpy.empty(0, dtype=float)
+    n = 0
+    for part in parts:
+        if n + len(part) > len(values):
+            size = n + len(part) + n // 4
+            _shared._check_memory("gextract", size - len(values), values.itemsize, "values", chroms=False)
+            values.resize(size, refcheck=False)
+        values[n:n + len(part)] = part
+        n += len(part)
+    values.resize(n, refcheck=False)
+    return values
 
 
 def _extract_expr_values(
@@ -856,8 +1038,19 @@ def _extract_expr_values(
     progress: Any = None,
     progress_desc: str | None = None,
     vars: dict[str, Any] | None = None,
+    nan: bool = True,
 ) -> np.ndarray:
-    """The values of expr (vars: its variables) over the iterator intervals of the scope."""
+    """The values of expr (vars: its variables) over the iterator intervals of the scope; without
+    the NaN ones if nan is False."""
+    if isinstance(intervals, _pandas.DataFrame) and _is_2d_intervals(intervals):
+        rows = _scan_2d_parts([expr], intervals, iterator, band=band)
+        if rows is not None:
+            values = (part[expr] for part in rows)
+            return _joined_values(values if nan else (v[~_numpy.isnan(v)] for v in values))
+    if not nan:
+        v = _extract_expr_values(expr, intervals, iterator, band, progress, progress_desc, vars)
+        valid: np.ndarray = v[~_numpy.isnan(v)]
+        return valid
     result = gextract(expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc,
                       vars=vars)
     if result is None:
@@ -969,6 +1162,12 @@ def gsummary(
     Returns summary statistics: total bins, NaN count, min, max, sum, mean,
     and standard deviation of the values.
 
+    A model virtual track that needs more than 20,000,000 output bins runs in
+    pieces (see :func:`gvtrack_create`): Total intervals, NaN intervals, Min and
+    Max are those of one run; Sum and Mean add the sums of the pieces, and Std
+    dev combines their counts, means and standard deviations (Chan et al.), so
+    these agree with one run to float64 rounding.
+
     Parameters
     ----------
     expr : str
@@ -1024,6 +1223,15 @@ def gsummary(
     if caller_ns is None:
         caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
     if device is None and _model_vt.needs_prepare([expr]):
+        parts = None if band is not None else _model_vt.scope_pieces([expr], intervals, iterator, canonic_scope=True)
+        if parts is not None:
+            stats = _SummaryMerge()
+            inner = {k: v for k, v in kwargs.items() if k not in ("progress", "progress_desc")}
+            with _model_vt.run_pieces([expr], *parts, canonic_scope=True, progress=kwargs.get("progress"),
+                                      progress_desc=kwargs.get("progress_desc", "gsummary")) as each:
+                for piece, it in each:
+                    stats.add_summary(gsummary(expr, piece, it, vars=caller_ns, progress=False, **inner))
+            return stats.series()
         with _model_vt.prepared([expr], intervals, iterator, canonic_scope=True) as it:
             return gsummary(expr, intervals, it, vars=caller_ns, **kwargs)
 
@@ -1059,7 +1267,7 @@ def gsummary(
     try:
         _validate_expr_security(expr, user_vars=user_vars)
     except UnsafeExpressionError as exc:
-        raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
+        raise _shared._unsafe_expression_error(expr, exc) from exc
 
     progress = kwargs.get("progress")
     progress_desc = kwargs.get("progress_desc", "gsummary")
@@ -1135,12 +1343,21 @@ def gquantiles(
     """
     Calculate quantiles of a track expression.
 
-    Computes quantiles for the given percentiles. If data size exceeds the
-    configured limit, data is randomly sampled to fit. A multitasked call
-    samples at most ``CONFIG['max_data_size']`` / (number of processes)
-    values in each process, as R misha does: its quantiles are approximate
-    (with a warning) whenever a process has more values than that, also
-    where one process would hold all the values and give exact quantiles.
+    Computes quantiles for the given percentiles. They are exact while the
+    values that are not NaN number at most ``CONFIG['max_data_size']``, with
+    multitasking or without. Beyond that they are computed from a uniform
+    random sample of that many values, except a quantile that falls among the
+    100,000 lowest or highest values, which is exact, as in R misha; a warning
+    says when a quantile is approximate. With multitasking each process holds
+    up to ``CONFIG['max_data_size']`` values; where the scope may have more
+    values than fit in half the RAM (at most ``CONFIG['max_mem_usage']``), a
+    process holds at most its share of that, and samples beyond it. Under a
+    memory limit of the job the values are those that fit in what
+    ``CONFIG['max_mem_usage']`` leaves beside the memory the session holds, 16
+    bytes each with multitasking and 8 without; values that fit in one process
+    only are read in one.
+    A model virtual track that needs more than 20,000,000 output bins runs in
+    pieces (see :func:`gvtrack_create`), with the same rule.
 
     Parameters
     ----------
@@ -1168,8 +1385,9 @@ def gquantiles(
 
     Returns
     -------
-    numpy.ndarray
-        Array of quantile values corresponding to the given percentiles.
+    pandas.Series
+        The quantiles, indexed by the percentiles in the order given; also for
+        a single percentile (take the number with ``.iloc[0]``).
 
     See Also
     --------
@@ -1205,6 +1423,19 @@ def gquantiles(
     if caller_ns is None:
         caller_ns = dict(vars) if vars is not None else _caller_namespace(depth=1)
     if device is None and _model_vt.needs_prepare([expr]):
+        parts = None if band is not None else _model_vt.scope_pieces([expr], intervals, iterator, canonic_scope=True)
+        if parts is not None:
+            pct = _percentiles_arg(percentiles)
+            quantiles, estimated = _gquantiles_pieces(expr, pct, caller_ns, kwargs, *parts)
+            if estimated:
+                import warnings
+
+                warnings.warn(
+                    _sampled_warning(),
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            return _pandas.Series(_positive_zero(quantiles), index=pct)
         with _model_vt.prepared([expr], intervals, iterator, canonic_scope=True) as it:
             return gquantiles(expr, percentiles, intervals, it, vars=caller_ns,
                               **{k: v for k, v in kwargs.items() if k != "percentile"})
@@ -1243,7 +1474,7 @@ def gquantiles(
     try:
         _validate_expr_security(expr, user_vars=user_vars)
     except UnsafeExpressionError as exc:
-        raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
+        raise _shared._unsafe_expression_error(expr, exc) from exc
 
     progress = kwargs.get("progress")
     progress_desc = kwargs.get("progress_desc", "gquantiles")
@@ -1254,12 +1485,9 @@ def gquantiles(
     if band is not None or _is_2d_intervals(intervals):
         values = _extract_expr_values(
             expr, intervals, iterator=iterator, band=band, progress=progress, progress_desc=progress_desc,
-            vars=caller_ns,
+            vars=caller_ns, nan=False,
         )
-        if values.size == 0 or _numpy.all(_numpy.isnan(values)):
-            quantiles = _numpy.full(pct.shape, _numpy.nan, dtype=float)
-        else:
-            quantiles = _quantiles_of_values(values[~_numpy.isnan(values)], pct)
+        quantiles = _quantiles_of_values(values, pct, in_place=True)
         return _pandas.Series(_positive_zero(quantiles), index=pct)
 
     vtracks_dict = _cpp_vtracks([expr], user_vars)
@@ -1290,12 +1518,31 @@ def gquantiles(
         import warnings
 
         warnings.warn(
-            "Data size exceeds the limit; quantiles are approximate. "
-            "Adjust CONFIG['max_data_size'] to increase the limit.",
+            _sampled_warning(),
             RuntimeWarning,
             stacklevel=2,
         )
     return _pandas.Series(_positive_zero(quantiles), index=pct)
+
+
+def _rows_of_scope(scan: Callable[[Any], Any], intervals: pd.DataFrame) -> pd.DataFrame | None:
+    """The rows, one per interval, of *scan*, a C++ scan of the intervals given to it, for
+    *intervals* in their order. They are scanned in genome order, which opens the files of each
+    chromosome once (_scan_order). None if the scan returns None."""
+    order = _scan_order(intervals) if {"chrom", "start", "end"}.issubset(intervals.columns) else None
+    if order is None:
+        result = scan(_df2pymisha(intervals))
+        return None if result is None else _pymisha2df(result)
+    try:
+        result = scan(_df2pymisha(intervals.iloc[order]))
+    except _pymisha.error:
+        scan(_df2pymisha(intervals))    # the error is that of the first interval that has one
+        raise
+    if result is None:
+        return None
+    row = _numpy.empty(len(order), dtype=_numpy.intp)
+    row[order] = _numpy.arange(len(order))
+    return _pymisha2df(result).iloc[row].reset_index(drop=True)
 
 
 def gintervals_summary(
@@ -1306,9 +1553,21 @@ def gintervals_summary(
 
     Parameters
     ----------
+    expr : str
+        Track expression.
+    intervals : DataFrame or str
+        The intervals, 1D or 2D, or the name of an interval set; one row of the
+        result each. None gives None, not the whole genome.
+    iterator : int or str, optional
+        Track expression iterator. If None, determined from the expression.
+    band : tuple of (int, int), optional
+        Diagonal band ``(d1, d2)`` for 2D intervals. With 1D intervals it
+        raises ``ValueError``; R misha ignores it.
     intervals_set_out : str, optional
         When provided, saves the resulting intervals set via ``gintervals_save``
         and returns ``None``.
+    progress : bool or str, optional
+        Whether to show a progress bar, as in :func:`gextract`.
 
     Returns
     -------
@@ -1333,11 +1592,8 @@ def gintervals_summary(
 
     _check_kwargs("gintervals_summary", kwargs, ("progress", "progress_desc", "band", "intervals_set_out"))
     intervals = _check_scope_arg(intervals)
-    if expr is None:
+    if expr is None or intervals is None:
         raise ValueError("Usage: gintervals_summary(expr, intervals, iterator=None)")
-
-    if intervals is None:
-        return None
 
     intervals_set_out = kwargs.get("intervals_set_out")
     band = kwargs.get("band")
@@ -1384,7 +1640,8 @@ def gintervals_summary(
         assert isinstance(intervals, _pandas.DataFrame)
     if not use_extract_path:
         with _progress_context(progress, desc=progress_desc):
-            result = _pymisha.pm_intervals_summary(expr, _df2pymisha(intervals), iterator, CONFIG)
+            result = _rows_of_scope(
+                lambda scope: _pymisha.pm_intervals_summary(expr, scope, iterator, CONFIG), intervals)
         if result is None:
             out = intervals[_interval_coord_cols(intervals)].copy()
             out["Total intervals"] = 0.0
@@ -1396,7 +1653,7 @@ def gintervals_summary(
             out["Std dev"] = _numpy.nan
             out = out.reset_index(drop=True)
         else:
-            out = _pymisha2df(result)
+            out = result
     else:
         _check_result_size(len(intervals), reached=False)   # the rows of the result, as the C++ path
         with _no_max_data_size():   # the values of each iterator interval, not the result
@@ -1489,9 +1746,23 @@ def gintervals_quantiles(
 
     Parameters
     ----------
+    expr : str
+        Track expression.
+    percentiles : float or array-like, default 0.5
+        Percentiles in [0, 1].
+    intervals : DataFrame or str
+        The intervals, 1D or 2D, or the name of an interval set; one row of the
+        result each. None gives None, not the whole genome.
+    iterator : int or str, optional
+        Track expression iterator. If None, determined from the expression.
+    band : tuple of (int, int), optional
+        Diagonal band ``(d1, d2)`` for 2D intervals. With 1D intervals it
+        raises ``ValueError``; R misha ignores it.
     intervals_set_out : str, optional
         When provided, saves the resulting intervals set via ``gintervals_save``
         and returns ``None``.
+    progress : bool or str, optional
+        Whether to show a progress bar, as in :func:`gextract`.
 
     Returns
     -------
@@ -1518,11 +1789,8 @@ def gintervals_quantiles(
     _check_kwargs("gintervals_quantiles", kwargs,
                   ("progress", "progress_desc", "band", "intervals_set_out", "percentile"))
     intervals = _check_scope_arg(intervals)
-    if expr is None:
+    if expr is None or intervals is None:
         raise ValueError("Usage: gintervals_quantiles(expr, percentiles=0.5, intervals, iterator=None)")
-
-    if intervals is None:
-        return None
 
     if "percentile" in kwargs and percentiles == 0.5:
         percentiles = kwargs["percentile"]
@@ -1562,14 +1830,15 @@ def gintervals_quantiles(
         assert isinstance(intervals, _pandas.DataFrame)
     if not use_extract_path:
         with _progress_context(progress, desc=progress_desc):
-            result = _pymisha.pm_intervals_quantiles(expr, pct.tolist(), _df2pymisha(intervals), iterator, CONFIG)
+            result = _rows_of_scope(
+                lambda scope: _pymisha.pm_intervals_quantiles(expr, pct.tolist(), scope, iterator, CONFIG), intervals)
         if result is None:
             out = intervals[_interval_coord_cols(intervals)].copy()
             for name in pct_names:
                 out[name] = _numpy.nan
             out = out.reset_index(drop=True)
         else:
-            out = _pymisha2df(result)
+            out = result
     else:
         _check_result_size(len(intervals), reached=False)   # the rows of the result, as the C++ path
         with _no_max_data_size():   # the values of each iterator interval, not the result
@@ -1811,6 +2080,11 @@ def _gpartition_vtrack(expr, breaks, intervals, iterator, include_lowest):
         return None
     vals = df.iloc[:, 3].to_numpy(dtype=float)
     bins = _bin_values(vals, _numpy.asarray(breaks, dtype=float), include_lowest)
+    if _shared._memory_limit():
+        # the rows made below, at most a row a run of one bin: measured 460 bytes a row at 1M to 3M, of
+        # which 148 (the values and their intervals) are held here
+        n_rows = int(((bins >= 0) & (_numpy.r_[-1, bins[:-1]] != bins)).sum())
+        _shared._check_memory("gpartition", n_rows, 315, "intervals")
     rows: list[list] = []
     for chrom, start, end, b in zip(df["chrom"].astype(str), df["start"].to_numpy(),
                                     df["end"].to_numpy(), bins, strict=True):
@@ -1893,14 +2167,15 @@ def gsample(
     intervals = _maybe_load_intervals_set(intervals)
     intervals = _check_empty_scope_iterator([expr], intervals, iterator, _caller_namespace)
 
+    _shared._check_bin_size(iterator)
+
     # pm_sample has no virtual tracks; sample gextract's values instead
     if _is_2d_intervals(intervals) or (band is None and _find_vtracks_in_expr(expr)):
         if int(n) < 1:
             raise ValueError("n must be at least 1")
         from .extract import gextract
         if (not _is_2d_intervals(intervals) and len(intervals) > 1
-                and (iterator is None or (isinstance(iterator, (int, float, _numpy.integer, _numpy.floating))
-                                          and iterator != -1))):
+                and (iterator is None or isinstance(iterator, (int, float, _numpy.integer, _numpy.floating)))):
             intervals = _canonic_scope(intervals)   # as pm_sample merges the scope
         with _no_max_data_size():   # the values of every iterator interval; the samples are limited below
             res = gextract(expr, intervals, iterator=iterator, band=band, colnames=["_v"])
@@ -2167,7 +2442,7 @@ def _check_cor_pair_iterator(e1: str, e2: str) -> None:
     implicit iterator: tracks of different formats or bin sizes (raised by _implicit_iterator),
     or more than one Sparse (or Array) track."""
     from .extract import _implicit_iterator
-    from .tracks import gtrack_info
+    from .tracks import _track_core_info
 
     it = _implicit_iterator([e1, e2])
     if not isinstance(it, str):
@@ -2181,7 +2456,7 @@ def _check_cor_pair_iterator(e1: str, e2: str) -> None:
         sources.update(src for vt in vtracks
                        if isinstance(src := (_shared._VTRACKS.get(vt) or {}).get("src"), str) and src in track_names)
     if len(sources) > 1:
-        kind = gtrack_info(it).get("type", "sparse")
+        kind = _track_core_info(it, brief=True).get("type", "sparse")
         raise _pymisha.error(
             f"Cannot implicitly determine iterator policy: track expressions contain more than one {kind} track.")
 
@@ -2422,6 +2697,7 @@ def gbins_summary(
     intervals = _check_scope_arg(intervals)
     _checkroot()
     _check_flag(include_lowest, "include_lowest")
+    _shared._check_bin_size(iterator)
 
     bin_exprs, breaks_list = _parse_bin_args(args)
 
@@ -2435,7 +2711,7 @@ def gbins_summary(
         intervals = _whole_genome_2d() if _expr_is_2d([*bin_exprs, expr], iterator) else gintervals_all()
 
     intervals = _maybe_load_intervals_set(intervals)
-    if not _is_2d_intervals(intervals) and not (isinstance(iterator, int) and iterator == -1) and len(intervals) > 1:
+    if not _is_2d_intervals(intervals) and len(intervals) > 1:
         intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
 
     n_bins = [len(b) - 1 for b in breaks_list]
@@ -2609,6 +2885,7 @@ def gbins_quantiles(
     intervals = _check_scope_arg(intervals)
     _checkroot()
     _check_flag(include_lowest, "include_lowest")
+    _shared._check_bin_size(iterator)
 
     bin_exprs, breaks_list = _parse_bin_args(args)
 
@@ -2624,7 +2901,7 @@ def gbins_quantiles(
         intervals = _whole_genome_2d() if _expr_is_2d([*bin_exprs, expr], iterator) else gintervals_all()
 
     intervals = _maybe_load_intervals_set(intervals)
-    if not _is_2d_intervals(intervals) and not (isinstance(iterator, int) and iterator == -1) and len(intervals) > 1:
+    if not _is_2d_intervals(intervals) and len(intervals) > 1:
         intervals = _canonic_scope(intervals)  # as the C++ scan merges the scope
 
     n_bins = [len(b) - 1 for b in breaks_list]

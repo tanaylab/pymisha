@@ -6,6 +6,14 @@ on:
   pull_request:
     branches: [main, dev]
 
+env:
+  # A test that takes 10 minutes is taken for hung: the stacks of its threads are printed, its
+  # process ends, and pytest-xdist reports it as failed by name (no new process, which would run it
+  # again). A process it forked can keep the session waiting after that; the time limit of the job
+  # then ends it, with the stacks in its log.
+  PYTEST_HANG_OPTS: >-
+    -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true --max-worker-restart=0
+
 jobs:
   # The private development repository (aviezerl/pymisha) runs its tests on the lab's own runners,
   # not on GitHub's, whose minutes are metered for a private repository: user tgseq, one SGE job of
@@ -20,7 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        # the oldest and newest supported Python, and 3.12 for the optional torch and Zarr tests
+        python-version: ["3.10", "3.12", "3.14"]
 
     steps:
       - name: Checkout
@@ -51,7 +60,7 @@ jobs:
         run: python -m mypy pymisha/
 
       - name: Run tests
-        run: pytest tests/ -q --override-ini="addopts=" -n auto --dist loadscope -p no:cacheprovider
+        run: pytest tests/ -q --override-ini="addopts=" -n auto --dist loadscope -p no:cacheprovider $PYTEST_HANG_OPTS
 
       - name: Run doctests
         run: pytest pymisha/ -q --doctest-modules -p no:cacheprovider
@@ -59,10 +68,11 @@ jobs:
   test-linux:
     if: github.repository == 'tanaylab/pymisha'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout
@@ -96,7 +106,7 @@ jobs:
         run: python -m mypy pymisha/
 
       - name: Run tests
-        run: pytest tests/ -x -q --override-ini="addopts=" -n auto --dist loadscope --cov=pymisha --cov-report=term-missing
+        run: pytest tests/ -x -q --override-ini="addopts=" -n auto --dist loadscope --cov=pymisha --cov-report=term-missing $PYTEST_HANG_OPTS
 
       # The package's docstring examples; `pytest tests/` never collects them.
       - name: Run doctests
@@ -112,6 +122,7 @@ jobs:
     # Blind spot worth knowing: it does NOT catch Darwin-only gaps such as
     # drand48 needing <stdlib.h>, which glibc still supplies transitively.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
 
@@ -165,7 +176,7 @@ jobs:
       - name: Run tests
         env:
           PYTHONPATH: "."
-        run: pytest tests/ -q --override-ini="addopts=" --tb=line -n auto --dist loadscope -p no:cacheprovider
+        run: pytest tests/ -q --override-ini="addopts=" --tb=line -n auto --dist loadscope -p no:cacheprovider -o faulthandler_timeout=600
 
       - name: Collect C++ coverage
         run: |
@@ -177,6 +188,8 @@ jobs:
   cpp-coverage:
     runs-on: ubuntu-latest
     if: github.repository == 'tanaylab/pymisha' && github.event_name == 'pull_request'
+    # one process and an unoptimized build: 41 minutes for v0.37.0, longer since
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -196,10 +209,12 @@ jobs:
       - name: Build with coverage instrumentation
         run: PYMISHA_COVERAGE=1 python setup.py build_ext --inplace
 
+      # The stacks of a test that takes 10 minutes are printed, but it goes on: groups of 72
+      # tests have taken 11 to 18 minutes here, perhaps by one slow test.
       - name: Run tests
         env:
           PYTHONPATH: "."
-        run: pytest tests/ -x -q --override-ini="addopts=" --tb=line
+        run: pytest tests/ -x -q --override-ini="addopts=" --tb=line -o faulthandler_timeout=600
 
       - name: Collect C++ coverage
         run: |
@@ -218,6 +233,7 @@ jobs:
     # Only run macOS on PRs and main pushes, not dev pushes
     if: github.ref != 'refs/heads/dev'
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -241,4 +257,4 @@ jobs:
         run: ruff check pymisha/
 
       - name: Run tests
-        run: pytest tests/ -q --override-ini="addopts=" -n auto --dist loadscope
+        run: pytest tests/ -q --override-ini="addopts=" -n auto --dist loadscope $PYTEST_HANG_OPTS

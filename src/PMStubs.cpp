@@ -1,6 +1,7 @@
 // Stub implementations for pymisha functions
 // These will be replaced with full implementations as the project progresses
 
+#include "CpuCount.h"
 #include "pymisha.h"
 #include "PMDataFrame.h"
 #include "PMDirectAccumulator.h"
@@ -31,6 +32,7 @@
 #include "PMTrackExpression2DVars.h"
 #include "pmutils.h"
 #include <new>
+#include <numeric>
 #include <tuple>
 #include <vector>
 #include <string>
@@ -1269,7 +1271,7 @@ std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &
     if (!g_pymisha->multitasking_avail() || intervals.empty())
         return kids;
 
-    const int64_t num_cores = std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
+    const int64_t num_cores = process_cpu_count();
     const int max_kids = (int)std::min<int64_t>(std::min<int64_t>(2 * num_cores, g_pymisha->max_processes()), MAX_KIDS);
     if (max_kids < 2)
         return kids;
@@ -1334,17 +1336,52 @@ std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &
 }
 
 // See PMMultitask.h
+bool kids_can_hold_tracks(const std::vector<std::vector<SplitInterval>> &plan,
+                          const std::vector<const PMTrackExpressionVars *> &vars, int64_t iterator_policy)
+{
+    const uint64_t budget = g_pymisha->memory_budget();
+    if (!budget)
+        return true;
+    std::unordered_map<int, uint64_t> of_chrom;
+    uint64_t total = 0;
+    for (const auto &kid : plan) {
+        uint64_t most = 0;
+        int last_chromid = -1;
+        for (const SplitInterval &si : kid) {
+            const int chromid = si.interval.chromid;
+            if (chromid == last_chromid)
+                continue;
+            last_chromid = chromid;
+            auto it = of_chrom.find(chromid);
+            if (it == of_chrom.end()) {
+                uint64_t bytes = 0;
+                for (const PMTrackExpressionVars *v : vars)
+                    bytes += v->track_memory(chromid, !iterator_policy);
+                it = of_chrom.emplace(chromid, bytes).first;
+            }
+            most = std::max(most, it->second);
+        }
+        total += most;
+    }
+    return total <= budget * 15 / 100;
+}
+
+// See PMMultitask.h
 std::vector<std::vector<SplitInterval>> plan_scan_kids(const char *func, const PMTrackExprScanner &scanner,
                                                        const std::vector<GInterval> &intervals, int64_t range_split_bin,
                                                        int64_t iterator_policy, bool split_by_bp)
 {
     std::vector<std::vector<SplitInterval>> plan = plan_kids(intervals, range_split_bin, iterator_policy, split_by_bp);
-    if (plan.empty() || scanner.kid_can_scan())
+    const bool can_scan = scanner.kid_can_scan();
+    if (plan.empty() || (can_scan && kids_can_hold_tracks(plan, {&scanner.get_expr_vars()}, iterator_policy)))
         return plan;
 
     if (PyObject *shared = PyImport_ImportModule("pymisha._shared")) {
         PyObject *res = PyObject_CallMethod(shared, "_log_one_process", "ssn", func,
-                                            scanner.python_scan_reason().c_str(), (Py_ssize_t)plan.size());
+                                            can_scan ? "the memory limit of the job does not hold the parts of the "
+                                                       "sparse or array tracks that the processes read"
+                                                     : scanner.python_scan_reason().c_str(),
+                                            (Py_ssize_t)plan.size());
         Py_XDECREF(res);
         Py_DECREF(shared);
     }
@@ -1366,6 +1403,20 @@ static uint64_t estimate_fixed_bins(const std::vector<GInterval> &intervals, int
             bins += (uint64_t)(end_bin - start_bin);
     }
     return bins;
+}
+
+// The most iterator intervals a scan of intervals can give: the bins of a fixed-bin iterator, the
+// intervals themselves (iterator_policy -1), or an interval per bp for a track's own intervals
+static uint64_t max_iterator_intervals(const std::vector<GInterval> &intervals, int64_t iterator_policy)
+{
+    if (iterator_policy > 0)
+        return estimate_fixed_bins(intervals, iterator_policy);
+    if (iterator_policy < 0)
+        return intervals.size();
+    uint64_t bps = 0;
+    for (const GInterval &interval : intervals)
+        bps += interval.end - interval.start;
+    return bps;
 }
 
 // The scope's row (1-based) of the current interval of a kid's scan, from its intervals' rows
@@ -1428,7 +1479,8 @@ long parse_iterator_policy(PyObject *py_iterator, long default_policy, const cha
             if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '.'))
                 verror("Invalid interval name %s. Only alphanumeric characters and _ are allowed in the name.", name);
         }
-        verror("Invalid iterator: %s is neither a name of a track nor a name of an intervals set", name);
+        verror("%s", with_unlisted_hint(std::string("Invalid iterator: ") + name +
+                                        " is neither a name of a track nor a name of an intervals set", {name}).c_str());
     }
 
     if (PyLong_Check(py_iterator)) {
@@ -1481,6 +1533,7 @@ static void run_extract_direct(PMDirectAccumulator &acc,
     scanner.start(intervals);
 
     uint64_t est_size = scanner.get_iterator()->size();
+    g_pymisha->verify_memory(est_size);     // the rows, where the iterator knows their number
     acc.init(est_size, colnames);
 
     // The scanner's evaluated rows, a batch at a time
@@ -1576,6 +1629,15 @@ static void run_extract_into(PMTrackExprScanner &scanner, size_t num_exprs, cons
         check_interrupt();
         scanner.skip_batch();
     }
+}
+
+// What a row of gextract takes at the peak of the call, for PyMisha::set_record_bytes(). Measured
+// (cgroup v2 memory.current of jobs of 5M to 33M rows, one process and 4, pandas 3): 128 bytes
+// with 1 expression, 176 with 4, 369 with 16; the peak is the data frame being made of the
+// columns, in the calling process.
+static inline uint64_t extract_row_bytes(size_t num_exprs)
+{
+    return 114 + 16 * num_exprs;
 }
 
 // The result size of a kid of gextract: a row is start, end, intervalID, the values, chromid
@@ -1874,6 +1936,7 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
                               scanner.get_expr_vars().has_motif_vars());
 
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, extract_kid_row_size(exprs.size()))) {
+            g_pymisha->set_record_bytes("gextract", extract_row_bytes(exprs.size()));
             run_extract_kids(acc, scanner, exprs.size(), colnames, plan, get_progress_cb(py_config));
         } else {
             PyObject *progress_cb = get_progress_cb(py_config);
@@ -1887,6 +1950,7 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
                 run_extract_into(scanner, exprs.size(), intervals, py_sink);
                 Py_RETURN_TRUE;
             }
+            g_pymisha->set_record_bytes("gextract", extract_row_bytes(exprs.size()));
             run_extract_direct(acc, scanner, exprs.size(), colnames, intervals);
         }
 
@@ -1931,6 +1995,9 @@ PyObject *pm_implicit_iterator(PyObject *self, PyObject *args)
             exprs.push_back(PyUnicode_AsUTF8(item));
         }
         PMTrackExprScanner scanner;
+        // the expressions are not evaluated here: the caller evaluates them with its variables
+        // (vars=), which the scan does not see
+        scanner.set_check_names(false);
         scanner.prepare(exprs, PMTrackExprScanner::REAL_T, 0, py_vtracks == Py_None ? NULL : py_vtracks);
         std::string path;
         int64_t r = scanner.implicit_iterator(path);
@@ -1986,7 +2053,10 @@ PyObject *pm_iterate(PyObject *self, PyObject *args)
         std::vector<GInterval> out_intervals;
         std::vector<uint64_t> out_interval_ids;
 
+        // measured: 94 bytes at 5M to 17M intervals
+        g_pymisha->set_record_bytes("giterator_intervals", 96, "intervals");
         uint64_t est_size = itr->size();
+        g_pymisha->verify_memory(est_size);
         if (est_size > 0) {
             out_intervals.reserve(est_size);
             out_interval_ids.reserve(est_size);
@@ -2072,6 +2142,9 @@ PyObject *pm_screen(PyObject *self, PyObject *args)
         // R misha splits ranges with an explicit iterator; a kid's scan does not call into Python
         std::vector<std::vector<SplitInterval>> plan;
         plan = plan_scan_kids("gscreen", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
+        // measured at 9M to 33M intervals: 104 bytes in one process, 124 in 4, where the shared
+        // memory is held while the data frame is made; a str object per row is half of it
+        g_pymisha->set_record_bytes("gscreen", plan.empty() ? 106 : 126, "intervals", true, true);
 
         // a record: start, end, chromid
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, 2 * sizeof(int64_t) + sizeof(int32_t))) {
@@ -2482,7 +2555,7 @@ static bool calc_quantiles(StreamPercentiler<double> &sp, std::vector<Percentile
             double w = idx - (double)i1;
             size_t pos1 = std::lower_bound(targets.begin(), targets.end(), i1) - targets.begin();
             size_t pos2 = std::lower_bound(targets.begin(), targets.end(), i2) - targets.begin();
-            quantiles[p.index] = values_at_targets[pos1] * (1.0 - w) + values_at_targets[pos2] * w;
+            quantiles[p.index] = quantile_interpolate(values_at_targets[pos1], values_at_targets[pos2], w);
             p.estimation = false;
         }
         return false;
@@ -2542,11 +2615,25 @@ static void fill_stream_percentiler(PMTrackExprScanner &scanner, const std::vect
     }
 }
 
+// The warning of quantiles computed from a sample; by_memory: it was the memory limit of the job, not
+// CONFIG['max_data_size'], that did not let all the values be held
+static void warn_sampled(bool by_memory)
+{
+    PyErr_WarnEx(PyExc_RuntimeWarning,
+                 by_memory ? "The memory limit of the job does not hold all the values; quantiles are approximate. "
+                             "Run in a job with more memory for exact ones."
+                           : "Data size exceeds the limit; quantiles are approximate. "
+                             "Adjust CONFIG['max_data_size'] to increase the limit.",
+                 1);
+}
+
 // The quantiles of the expression of scanner (prepared) over each of intervals
+// max_values: the most values of an interval held; more are sampled
 static bool compute_interval_quantiles(PMTrackExprScanner &scanner,
                                         const std::vector<GInterval> &intervals,
                                         std::vector<Percentile> &percentiles,
-                                        std::vector<double> &quantiles)
+                                        std::vector<double> &quantiles,
+                                        uint64_t max_values)
 {
     const size_t num_intervals = intervals.size();
     const size_t num_percentiles = percentiles.size();
@@ -2557,7 +2644,7 @@ static bool compute_interval_quantiles(PMTrackExprScanner &scanner,
 
     scanner.start(intervals);
 
-    StreamPercentiler<double> sp(g_pymisha->max_data_size(), 0, 0);
+    StreamPercentiler<double> sp(max_values, PyMisha::QUANTILE_EDGE_DATA_SIZE, PyMisha::QUANTILE_EDGE_DATA_SIZE);
     std::vector<double> interval_quantiles(num_percentiles, std::numeric_limits<double>::quiet_NaN());
     uint64_t cur_interval_id = 0;
     bool estimated_any = false;
@@ -2689,99 +2776,163 @@ PyObject *pm_quantiles(PyObject *self, PyObject *args)
         std::vector<std::vector<SplitInterval>> plan;
         if (!intervals.empty())
             plan = plan_scan_kids("gquantiles", scanner, intervals, 0, iterator_policy);
+
+        // Under a memory limit, the values the scope can give, where a dense track gives the bins
+        // (0: not known), and the values one process and all the kids can hold: 8 bytes each in the
+        // process that computes the quantiles (the vector is reserved, so that it does not grow),
+        // and 8 in the shared memory. The values that fit in one process only are read in one.
+        // Measured: 16 bytes a value with 4 processes.
+        const bool budget = g_pymisha->memory_budget() != 0;
+        uint64_t most_values = 0;
+        uint64_t one_cap = g_pymisha->max_data_size();
+        if (budget && !intervals.empty()) {
+            std::string path;
+            const int64_t policy = iterator_policy ? iterator_policy : scanner.implicit_iterator(path);
+            most_values = max_iterator_intervals(intervals, policy);
+            one_cap = g_pymisha->max_sample_size(sizeof(double));
+            if (!plan.empty() && most_values > g_pymisha->max_sample_size(2 * sizeof(double)) && most_values <= one_cap)
+                plan.clear();
+        }
         const int num_kids = plan.size();
 
-        // Each kid's sample is a fixed-size block of the shared memory: max_data_size / num_kids
-        // values, or no more than the iterator's bins (as R misha)
-        uint64_t kid_sampling_buf_size = 0;
+        // Each kid hands over its values, up to max_data_size of them, so that values are sampled
+        // only when all the kids' together exceed max_data_size, as in one process (R misha gives
+        // each kid max_data_size / num_kids). Where the values may take more than ram_shm_size(),
+        // a kid hands over at most its share of that.
+        const uint64_t max_data_size = g_pymisha->max_data_size();
+        const uint64_t edge_size = PyMisha::QUANTILE_EDGE_DATA_SIZE;
+        uint64_t kid_buf_size = max_data_size;
+        uint64_t max_values = 0;
+        // A kid's result: the sizes of its stream, sample, lowest and highest values, the lowest and
+        // the highest values, and its sample
+        const uint64_t header_size = 4 * sizeof(uint64_t) + 2 * edge_size * sizeof(double);
         if (num_kids) {
-            kid_sampling_buf_size = PyMisha::kid_buf_size(num_kids, sizeof(double));
-            const uint64_t estimated_bins = estimate_fixed_bins(intervals, iterator_policy);
-            if (estimated_bins && estimated_bins < kid_sampling_buf_size)
-                kid_sampling_buf_size = estimated_bins;
+            max_values = max_iterator_intervals(intervals, iterator_policy);
+            uint64_t ram_bytes = PyMisha::ram_shm_size();
+            // Under a cgroup's memory limit, which kills the process that exceeds it, the kids'
+            // values, their copy in the shared memory and its fixed-size part fit together
+            if (g_pymisha->memory_limit()) {
+                const uint64_t fixed = num_kids * (header_size + 2 * sizeof(double));
+                ram_bytes = ram_bytes > fixed ? (ram_bytes - fixed) / (budget ? 1 : 2) : 0;
+                if (budget) {
+                    max_values = most_values;
+                    ram_bytes = std::min(ram_bytes, g_pymisha->memory_budget() > fixed ?
+                                                        (g_pymisha->memory_budget() - fixed) / 2 : 0);
+                }
+            }
+            const uint64_t ram_values = ram_bytes / sizeof(double);
+            if (max_values > ram_values)
+                kid_buf_size = std::max(std::min(kid_buf_size, ram_values / num_kids), (uint64_t)1);
+            if (kid_buf_size < max_values / num_kids)
+                max_values = kid_buf_size * num_kids;
         }
 
         if (num_kids &&
-            PyMisha::prepare4multitasking(num_kids, 2 * sizeof(uint64_t) + kid_sampling_buf_size * sizeof(double), 0)) {
+            PyMisha::prepare4multitasking(num_kids, header_size, sizeof(double), max_values + 1, num_kids)) {
             fork_kids(plan, get_progress_cb(py_config),
                       [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &) {
-                StreamPercentiler<double> sp(kid_sampling_buf_size, 0, 0);
+                StreamPercentiler<double> sp(kid_buf_size, edge_size, edge_size);
+                if (budget)
+                    sp.samples_mutable().reserve(std::min(kid_buf_size, max_iterator_intervals(sub, iterator_policy)));
                 fill_stream_percentiler(scanner, sub, sp);
-                uint64_t header[2] = {sp.stream_size(), sp.samples().size()};
-                char *res = (char *)PyMisha::allocate_res(0);
-                memcpy(res, header, sizeof(header));
-                if (header[1])
-                    memcpy(res + sizeof(header), sp.samples().data(), header[1] * sizeof(double));
+                const uint64_t sizes[4] = {sp.stream_size(), sp.samples().size(), sp.lowest_vals().size(),
+                                           sp.highest_vals().size()};
+                char *res = (char *)PyMisha::allocate_res(sizes[1]);
+                double *vals = (double *)(res + sizeof(sizes));
+                memcpy(res, sizes, sizeof(sizes));
+                std::copy(sp.lowest_vals().begin(), sp.lowest_vals().end(), vals);
+                std::copy(sp.highest_vals().begin(), sp.highest_vals().end(), vals + edge_size);
+                std::copy(sp.samples().begin(), sp.samples().end(), vals + 2 * edge_size);
             });
 
-            double min_sampling_rate = 1.0;
-            uint64_t total_stream_size = 0;
-            std::vector<std::vector<double>> kid_samples;
-            std::vector<uint64_t> kid_stream_sizes;
-            std::vector<uint64_t> kid_sample_sizes;
-            kid_samples.reserve(num_kids);
-            kid_stream_sizes.reserve(num_kids);
-            kid_sample_sizes.reserve(num_kids);
-
+            struct KidValues {
+                uint64_t stream_size, num_samples, num_lowest, num_highest;
+                double *lowest, *highest, *samples;
+            };
+            std::vector<KidValues> kids(num_kids);
+            uint64_t stream_size = 0;
+            uint64_t num_samples = 0;
+            double sampling_rate = 1;
             for (int kid = 0; kid < num_kids; ++kid) {
-                const char *res = (const char *)PyMisha::get_kid_res(kid);
-                uint64_t header[2];
-                memcpy(header, res, sizeof(header));
-                std::vector<double> samples(header[1]);
-                if (header[1])
-                    memcpy(samples.data(), res + sizeof(header), header[1] * sizeof(double));
-
-                if (header[0] > 0) {
-                    double rate = header[1] / (double)header[0];
-                    min_sampling_rate = std::min(min_sampling_rate, rate);
-                    total_stream_size += header[0];
-                }
-                kid_stream_sizes.push_back(header[0]);
-                kid_sample_sizes.push_back(header[1]);
-                kid_samples.push_back(std::move(samples));
+                KidValues &kv = kids[kid];
+                char *res = (char *)PyMisha::get_kid_res(kid);
+                memcpy(&kv, res, 4 * sizeof(uint64_t));
+                kv.lowest = (double *)(res + 4 * sizeof(uint64_t));
+                kv.highest = kv.lowest + edge_size;
+                kv.samples = kv.highest + edge_size;
+                stream_size += kv.stream_size;
+                num_samples += kv.num_samples;
+                if (kv.stream_size)
+                    sampling_rate = std::min(sampling_rate, kv.num_samples / (double)kv.stream_size);
             }
+            // more values than one process holds: thinned to as many
+            if (stream_size > max_data_size)
+                sampling_rate = std::min(sampling_rate, max_data_size / (double)stream_size);
 
-            std::vector<double> merged_samples;
-            uint64_t num_kid_samples = 0;
-            for (uint64_t kid_sample_size : kid_sample_sizes)
-                num_kid_samples += kid_sample_size;
-            merged_samples.reserve(std::min(g_pymisha->max_data_size(), num_kid_samples));
+            std::vector<double> samples, lowest_vals, highest_vals;
+            if (sampling_rate >= 1) {
+                samples.reserve(num_samples);
+                for (const KidValues &kv : kids)
+                    samples.insert(samples.end(), kv.samples, kv.samples + kv.num_samples);
+            } else {
+                samples.reserve((uint64_t)(stream_size * sampling_rate * 1.05) + 16);
+                for (const KidValues &kv : kids) {
+                    if (!kv.stream_size)
+                        continue;
+                    const double ratio = sampling_rate * kv.stream_size / kv.num_samples;
+                    if (ratio >= 1)
+                        samples.insert(samples.end(), kv.samples, kv.samples + kv.num_samples);
+                    else {
+                        for (uint64_t i = 0; i < kv.num_samples; ++i) {
+                            if (pm::pm_rnd_func() < ratio)
+                                samples.push_back(kv.samples[i]);
+                        }
+                    }
 
-            for (int kid = 0; kid < num_kids; ++kid) {
-                const auto &samples = kid_samples[kid];
-                if (samples.empty() || kid_stream_sizes[kid] == 0) {
-                    continue;
-                }
-
-                if (min_sampling_rate >= 1.0) {
-                    merged_samples.insert(merged_samples.end(), samples.begin(), samples.end());
-                    continue;
-                }
-
-                double kid_rate = kid_sample_sizes[kid] / (double)kid_stream_sizes[kid];
-                double sampling_ratio = kid_rate > 0 ? (min_sampling_rate / kid_rate) : 0.0;
-                for (double sample : samples) {
-                    if (pm::pm_rnd_func() < sampling_ratio) {
-                        merged_samples.push_back(sample);
+                    // a kid that did not sample has all its values in its sample
+                    if (kv.num_lowest)
+                        lowest_vals.insert(lowest_vals.end(), kv.lowest, kv.lowest + kv.num_lowest);
+                    else {
+                        const uint64_t n = std::min(edge_size, kv.num_samples);
+                        if (n < kv.num_samples)
+                            std::nth_element(kv.samples, kv.samples + n, kv.samples + kv.num_samples);
+                        lowest_vals.insert(lowest_vals.end(), kv.samples, kv.samples + n);
+                    }
+                    if (kv.num_highest)
+                        highest_vals.insert(highest_vals.end(), kv.highest, kv.highest + kv.num_highest);
+                    else {
+                        const uint64_t n = std::min(edge_size, kv.num_samples);
+                        if (n < kv.num_samples)
+                            std::nth_element(kv.samples, kv.samples + n, kv.samples + kv.num_samples,
+                                             std::greater<double>());
+                        highest_vals.insert(highest_vals.end(), kv.samples, kv.samples + n);
                     }
                 }
+                if (samples.empty())    // max_data_size of a few values
+                    samples.push_back(std::find_if(kids.begin(), kids.end(), [](const KidValues &kv) {
+                        return kv.num_samples > 0;
+                    })->samples[0]);
+
+                // the lowest and the highest values of all the kids'
+                if (lowest_vals.size() > edge_size) {
+                    std::nth_element(lowest_vals.begin(), lowest_vals.begin() + edge_size, lowest_vals.end());
+                    lowest_vals.resize(edge_size);
+                }
+                if (highest_vals.size() > edge_size) {
+                    std::nth_element(highest_vals.begin(), highest_vals.begin() + edge_size, highest_vals.end(),
+                                     std::greater<double>());
+                    highest_vals.resize(edge_size);
+                }
             }
 
+            // When nothing was sampled, calc_quantiles() selects the order statistics it needs,
+            // without a sort
             StreamPercentiler<double> sp;
-            std::vector<double> empty_low;
-            std::vector<double> empty_high;
-            // Skip the O(N log N) sort of the merged reservoir: calc_quantiles
-            // selects the needed order statistics with nth_element (exact path)
-            // and falls back to a lazy sort inside get_percentile only for the
-            // sub-sampling (approximate) case.
-            sp.init_with_swap(total_stream_size, merged_samples, empty_low, empty_high, /*do_sort=*/false);
+            const bool sampled = sampling_rate < 1;
+            sp.init_with_swap(stream_size, samples, lowest_vals, highest_vals, /*do_sort=*/sampled);
 
-            bool estimated = calc_quantiles(sp, percentiles, quantiles);
-            if (estimated || min_sampling_rate < 1.0) {
-                PyErr_WarnEx(PyExc_RuntimeWarning,
-                             "Data size exceeds the limit; quantiles are approximate. "
-                             "Adjust CONFIG['max_data_size'] to increase the limit.",
-                             1);
+            if (calc_quantiles(sp, percentiles, quantiles)) {
+                warn_sampled(kid_buf_size < max_data_size);
             }
         } else {
             if (!intervals.empty()) {
@@ -2790,16 +2941,14 @@ PyObject *pm_quantiles(PyObject *self, PyObject *args)
                     scanner.set_progress_callback(progress_cb);
                     scanner.report_progress(false);
                 }
-                uint64_t sampling_buf_size = g_pymisha->max_data_size();
-                StreamPercentiler<double> sp(sampling_buf_size, 0, 0);
+                StreamPercentiler<double> sp(one_cap, edge_size, edge_size);
+                if (budget)
+                    sp.samples_mutable().reserve(std::min(one_cap, most_values));
                 fill_stream_percentiler(scanner, intervals, sp);
 
                 bool estimated = calc_quantiles(sp, percentiles, quantiles);
                 if (estimated) {
-                    PyErr_WarnEx(PyExc_RuntimeWarning,
-                                 "Data size exceeds the limit; quantiles are approximate. "
-                                 "Adjust CONFIG['max_data_size'] to increase the limit.",
-                                 1);
+                    warn_sampled(one_cap < max_data_size);
                 }
             }
         }
@@ -2848,6 +2997,9 @@ PyObject *pm_intervals_summary(PyObject *self, PyObject *args)
         std::vector<GInterval> intervals;
         convert_py_intervals(py_intervals, intervals);
 
+        // measured: 319 to 342 bytes an interval at 2M to 9M, of which 56 (the intervals as Python
+        // objects) are held when the call starts here
+        g_pymisha->set_record_bytes("gintervals_summary", 284, "rows", true, true);
         g_pymisha->verify_max_data_size(intervals.size(), "Result");
 
         // In one process, as R misha's gintervals.summary
@@ -2971,6 +3123,9 @@ PyObject *pm_intervals_quantiles(PyObject *self, PyObject *args)
         std::vector<GInterval> intervals;
         convert_py_intervals(py_intervals, intervals);
 
+        // measured for 3 percentiles: 224 to 254 bytes an interval in one process at 2M to 9M, 260 to
+        // 280 in 4, of which 56 are held when the call starts here
+        g_pymisha->set_record_bytes("gintervals_quantiles", 128 + 32 * n, "rows", true, true);
         g_pymisha->verify_max_data_size(intervals.size(), "Result");
 
         std::vector<double> quantiles;
@@ -2989,7 +3144,8 @@ PyObject *pm_intervals_quantiles(PyObject *self, PyObject *args)
             fork_kids(plan, get_progress_cb(py_config),
                       [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &) {
                 std::vector<double> kid_quantiles;
-                uint64_t estimated = compute_interval_quantiles(scanner, sub, percentiles, kid_quantiles);
+                uint64_t estimated = compute_interval_quantiles(scanner, sub, percentiles, kid_quantiles,
+                                                                g_pymisha->max_sample_size(16, plan.size()));
                 char *res = (char *)PyMisha::allocate_res(sub.size());
                 memcpy(res, &estimated, sizeof(estimated));
                 if (!kid_quantiles.empty())
@@ -3012,14 +3168,13 @@ PyObject *pm_intervals_quantiles(PyObject *self, PyObject *args)
                 scanner.set_progress_callback(progress_cb);
                 scanner.report_progress(false);
             }
-            estimated_any = compute_interval_quantiles(scanner, intervals, percentiles, quantiles);
+            // 16 bytes a value: 8, and as much again when the vector of the values grows
+            estimated_any = compute_interval_quantiles(scanner, intervals, percentiles, quantiles,
+                                                       g_pymisha->max_sample_size(16));
         }
 
         if (estimated_any) {
-            PyErr_WarnEx(PyExc_RuntimeWarning,
-                         "Data size exceeds the limit; quantiles are approximate. "
-                         "Adjust CONFIG['max_data_size'] to increase the limit.",
-                         1);
+            warn_sampled(g_pymisha->max_sample_size(16, std::max<size_t>(plan.size(), 1)) < g_pymisha->max_data_size());
         }
 
         PMDataFrame df(intervals.size(), 3 + n, "intervals");
@@ -3192,6 +3347,42 @@ PyObject *pm_tracks_refresh(PyObject *self, PyObject *args)
     }
 }
 
+// The sentence an error about the given names, which are not tracks of this session, ends with
+// when some of them are tracks on disk that the session does not list (PMDb::unlisted_hint); ""
+// otherwise. pm_unlisted_hint(names) -> str. Only looks; lists nothing.
+PyObject *pm_unlisted_hint(PyObject *self, PyObject *args)
+{
+    try {
+        PyObject *py_names = nullptr;
+        if (!PyArg_ParseTuple(args, "O", &py_names)) {
+            verror("Invalid arguments to pm_unlisted_hint");
+        }
+        PMPY seq(PySequence_Fast(py_names, "names must be a sequence of strings"), true);
+        if (!seq) {
+            verror("names must be a sequence of strings");
+        }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE((PyObject *)seq);
+        PyObject **items = PySequence_Fast_ITEMS((PyObject *)seq);
+        std::vector<std::string> names;
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            const char *name = PyUnicode_Check(items[i]) ? PyUnicode_AsUTF8(items[i]) : nullptr;
+            if (!name) {
+                PyErr_Clear();
+                verror("names must be a sequence of strings");
+            }
+            names.push_back(name);
+        }
+        const std::string hint = g_pmdb ? g_pmdb->unlisted_hint(names) : std::string();
+        return PyUnicode_FromString(hint.c_str());
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return NULL;
+    }
+}
+
 // Get track information. pm_track_info(track, validate=False); with validate, the index of an
 // indexed track is loaded from its file first, as R's gtrack.info(validate = TRUE).
 PyObject *pm_track_info(PyObject *self, PyObject *args)
@@ -3201,7 +3392,10 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
 
         const char *track_name = NULL;
         int validate = 0;
-        if (!PyArg_ParseTuple(args, "s|p", &track_name, &validate)) {
+        // brief: the type, dimensions, format and bin size only, without the size of the files (a
+        // stat of each) and the path of the attributes
+        int brief = 0;
+        if (!PyArg_ParseTuple(args, "s|pp", &track_name, &validate, &brief)) {
             verror("Invalid arguments to pm_track_info");
         }
 
@@ -3211,7 +3405,7 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
 
         // Check track exists
         if (!g_pmdb->track_exists(track_name)) {
-            verror("Track '%s' does not exist", track_name);
+            verror("%s", with_unlisted_hint(std::string("Track '") + track_name + "' does not exist", {track_name}).c_str());
         }
 
         std::string track_path = g_pmdb->track_path(track_name);
@@ -3270,10 +3464,10 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
         bool is_indexed = (stat(idx_path.c_str(), &st) == 0);
 
         if (is_indexed) {
-            if (stat(idx_path.c_str(), &st) == 0) {
+            if (!brief && stat(idx_path.c_str(), &st) == 0) {
                 total_size += st.st_size;
             }
-            if (stat(dat_path.c_str(), &st) == 0) {
+            if (!brief && stat(dat_path.c_str(), &st) == 0) {
                 total_size += st.st_size;
             }
         } else {
@@ -3281,12 +3475,15 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
             // gtrackinfo). The files read are checked as the readers check them (a conflict, a
             // symlink to a file that cannot be reached); a symlink that cannot be reached and is
             // not read is passed over, and any other file that cannot be stat'ed stops (gtrack_copy
-            // relies on that before it sets an existing destination aside).
+            // relies on that before it sets an existing destination aside). Brief: the conflict
+            // only.
             if (GenomeTrack::is_1d(track_type))
                 files.chromids();
             else
                 files.chrom_pairs();
             for (const GenomeTrack::ChromFiles::File &file : files.files()) {
+                if (brief)
+                    break;
                 std::string full_path = track_path + "/" + file.name;
                 if (stat(full_path.c_str(), &st)) {
                     if (file.link)
@@ -3298,8 +3495,10 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
             }
         }
 
-        PMPY py_size(PyLong_FromUnsignedLongLong(total_size), true);
-        PyDict_SetItemString(result, "size_in_bytes", py_size);
+        if (!brief) {
+            PMPY py_size(PyLong_FromUnsignedLongLong(total_size), true);
+            PyDict_SetItemString(result, "size_in_bytes", py_size);
+        }
 
         PMPY py_format(PyUnicode_FromString(is_indexed ? "indexed" : "per-chromosome"), true);
         PyDict_SetItemString(result, "format", py_format);
@@ -3327,7 +3526,7 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
         // Load attributes from YAML if available
         std::string yaml_path = track_path + "/.attributes.yaml";
         struct stat yaml_stat;
-        if (stat(yaml_path.c_str(), &yaml_stat) == 0) {
+        if (!brief && stat(yaml_path.c_str(), &yaml_stat) == 0) {
             // We'll add YAML parsing later or load via Python
             // For now, just store the path
             PMPY py_attrs_path(PyUnicode_FromString(yaml_path.c_str()), true);
@@ -3360,7 +3559,7 @@ PyObject *pm_track_dimensions(PyObject *self, PyObject *args)
         if (!g_pmdb || !g_pmdb->is_initialized())
             verror("Database not initialized. Call gdb_init() first.");
         if (!g_pmdb->track_exists(track_name))
-            verror("Track '%s' does not exist", track_name);
+            verror("%s", with_unlisted_hint(std::string("Track '") + track_name + "' does not exist", {track_name}).c_str());
 
         std::string track_path = g_pmdb->track_path(track_name);
         long dims = GenomeTrack::is_1d(GenomeTrack::get_type(g_pmdb->chrom_files(track_path), false)) ? 1 : 2;
@@ -3675,6 +3874,41 @@ static void convert_py_intervals_with_strand(PyObject *py_intervals,
     }
 }
 
+// Reads the sequences of the intervals, in the order given, and stores that of intervals[i] as item
+// ids[i] of the list (item i without ids)
+static void read_seqs(const std::vector<GInterval> &intervals, const std::vector<size_t> &ids, PyObject *result)
+{
+    GenomeSeqFetch seqfetch;
+    seqfetch.set_seqdir(g_pmdb->groot() + "/seq");
+    const GenomeChromKey &chromkey = g_pmdb->chromkey();
+    std::vector<char> seq_buf;
+
+    // The reads of the intervals are asked for ahead (ReadAhead.h) a part at a time, of about
+    // ReadAhead::buffer_bytes() of sequence: part_end is the end of the part asked for last
+    const bool read_ahead = ReadAhead::enabled();
+    const uint64_t part_bytes = ReadAhead::buffer_bytes();
+    size_t part_end = 0;
+
+    for (size_t i = 0; i < intervals.size(); ++i) {
+        if (read_ahead && i == part_end) {
+            uint64_t bytes = 0;
+            for (part_end = i; part_end < intervals.size() && (part_end == i || bytes < part_bytes); ++part_end)
+                bytes += (uint64_t)std::max<int64_t>(0, intervals[part_end].end - intervals[part_end].start);
+            uint64_t budget = part_bytes;
+            seqfetch.ask_read_ahead(&intervals[i], part_end - i, chromkey, budget);
+        }
+        seqfetch.read_interval(intervals[i], chromkey, seq_buf);
+
+        // One character per byte (Latin-1): a byte above 127 in a .seq file
+        // comes back as it is, as R returns it, and the length stays end - start.
+        PyObject *py_seq = PyUnicode_DecodeLatin1(seq_buf.data(), seq_buf.size(), NULL);
+        if (!py_seq)
+            verror("Failed to create sequence string");
+        // steals the reference
+        PyList_SetItem(result, ids.empty() ? i : ids[i], py_seq);
+    }
+}
+
 // Extract DNA sequences for intervals
 PyObject *pm_seq_extract(PyObject *self, PyObject *args)
 {
@@ -3700,11 +3934,19 @@ PyObject *pm_seq_extract(PyObject *self, PyObject *args)
             return PyList_New(0);
         }
 
-        // Set up sequence fetcher
-        GenomeSeqFetch seqfetch;
-        seqfetch.set_seqdir(g_pmdb->groot() + "/seq");
-
-        const GenomeChromKey &chromkey = g_pmdb->chromkey();
+        // A str a sequence, and the buffer the longest one is read into. Measured with sequences of 10
+        // bases: 159 to 168 bytes each at 2M to 9M, of which 56 (the intervals as Python objects) are
+        // held when the call starts here; and 1.2 a base with 100.
+        if (g_pymisha->memory_budget()) {
+            uint64_t bases = 0, longest = 0;
+            for (const GInterval &interval : intervals) {
+                const uint64_t len = std::max<int64_t>(interval.end - interval.start, 0);
+                bases += len;
+                longest = std::max(longest, len);
+            }
+            g_pymisha->set_record_bytes("gseq_extract", 105 + (bases + longest) / intervals.size(), "sequences");
+            g_pymisha->verify_memory(intervals.size());
+        }
 
         // Create result list
         PMPY result(PyList_New(intervals.size()), true);
@@ -3712,34 +3954,23 @@ PyObject *pm_seq_extract(PyObject *self, PyObject *args)
             verror("Failed to create result list");
         }
 
-        std::vector<char> seq_buf;
-
-        // The reads of the intervals are asked for ahead (ReadAhead.h) a part at a time, of about
-        // ReadAhead::buffer_bytes() of sequence: part_end is the end of the part asked for last
-        const bool read_ahead = ReadAhead::enabled();
-        const uint64_t part_bytes = ReadAhead::buffer_bytes();
-        size_t part_end = 0;
-
-        for (size_t i = 0; i < intervals.size(); ++i) {
-            if (read_ahead && i == part_end) {
-                uint64_t bytes = 0;
-                for (part_end = i; part_end < intervals.size() && (part_end == i || bytes < part_bytes); ++part_end)
-                    bytes += (uint64_t)std::max<int64_t>(0, intervals[part_end].end - intervals[part_end].start);
-                uint64_t budget = part_bytes;
-                seqfetch.ask_read_ahead(&intervals[i], part_end - i, chromkey, budget);
-            }
-            seqfetch.read_interval(intervals[i], chromkey, seq_buf);
-
-            // One character per byte (Latin-1): a byte above 127 in a .seq file
-            // comes back as it is, as R returns it, and the length stays end - start.
-            PyObject *py_seq = PyUnicode_DecodeLatin1(seq_buf.data(),
-                                                      seq_buf.size(), NULL);
-            if (!py_seq) {
-                verror("Failed to create sequence string");
-            }
-
-            // PyList_SET_ITEM steals reference, so don't decref
-            PyList_SET_ITEM((PyObject *)result, i, py_seq);
+        // The intervals are read in genome order whatever order they are given in: where a
+        // chromosome has a file of its own, the file is opened again at each change of chromosome
+        auto before = [](const GInterval &a, const GInterval &b) {
+            return a.chromid != b.chromid ? a.chromid < b.chromid : a.start < b.start;
+        };
+        if (std::is_sorted(intervals.begin(), intervals.end(), before))
+            read_seqs(intervals, {}, result);
+        else {
+            std::vector<size_t> ids(intervals.size());
+            std::iota(ids.begin(), ids.end(), (size_t)0);
+            std::stable_sort(ids.begin(), ids.end(),
+                             [&](size_t a, size_t b) { return before(intervals[a], intervals[b]); });
+            std::vector<GInterval> ordered;
+            ordered.reserve(ids.size());
+            for (size_t id : ids)
+                ordered.push_back(intervals[id]);
+            read_seqs(ordered, ids, result);
         }
 
         result.to_be_stolen();
@@ -3803,6 +4034,7 @@ static std::vector<PartitionInterval> compute_partition(
             // Emit the previous merged interval with 1-based bin index
             result.emplace_back(merged_interval.chromid, merged_interval.start,
                                 merged_interval.end, last_bin + 1);
+            g_pymisha->verify_memory(result.size());
         }
 
         // Update merged interval
@@ -3943,7 +4175,8 @@ PyObject *pm_partition(PyObject *self, PyObject *args)
             return Py_None;
         }
 
-        // In one process, as R misha's gpartition
+        // In one process, as R misha's gpartition. Measured: 71 to 78 bytes at 5M to 17M intervals.
+        g_pymisha->set_record_bytes("gpartition", 80, "intervals");
         std::vector<PartitionInterval> result =
             compute_partition(expr, intervals, bin_finder, iterator_policy, get_progress_cb(py_config));
 
@@ -4728,6 +4961,23 @@ PyObject *pm_dist(PyObject *self, PyObject *args)
         if (totalbins)
             plan = plan_scan_kids("gdist", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
 
+        // Each bin takes 8 bytes in each kid and in its part of the shared memory, and 8 in the parent's
+        // counts, their copy and the array; a break takes 16 beyond what the call already holds.
+        // Measured with 2M to 9M bins, the breaks included: 80 bytes a bin of one expression in one
+        // process, 126 in 4; 16 and 62 with two expressions, whose bins are the products of their breaks'.
+        // The bins that fit in one process only are counted in one.
+        if (g_pymisha->memory_budget() && totalbins) {
+            uint64_t num_breaks = 0;
+            for (const auto &breaks : breaks_list)
+                num_breaks += breaks.size();
+            const uint64_t one = 2 * sizeof(uint64_t) + 16 * num_breaks / totalbins;
+            const uint64_t multi = one + (2 * plan.size() + 1) * sizeof(uint64_t);
+            if (!plan.empty() && multi * totalbins > g_pymisha->memory_budget())
+                plan.clear();
+            g_pymisha->set_record_bytes("gdist", plan.empty() ? one : multi, "bins", false);
+            g_pymisha->verify_memory(totalbins);
+        }
+
         if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), totalbins * sizeof(uint64_t), 0)) {
             fork_kids(plan, get_progress_cb(py_config),
                       [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &) {
@@ -5031,6 +5281,10 @@ PyObject *pm_lookup(PyObject *self, PyObject *args)
         std::vector<std::vector<SplitInterval>> plan;
         plan = plan_scan_kids("glookup", scanner, intervals, 0, iterator_policy);
 
+        // measured: 183 to 190 bytes at 5M to 17M rows, in one process and in 4
+        g_pymisha->set_record_bytes("glookup", 188, "rows", true, true);
+        g_pymisha->verify_memory(estimate_fixed_bins(intervals, iterator_policy));
+
         // a row: start, end, intervalID, value, chromid
         if (!plan.empty() &&
             PyMisha::prepare4multitasking(plan.size(), 0, 3 * sizeof(int64_t) + sizeof(double) + sizeof(int32_t))) {
@@ -5168,9 +5422,15 @@ PyObject *pm_sample(PyObject *self, PyObject *args)
         std::vector<std::string> exprs = {expr};
         scanner.begin(exprs, PMTrackExprScanner::REAL_T, intervals, iterator_policy);
 
+        // the reservoir and the array made of it
+        g_pymisha->set_record_bytes("gsample", 2 * sizeof(double), "samples", false);
+        const uint64_t num_values = scanner.get_iterator()->size();
+        g_pymisha->verify_memory(num_values ? std::min<uint64_t>(n, num_values) : 0);
+
         // NaN values are sampled too, as R
         for (; !scanner.isend(); scanner.next()) {
             sampler.add(scanner.vdouble(0), pm::pm_rnd_func);
+            g_pymisha->verify_memory(sampler.samples().size());
             check_interrupt();
         }
 
@@ -5515,6 +5775,8 @@ static void collect_cor_spearman_exact_pairs(CorPairScanners &scanners, const st
         ++total_bins;
         if (!std::isnan(x) && !std::isnan(y)) {
             pairs.push_back({x, y});
+            // (a kid's pairs of all the expressions are in its memory)
+            g_pymisha->verify_memory(prev_records + pairs.size());
             g_pymisha->verify_max_data_size(pairs.size(), "Result");
             if (PyMisha::is_kid())
                 PyMisha::update_res_data_size(prev_records + pairs.size());
@@ -5673,8 +5935,22 @@ PyObject *pm_cor(PyObject *self, PyObject *args)
         std::vector<std::vector<SplitInterval>> plan;
         if (!intervals.empty() && kid_can_scan && method != CorMethod::SPEARMAN)
             plan = plan_kids(intervals, method == CorMethod::PEARSON && iterator_policy > 0 ? iterator_policy : 0, iterator_policy);
+        if (!plan.empty()) {
+            std::vector<const PMTrackExpressionVars *> vars;
+            for (const auto &pair : scanners)
+                for (const PMTrackExprScanner *s : {&pair->both, &pair->first, &pair->second})
+                    vars.push_back(&s->get_expr_vars());
+            if (!kids_can_hold_tracks(plan, vars, iterator_policy))
+                plan.clear();
+        }
 
-        uint64_t sample_size = g_pymisha->max_data_size();
+        // "spearman.exact" holds the pairs and, for one pair of expressions at a time, their values and
+        // ranks: measured 56 bytes a pair in one process and 72 in 4 at 2M to 9M pairs; the kids'
+        // copies and the parent's are of all the pairs of expressions. Its approximation holds three
+        // samples, 48 bytes a value while they grow, and samples from as many as fit.
+        if (method == CorMethod::SPEARMAN_EXACT)
+            g_pymisha->set_record_bytes("gcor", plan.empty() ? 58 : 32 + 42 / num_pairs, "value pairs", false);
+        uint64_t sample_size = g_pymisha->max_sample_size(50);
         if (sample_size < 1)
             sample_size = 1;
 
@@ -5840,10 +6116,10 @@ PyObject *pm_quadtree_query_stats(PyObject *self, PyObject *args)
         } else {
             if (has_band) {
                 quadtree::DiagonalBand band(band_d1, band_d2);
-                stat = quadtree::query_stats(buf, len, is_points, root_chunk_fpos,
+                stat = quadtree::query_stats({buf, len}, is_points, root_chunk_fpos,
                                              qx1, qy1, qx2, qy2, &band);
             } else {
-                stat = quadtree::query_stats(buf, len, is_points, root_chunk_fpos,
+                stat = quadtree::query_stats({buf, len}, is_points, root_chunk_fpos,
                                              qx1, qy1, qx2, qy2);
             }
         }
@@ -5913,10 +6189,10 @@ PyObject *pm_quadtree_query_objects(PyObject *self, PyObject *args)
         if (num_objs > 0) {
             if (has_band) {
                 quadtree::DiagonalBand band(band_d1, band_d2);
-                qresult = quadtree::query_objects(buf, len, is_points, root_chunk_fpos,
+                qresult = quadtree::query_objects({buf, len}, is_points, root_chunk_fpos,
                                                   qx1, qy1, qx2, qy2, &band);
             } else {
-                qresult = quadtree::query_objects(buf, len, is_points, root_chunk_fpos,
+                qresult = quadtree::query_objects({buf, len}, is_points, root_chunk_fpos,
                                                   qx1, qy1, qx2, qy2);
             }
         }
@@ -6022,11 +6298,11 @@ PyObject *pm_quadtree_query_stats_batch(PyObject *self, PyObject *args)
         } else {
             if (has_band) {
                 quadtree::DiagonalBand band_obj(band_d1, band_d2);
-                batch = quadtree::query_stats_batch(buf, len, is_points,
+                batch = quadtree::query_stats_batch({buf, len}, is_points,
                                                      root_chunk_fpos,
                                                      rects_data, n, &band_obj);
             } else {
-                batch = quadtree::query_stats_batch(buf, len, is_points,
+                batch = quadtree::query_stats_batch({buf, len}, is_points,
                                                      root_chunk_fpos,
                                                      rects_data, n);
             }
@@ -6713,6 +6989,14 @@ static bool can_split_pairs(size_t n)
     return n > 1 && !PyMisha::is_kid() && g_pymisha->multitasking_avail() && g_pymisha->max_processes() > 1;
 }
 
+// What a row of a 2D scan of num_vars tracks and virtual tracks takes at the peak of gextract.
+// Measured with a grid of 2M to 9M cells, in one process and in 4: 194 to 203 bytes with one, 200 to
+// 208 with two and three expressions.
+static uint64_t scanner_2d_row_bytes(size_t num_vars)
+{
+    return 190 + 16 * num_vars;
+}
+
 static size_t fork_scanner_2d(const PMTrackExpression2DIteratorPolicy &policy,
                               const std::vector<PMTrackExpr2DScanner::VarSpec> &vars,
                               const std::vector<GInterval2D> &scope, const quadtree::DiagonalBand *band)
@@ -6795,6 +7079,385 @@ static size_t fork_scanner_2d(const PMTrackExpression2DIteratorPolicy &policy,
     });
 }
 
+// The arguments of pm_extract_2d_scanner
+struct Scan2DArgs {
+    PMTrackExpression2DIteratorPolicy          policy{};
+    std::vector<GInterval2D>                   scope;
+    std::vector<PMTrackExpr2DScanner::VarSpec> vars;
+    PMPY                                       colnames;
+    std::unique_ptr<quadtree::DiagonalBand>    band;
+};
+
+// Fills res from them; false with a Python error set if they are invalid.
+static bool _parse_2d_scan(PyObject *policy_dict, PyObject *intervals_dict, PyObject *vars_list,
+                           PyObject *colnames_list, PyObject *band_obj, Scan2DArgs &res)
+{
+
+    // Parse the iterator policy.
+    PyObject *kind_obj = PyDict_GetItemString(policy_dict, "kind");
+    if (!kind_obj) {
+        PyErr_SetString(PyExc_RuntimeError, "iterator policy: missing 'kind'");
+        return false;
+    }
+    if (!PyUnicode_Check(kind_obj)) {
+        PyErr_SetString(PyExc_RuntimeError, "iterator policy: 'kind' must be a string");
+        return false;
+    }
+    std::string kind = PyUnicode_AsUTF8(kind_obj);
+
+    PMTrackExpression2DIteratorPolicy &policy = res.policy;
+    if (kind == "fixed_rect") {
+        PyObject *w = PyDict_GetItemString(policy_dict, "width");
+        PyObject *h = PyDict_GetItemString(policy_dict, "height");
+        if (!w || !h) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "FixedRect policy: missing width or height");
+            return false;
+        }
+        policy.kind   = PMTrackExpression2DIteratorPolicy::K_FIXED_RECT;
+        policy.width  = PyLong_AsLongLong(w);
+        policy.height = PyLong_AsLongLong(h);
+        if (PyErr_Occurred()) return false;
+    } else if (kind == "track_rects") {
+        PyObject *tn = PyDict_GetItemString(policy_dict, "track_name");
+        if (!tn) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "TrackRects policy: missing track_name");
+            return false;
+        }
+        if (!PyUnicode_Check(tn)) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "TrackRects policy: track_name must be a string");
+            return false;
+        }
+        if (!g_pmdb) {
+            PyErr_SetString(PyExc_RuntimeError, "Database not initialized");
+            return false;
+        }
+        policy.kind       = PMTrackExpression2DIteratorPolicy::K_TRACK_RECTS;
+        policy.track_name = PyUnicode_AsUTF8(tn);
+        policy.chromkey   = &g_pmdb->chromkey();
+    } else if (kind == "cartesian_grid") {
+        if (!g_pmdb) {
+            PyErr_SetString(PyExc_RuntimeError, "Database not initialized");
+            return false;
+        }
+        const GenomeChromKey &chromkey = g_pmdb->chromkey();
+
+        // Parse intervals1 (required).
+        PyObject *ivd1 = PyDict_GetItemString(policy_dict, "intervals1");
+        if (!ivd1) {
+            PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: missing 'intervals1'");
+            return false;
+        }
+        std::vector<PMTrackExpressionCartesianGridIterator::GridPoint> centers1;
+        if (_parse_1d_intervals_to_centers(ivd1, centers1) < 0)
+            return false;
+
+        // Parse expansion1 (required).
+        PyObject *exp1_obj = PyDict_GetItemString(policy_dict, "expansion1");
+        if (!exp1_obj || !PyArray_Check(exp1_obj)) {
+            PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: missing or invalid 'expansion1'");
+            return false;
+        }
+        PyArrayObject *exp1_arr = (PyArrayObject *)exp1_obj;
+        npy_intp ne1 = PyArray_DIM(exp1_arr, 0);
+        std::vector<int64_t> expansion1;
+        expansion1.reserve(static_cast<size_t>(ne1));
+        for (npy_intp i = 0; i < ne1; ++i)
+            expansion1.push_back(*(int64_t *)PyArray_GETPTR1(exp1_arr, i));
+        std::sort(expansion1.begin(), expansion1.end());
+        expansion1.erase(std::unique(expansion1.begin(), expansion1.end()), expansion1.end());
+        if (expansion1.size() < 2) {
+            PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: expansion1 must contain at least 2 unique values");
+            return false;
+        }
+
+        // Parse intervals2 (None => reuse intervals1).
+        PyObject *ivd2 = PyDict_GetItemString(policy_dict, "intervals2");
+        std::vector<PMTrackExpressionCartesianGridIterator::GridPoint> centers2;
+        if (ivd2 == nullptr || ivd2 == Py_None) {
+            centers2 = centers1;
+        } else {
+            if (_parse_1d_intervals_to_centers(ivd2, centers2) < 0)
+                return false;
+        }
+
+        // Parse expansion2 (None => reuse expansion1).
+        PyObject *exp2_obj = PyDict_GetItemString(policy_dict, "expansion2");
+        std::vector<int64_t> expansion2;
+        if (exp2_obj == nullptr || exp2_obj == Py_None) {
+            expansion2 = expansion1;
+        } else {
+            if (!PyArray_Check(exp2_obj)) {
+                PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: expansion2 must be a numpy array or None");
+                return false;
+            }
+            PyArrayObject *exp2_arr = (PyArrayObject *)exp2_obj;
+            npy_intp ne2 = PyArray_DIM(exp2_arr, 0);
+            expansion2.reserve(static_cast<size_t>(ne2));
+            for (npy_intp i = 0; i < ne2; ++i)
+                expansion2.push_back(*(int64_t *)PyArray_GETPTR1(exp2_arr, i));
+            std::sort(expansion2.begin(), expansion2.end());
+            expansion2.erase(std::unique(expansion2.begin(), expansion2.end()), expansion2.end());
+            if (expansion2.size() < 2) {
+                PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: expansion2 must contain at least 2 unique values");
+                return false;
+            }
+        }
+
+        // Parse band_idx: min_band_idx and max_band_idx (both or neither).
+        PyObject *min_bi_obj = PyDict_GetItemString(policy_dict, "min_band_idx");
+        PyObject *max_bi_obj = PyDict_GetItemString(policy_dict, "max_band_idx");
+        bool use_band_idx = false;
+        int32_t min_band_idx = 0, max_band_idx = 0;
+        bool min_bi_set = (min_bi_obj != nullptr && min_bi_obj != Py_None);
+        bool max_bi_set = (max_bi_obj != nullptr && max_bi_obj != Py_None);
+        if (min_bi_set || max_bi_set) {
+            if (!min_bi_set || !max_bi_set) {
+                PyErr_SetString(PyExc_RuntimeError,
+                                "CartesianGrid policy: both min_band_idx and max_band_idx must be provided");
+                return false;
+            }
+            // R semantics: band_idx only valid when intervals2 is None.
+            if (ivd2 != nullptr && ivd2 != Py_None) {
+                PyErr_SetString(PyExc_RuntimeError,
+                                "CartesianGrid policy: band_idx filter requires intervals2=None");
+                return false;
+            }
+            use_band_idx = true;
+            min_band_idx = static_cast<int32_t>(PyLong_AsLong(min_bi_obj));
+            max_band_idx = static_cast<int32_t>(PyLong_AsLong(max_bi_obj));
+            if (PyErr_Occurred()) return false;
+        }
+
+        // Build corrected grid points.
+        auto gp_axis0 = PMTrackExpressionCartesianGridIterator::build_grid_points(
+            centers1, expansion1, chromkey);
+        auto gp_axis1 = PMTrackExpressionCartesianGridIterator::build_grid_points(
+            centers2, expansion2, chromkey);
+
+        policy.kind             = PMTrackExpression2DIteratorPolicy::K_CARTESIAN_GRID;
+        policy.chromkey         = &chromkey;
+        policy.grid_points_axis0 = std::move(gp_axis0);
+        policy.grid_points_axis1 = std::move(gp_axis1);
+        policy.expansion0       = expansion1;
+        policy.expansion1       = expansion2;
+        policy.use_band_idx     = use_band_idx;
+        policy.min_band_idx     = min_band_idx;
+        policy.max_band_idx     = max_band_idx;
+    } else if (kind == "intervals") {
+        // Optional "intervals": the iterator intervals (a scope-like dict). Without
+        // them the scope itself is the iterator.
+        if (!g_pmdb) {
+            PyErr_SetString(PyExc_RuntimeError, "Database not initialized");
+            return false;
+        }
+        policy.kind = PMTrackExpression2DIteratorPolicy::K_INTERVALS;
+        policy.chromkey = &g_pmdb->chromkey();
+        PyObject *ivd = PyDict_GetItemString(policy_dict, "intervals");
+        if (ivd && ivd != Py_None) {
+            if (_parse_scope_dict(ivd, policy.intervals) < 0)
+                return false;
+            policy.has_intervals = true;
+        }
+    } else {
+        PyErr_SetString(PyExc_RuntimeError,
+                        ("Unknown iterator kind: " + kind).c_str());
+        return false;
+    }
+
+    // Parse scope (uses the static helper added in T6).
+    if (_parse_scope_dict(intervals_dict, res.scope) < 0) return false;
+
+    // Parse vars list.
+    // Accepted element formats:
+    //   (track: str, func: str)                                          -- no shifts
+    //   (track: str, func: str, ss1: int, es1: int, ss2: int, es2: int) -- with shifts
+    //   (..., es2: int, param: float)  -- and a parameter, the percentile of "quantile"
+    if (!PyList_Check(vars_list)) {
+        PyErr_SetString(PyExc_TypeError, "vars_list must be a list");
+        return false;
+    }
+    std::vector<PMTrackExpr2DScanner::VarSpec> &vars = res.vars;
+    Py_ssize_t nv = PyList_Size(vars_list);
+    for (Py_ssize_t i = 0; i < nv; ++i) {
+        PyObject *t = PyList_GetItem(vars_list, i);
+        if (!t || !PyTuple_Check(t)) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "vars_list element must be a tuple");
+            return false;
+        }
+        Py_ssize_t tsz = PyTuple_Size(t);
+        if (tsz != 2 && tsz != 6 && tsz != 7) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "vars_list element must be a 2-tuple (track, func), "
+                            "6-tuple (track, func, ss1, es1, ss2, es2) "
+                            "or 7-tuple (track, func, ss1, es1, ss2, es2, param)");
+            return false;
+        }
+        PyObject *tn = PyTuple_GetItem(t, 0);
+        PyObject *fn = PyTuple_GetItem(t, 1);
+        if (!PyUnicode_Check(tn) || !PyUnicode_Check(fn)) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "vars_list (track, func) entries must be strings");
+            return false;
+        }
+        PMTrackExpr2DScanner::VarSpec vs;
+        vs.name = PyUnicode_AsUTF8(tn);
+        vs.func = PyUnicode_AsUTF8(fn);
+        if (tsz >= 6) {
+            vs.sshift1 = PyLong_AsLongLong(PyTuple_GetItem(t, 2));
+            vs.eshift1 = PyLong_AsLongLong(PyTuple_GetItem(t, 3));
+            vs.sshift2 = PyLong_AsLongLong(PyTuple_GetItem(t, 4));
+            vs.eshift2 = PyLong_AsLongLong(PyTuple_GetItem(t, 5));
+            if (tsz == 7)
+                vs.param = PyFloat_AsDouble(PyTuple_GetItem(t, 6));
+            if (PyErr_Occurred()) return false;
+        }
+        vars.push_back(std::move(vs));
+    }
+
+    // Validate colnames length.
+    if (!PyList_Check(colnames_list)) {
+        PyErr_SetString(PyExc_TypeError, "colnames_list must be a list");
+        return false;
+    }
+    Py_ssize_t nc = PyList_Size(colnames_list);
+    if (static_cast<size_t>(nc) != vars.size()) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "colnames length does not match vars length");
+        return false;
+    }
+
+    // Guard against user colnames colliding with the internal coord keys:
+    static const char *RESERVED_COLNAMES[] = {
+        "_chrom1", "_start1", "_end1", "_chrom2", "_start2", "_end2", "_scope_idx"
+    };
+    for (Py_ssize_t i = 0; i < nc; ++i) {
+        PyObject *name = PyList_GetItem(colnames_list, i);
+        if (!PyUnicode_Check(name)) {
+            PyErr_SetString(PyExc_RuntimeError, "colnames entries must be strings");
+            return false;
+        }
+        const char *name_cstr = PyUnicode_AsUTF8(name);
+        for (const char *reserved : RESERVED_COLNAMES) {
+            if (std::strcmp(name_cstr, reserved) == 0) {
+                PyErr_SetString(PyExc_RuntimeError,
+                                (std::string("colname '") + reserved +
+                                 "' collides with an internal coord key; choose a different name")
+                                    .c_str());
+                return false;
+            }
+        }
+    }
+
+    // Parse band.
+    if (band_obj != Py_None) {
+        long long d1, d2;
+        if (!PyArg_ParseTuple(band_obj, "LL", &d1, &d2))
+            return false;
+        res.band = std::make_unique<quadtree::DiagonalBand>(
+            static_cast<int64_t>(d1), static_cast<int64_t>(d2));
+    }
+    res.colnames.assign(colnames_list, false);
+    return true;
+}
+
+// The rows of a 2D scan as the dict pm_extract_2d_scanner returns: those the scanner holds, or, with
+// kids, those of the kids one after another. Null with a Python error set on failure.
+static PyObject *_scan_2d_rows(const PMTrackExpr2DScanner &scanner, PyObject *colnames_list, size_t kids)
+{
+    const Py_ssize_t nc = PyList_Size(colnames_list);
+    size_t n = kids ? 0 : scanner.num_emitted();
+    for (size_t k = 0; k < kids; ++k)
+        n += PyMisha::get_kid_res_size(k);
+    // Copy each kid's columns straight into the final NumPy arrays.
+    auto each_part = [&](auto copy) {
+        if (!kids) {
+            if (n) copy(0, n, nullptr);
+            return;
+        }
+        size_t offset = 0;
+        for (size_t k = 0; k < kids; ++k) {
+            size_t count = PyMisha::get_kid_res_size(k);
+            if (count) copy(offset, count, static_cast<const char *>(PyMisha::get_kid_res(k)));
+            offset += count;
+        }
+    };
+    PyObject *result = PyDict_New();
+    if (!result) return nullptr;
+
+    // colname -> values arrays.
+    for (Py_ssize_t i = 0; i < nc; ++i) {
+        PyObject *name = PyList_GetItem(colnames_list, i);
+        npy_intp dims[1] = {static_cast<npy_intp>(n)};
+        PyObject *arr = PyArray_SimpleNew(1, dims, NPY_DOUBLE);
+        if (!arr) {
+            Py_DECREF(result);
+            return nullptr;
+        }
+        each_part([&](size_t offset, size_t count, const char *part) {
+            const void *src = part ? static_cast<const void *>(part + count * (
+                sizeof(GInterval2D) + sizeof(int64_t) + i * sizeof(double))) : scanner.values_for_var(i);
+            memcpy(PyArray_GETPTR1((PyArrayObject *)arr, offset), src, count * sizeof(double));
+        });
+        PyDict_SetItem(result, name, arr);
+        Py_DECREF(arr);
+    }
+
+    // Coord arrays: _chrom1/_start1/_end1/_chrom2/_start2/_end2.
+    npy_intp ed[1] = {static_cast<npy_intp>(n)};
+    PyObject *c1 = PyArray_SimpleNew(1, ed, NPY_INT32);
+    PyObject *s1 = PyArray_SimpleNew(1, ed, NPY_INT64);
+    PyObject *e1 = PyArray_SimpleNew(1, ed, NPY_INT64);
+    PyObject *c2 = PyArray_SimpleNew(1, ed, NPY_INT32);
+    PyObject *s2 = PyArray_SimpleNew(1, ed, NPY_INT64);
+    PyObject *e2 = PyArray_SimpleNew(1, ed, NPY_INT64);
+    if (!c1 || !s1 || !e1 || !c2 || !s2 || !e2) {
+        Py_XDECREF(c1); Py_XDECREF(s1); Py_XDECREF(e1);
+        Py_XDECREF(c2); Py_XDECREF(s2); Py_XDECREF(e2);
+        Py_DECREF(result);
+        return nullptr;
+    }
+    each_part([&](size_t offset, size_t count, const char *part) {
+        const auto *emitted = part ? reinterpret_cast<const GInterval2D *>(part)
+                                   : scanner.emitted_intervals().data();
+        for (size_t j = 0; j < count; ++j) {
+            size_t k = offset + j;
+            *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c1, k)) =
+                static_cast<int32_t>(emitted[j].chromid1);
+            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s1, k)) = emitted[j].start1;
+            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e1, k)) = emitted[j].end1;
+            *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c2, k)) =
+                static_cast<int32_t>(emitted[j].chromid2);
+            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s2, k)) = emitted[j].start2;
+            *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e2, k)) = emitted[j].end2;
+        }
+    });
+    PyDict_SetItemString(result, "_chrom1", c1); Py_DECREF(c1);
+    PyDict_SetItemString(result, "_start1", s1); Py_DECREF(s1);
+    PyDict_SetItemString(result, "_end1",   e1); Py_DECREF(e1);
+    PyDict_SetItemString(result, "_chrom2", c2); Py_DECREF(c2);
+    PyDict_SetItemString(result, "_start2", s2); Py_DECREF(s2);
+    PyDict_SetItemString(result, "_end2",   e2); Py_DECREF(e2);
+
+    // _scope_idx: 0-based index into the scope of the scope interval of each row.
+    PyObject *sidx = PyArray_SimpleNew(1, ed, NPY_INT64);
+    if (!sidx) {
+        Py_DECREF(result);
+        return nullptr;
+    }
+    each_part([&](size_t offset, size_t count, const char *part) {
+        const void *src = part ? static_cast<const void *>(part + count * sizeof(GInterval2D))
+                               : scanner.emitted_scope_idx().data();
+        memcpy(PyArray_GETPTR1((PyArrayObject *)sidx, offset), src, count * sizeof(int64_t));
+    });
+    PyDict_SetItemString(result, "_scope_idx", sidx); Py_DECREF(sidx);
+
+    return result;
+}
+
 //---------------------------------------------------------------------------
 // pm_extract_2d_scanner
 //
@@ -6823,377 +7486,102 @@ static size_t fork_scanner_2d(const PMTrackExpression2DIteratorPolicy &policy,
 PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
 {
     (void)self;
-    PyObject *policy_dict   = nullptr;
-    PyObject *intervals_dict = nullptr;
-    PyObject *vars_list     = nullptr;
-    PyObject *colnames_list = nullptr;
-    PyObject *band_obj      = nullptr;
-
-    if (!PyArg_ParseTuple(args, "OOOOO",
-                          &policy_dict, &intervals_dict, &vars_list,
-                          &colnames_list, &band_obj))
+    PyObject *policy, *intervals, *vars, *colnames, *band;
+    Scan2DArgs scan;
+    if (!PyArg_ParseTuple(args, "OOOOO", &policy, &intervals, &vars, &colnames, &band) ||
+        !_parse_2d_scan(policy, intervals, vars, colnames, band, scan))
         return nullptr;
-
-    // Parse the iterator policy.
-    PyObject *kind_obj = PyDict_GetItemString(policy_dict, "kind");
-    if (!kind_obj) {
-        PyErr_SetString(PyExc_RuntimeError, "iterator policy: missing 'kind'");
-        return nullptr;
-    }
-    if (!PyUnicode_Check(kind_obj)) {
-        PyErr_SetString(PyExc_RuntimeError, "iterator policy: 'kind' must be a string");
-        return nullptr;
-    }
-    std::string kind = PyUnicode_AsUTF8(kind_obj);
-
-    PMTrackExpression2DIteratorPolicy policy{};
-    if (kind == "fixed_rect") {
-        PyObject *w = PyDict_GetItemString(policy_dict, "width");
-        PyObject *h = PyDict_GetItemString(policy_dict, "height");
-        if (!w || !h) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "FixedRect policy: missing width or height");
-            return nullptr;
-        }
-        policy.kind   = PMTrackExpression2DIteratorPolicy::K_FIXED_RECT;
-        policy.width  = PyLong_AsLongLong(w);
-        policy.height = PyLong_AsLongLong(h);
-        if (PyErr_Occurred()) return nullptr;
-    } else if (kind == "track_rects") {
-        PyObject *tn = PyDict_GetItemString(policy_dict, "track_name");
-        if (!tn) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "TrackRects policy: missing track_name");
-            return nullptr;
-        }
-        if (!PyUnicode_Check(tn)) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "TrackRects policy: track_name must be a string");
-            return nullptr;
-        }
-        if (!g_pmdb) {
-            PyErr_SetString(PyExc_RuntimeError, "Database not initialized");
-            return nullptr;
-        }
-        policy.kind       = PMTrackExpression2DIteratorPolicy::K_TRACK_RECTS;
-        policy.track_name = PyUnicode_AsUTF8(tn);
-        policy.chromkey   = &g_pmdb->chromkey();
-    } else if (kind == "cartesian_grid") {
-        if (!g_pmdb) {
-            PyErr_SetString(PyExc_RuntimeError, "Database not initialized");
-            return nullptr;
-        }
-        const GenomeChromKey &chromkey = g_pmdb->chromkey();
-
-        // Parse intervals1 (required).
-        PyObject *ivd1 = PyDict_GetItemString(policy_dict, "intervals1");
-        if (!ivd1) {
-            PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: missing 'intervals1'");
-            return nullptr;
-        }
-        std::vector<PMTrackExpressionCartesianGridIterator::GridPoint> centers1;
-        if (_parse_1d_intervals_to_centers(ivd1, centers1) < 0)
-            return nullptr;
-
-        // Parse expansion1 (required).
-        PyObject *exp1_obj = PyDict_GetItemString(policy_dict, "expansion1");
-        if (!exp1_obj || !PyArray_Check(exp1_obj)) {
-            PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: missing or invalid 'expansion1'");
-            return nullptr;
-        }
-        PyArrayObject *exp1_arr = (PyArrayObject *)exp1_obj;
-        npy_intp ne1 = PyArray_DIM(exp1_arr, 0);
-        std::vector<int64_t> expansion1;
-        expansion1.reserve(static_cast<size_t>(ne1));
-        for (npy_intp i = 0; i < ne1; ++i)
-            expansion1.push_back(*(int64_t *)PyArray_GETPTR1(exp1_arr, i));
-        std::sort(expansion1.begin(), expansion1.end());
-        expansion1.erase(std::unique(expansion1.begin(), expansion1.end()), expansion1.end());
-        if (expansion1.size() < 2) {
-            PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: expansion1 must contain at least 2 unique values");
-            return nullptr;
-        }
-
-        // Parse intervals2 (None => reuse intervals1).
-        PyObject *ivd2 = PyDict_GetItemString(policy_dict, "intervals2");
-        std::vector<PMTrackExpressionCartesianGridIterator::GridPoint> centers2;
-        if (ivd2 == nullptr || ivd2 == Py_None) {
-            centers2 = centers1;
-        } else {
-            if (_parse_1d_intervals_to_centers(ivd2, centers2) < 0)
-                return nullptr;
-        }
-
-        // Parse expansion2 (None => reuse expansion1).
-        PyObject *exp2_obj = PyDict_GetItemString(policy_dict, "expansion2");
-        std::vector<int64_t> expansion2;
-        if (exp2_obj == nullptr || exp2_obj == Py_None) {
-            expansion2 = expansion1;
-        } else {
-            if (!PyArray_Check(exp2_obj)) {
-                PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: expansion2 must be a numpy array or None");
-                return nullptr;
-            }
-            PyArrayObject *exp2_arr = (PyArrayObject *)exp2_obj;
-            npy_intp ne2 = PyArray_DIM(exp2_arr, 0);
-            expansion2.reserve(static_cast<size_t>(ne2));
-            for (npy_intp i = 0; i < ne2; ++i)
-                expansion2.push_back(*(int64_t *)PyArray_GETPTR1(exp2_arr, i));
-            std::sort(expansion2.begin(), expansion2.end());
-            expansion2.erase(std::unique(expansion2.begin(), expansion2.end()), expansion2.end());
-            if (expansion2.size() < 2) {
-                PyErr_SetString(PyExc_RuntimeError, "CartesianGrid policy: expansion2 must contain at least 2 unique values");
-                return nullptr;
-            }
-        }
-
-        // Parse band_idx: min_band_idx and max_band_idx (both or neither).
-        PyObject *min_bi_obj = PyDict_GetItemString(policy_dict, "min_band_idx");
-        PyObject *max_bi_obj = PyDict_GetItemString(policy_dict, "max_band_idx");
-        bool use_band_idx = false;
-        int32_t min_band_idx = 0, max_band_idx = 0;
-        bool min_bi_set = (min_bi_obj != nullptr && min_bi_obj != Py_None);
-        bool max_bi_set = (max_bi_obj != nullptr && max_bi_obj != Py_None);
-        if (min_bi_set || max_bi_set) {
-            if (!min_bi_set || !max_bi_set) {
-                PyErr_SetString(PyExc_RuntimeError,
-                                "CartesianGrid policy: both min_band_idx and max_band_idx must be provided");
-                return nullptr;
-            }
-            // R semantics: band_idx only valid when intervals2 is None.
-            if (ivd2 != nullptr && ivd2 != Py_None) {
-                PyErr_SetString(PyExc_RuntimeError,
-                                "CartesianGrid policy: band_idx filter requires intervals2=None");
-                return nullptr;
-            }
-            use_band_idx = true;
-            min_band_idx = static_cast<int32_t>(PyLong_AsLong(min_bi_obj));
-            max_band_idx = static_cast<int32_t>(PyLong_AsLong(max_bi_obj));
-            if (PyErr_Occurred()) return nullptr;
-        }
-
-        // Build corrected grid points.
-        auto gp_axis0 = PMTrackExpressionCartesianGridIterator::build_grid_points(
-            centers1, expansion1, chromkey);
-        auto gp_axis1 = PMTrackExpressionCartesianGridIterator::build_grid_points(
-            centers2, expansion2, chromkey);
-
-        policy.kind             = PMTrackExpression2DIteratorPolicy::K_CARTESIAN_GRID;
-        policy.chromkey         = &chromkey;
-        policy.grid_points_axis0 = std::move(gp_axis0);
-        policy.grid_points_axis1 = std::move(gp_axis1);
-        policy.expansion0       = expansion1;
-        policy.expansion1       = expansion2;
-        policy.use_band_idx     = use_band_idx;
-        policy.min_band_idx     = min_band_idx;
-        policy.max_band_idx     = max_band_idx;
-    } else if (kind == "intervals") {
-        // Optional "intervals": the iterator intervals (a scope-like dict). Without
-        // them the scope itself is the iterator.
-        if (!g_pmdb) {
-            PyErr_SetString(PyExc_RuntimeError, "Database not initialized");
-            return nullptr;
-        }
-        policy.kind = PMTrackExpression2DIteratorPolicy::K_INTERVALS;
-        policy.chromkey = &g_pmdb->chromkey();
-        PyObject *ivd = PyDict_GetItemString(policy_dict, "intervals");
-        if (ivd && ivd != Py_None) {
-            if (_parse_scope_dict(ivd, policy.intervals) < 0)
-                return nullptr;
-            policy.has_intervals = true;
-        }
-    } else {
-        PyErr_SetString(PyExc_RuntimeError,
-                        ("Unknown iterator kind: " + kind).c_str());
-        return nullptr;
-    }
-
-    // Parse scope (uses the static helper added in T6).
-    std::vector<GInterval2D> scope;
-    if (_parse_scope_dict(intervals_dict, scope) < 0) return nullptr;
-
-    // Parse vars list.
-    // Accepted element formats:
-    //   (track: str, func: str)                                          -- no shifts
-    //   (track: str, func: str, ss1: int, es1: int, ss2: int, es2: int) -- with shifts
-    if (!PyList_Check(vars_list)) {
-        PyErr_SetString(PyExc_TypeError, "vars_list must be a list");
-        return nullptr;
-    }
-    std::vector<PMTrackExpr2DScanner::VarSpec> vars;
-    Py_ssize_t nv = PyList_Size(vars_list);
-    for (Py_ssize_t i = 0; i < nv; ++i) {
-        PyObject *t = PyList_GetItem(vars_list, i);
-        if (!t || !PyTuple_Check(t)) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "vars_list element must be a tuple");
-            return nullptr;
-        }
-        Py_ssize_t tsz = PyTuple_Size(t);
-        if (tsz != 2 && tsz != 6) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "vars_list element must be a 2-tuple (track, func) "
-                            "or 6-tuple (track, func, ss1, es1, ss2, es2)");
-            return nullptr;
-        }
-        PyObject *tn = PyTuple_GetItem(t, 0);
-        PyObject *fn = PyTuple_GetItem(t, 1);
-        if (!PyUnicode_Check(tn) || !PyUnicode_Check(fn)) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "vars_list (track, func) entries must be strings");
-            return nullptr;
-        }
-        PMTrackExpr2DScanner::VarSpec vs;
-        vs.name = PyUnicode_AsUTF8(tn);
-        vs.func = PyUnicode_AsUTF8(fn);
-        if (tsz == 6) {
-            vs.sshift1 = PyLong_AsLongLong(PyTuple_GetItem(t, 2));
-            vs.eshift1 = PyLong_AsLongLong(PyTuple_GetItem(t, 3));
-            vs.sshift2 = PyLong_AsLongLong(PyTuple_GetItem(t, 4));
-            vs.eshift2 = PyLong_AsLongLong(PyTuple_GetItem(t, 5));
-            if (PyErr_Occurred()) return nullptr;
-        }
-        vars.push_back(std::move(vs));
-    }
-
-    // Validate colnames length.
-    if (!PyList_Check(colnames_list)) {
-        PyErr_SetString(PyExc_TypeError, "colnames_list must be a list");
-        return nullptr;
-    }
-    Py_ssize_t nc = PyList_Size(colnames_list);
-    if (static_cast<size_t>(nc) != vars.size()) {
-        PyErr_SetString(PyExc_RuntimeError,
-                        "colnames length does not match vars length");
-        return nullptr;
-    }
-
-    // Guard against user colnames colliding with the internal coord keys:
-    static const char *RESERVED_COLNAMES[] = {
-        "_chrom1", "_start1", "_end1", "_chrom2", "_start2", "_end2", "_scope_idx"
-    };
-    for (Py_ssize_t i = 0; i < nc; ++i) {
-        PyObject *name = PyList_GetItem(colnames_list, i);
-        if (!PyUnicode_Check(name)) {
-            PyErr_SetString(PyExc_RuntimeError, "colnames entries must be strings");
-            return nullptr;
-        }
-        const char *name_cstr = PyUnicode_AsUTF8(name);
-        for (const char *reserved : RESERVED_COLNAMES) {
-            if (std::strcmp(name_cstr, reserved) == 0) {
-                PyErr_SetString(PyExc_RuntimeError,
-                                (std::string("colname '") + reserved +
-                                 "' collides with an internal coord key; choose a different name")
-                                    .c_str());
-                return nullptr;
-            }
-        }
-    }
-
-    // Parse band.
-    std::unique_ptr<quadtree::DiagonalBand> band;
-    if (band_obj != Py_None) {
-        long long d1, d2;
-        if (!PyArg_ParseTuple(band_obj, "LL", &d1, &d2))
-            return nullptr;
-        band = std::make_unique<quadtree::DiagonalBand>(
-            static_cast<int64_t>(d1), static_cast<int64_t>(d2));
-    }
 
     try {
         PyMisha pymisha;
+        // An iterator of intervals and the scope take more: measured with 2M to 9M rectangles as both,
+        // each giving a row, 300 bytes a row in one process and 432 to 521 in 4, whose kids copy
+        // their parts; 129 of them are held when the call starts here.
+        uint64_t row_bytes = scanner_2d_row_bytes(scan.vars.size());
+        if (scan.policy.has_intervals)
+            row_bytes = can_split_pairs(scan.scope.size()) ? row_bytes + 140 : row_bytes - 30;
+        g_pymisha->set_record_bytes("gextract", row_bytes);
+        if (scan.policy.has_intervals)
+            g_pymisha->verify_memory(std::min(scan.policy.intervals.size(), scan.scope.size()));
         PMTrackExpr2DScanner scanner;
-        size_t kids = fork_scanner_2d(policy, vars, scope, band.get());
+        size_t kids = fork_scanner_2d(scan.policy, scan.vars, scan.scope, scan.band.get());
         if (!kids)
-            scanner.run(policy, vars, scope, band.get());
+            scanner.run(scan.policy, scan.vars, scan.scope, scan.band.get());
+        return _scan_2d_rows(scanner, colnames, kids);
+    } catch (const TGLException &e) {
+        set_2d_error(e.msg());
+        return nullptr;
+    } catch (const std::exception &e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+}
 
-        size_t n = scanner.num_emitted();
-        for (size_t k = 0; k < kids; ++k)
-            n += PyMisha::get_kid_res_size(k);
-        // Copy each kid's columns straight into the final NumPy arrays.
-        auto each_part = [&](auto copy) {
-            if (!kids) {
-                if (n) copy(0, n, nullptr);
-                return;
-            }
-            size_t offset = 0;
-            for (size_t k = 0; k < kids; ++k) {
-                size_t count = PyMisha::get_kid_res_size(k);
-                if (count) copy(offset, count, static_cast<const char *>(PyMisha::get_kid_res(k)));
-                offset += count;
-            }
-        };
-        PyObject *result = PyDict_New();
-        if (!result) return nullptr;
+//---------------------------------------------------------------------------
+// pm_scan_2d_open / pm_scan_2d_next
+//
+// pm_extract_2d_scanner in one process, a part at a time, so that a caller that
+// reduces the rows or writes them holds one part. pm_scan_2d_open takes its
+// arguments and returns a scan. Each pm_scan_2d_next(scan, max_rows) returns the
+// next max_rows rows (fewer at the end) in the same dict, or None when no row is
+// left. The parts together are the rows of pm_extract_2d_scanner when max_rows is
+// a multiple of CONFIG['eval_buf_size'] ("sample" draws by evaluation buffers).
+//---------------------------------------------------------------------------
 
-        // colname -> values arrays.
-        for (Py_ssize_t i = 0; i < nc; ++i) {
-            PyObject *name = PyList_GetItem(colnames_list, i);
-            npy_intp dims[1] = {static_cast<npy_intp>(n)};
-            PyObject *arr = PyArray_SimpleNew(1, dims, NPY_DOUBLE);
-            if (!arr) {
-                Py_DECREF(result);
-                return nullptr;
-            }
-            each_part([&](size_t offset, size_t count, const char *part) {
-                const void *src = part ? static_cast<const void *>(part + count * (
-                    sizeof(GInterval2D) + sizeof(int64_t) + i * sizeof(double))) : scanner.values_for_var(i);
-                memcpy(PyArray_GETPTR1((PyArrayObject *)arr, offset), src, count * sizeof(double));
-            });
-            PyDict_SetItem(result, name, arr);
-            Py_DECREF(arr);
-        }
+static const char *SCAN_2D_CAPSULE = "pymisha.Scan2D";
 
-        // Coord arrays: _chrom1/_start1/_end1/_chrom2/_start2/_end2.
-        npy_intp ed[1] = {static_cast<npy_intp>(n)};
-        PyObject *c1 = PyArray_SimpleNew(1, ed, NPY_INT32);
-        PyObject *s1 = PyArray_SimpleNew(1, ed, NPY_INT64);
-        PyObject *e1 = PyArray_SimpleNew(1, ed, NPY_INT64);
-        PyObject *c2 = PyArray_SimpleNew(1, ed, NPY_INT32);
-        PyObject *s2 = PyArray_SimpleNew(1, ed, NPY_INT64);
-        PyObject *e2 = PyArray_SimpleNew(1, ed, NPY_INT64);
-        if (!c1 || !s1 || !e1 || !c2 || !s2 || !e2) {
-            Py_XDECREF(c1); Py_XDECREF(s1); Py_XDECREF(e1);
-            Py_XDECREF(c2); Py_XDECREF(s2); Py_XDECREF(e2);
-            Py_DECREF(result);
-            return nullptr;
-        }
-        each_part([&](size_t offset, size_t count, const char *part) {
-            const auto *emitted = part ? reinterpret_cast<const GInterval2D *>(part)
-                                       : scanner.emitted_intervals().data();
-            for (size_t j = 0; j < count; ++j) {
-                size_t k = offset + j;
-                *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c1, k)) =
-                    static_cast<int32_t>(emitted[j].chromid1);
-                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s1, k)) = emitted[j].start1;
-                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e1, k)) = emitted[j].end1;
-                *((int32_t *)PyArray_GETPTR1((PyArrayObject *)c2, k)) =
-                    static_cast<int32_t>(emitted[j].chromid2);
-                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)s2, k)) = emitted[j].start2;
-                *((int64_t *)PyArray_GETPTR1((PyArrayObject *)e2, k)) = emitted[j].end2;
-            }
-        });
-        PyDict_SetItemString(result, "_chrom1", c1); Py_DECREF(c1);
-        PyDict_SetItemString(result, "_start1", s1); Py_DECREF(s1);
-        PyDict_SetItemString(result, "_end1",   e1); Py_DECREF(e1);
-        PyDict_SetItemString(result, "_chrom2", c2); Py_DECREF(c2);
-        PyDict_SetItemString(result, "_start2", s2); Py_DECREF(s2);
-        PyDict_SetItemString(result, "_end2",   e2); Py_DECREF(e2);
+struct Scan2D {
+    Scan2DArgs           args;
+    PMTrackExpr2DScanner scanner;
+};
 
-        // _scope_idx: 0-based index into the scope of the scope interval of each row.
-        PyObject *sidx = PyArray_SimpleNew(1, ed, NPY_INT64);
-        if (!sidx) {
-            Py_DECREF(result);
-            return nullptr;
-        }
-        each_part([&](size_t offset, size_t count, const char *part) {
-            const void *src = part ? static_cast<const void *>(part + count * sizeof(GInterval2D))
-                                   : scanner.emitted_scope_idx().data();
-            memcpy(PyArray_GETPTR1((PyArrayObject *)sidx, offset), src, count * sizeof(int64_t));
-        });
-        PyDict_SetItemString(result, "_scope_idx", sidx); Py_DECREF(sidx);
+PyObject *pm_scan_2d_open(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *policy, *intervals, *vars, *colnames, *band;
+    std::unique_ptr<Scan2D> scan(new Scan2D());
+    if (!PyArg_ParseTuple(args, "OOOOO", &policy, &intervals, &vars, &colnames, &band) ||
+        !_parse_2d_scan(policy, intervals, vars, colnames, band, scan->args))
+        return nullptr;
+    try {
+        PyMisha pymisha;
+        scan->scanner.begin(scan->args.policy, scan->args.vars, scan->args.scope, scan->args.band.get());
+        std::vector<GInterval2D>().swap(scan->args.scope);   // the iterator has its own
+    } catch (const TGLException &e) {
+        set_2d_error(e.msg());
+        return nullptr;
+    } catch (const std::exception &e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+    PyObject *res = PyCapsule_New(scan.get(), SCAN_2D_CAPSULE, [](PyObject *capsule) {
+        delete static_cast<Scan2D *>(PyCapsule_GetPointer(capsule, SCAN_2D_CAPSULE));
+    });
+    if (res)
+        scan.release();
+    return res;
+}
 
-        return result;
+PyObject *pm_scan_2d_next(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *capsule;
+    Py_ssize_t max_rows;
+    if (!PyArg_ParseTuple(args, "On", &capsule, &max_rows))
+        return nullptr;
+    Scan2D *scan = static_cast<Scan2D *>(PyCapsule_GetPointer(capsule, SCAN_2D_CAPSULE));
+    if (!scan)
+        return nullptr;
+    if (max_rows < 1) {
+        PyErr_SetString(PyExc_ValueError, "max_rows must be positive");
+        return nullptr;
+    }
+    try {
+        PyMisha pymisha;
+        check_interrupt();
+        if (!scan->scanner.next_rows((size_t)max_rows, false))
+            Py_RETURN_NONE;
+        return _scan_2d_rows(scan->scanner, scan->args.colnames, 0);
     } catch (const TGLException &e) {
         set_2d_error(e.msg());
         return nullptr;
@@ -7369,6 +7757,8 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
 
     try {
         PyMisha pymisha;
+        // measured: 194 to 202 bytes at 4M to 18M objects, in one process and in 4
+        g_pymisha->set_record_bytes("gextract", 200);
         PMGenomeTrack2D track;
         track.init(track_name);  // throws on bad / non-2D / non-RECTS-POINTS
 
@@ -7414,6 +7804,9 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
                         out_val.push_back(static_cast<double>(qresult.vals[j]));
                         out_id.push_back(orig_idx);
                     }
+                    g_pymisha->verify_memory(out_id.size());
+                    if (PyMisha::is_kid() && g_pymisha->memory_budget())
+                        PyMisha::report_res_data_size(out_id.size());
                 }
             }
         };
@@ -7475,7 +7868,7 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
 // pm_extract_2d_objects
 //
 // Native object-level reduction path for the 2D vtrack object funcs
-// (exists / size / first / last / sample). One row per input interval.
+// (exists / size / first / last / sample / quantile). One row per input interval.
 // Replaces the per-interval Python loop in
 // pymisha.extract._gextract_2d_vtrack_objects.
 //
@@ -7484,16 +7877,17 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
 //   intervals  : dict          - chrom1 / start1 / end1 / chrom2 / start2 / end2
 //                                arrays (chromids as int32, coords as int64)
 //   band       : tuple|None    - (d1, d2) diagonal-band filter, or None
-//   func       : str           - "exists" | "size" | "first" | "last" | "sample"
+//   func       : str           - "exists" | "size" | "first" | "last" | "sample" | "quantile"
 //   seed       : int           - unused: "sample" draws as every other random draw
 //                                (pm::pm_rnd_func, seeded from numpy's generator)
+//   percentile : float         - of "quantile" (optional)
 //
 // Returns:
 //   dict {"value": np.ndarray[n] of float64}
 //
 // Defaults when no object intersects an interval:
 //   exists / size : 0.0
-//   first / last / sample : NaN
+//   first / last / sample / quantile : NaN
 //---------------------------------------------------------------------------
 
 PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
@@ -7504,28 +7898,31 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
     PyObject   *band_obj = Py_None;
     const char *func_str = NULL;
     long long   seed = 60427;
+    double      percentile = 0.5;
 
-    if (!PyArg_ParseTuple(args, "sO!OsL",
+    if (!PyArg_ParseTuple(args, "sO!OsL|d",
                           &track_name,
                           &PyDict_Type, &intervals_dict,
                           &band_obj,
                           &func_str,
-                          &seed)) {
+                          &seed,
+                          &percentile)) {
         return NULL;
     }
 
     // Parse func.
-    enum ObjFunc { F_EXISTS, F_SIZE, F_FIRST, F_LAST, F_SAMPLE };
+    enum ObjFunc { F_EXISTS, F_SIZE, F_FIRST, F_LAST, F_SAMPLE, F_QUANTILE };
     ObjFunc func;
     if      (strcmp(func_str, "exists") == 0) func = F_EXISTS;
     else if (strcmp(func_str, "size")   == 0) func = F_SIZE;
     else if (strcmp(func_str, "first")  == 0) func = F_FIRST;
     else if (strcmp(func_str, "last")   == 0) func = F_LAST;
     else if (strcmp(func_str, "sample") == 0) func = F_SAMPLE;
+    else if (strcmp(func_str, "quantile") == 0) func = F_QUANTILE;
     else {
         PyErr_Format(PyExc_ValueError,
                      "pm_extract_2d_objects: unknown func '%s' (expected one of "
-                     "exists/size/first/last/sample)", func_str);
+                     "exists/size/first/last/sample/quantile)", func_str);
         return NULL;
     }
 
@@ -7569,7 +7966,7 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    // Default values per func (exists/size -> 0, first/last/sample -> NaN).
+    // Default values per func (exists/size -> 0, the others -> NaN).
     double default_val = (func == F_EXISTS || func == F_SIZE)
         ? 0.0
         : std::numeric_limits<double>::quiet_NaN();
@@ -7642,12 +8039,20 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
                 for (auto idx : by_pair.at(keys[i]))
                     process(keys[i], idx);
         };
+        // an object a query finds, with the set of the ids it has seen (computed); a query's objects are held
+        // in each process
+        g_pymisha->set_record_bytes("gextract", 130, "objects of a query", false);
+        StreamPercentiler<float> sp(g_pymisha->max_window_sample(),
+                                    PyMisha::QUANTILE_EDGE_DATA_SIZE,
+                                    PyMisha::QUANTILE_EDGE_DATA_SIZE);
         auto query = [&](const PairKey2 &key, int64_t orig_idx) {
             if (!track.set_chrom_pair(key.c1, key.c2)) return default_val;
             int64_t s1 = *(int64_t *)PyArray_GETPTR1(arr_s1, orig_idx);
             int64_t e1 = *(int64_t *)PyArray_GETPTR1(arr_e1, orig_idx);
             int64_t s2 = *(int64_t *)PyArray_GETPTR1(arr_s2, orig_idx);
             int64_t e2 = *(int64_t *)PyArray_GETPTR1(arr_e2, orig_idx);
+            if (func == F_QUANTILE)
+                return static_cast<double>(track.quantile(s1, s2, e1, e2, band_ptr, percentile, sp));
             quadtree::QueryObjects qresult =
                 track.query_objects(s1, s2, e1, e2, band_ptr);
             size_t m = qresult.ids.size();
@@ -7661,6 +8066,9 @@ PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args)
                     size_t pick = std::min((size_t)(pm::pm_rnd_func() * m), m - 1);
                     return static_cast<double>(qresult.vals[pick]);
                 }
+                break;
+            case F_QUANTILE:
+                break;      // above
             }
             return default_val;
         };
@@ -7808,6 +8216,19 @@ PyObject *pm_test_track_rects_iterator(PyObject *self, PyObject *args)
     #undef SET_INT64_TRI
 
     return result;
+}
+
+// Test-only: pm_test_track_rects_whole_pair(flag) makes the iterators over a 2D
+// track read all the objects of each chromosome pair (flag true) or only the part
+// the scope of the pair reaches (false, the default); returns the previous setting.
+// Forked processes inherit it.
+PyObject *pm_test_track_rects_whole_pair(PyObject *self, PyObject *args)
+{
+    (void)self;
+    int whole_pair;
+    if (!PyArg_ParseTuple(args, "p", &whole_pair))
+        return nullptr;
+    return PyBool_FromLong(PMTrackExpressionTrackRectsIterator::set_whole_pair_query(whole_pair != 0));
 }
 
 //---------------------------------------------------------------------------
@@ -8352,6 +8773,40 @@ PyObject *pm_neighbors_2d(PyObject *self, PyObject *args) {
     }
 
     return _emit_neighbors_2d_result(out_q, out_t, out_d1, out_d2);
+}
+
+// pm_memory_budget(): PyMisha::memory_budget(), the bytes a call that starts now may add under the
+// memory limit of the process's cgroup; 0 for no check
+PyObject *pm_memory_budget(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(false);
+        return PyLong_FromUnsignedLongLong(pymisha.memory_budget());
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    }
+}
+
+// pm_verify_memory(func, num_records, record_bytes, unit, has_chroms): the error of num_records records
+// of record_bytes bytes that do not fit in pm_memory_budget(), for the checks made on the Python side
+// (PyMisha::set_record_bytes and verify_memory)
+PyObject *pm_verify_memory(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(false);
+        const char *func, *unit;
+        unsigned long long num_records, record_bytes;
+        int has_chroms;
+        if (!PyArg_ParseTuple(args, "sKKsp", &func, &num_records, &record_bytes, &unit, &has_chroms))
+            verror("Invalid arguments to pm_verify_memory");
+        pymisha.set_record_bytes(func, record_bytes, unit, has_chroms != 0);
+        pymisha.verify_memory(num_records);
+        return_none();
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    }
 }
 
 // pm_verify_max_data_size(size[, name[, unit]]): the error of a result of size records over

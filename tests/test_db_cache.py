@@ -10,6 +10,9 @@ written (pymisha, R misha, a change by hand), an open lists what a rescan lists.
 import os
 import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 import time
 import warnings
 from pathlib import Path
@@ -24,7 +27,7 @@ from pymisha._shared import _pymisha
 # A directory that changed within the last 2 s (FileStamp::SETTLE_NS) is not vouched for by the
 # stamps, so the copies are made, then left to settle, before the tests open them
 _SETTLE_S = 2.2
-_N_COPIES = 28
+_N_COPIES = 33
 
 
 def _copy_db(dst: Path) -> Path:
@@ -335,3 +338,144 @@ def test_the_user_root_is_scanned_and_gets_no_cache(db, _settled):
     pm.gdb_init(str(db), str(user))
     assert "user_only" in _pymisha.pm_track_names()
     assert str(user) == _shared._UROOT
+
+
+def test_a_link_back_to_a_directory_the_scan_is_in_is_not_looked_into_as_in_r(db):
+    # R misha's scan (fts with FTS_LOGICAL) does not look into a directory that it is in already;
+    # pymisha's looked into it again, down to the most links a path may have, and wrote the names
+    # it found so into .db.cache, which R misha sessions then listed
+    names = _open(db)
+    outside = Path(f"{db}_outside")
+    os.symlink("..", Path(db) / "tracks" / "subdir" / "up")
+    os.symlink(outside / "ptr", Path(db) / "tracks" / "subdir" / "here")
+    os.symlink(Path(db) / "tracks", outside / "ns" / "back")
+    os.symlink(Path(db) / "tracks" / "subdir", outside / "ptr")
+    # (in another process first: with several such links a scan that looks into them does not end)
+    code = "import sys, pymisha as pm\npm.gdb_init(sys.argv[1])\nprint(' '.join(sorted(pm.gtrack_ls())))\n"
+    res = subprocess.run([sys.executable, "-c", code, str(db)], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert res.stdout.split() == names[0]
+    got = _open(db)
+    assert got == names
+    assert _cached(db) == names
+    assert _rescan() == names
+    time.sleep(_SETTLE_S)
+    assert _open(db) == names and os.path.exists(os.path.join(db, ".db.cache.stamps"))
+    # where such a link leads is vouched for too: led elsewhere, by a change outside tracks/, it is
+    # looked into
+    shutil.copytree(Path(db) / "tracks" / "sparse_track.track", outside / "sub2" / "hand.track")
+    os.unlink(outside / "ptr")
+    os.symlink(outside / "sub2", outside / "ptr")
+    got = _open(db)
+    assert "subdir.here.hand" in got[0]
+    assert got == _rescan()
+
+
+def _other_file_system(path):
+    """A new directory on a file system other than path's (a tmpfs), None if there is none."""
+    for base in ("/dev/shm", "/run/shm"):
+        try:
+            if os.path.isdir(base) and os.stat(base).st_dev != os.stat(path).st_dev:
+                return Path(tempfile.mkdtemp(dir=base, prefix="pymisha-dbcache-"))
+        except OSError:
+            continue
+    return None
+
+
+def test_a_directory_on_another_file_system_gets_no_stamps(db):
+    # Its times are those of another clock than the one the stamps are timed by (the database
+    # root's), which may disagree with it by more than the settle time: a change made right after
+    # the scan listed the directory, in the same tick of its clock, would be missed for good
+    other = _other_file_system(db)
+    if other is None:
+        pytest.skip("no second file system to put a directory of tracks on")
+    try:
+        shutil.copytree(Path(db) / "tracks" / "subdir", other / "subdir")
+        shutil.rmtree(Path(db) / "tracks" / "subdir")
+        os.symlink(other / "subdir", Path(db) / "tracks" / "subdir")
+        time.sleep(_SETTLE_S)
+        names = _open(db)
+        assert "subdir.dense_track2" in names[0]
+        assert _cached(db) == names
+        assert not os.path.exists(os.path.join(db, ".db.cache.stamps"))
+        shutil.copytree(Path(db) / "tracks" / "sparse_track.track", other / "subdir" / "hand.track")
+        assert "subdir.hand" in _open(db)[0]
+        assert _flags(db) == []
+    finally:
+        shutil.rmtree(other, ignore_errors=True)
+
+
+def _write_lock(db, age):
+    """A lock of another session's, made `age` seconds ago by the clock of its file system."""
+    lock = Path(db, ".db.cache.lock")
+    lock.write_text("otherhost 1 file1234\n")
+    probe = Path(db, ".probe")
+    probe.write_text("")
+    now = probe.stat().st_mtime
+    probe.unlink()
+    os.utime(lock, (now - age, now - age))
+    return lock
+
+
+def test_a_lock_left_behind_is_judged_by_the_clock_of_its_file_system(db):
+    # This host's clock an hour behind the file server's (as seen between cluster nodes and a
+    # file server): a lock that a killed session left a minute ago is broken all the same
+    _open(db)
+    _add_track(db, "hand.track")
+    lock = _write_lock(db, 60)
+    _pymisha.pm_test_dbcache_clock_shift(-3600 * 10**9)
+    try:
+        start = time.monotonic()
+        got = _open(db)
+        took = time.monotonic() - start
+    finally:
+        _pymisha.pm_test_dbcache_clock_shift(0)
+    assert "hand" in got[0]
+    assert took < 4     # (a lock kept costs two waits of 5 s)
+    assert not lock.exists()
+    assert "hand" in _cached(db)[0]
+    assert _flags(db) == []
+
+
+def test_a_live_lock_is_kept_when_this_host_clock_is_ahead(db):
+    # This host's clock an hour ahead of the file server's: a lock just taken by another session
+    # is not judged an hour old and broken
+    _open(db)
+    cache = Path(db, ".db.cache").read_bytes()
+    _add_track(db, "hand.track")
+    lock = _write_lock(db, 0)
+    _pymisha.pm_test_dbcache_clock_shift(3600 * 10**9)
+    try:
+        got = _open(db)
+    finally:
+        _pymisha.pm_test_dbcache_clock_shift(0)
+    assert "hand" in got[0]
+    assert lock.read_text() == "otherhost 1 file1234\n"
+    assert Path(db, ".db.cache").read_bytes() == cache
+    assert not [f for f in os.listdir(db) if f.startswith(".db.cache.lock.")]
+    lock.unlink()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="an address space limit (RLIMIT_AS) holds on Linux")
+def test_a_cache_with_a_corrupt_count_is_rescanned(db):
+    # A count of 2^31 - 1 names: reserving room for them all failed under a memory limit (as a
+    # cluster job has), and the open with it, where R misha rescans
+    names = _open(db)
+    head = b"X\n" + struct.pack(">iii", 3, 0x00040302, 0x00030500) + struct.pack(">i", 5) + b"UTF-8"
+    body = (struct.pack(">ii", 19, 2) + struct.pack(">ii", 16, 0x7FFFFFFF) + struct.pack(">ii", 9 | (64 << 12), 5)
+            + b"dense")
+    Path(db, ".db.cache").write_bytes(head + body)
+    code = (
+        "import resource, signal, sys\n"
+        "signal.alarm(120)\n"
+        "import pymisha as pm\n"
+        "vm = int(open('/proc/self/status').read().split('VmSize:')[1].split()[0]) * 1024\n"
+        "resource.setrlimit(resource.RLIMIT_AS, (vm + (8 << 30), resource.RLIM_INFINITY))\n"
+        "pm.gdb_init(sys.argv[1])\n"
+        "print(' '.join(sorted(pm.gtrack_ls())))\n"
+    )
+    env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+    res = subprocess.run([sys.executable, "-c", code, str(db)], capture_output=True, text=True, env=env, timeout=180)
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert res.stdout.split() == names[0]
+    assert _cached(db) == names

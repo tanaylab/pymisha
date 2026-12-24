@@ -17,6 +17,11 @@ Functions for extracting, summarizing, and analyzing track data across genomic i
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gextract_2d_to_npy
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gextract_windows
     options:
       show_root_heading: true

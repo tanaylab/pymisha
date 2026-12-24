@@ -947,8 +947,9 @@ def query_2d_track_opened(
         if is_points:
             result = [(x, y, v) for x, y, v in result if d1 <= (x - y) < d2]
         else:
+            # the part of the object inside the query must meet the band
             result = [(x1, y1, x2, y2, v) for x1, y1, x2, y2, v in result
-                      if (x2 - y1 > d1) and (x1 - y2 + 1 < d2)]
+                      if _band_do_intersect((max(x1, qx1), max(y1, qy1), min(x2, qx2), min(y2, qy2)), d1, d2)]
 
     return result
 
@@ -1091,16 +1092,16 @@ def _band_do_contain(r: tuple[int, int, int, int], d1: int, d2: int) -> bool:
 
 
 def _band_shrink(r: tuple[int, int, int, int], d1: int, d2: int) -> tuple[int, int, int, int]:
-    """R's DiagonalBand::shrink2intersected."""
+    """The C++ DiagonalBand::shrink2intersected."""
     x1, y1, x2, y2 = r
     if x1 - y1 < d1:
         x1 = y1 + d1
-    elif x1 - y1 > d2:
-        y1 = x1 - d2
+    elif x1 - y1 >= d2:
+        y1 = x1 - d2 + 1
     if x2 - y2 < d1:
         y2 = x2 - d1
-    elif x2 - y2 > d2:
-        x2 = y2 + d2
+    elif x2 - y2 >= d2:
+        x2 = y2 + d2 - 1
     return x1, y1, x2, y2
 
 
@@ -1313,6 +1314,8 @@ def query_2d_track_stats_batch(data: bytes | mmap.mmap, is_points: bool, num_obj
                 data, rects_arr,
                 1 if is_points else 0,
                 has_band, int(band_d1), int(band_d2)))
+        except _pymisha.error:      # a damaged track
+            raise
         except (RuntimeError, ValueError):
             # This stub is the one that also raises a builtin ValueError, for a
             # rects array that is not contiguous int64 (N, 4) - PMStubs.cpp:5869.

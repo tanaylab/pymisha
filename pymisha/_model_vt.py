@@ -336,20 +336,19 @@ def resolve_offset(cfg: dict, stride: int, bin_size: int, name: str) -> int:
     return offset
 
 
-def window_codes(w: Windows, chrom_names: list[str], seq_len: int) -> np.ndarray:
+def window_codes(w: Windows, chrom_names: list[str], seq_len: int, seq_root: str = "") -> np.ndarray:
     """Base codes ``(n, seq_len)`` int8 of the windows: 0..3 = A, C, G, T (either case), 4
     (``N_CODE``) for any other base and outside the chromosome. ``w.chrom`` indexes
-    ``chrom_names``."""
+    ``chrom_names``. Written by C++ straight from the sequence (the channel of ``gseq_onehot``
+    with ``pad=True``, ``N_CODE`` for none). ``seq_root``, when it is not empty, is the root of
+    the genome the bases come from (``_seq_source``), in place of the open database's."""
     from . import _pymisha
 
     n = len(w.chrom)
-    onehot = np.empty((n, 4, seq_len), dtype=np.int8)
+    codes = np.empty((n, seq_len), dtype=np.int8)
     if n:
-        _pymisha.pm_seq_onehot(list(chrom_names), np.asarray(w.chrom, dtype=np.int32),
-                               _i64(w.seq_start), np.zeros(n, dtype=np.uint8), onehot, True)
-    # channel c set gives c; no channel set (N, or padding past an end) gives N_CODE
-    codes: np.ndarray = (onehot * np.arange(1, 5, dtype=np.int8)[:, None]).sum(axis=1, dtype=np.int8) - 1
-    codes[codes < 0] = N_CODE
+        _pymisha.pm_seq_codes(list(chrom_names), np.asarray(w.chrom, dtype=np.int32), _i64(w.seq_start), codes,
+                              seq_root)
     return codes
 
 
@@ -597,7 +596,8 @@ def _take(out, *idx):
 
 def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: int | None = None,
               edits: tuple | None = None, keep: list[int] | None = None,
-              kept: tuple[np.ndarray, np.ndarray] | None = None, name: str = ""):
+              kept: tuple[np.ndarray, np.ndarray] | None = None, name: str = "",
+              seq_root: str = ""):
     """``model.score`` on the windows in batches of ``model.batch_size`` (default 64).
 
     ``edits`` is ``(literal edits, owner, anchor)``: the windows are read as :func:`edited_codes`
@@ -616,13 +616,16 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     ``score`` may return a dict by head name (:func:`_head_stack`); a head with one value per
     window gives that value at every bin of the window.
 
+    ``seq_root`` is the root of another genome the bases are read from (``_seq_source``), in place
+    of the open database's.
+
     A model with a ``cache_key`` (any hashable value; None for none) goes through the session cache
     of model outputs (:data:`_CACHE`, about ``CONFIG["model_cache_size"]`` bytes at most, 0 for
     none; the limit is read again at every lookup and store), except in a query run in pieces
     (:func:`in_pieces`): a window whose codes (after ``edits``) were scored before under the same
-    ``cache_key``, ``seq_len`` and ``bin_size`` takes the stored bins of each head it needs, and
-    only the other windows are scored; only the heads kept are stored. The result is then a host
-    array (bfloat16 as float32), whatever ``score`` returned.
+    ``cache_key``, ``seq_len``, ``bin_size`` and genome takes the stored bins of each head it
+    needs, and only the other windows are scored; only the heads kept are stored. The result is
+    then a host array (bfloat16 as float32), whatever ``score`` returned.
     """
     del device
     seq_len, bin_size = int(model.seq_len), int(model.bin_size)
@@ -650,7 +653,8 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     _CACHE.trim(size)       # a limit lowered since the last query, also for a model without a key
     batches_from_model = cache_key is None or size <= 0 or getattr(_IN_PIECES, "on", False)
     if batches_from_model:
-        batches = _scored_batches(model, w, chrom_names, edits, batch, names, asked, keep, bins, who)
+        batches = _scored_batches(model, w, chrom_names, edits, batch, names, asked, keep, bins, who,
+                                  seq_root)
     else:
         try:
             hash(cache_key)
@@ -659,7 +663,7 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
                              f"{type(cache_key).__name__}") from None
         heads = names if keep is None else [names[i] for i in keep]
         batches = _cached_batches(model, w, chrom_names, edits, batch, names, asked, heads, bins, who,
-                                  (cache_key, seq_len, bin_size))
+                                  (cache_key, seq_len, bin_size, seq_root), seq_root)
     parts = []
     for lo, out in batches:
         if kept is not None:
@@ -685,11 +689,13 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
 
 
 def _batch_codes(w: Windows, lo: int, batch: int, chrom_names: list[str], seq_len: int,
-                 edits: tuple | None) -> np.ndarray:
+                 edits: tuple | None, seq_root: str = "") -> np.ndarray:
     """The codes of windows ``lo .. lo + batch - 1``, with their edits (see :func:`run_model`)."""
     sub = Windows(*(np.asarray(a)[lo:lo + batch] for a in w))
     if edits is None:
-        return window_codes(sub, chrom_names, seq_len)
+        return window_codes(sub, chrom_names, seq_len, seq_root)
+    if seq_root:
+        raise ValueError("the sequence of another genome cannot be edited: give edits or seq, not both")
     owner = None if edits[1] is None else _i64(edits[1])[lo:lo + batch]
     return _edited(edits[0], sub, chrom_names, seq_len, owner, edits[2])[0]
 
@@ -711,12 +717,13 @@ def _score(model, codes: np.ndarray, names: list[str], asked: list[str] | None, 
 
 
 def _scored_batches(model, w: Windows, chrom_names: list[str], edits, batch: int, names: list[str],
-                    asked: list[str] | None, keep: list[int] | None, bins: int | None, who: str):
+                    asked: list[str] | None, keep: list[int] | None, bins: int | None, who: str,
+                    seq_root: str = ""):
     """Each batch of windows scored: yields ``(first window, (n, bins, heads kept))``."""
     seq_len = int(model.seq_len)
     for lo in range(0, len(w.chrom), batch):
-        out, bins = _score(model, _batch_codes(w, lo, batch, chrom_names, seq_len, edits), names, asked,
-                           bins, who)
+        out, bins = _score(model, _batch_codes(w, lo, batch, chrom_names, seq_len, edits, seq_root),
+                           names, asked, bins, who)
         if keep is not None and asked is None:
             out = out[:, :, keep]
         yield lo, out
@@ -729,8 +736,10 @@ _ENTRY_OVERHEAD = 450
 
 
 class _ModelCache:
-    """Model outputs by ``(cache_key, seq_len, bin_size, head name, digest of the window's
-    codes)``: per head, the window's bins as a host array. Least recently used first out.
+    """Model outputs by ``(cache_key, seq_len, bin_size, the genome the bases came from, head
+    name, digest of the window's codes)``: per head, the window's bins as a host array. The
+    digest is of the bases themselves, so a window of another genome is another entry even
+    where the genome is not named. Least recently used first out.
     ``nbytes`` estimates the memory held: per entry its array's bytes and ``_ENTRY_OVERHEAD``."""
 
     def __init__(self) -> None:
@@ -796,7 +805,7 @@ _MAX_PENDING = 16
 
 def _cached_batches(model, w: Windows, chrom_names: list[str], edits, batch: int, names: list[str],
                     asked: list[str] | None, heads: list[str], bins: int | None, who: str,
-                    prefix: tuple):
+                    prefix: tuple, seq_root: str = ""):
     """As :func:`_scored_batches`, through :data:`_CACHE`: per batch of windows, the digests of
     their codes are looked up for ``heads`` (the heads kept); windows missing any of them, or
     whose stored bins are not ``bins`` long, are scored ``batch`` at a time (equal codes once),
@@ -835,7 +844,7 @@ def _cached_batches(model, w: Windows, chrom_names: list[str], edits, batch: int
             yield lo, np.stack([np.stack(v, axis=1) for v in values])
 
     for lo in range(0, len(w.chrom), batch):
-        codes = _batch_codes(w, lo, batch, chrom_names, seq_len, edits)
+        codes = _batch_codes(w, lo, batch, chrom_names, seq_len, edits, seq_root)
         digests = [hashlib.blake2b(c.tobytes(), digest_size=16).digest() for c in codes]
         hits = _CACHE.get([(*prefix, h, d) for d in digests for h in heads], _cache_size())
         values: list = []
@@ -1046,7 +1055,7 @@ def _rows_overlap(cfg: dict, it: int | None, c: np.ndarray, s: np.ndarray, e: np
     return _overlap(c, lo + ss, hi + es)
 
 
-# set while gtrack_create or gscreen runs a query in pieces (see scope_pieces)
+# set while a query runs in pieces (see scope_pieces and run_pieces)
 _IN_PIECES = threading.local()
 
 
@@ -1076,10 +1085,11 @@ def _check_bins(name: str, n: int) -> None:
         f"device= (which runs in pieces) and query the track instead")
 
 
-def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_scope: bool = False):
+def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_scope: bool = False,
+                 rows: bool = False):
     """The scope of a query in pieces when one :func:`prepared` would hold more than
-    ``MAX_BINS`` bins of a model or rows of a function source of exprs (gtrack_create and
-    gscreen run piece by piece); None when it would not.
+    ``MAX_BINS`` bins of a model or rows of a function source of exprs (the queries run piece by
+    piece with :func:`run_pieces`); None when it would not.
 
     Returns (pieces, iterator): the iterator is a bin size or -1 (an intervals iterator: the
     rows of each piece are its iterator intervals). The pieces follow each other in genome
@@ -1088,6 +1098,12 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
     the values do not depend on where the pieces end. The bins of a piece are counted from
     above: all the bins of all the windows over each scope interval (frame on an intervals
     iterator) and its shifts, before the nearest-centre rule drops any.
+
+    ``rows`` (not with ``canonic_scope``): each piece also has an ``intervalID`` column, the
+    1-based row of the given scope (``intervals`` loaded, all the genome for None) that each of
+    its rows comes from, as gextract numbers them; the rows of all the pieces, in turn, are then
+    in the order of gextract's rows (by the scope row's chromosome, start and number; a cut row
+    in the order of its parts).
 
     None also when pieces could change a value: a virtual track with a filter, or one whose
     shifted iterator intervals overlap (the whole query evaluates it in Python, a piece might
@@ -1113,9 +1129,10 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
     # the warnings of the iterator's preprocessing: given only if the query runs in pieces (the
     # whole query gives them itself)
     caught: list = []
-    if (isinstance(iterator, (int, np.integer)) and not isinstance(iterator, bool) and iterator == -1
-            and isinstance(intervals, pd.DataFrame)):
-        scope, it = intervals, -1     # already the iterator intervals cut by the scope
+    id_map = None   # the row of the given scope of each row of scope, 1-based (None: the same row)
+    it: Any = iterator
+    if isinstance(iterator, _shared._ScopeIterator) and isinstance(intervals, pd.DataFrame):
+        scope = intervals     # already the iterator intervals cut by the scope
     else:
         scope = gintervals_all() if intervals is None else _maybe_load_intervals_set(intervals)
         if not isinstance(scope, pd.DataFrame) or _is_2d_intervals(scope) or (
@@ -1125,7 +1142,7 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
             iterator = _implicit_iterator(exprs)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            scope, it, _ = _shared._preprocess_intervals_iterator(
+            scope, it, id_map = _shared._preprocess_intervals_iterator(
                 _shared._with_canonical_chroms(scope), iterator, canonic_scope=canonic_scope)
     grid = isinstance(it, numbers.Real) and not isinstance(it, (bool, np.bool_)) and float(it) > 0
     if not len(scope) or not (grid or it == -1):
@@ -1137,6 +1154,8 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
     chrom_size = genome["end"].to_numpy(dtype=np.int64)
     cidx = {str(c): i for i, c in enumerate(genome["chrom"])}
     given = scope
+    if rows and canonic_scope:
+        raise ValueError("scope_pieces: rows of a merged scope")
     if grid and canonic_scope and len(scope) > 1:
         scope = _shared._canonic_scope(scope)     # as prepared and the scan merge it
     try:
@@ -1144,8 +1163,10 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
     except KeyError:
         return None     # prepared gives the error
     s, e = scope["start"].to_numpy(dtype=np.int64), scope["end"].to_numpy(dtype=np.int64)
-    order = np.lexsort((e, s, c))
+    # with rows, rows that start together stay in scope order, as gextract gives their rows
+    order = np.lexsort((s, c)) if rows else np.lexsort((e, s, c))
     c, s, e = c[order], s[order], e[order]
+    row = order     # the row of scope each row comes from
     if any(_rows_overlap(cfg, it if grid else None, c, s, e, chrom_size) for cfg in cfgs.values()):
         # the whole query evaluates the virtual track in Python (prepared), a piece might not
         return None
@@ -1176,6 +1197,7 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
         owner, j = _ranges(np.zeros_like(n), n)
         c, s, e = c[owner], np.maximum(s[owner], first[owner] + j * step), \
             np.minimum(e[owner], first[owner] + (j + 1) * step)
+        row = row[owner]
     new_chrom = np.r_[True, c[1:] != c[:-1]]
     alone = np.zeros(len(c))       # a row's bins, as the first of a piece
     added = np.zeros(len(c))       # a row's bins not already in the previous row's
@@ -1185,10 +1207,13 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
         lo, hi = s - a, e + b
         full = np.maximum(hi - lo, 0) * r + x
         more = full
-        if grid:    # the windows of touching or close rows are shared
-            prev_hi = np.r_[lo[0], hi[:-1]]
-            prev_hi[new_chrom] = lo[new_chrom]
-            more = np.maximum(hi - np.maximum(lo, prev_hi), 0) * r + x
+        if grid:    # the windows of touching or close rows are shared: those of the previous row's
+            # extent (rows in genome order, but a cut row's parts are followed by the rows that
+            # start in it)
+            prev_lo, prev_hi = np.r_[lo[0], lo[:-1]], np.r_[lo[0], hi[:-1]]
+            prev_hi[new_chrom] = prev_lo[new_chrom]
+            shared = np.maximum(np.minimum(hi, prev_hi) - np.maximum(lo, prev_lo), 0)
+            more = np.maximum(hi - lo - shared, 0) * r + x
         over_cap |= bool(more.sum() > MAX_BINS)
         alone, added = np.maximum(alone, full), np.maximum(added, more)
         if model is not None and full.max() > worst[0]:
@@ -1213,7 +1238,52 @@ def scope_pieces(exprs: list[str], intervals: Any, iterator: Any, *, canonic_sco
     chroms = genome["chrom"].to_numpy()
     pieces = [pd.DataFrame({"chrom": chroms[c[a:b]], "start": s[a:b], "end": e[a:b]})
               for a, b in zip(cuts[:-1], cuts[1:], strict=True)]
+    if rows:
+        ids = row + 1 if id_map is None else np.asarray(id_map, dtype=np.int64)[row]
+        for p, a in zip(pieces, cuts[:-1], strict=True):
+            p["intervalID"] = ids[a:a + len(p)]
     return pieces, it
+
+
+@contextlib.contextmanager
+def run_pieces(exprs: list[str], pieces: list, iterator: Any, *, canonic_scope: bool = False,
+               progress: Any = None, progress_desc: str | None = None):
+    """A query run in the pieces of :func:`scope_pieces` (``pieces`` and ``iterator`` as it returns
+    them). Yields an iterator over ``(scope, it)``, one per piece in turn: ``scope`` the piece's
+    chrom, start and end, ``it`` the iterator its query takes (``iterator``: -1 takes the rows of
+    ``scope`` as the iterator intervals). While the caller works on a piece, the model and
+    function virtual tracks of exprs read its values (:func:`prepared`, with ``canonic_scope``).
+
+    One progress bar (``progress`` and ``progress_desc`` as the query's) counts the pieces; the
+    calls made on a piece report none. The session cache of model outputs is not used
+    (:func:`in_pieces`), and the C++ calls draw one random stream, as one call over the whole
+    scope does. Leaving the block, after the last piece or by an error or an interrupt within or
+    between pieces, removes the values of the piece."""
+    each = _each_piece(exprs, pieces, iterator, canonic_scope, progress, progress_desc)
+    try:
+        yield each
+    finally:
+        each.close()
+
+
+def _each_piece(exprs: list[str], pieces: list, iterator: Any, canonic_scope: bool, progress: Any,
+                progress_desc: str | None):
+    from . import _shared
+
+    n = len(pieces)
+    cb, close = _shared._make_progress_callback(progress, total=n, desc=progress_desc)
+    try:
+        with in_pieces(), _shared._thread_progress(None), \
+                (_shared._one_random_stream() if n > 1 else contextlib.nullcontext()):
+            for i, piece in enumerate(pieces):
+                scope = piece[["chrom", "start", "end"]]
+                with prepared(exprs, scope, iterator, canonic_scope=canonic_scope) as it:
+                    yield scope, it
+                if cb:
+                    cb(i + 1, n, int((i + 1) * 100 / n))
+    finally:
+        if close:
+            close()
 
 
 def _frame_bins(fc, fs, fe, chrom_size, geometry: tuple[int, int, int, int], stride: int):

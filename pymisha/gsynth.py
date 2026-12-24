@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging as _logging
 import math as _math
-import multiprocessing as _multiprocessing
 import os as _os
 import sys as _sys
 import warnings as _warnings
@@ -46,6 +45,53 @@ def _normalize_output_format(fmt: str) -> str:
         raise ValueError(
             f"Invalid output_format {fmt!r}; expected one of: {valid}"
         ) from exc
+
+
+def _stat_or_none(path: str) -> _os.stat_result | None:
+    try:
+        return _os.stat(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _check_not_db_file(output: str, output_format: str) -> None:
+    """Raise when *output*, or the .fai the FASTA writer puts next to it, is a file of the
+    working database: one of its sequence files (for a FASTA genome, the FASTA and its .fai)
+    or its chrom_sizes.txt (R's .gsynth_check_not_db_file). Files are compared by device and
+    inode, so a link or another spelling of the path is caught too. Nothing is opened or
+    changed."""
+    from . import _shared
+
+    paths = [output, output + ".fai"] if output_format == "fasta" else [output]
+    outs = [(path, st) for path in paths if (st := _stat_or_none(path)) is not None]
+    if not outs:
+        return
+    groot = str(_shared._GROOT)
+    seq_dir = _os.path.join(groot, "seq")
+    chrom_sizes = _os.path.join(groot, "chrom_sizes.txt")
+    targets = [_os.path.realpath(path) for path, _ in outs]
+    # Outside the sequence directory an output can only be chrom_sizes.txt, the FASTA or index of a
+    # FASTA genome, or the target of a sequence file that is a link of the same name. Every file
+    # of the sequence directory is compared only for an output in it or with other hard links.
+    names = dict.fromkeys(["genome.fa", "genome.fa.fai", *(_os.path.basename(path) for path, _ in outs),
+                           *map(_os.path.basename, targets)])
+    db_files = [chrom_sizes, *(_os.path.join(seq_dir, name) for name in names)]
+    in_seq = _os.path.realpath(seq_dir) + _os.sep
+    if any(t.startswith(in_seq) for t in targets) or any(st.st_nlink > 1 for _, st in outs):
+        db_files = [chrom_sizes, *(_os.path.join(d, f) for d, _, files in _os.walk(seq_dir) for f in files)]
+    db_ids: dict[tuple[int, int], str] = {}
+    for db_file in db_files:
+        st = _stat_or_none(db_file)
+        if st is not None:
+            db_ids.setdefault((st.st_dev, st.st_ino), db_file)
+    for _, st in outs:
+        hit = db_ids.get((st.st_dev, st.st_ino))
+        if hit is not None:
+            if _os.path.islink(hit):
+                hit = _os.path.realpath(hit)
+            raise ValueError(f"Cannot write the output to {output}: it would overwrite {hit}, a file of the "
+                             "current database")
+
 
 # ---------------------------------------------------------------------------
 # Model dataclass
@@ -238,8 +284,8 @@ def gsynth_bin_map(breaks: list[float] | _numpy.ndarray, merge_ranges: list[dict
 
         - ``"from"`` : float or tuple of (lo, hi) -- source value or range to
           remap.  A scalar ``v`` is shorthand for ``(v, inf)``.
-        - ``"to"`` : tuple of (lo, hi) -- target value range whose bin receives
-          the merged counts.  Must overlap exactly one bin defined by *breaks*.
+        - ``"to"`` : tuple of (lo, hi) or float -- the bin that receives the
+          merged counts: its two breaks, or a single value the bin holds.
 
     Returns
     -------
@@ -251,8 +297,9 @@ def gsynth_bin_map(breaks: list[float] | _numpy.ndarray, merge_ranges: list[dict
     Raises
     ------
     ValueError
-        If *breaks* has fewer than 2 elements, or if a ``"to"`` range does not
-        match any bin in *breaks*.
+        If *breaks* has fewer than 2 elements, an entry lacks ``"from"`` or
+        ``"to"``, a ``"to"`` range is not a bin of *breaks* (within 1e-10), or
+        a single ``"to"`` value is outside *breaks*.
 
     See Also
     --------
@@ -282,28 +329,29 @@ def gsynth_bin_map(breaks: list[float] | _numpy.ndarray, merge_ranges: list[dict
     bin_map = _numpy.arange(num_bins, dtype=_numpy.int32)
 
     for spec in merge_ranges:
-        from_val = spec.get("from")
-        to_val = spec.get("to")
-
-        if to_val is None:
-            raise ValueError("merge_ranges entry must have a 'to' key")
+        if not isinstance(spec, dict) or spec.get("from") is None or spec.get("to") is None:
+            raise ValueError("Each merge_ranges entry must be a dict with 'from' and 'to' keys")
+        from_val, to_val = spec["from"], spec["to"]
 
         # Determine target bin
-        to_lo, to_hi = (to_val, to_val) if _numpy.isscalar(to_val) else to_val
-        to_mid = (float(to_lo) + float(to_hi)) / 2.0  # type: ignore[arg-type]
-        target_bin = _numpy.searchsorted(breaks[:-1], to_mid, side="right") - 1
-        target_bin = int(_numpy.clip(target_bin, 0, num_bins - 1))  # type: ignore[assignment]
-
-        # Verify target bin matches the specified range
-        if not (breaks[target_bin] <= to_hi and breaks[target_bin + 1] >= to_lo):
-            raise ValueError(
-                f"Target range ({to_lo!r}, {to_hi!r}) does not match any bin in breaks"
-            )
+        if _numpy.isscalar(to_val):  # the bin holding the value; the last bin is closed
+            to_lo = float(to_val)  # type: ignore[arg-type]
+            if not breaks[0] <= to_lo <= breaks[-1]:
+                raise ValueError(f"Target value {to_lo:g} is outside the breaks")
+            target_bin = min(int(_numpy.searchsorted(breaks, to_lo, side="right")) - 1, num_bins - 1)
+        else:
+            if len(to_val) != 2:
+                raise ValueError("'to' must be a single value or a (lo, hi) range")
+            to_lo, to_hi = float(to_val[0]), float(to_val[1])
+            # R's tolerance; == for the infinite breaks
+            same_lo, same_hi = ((breaks == v) | (_numpy.abs(breaks - v) < 1e-10) if _numpy.isfinite(v)
+                                else breaks == v for v in (to_lo, to_hi))
+            found = _numpy.flatnonzero(same_lo[:-1] & same_hi[1:])
+            if not len(found):
+                raise ValueError(f"Target range ({to_lo:g}, {to_hi:g}) does not match any bin defined by breaks")
+            target_bin = int(found[0])
 
         # Determine source bins
-        if from_val is None:
-            continue
-
         if _numpy.isscalar(from_val):
             from_lo = float(from_val)  # type: ignore[arg-type]
             from_hi = float("inf")
@@ -370,7 +418,7 @@ def _implicit_binsize(exprs: list[str]) -> int | None:
     from . import _shared
     from .expr import _parse_expr_vars
     from .extract import _infer_iterator_from_vtracks
-    from .tracks import gtrack_info
+    from .tracks import _track_core_info
 
     track_names = _shared._track_names_set()
     vtrack_names = set(_shared._VTRACKS)
@@ -383,7 +431,7 @@ def _implicit_binsize(exprs: list[str]) -> int | None:
     if tracks:
         sizes = set()
         for track in tracks:
-            info = gtrack_info(track)
+            info = _track_core_info(track, brief=True)
             bs = info.get("bin_size") or info.get("bin.size")
             if info.get("type") != "dense" or bs is None:
                 return None
@@ -956,7 +1004,9 @@ def _n_workers(allow_parallel: bool, num_cores: int | None, n_chunks: int) -> in
     if not allow_parallel or n_chunks <= 1:
         return 1
     if num_cores is None:
-        num_cores = _multiprocessing.cpu_count()
+        from . import _shared
+
+        num_cores = _shared._process_cpu_count()
     return max(1, min(int(num_cores), n_chunks))
 
 
@@ -1141,14 +1191,39 @@ def _warn_sparse_used(sparse: _numpy.ndarray, min_obs: int, bin_indices: _numpy.
         )
 
 
+def _marginal_cdf(model: GsynthModel) -> _numpy.ndarray | None:
+    """The CDF of the model's marginal base distribution, or None when it cannot be had.
+
+    A base the Markov chain cannot place from a context (the first k of an interval, a base
+    after an N) is drawn from this distribution instead of uniformly. It is the counts of
+    every bin and context of the trained model, summed per base; a model that holds no counts,
+    or only zeros, has none and those bases stay uniform.
+    """
+    counts = model.model_data.get("counts") if isinstance(model.model_data, dict) else None
+    if not counts:
+        return None
+    total = _numpy.zeros(4, dtype=float)
+    for per_bin in counts:
+        if per_bin is None:
+            continue
+        arr = _numpy.asarray(per_bin, dtype=float)
+        if arr.ndim == 2 and arr.shape[1] == 4:
+            total += arr.sum(axis=0)
+    if not _numpy.isfinite(total).all() or total.sum() <= 0:
+        return None
+    cdf = _numpy.cumsum(total / total.sum())
+    cdf[-1] = 1.0
+    return cdf
+
+
 def _worker_sample_chunk(args: tuple[_Any, ...]) -> tuple[list[str], _numpy.ndarray]:
     """The sequences of one chunk of gsynth_sample, and the flat bins (0-based) it used.
 
     *args* is (chunk_intervals, dim_specs, cdf_list, iterator, mask_copy, n_samples, chunk_seed,
-    bin_merge, k, preserve_n).
+    bin_merge, k, preserve_n, fallback_cdf).
     """
     (chunk_intervals, dim_specs, cdf_list, iterator, mask_copy, n_samples, chunk_seed,
-     sample_bin_merge, k, preserve_n) = args
+     sample_bin_merge, k, preserve_n, fallback_cdf) = args
 
     bin_indices, iter_starts, _, flat_breaks, _, _, iter_ends, iter_ivids = \
         _extract_bin_data(dim_specs, chunk_intervals, iterator,
@@ -1173,7 +1248,7 @@ def _worker_sample_chunk(args: tuple[_Any, ...]) -> tuple[list[str], _numpy.ndar
         chunk_seed,
         int(k),
         bool(preserve_n),
-        None,  # bases without a valid context or bin are drawn uniformly
+        fallback_cdf,  # bases without a valid context or bin: the model's marginal
     ))
     return seqs, _numpy.unique(bin_indices)
 
@@ -1212,6 +1287,11 @@ def _resolve_prior_arg(
             f"explicit prior must be a 2D array with 4 columns, got "
             f"shape {arr.shape}"
         )
+    if not (_numpy.isfinite(arr).all() and (arr >= 0).all()):
+        raise ValueError("explicit prior must be non-negative and finite")
+    empty = _numpy.flatnonzero(arr.sum(axis=1) <= 0)
+    if len(empty):      # as R
+        raise ValueError(f"every row of an explicit prior must sum to more than 0: row {empty[0]} (0-based) does not")
     return "explicit", arr
 
 
@@ -1322,14 +1402,14 @@ def gsynth_train(
         - ``"uniform"`` -- ``1/4`` each base for every bin (legacy
           symmetric Laplace smoothing).
         - array-like, shape ``(total_bins, 4)`` -- explicit per-bin
-          ``pi``. Each row is renormalised to sum to 1; rows summing to
-          zero fall back to uniform.
+          ``pi``, non-negative and finite. Each row is renormalised to sum
+          to 1; a row that sums to 0 is an error.
     allow_parallel : bool, default True
         Whether several chunks run in parallel processes.  When ``False``,
         they run one after the other in this process.
     num_cores : int, optional
-        The most chunks that run at once.  If ``None``, defaults to
-        ``multiprocessing.cpu_count()``.  It does not change the chunks.
+        The most chunks that run at once.  If ``None``, defaults to the
+        CPUs the process may run on.  It does not change the chunks.
     max_chunk_size : int, optional
         The most bases a chunk holds.  The intervals (after overlapping ones
         are unified) are cut, in order, into chunks of consecutive whole rows
@@ -1515,9 +1595,11 @@ def gsynth_sample(
     the next nucleotide from the corresponding CDF.  The result preserves
     the k-mer statistics of the original genome within each bin.
 
-    When the sampler needs to initialise the first k-mer context and
-    encounters regions with only N bases, it falls back to uniform random
-    base selection until a valid context is established.
+    A base the chain cannot place from a context - the first k bases of an
+    interval, and a base less than k bases after an N - is drawn from the
+    model's marginal base distribution (the k-mer counts of every bin and
+    context, summed per base). A model that holds no counts has no marginal,
+    and those bases are drawn uniformly.
 
     The intervals are sampled in chunks of whole rows (see
     *max_chunk_size*), one after the other or in parallel processes, and the
@@ -1531,6 +1613,10 @@ def gsynth_sample(
     output : str, optional
         Output file path.  If ``None``, sequences are returned in memory
         (equivalent to ``output_format="vector"``).
+        A path where the output, or with ``output_format="fasta"`` its
+        ``.fai``, would overwrite a file of the working database (its
+        ``chrom_sizes.txt`` or a sequence file, through a link too)
+        raises ``ValueError`` before anything is done.
     output_format : {"misha", "fasta", "vector"}, default "misha"
         Output format:
 
@@ -1598,9 +1684,9 @@ def gsynth_sample(
         Whether several chunks run in parallel processes.  When ``False``,
         they run one after the other in this process.
     num_cores : int, optional
-        The most chunks that run at once.  If ``None``, defaults to
-        ``multiprocessing.cpu_count()``.  It does not change the chunks or
-        the sequences.
+        The most chunks that run at once.  If ``None``, defaults to the
+        CPUs the process may run on.  It does not change the chunks or the
+        sequences.
     max_chunk_size : int, optional
         The most bases a chunk holds.  The intervals, in genome order, are
         cut into chunks of consecutive whole rows of at most *max_chunk_size*
@@ -1654,7 +1740,7 @@ def gsynth_sample(
                      [{"from": (-np.inf, np.inf), "to": 0.015}]]
 
     Positions whose value is outside the model's breaks, or NaN, still have
-    no bin and are drawn uniformly, so give the breaks the whole range of
+    no bin and are drawn from the model's marginal base distribution, so give the breaks the whole range of
     the expressions (for example 0 and 1 for fractions).
 
     **Gaps of different lengths.**  To replace the sequence between kept
@@ -1663,12 +1749,14 @@ def gsynth_sample(
     kept bases before it.  The intervals between the sites
     (``gintervals_diff(windows, sites)``) given to the sampler without
     *device* return one string per gap, of its length; each starts with
-    *k* uniform bases, independent of its flanks.
+    *k* bases of the model's marginal distribution, independent of its flanks.
 
     Raises
     ------
     TypeError
         If *model* is not a :class:`GsynthModel`.
+    ValueError
+        If *output* is a file of the working database.
 
     See Also
     --------
@@ -1710,6 +1798,8 @@ def gsynth_sample(
         raise TypeError("model must be a GsynthModel")
 
     output_format = _normalize_output_format(output_format)
+    if output is not None and output_format != "vector":
+        _check_not_db_file(str(output), output_format)
 
     if bin_merge is not None and (
         not isinstance(bin_merge, list) or len(bin_merge) != model.n_dims
@@ -1736,6 +1826,7 @@ def gsynth_sample(
     # both paths below (several chunks, one chunk) consume this same list.
     sparse = _nan_cdf_bins(model.model_data["cdf"])
     cdf_list = _apply_cell_merge_to_cdf_list(model, cell_merge, bin_merge, sparse)
+    fallback_cdf = _marginal_cdf(model)
 
     # In genome order, as the C++ sampler outputs them: the chunks then join in its order
     ordered = _genome_order(intervals)
@@ -1752,7 +1843,7 @@ def gsynth_sample(
         chunk_seeds = _generate_chunk_seeds(seed, len(chunks))
         worker_args = [
             (chunk, model.dim_specs, cdf_list, iterator, mask_copy, n_samples,
-             chunk_seeds[i], bin_merge, model_k, preserve_n)
+             chunk_seeds[i], bin_merge, model_k, preserve_n, fallback_cdf)
             for i, chunk in enumerate(chunks)
         ]
         chunk_results = _map_chunks(_worker_sample_chunk, worker_args, n_workers)
@@ -1821,7 +1912,7 @@ def gsynth_sample(
         seed,
         int(model_k),
         bool(preserve_n),
-        None,  # bases without a valid context or bin are drawn uniformly
+        fallback_cdf,  # bases without a valid context or bin: the model's marginal
     )
     return list(_raw) if _raw is not None else None
 
@@ -1866,7 +1957,8 @@ def _sample_device(model: GsynthModel, output: str | None, intervals: _Any, iter
         # coordinate, or an interval outside its chromosome, is an error
         _pymisha.pm_intervals_covered_bp(_df2pymisha(mask_copy))
     return _gpu_synth.sample(cdf_list, model.k, (bin_indices, iter_starts, iter_ends, iter_ivids), iv,
-                             mask_copy, preserve_n, max(1, int(n_samples)), seed, device)
+                             mask_copy, preserve_n, max(1, int(n_samples)), seed, device,
+                             fallback_cdf=_marginal_cdf(model))
 
 
 def _genome_order(intervals: _pd.DataFrame) -> _pd.DataFrame:
@@ -2407,6 +2499,8 @@ def gsynth_score(
     if overwrite:
         try:
             gtrack_rm(track, force=True)
+        except _pymisha.error:
+            raise
         except (FileNotFoundError, ValueError):
             _logger.debug("no existing track %r to overwrite", track, exc_info=True)
 
@@ -2455,6 +2549,10 @@ def gsynth_random(
         Default is uniform (0.25 each).
     output : str, optional
         Output file path.  If ``None``, sequences are returned in memory.
+        A path where the output, or with ``output_format="fasta"`` its
+        ``.fai``, would overwrite a file of the working database (its
+        ``chrom_sizes.txt`` or a sequence file, through a link too)
+        raises ``ValueError`` before anything is done.
     output_format : {"misha", "fasta", "vector"}, default "misha"
         Output format:
 
@@ -2510,6 +2608,8 @@ def gsynth_random(
     _checkroot()
 
     output_format = _normalize_output_format(output_format)
+    if output is not None and output_format != "vector":
+        _check_not_db_file(str(output), output_format)
     del iterator  # accepted for R parity; sampling is per-position regardless
 
     if intervals is None:
@@ -2634,6 +2734,10 @@ def gsynth_replace_kmer(
         Genomic intervals to process.  If ``None``, uses all chromosomes.
     output : str, optional
         Output file path.  If ``None``, sequences are returned in memory.
+        A path where the output, or with ``output_format="fasta"`` its
+        ``.fai``, would overwrite a file of the working database (its
+        ``chrom_sizes.txt`` or a sequence file, through a link too)
+        raises ``ValueError`` before anything is done.
     output_format : {"misha", "fasta", "vector"}, default "misha"
         Output format:
 
@@ -2657,8 +2761,9 @@ def gsynth_replace_kmer(
     ------
     ValueError
         If *target* or *replacement* is empty, if they differ in length,
-        if they are identical (ignoring case), or if
-        ``check_composition=True`` and their nucleotide compositions differ.
+        if they are identical (ignoring case), if
+        ``check_composition=True`` and their nucleotide compositions differ,
+        or if *output* is a file of the working database.
 
     See Also
     --------
@@ -2699,6 +2804,8 @@ def gsynth_replace_kmer(
             "target and replacement must have the same nucleotide composition "
             "when check_composition=True"
         )
+    if output is not None and output_format != "vector":
+        _check_not_db_file(str(output), output_format)
 
     if intervals is None:
         intervals = gintervals_all()
@@ -2776,8 +2883,8 @@ def gsynth_forbid_kmer(
     -----
     A state row whose counts are all zeroed draws uniformly from the bases
     still allowed after it. States whose k-mer already contains ``pattern``
-    (reachable only via the uniform-random seeding step in
-    :func:`gsynth_sample`) have no allowed base and fall back to uniform
+    (reachable only via the first k bases that :func:`gsynth_sample` draws
+    without a context) have no allowed base and fall back to uniform
     sampling over all four, so the chain can slide the pattern out of the
     state window. The forbid guarantee resumes once the window no longer
     contains the pattern.

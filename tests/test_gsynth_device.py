@@ -178,7 +178,7 @@ def test_one_cell_frequencies(dev, cell, model_2d):
     chosen (G+C, CpG) cell. The transitions of a large sample follow that cell's CDF, and agree
     with the C++ sampler's."""
     m = model_2d
-    merge = [[{"from": (-np.inf, np.inf), "to": (v, v)}] for v in cell]
+    merge = [[{"from": (-np.inf, np.inf), "to": v}] for v in cell]
     flat = pm.gsynth_cell_merge(m, [{"from": list(cell), "to": list(cell)}])["source_flat"].iloc[0] - 1
     p = _probs(m.model_data["cdf"][flat])
     iv = _windows(100, 1000)          # chr1 0-150 kb: windows of many cells

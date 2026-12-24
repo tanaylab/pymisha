@@ -68,19 +68,20 @@ void set_rel_timeout(int64_t delay_msec, struct timespec &req);
 // returns true if current time exceeds start_time + delay
 bool is_time_elapsed(int64_t delay_msec, const struct timespec &start_time);
 
-void vmsg(const char *fmt, ...);
-void vemsg(const char *fmt, ...);
+// The format attribute makes the compiler check the arguments against the format, as in TGLException.h
+[[gnu::format(printf, 1, 2)]] void vmsg(const char *fmt, ...);
+[[gnu::format(printf, 1, 2)]] void vemsg(const char *fmt, ...);
 
 // Never returns. In a kid it reports through shared memory and _exit(1)s; in the
 // parent it throws TGLException, which every registered entry point catches and
 // converts to a Python exception. It used to return when s_ref_count was 0 - the
 // caller then kept running with a Python error set and invalid state, which is how
 // pm_interv_register() before gdb_init() reached a null g_pmdb and segfaulted.
-[[noreturn]] void verror(const char *fmt, ...);
+[[noreturn, gnu::format(printf, 1, 2)]] void verror(const char *fmt, ...);
 
-void vwarning(const char *fmt, ...);
+[[gnu::format(printf, 1, 2)]] void vwarning(const char *fmt, ...);
 
-void vdebug(const char *fmt, ...);
+[[gnu::format(printf, 1, 2)]] void vdebug(const char *fmt, ...);
 
 // Calls progress_cb(done, total, pct), with None for a total of 0; an exception it raises is an error
 void call_progress_cb(PyObject *progress_cb, uint64_t done, uint64_t total, int pct);
@@ -191,11 +192,72 @@ public:
     // max_data_size() of no limit (CONFIG['max_data_size'] of None or inf; pymisha._shared._NO_LIMIT)
     static const uint64_t MAX_DATA_SIZE_NO_LIMIT = (uint64_t)1 << 53;
 
+    // The least memory_budget(): a session that holds more than CONFIG['max_mem_usage'] still
+    // makes small calls
+    static constexpr uint64_t MIN_MEMORY_BUDGET = (uint64_t)16 << 20;
+
+    // The lowest and the highest values that a quantile of more than max_data_size() values keeps
+    // beside its sample, this many of each: the quantiles that fall among them are exact (the
+    // default of R misha's gquantile.edge.data.size)
+    static constexpr uint64_t QUANTILE_EDGE_DATA_SIZE = 100000;
+
     // Returns the upper limit for data size
     uint64_t max_data_size() const { return m_max_data_size; }
 
     // CONFIG['max_mem_usage'] in bytes (it is set in KB, as R's gmax.mem.usage)
     uint64_t max_mem_usage() const { return m_max_mem_usage; }
+
+    // The memory limit in bytes of the process's cgroup, 0 where there is none below the RAM
+    // (pymisha._shared._memory_limit)
+    uint64_t memory_limit() const { return m_memory_limit; }
+
+    // Under such a limit, the bytes this call may add to what the session holds, so that the kernel
+    // does not kill the job: max_mem_usage() less the private memory of the process when the call
+    // started, at least MIN_MEMORY_BUDGET. 0 for no check: no limit, or CONFIG['max_mem_usage'] sets none.
+    // Forked kids have their parent's.
+    uint64_t memory_budget() const { return m_memory_budget; }
+
+    // Declares what a record of the result of func (the name of the pymisha function, for the error)
+    // takes in memory at the peak of the call, record_bytes: the kids' copies, the shared memory, the
+    // arrays and the data frame made of them together, as measured in a job (the figure stands where
+    // this is called). From here on verify_max_data_size() and verify_kids_records() check the
+    // records against memory_budget() too. unit: what the error calls the records. has_chroms: a
+    // record has chromosome names, for which the bytes were measured with names of 4 letters ("chr1").
+    // str_per_record: with a str object for the name in each record (PMDataFrame::val_str), which
+    // names of one letter ("1") share.
+    void set_record_bytes(const char *func, uint64_t record_bytes, const char *unit = "rows", bool has_chroms = true,
+                          bool str_per_record = false);
+
+    // The error of set_record_bytes() for num_records records: called where their number is known
+    // before the work is done
+    void verify_memory(uint64_t num_records) const
+    {
+        if (num_records > m_max_records)
+            memory_error(num_records);
+    }
+
+    // Under a memory limit: bytes that the scan of the call holds (the intervals of a sparse track). They
+    // are freed when the scan ends, before the data frame is made of its records: what the records
+    // take during the scan, up to 65% of set_record_bytes()'s figure (while a vector of theirs
+    // grows), and these bytes fit in memory_budget() together.
+    void hold_memory(uint64_t bytes)
+    {
+        m_scan_held += bytes;
+        limit_records();
+    }
+
+    // The most values of value_bytes bytes a function that samples beyond a limit keeps: max_data_size(),
+    // or as many as memory_budget() holds in num_processes processes where that is fewer
+    uint64_t max_sample_size(uint64_t value_bytes, uint64_t num_processes = 1) const
+    {
+        const uint64_t bytes = value_bytes * std::max(num_processes, (uint64_t)1);
+        return m_memory_budget ? std::max(std::min(m_max_data_size, m_memory_budget / bytes), (uint64_t)1)
+                               : m_max_data_size;
+    }
+
+    // That of the values of one window of a "quantile" virtual track, which each process holds:
+    // floats, and as much again while their vector grows
+    uint64_t max_window_sample() const { return max_sample_size(2 * sizeof(float), m_max_processes); }
 
     // The floors of a multitasking call's plan (plan_kids() in PMStubs.cpp)
     uint64_t min_scope4process() const { return m_min_scope4process; }
@@ -214,7 +276,13 @@ public:
     static void handle_error(const char *msg);
     // Sets a pymisha.error with msg, decoded as UTF-8; a message that is not (one naming a file
     // whose name is not) is decoded as os.fsdecode does, so it never becomes a UnicodeDecodeError.
+    // When the Python exception kept by keep_py_error() is pending, it is left instead.
     static void set_error(const char *msg);
+
+    // The Python exception now pending is the one the call raises: set_error() leaves it pending
+    // instead of setting a pymisha.error (the ValueError of an expression that fails validation).
+    // A TGLError is to be thrown next, whose message a forked kid reports instead.
+    static void keep_py_error();
 
     // In a process forked while another thread was in a call: forgets that call (its thread does
     // not exist here), so that the next call starts afresh
@@ -232,7 +300,8 @@ public:
     // distribute_task(): a kid's result takes res_const_size bytes plus res_record_size bytes per
     // record, and the records of all the kids together are at most max_records (0 or more than
     // CONFIG['max_data_size']: max_data_size). Where that much cannot be mapped (no limit, or more
-    // than the RAM and swap), half the RAM is mapped, at most CONFIG['max_mem_usage']. False if not
+    // than the RAM and swap), or it is more than the memory limit of the process's cgroup allows,
+    // ram_shm_size() bytes are mapped. False if not
     // even that can be mapped: the call then runs in one process. Otherwise the kids must be
     // forked right after, and all of them waited for before their results are read.
     // num_results: the records are those of this many results (gcor's pairs), each of which
@@ -258,12 +327,24 @@ public:
         if (!(num_records & 0xFFFF))
             s_shm->kid_res_num_records[s_kid_index] = num_records;
     }
-    // Half the RAM, at most CONFIG['max_mem_usage'] (R misha's get_ram_shm_size())
+    // The same, written at once: for a count that grows by many records at a time
+    static void report_res_data_size(uint64_t num_records)
+    {
+        s_kid_num_records = num_records;
+        s_shm->kid_res_num_records[s_kid_index] = num_records;
+    }
+    // Under a memory limit, once set_record_bytes() was called: verify_memory() for the num_records
+    // records that a query of the call holds so far; in a kid the parent, too, counts them, beside those
+    // that report_res_data_size() gave
+    void verify_pending_memory(uint64_t num_records) const
+    {
+        verify_memory(num_records);
+        if (s_is_kid && m_record_bytes)
+            s_shm->kid_res_num_records[s_kid_index] = s_kid_num_records + num_records;
+    }
+    // Half the RAM, or half the memory limit of the process's cgroup where that is lower, at most
+    // CONFIG['max_mem_usage'] (R misha's get_ram_shm_size())
     static uint64_t ram_shm_size();
-    // The size in records of a fixed-size buffer each of num_kids kids hands over in the shared
-    // memory (a quantiles sample), as R misha's get_kid_buf_size(): max_data_size / num_kids, or
-    // with no limit, a share of ram_shm_size()
-    static uint64_t kid_buf_size(unsigned num_kids, uint64_t record_size);
 
     static pid_t launch_process();
 
@@ -329,9 +410,11 @@ protected:
     static bool                 s_sigalrm_fired;
 
     static bool                 s_is_kid;
+    static PyObject            *s_kept_error;        // the exception of keep_py_error(), or NULL
     static pid_t                s_parent_pid;
     static sem_t               *s_shm_sem;
     static int                  s_kid_index;
+    static uint64_t             s_kid_num_records;   // in a kid: report_res_data_size()
     static vector<pid_t>        s_running_pids;
     static Shm                 *s_shm;
     static char                *s_res;               // the result arena (MAP_FAILED: none)
@@ -355,6 +438,15 @@ protected:
     int                         m_max_processes{1};
     uint64_t                    m_max_data_size{10000000};
     uint64_t                    m_max_mem_usage{~(uint64_t)0};
+    uint64_t                    m_memory_limit{0};
+    // memory_budget(), and what set_record_bytes() set: the records that fit in the budget
+    uint64_t                    m_memory_budget{0};
+    uint64_t                    m_memory_held{0};
+    uint64_t                    m_max_records{~(uint64_t)0};
+    uint64_t                    m_record_bytes{0};
+    uint64_t                    m_scan_held{0};     // hold_memory()
+    std::string                 m_record_func;
+    std::string                 m_record_unit;
     // CONFIG['min_scope4process'] (see plan_kids())
     uint64_t                    m_min_scope4process{10000};
     int                         m_eval_buf_size{1000};
@@ -367,6 +459,8 @@ protected:
     static string               s_uroot;
 
     void load_options();
+    void limit_records();
+    [[noreturn]] void memory_error(uint64_t num_records) const;
 
     static string  get_shm_sem_name();
     static void    sigint_handler(int);

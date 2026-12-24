@@ -51,13 +51,15 @@ Convention used throughout: `binsize > 0` produces a dense fixed-bin track (one 
 | Mapped reads (BAM, SAM, gzipped SAM, or tab-delimited text) | `gtrack_import_mappedseq(name, desc, file, pileup=N, binsize=B, cols_order=(9, 11, 13, 14), remove_dups=True)` | **BAM is auto-detected** (bgzip magic bytes) and read by pymisha itself - no `samtools` needed; a truncated BAM is an error. SAM, gzipped SAM, and TSV inputs work as before. The default `remove_dups=True` is correct for ChIP / ATAC / CUT&RUN. **C++ fast-path since v0.1.95** (3-5x over the legacy Python loop) with **R-parity semantics**: chromosome names in the input are matched through the alias chain (`chr1` ↔ `1`, `M` ↔ `MT` ↔ `chrM`, and the names of `<groot>/chrom_aliases.tsv`), and only tabs split fields. SAM / BAM reads are placed at their 0-based 5' base. For paired-end ATAC / CUT&RUN pass `paired=True, binsize=B` (fragments from proper pairs, or a 10x `fragments.tsv.gz`); `min_mapq` filters SAM / BAM records |
 | 2D Hi-C / capture-C contacts (per-contact adj + fends) | `gtrack_2d_import_contacts(name, desc, contacts, fends="<redb>/<RE>.fends", allow_duplicates=True)` | `contacts=` accepts a list (shaman per-rect scores, scHi-C per-core stagings - see "scHi-C pooling" below). `allow_duplicates=True` (the default) sums repeated fend pairs; use `allow_duplicates=False` only for pre-scored shaman per-rectangle outputs where any duplicate is an upstream bug |
 | Hi-C / Micro-C read pairs in a 4DN `.pairs` file (pairtools, 4DN portal) | `gtrack_2d_import_contacts(name, desc, "sample.pairs.gz", min_mapq=30)` | plain, gzipped or bgzipped; read directly, no conversion to TSVs. Each line is one contact of value 1 at (pos1 - 1, pos2 - 1); columns from the `#columns` line; `min_mapq` keeps the lines whose `mapq1` and `mapq2` are both at least that. A plain or bgzipped file is read by several processes; a gzipped one that is not bgzipped by one |
-| Restriction-enzyme fragment + fend prerequisites (any new 4C / Hi-C bootstrap) | `gtrack_import("redb.<RE>_flen", flen_file, 0)` + `gtrack_import("redb.<RE>_gc", gc_file, 0)` + `gtrack_create("redb.<RE>_map", mapab_track, iterator="redb.<RE>_flen")` | per-fragment iterator promotes a per-base mapability track to per-fragment mean. See "RE fragment-track bootstrap" below |
-| Pooled multi-cell scHi-C track | `gtrack_2d_import_contacts(pool_name, desc, contacts=[stage_1, ..., stage_N], fends="<redb>/<RE>.fends")` | parallel-stage per-cell `gextract`s to N TSVs, then a single pool call (the N files are read in parallel). See "scHi-C pooling" below |
+| The same read pairs, at restriction fragment ends (what `sampair2adj.pl` + an adj import gave) | `gtrack_2d_import_contacts(name, desc, "sample.pairs.gz", fends="<redb>/<RE>.fends", min_mapq=30)` | each read goes to the fragment with the nearest end, and the contact to the ends the two reads point to; pairs within one fragment, or with a read 5 kb or more from a fragment end, are skipped. Needs `strand1` / `strand2`. Deduplicate first (`pairtools dedup`): the old script did it itself. A log message counts what was skipped |
+| Hi-C / Micro-C contact matrix in a cooler file (`.cool`, `.mcool`) | `gtrack_2d_import_cool(name, desc, "sample.mcool", binsize=10000)` | a rectangles track, one per non-zero pixel; `balance=True` for the balanced values; needs h5py. Prefer the `.pairs` file when there is one: a points track serves every resolution, and `gpileup` reads points only |
+| Restriction-enzyme fragment + fend prerequisites (any new 4C / Hi-C bootstrap) | `gdb_install_redb(groot, "GATC", mapab_track=...)` | writes the text files (`<RE>.fends` and the others) and the `redb.*` tracks from the sequence. See "RE fragment-track bootstrap" below |
+| Pooled multi-cell scHi-C track | `gtrack_2d_import_contacts(pool_name, desc, contacts=[stage_1, ..., stage_N])` | parallel-stage per-cell `gextract`s to N TSVs of coordinates (no `fends=`), then a single pool call (the N files are read in parallel). See "scHi-C pooling" below |
 | Per-coordinate 2D matrix (already binned, no fends) | `gtrack_2d_import(name, desc, file)` | lower-level than `_contacts`; takes a coord-resolution TSV directly. Used for 4DN-style 1kb contacts. Skip when you have adj + fends |
 | 2D track from a per-rectangle DataFrame | `gtrack_2d_create(name, desc, intervals, values)` | rectangles must be non-overlapping |
 | Deep-learning model predictions (Borzoi / IceQream / equivalent) | `gtrack_import(track_name, desc, per_bin_tsv, binsize=res)` where the TSV is the model's per-bin output; or the model itself as a virtual track source, written with `gtrack_create` | lab convention: predicted tracks live under `seq.IQ.<model>.<genome>.<config>_<target>` (e.g. `seq.IQ.pcg.flashzoi.mm10.rf524k_EB4_cnt`). See "Deep-learning bridge" below |
 | Per-CpG methylation from bismark `.cov.gz` (per sample) | Read TSV with pandas, build the 4-track quartet (`.cov` / `.meth` / `.unmeth` / `.avg`) via `gtrack_create_sparse`. See "Methylation tracks" below | bismark is 1-based, misha is 0-based half-open - convert. Always CG-validate against the genome before importing |
-| 450k / EPIC array methylation matrix (TCGA-style wide DataFrame) | Load wide TSV with pandas, then `gtrack_array_create(name, desc, intervals, values, colnames)` + `gtrack_var_set` for per-sample metadata | one wide TSV: chrom / start / end + N value columns (one per sample); use `gtrack_array_extract` to query later. **Divergence from R:** pymisha has no file-import wrapper (R's `gtrack.array.import`); you load to pandas first |
+| 450k / EPIC array methylation matrix (TCGA-style wide DataFrame) | `gtrack_array_import(name, desc, wide_tsv)`, or `gtrack_array_create(name, desc, intervals, values, colnames)` for a matrix already in Python, + `gtrack_var_set` for per-sample metadata | one wide TSV: chrom / start / end + N value columns (one per sample); use `gtrack_array_extract` to query later |
 | Wide feature matrix (non-methylation, e.g. signature scores) | same as above: `gtrack_array_create` from a pandas DataFrame + `gtrack_var_set` for per-feature metadata | one wide DataFrame: chrom / start / end + N value columns |
 | Track from another misha DB (same assembly) | `gtrack_copy(src, dest, db="/path/to/other/trackdb", overwrite=False)` | format conversion (per-chrom ↔ indexed) and chrom-order remap handled automatically; list `src` supported |
 | Intervals from another assembly (liftover via chain) | `gintervals_liftover(intervs, chain="<srcToTgt>.over.chain")` after `gsetroot(target_assembly)` | lifted intervals may extend past chrom ends and may overlap each other - always follow with `gintervals_force_range()` and (if you need disjoint output) `gintervals_canonic()`. See "Liftover" below |
@@ -93,12 +95,14 @@ Bismark coverage files are 1-based, six columns: `chrom, start, end, avg, meth_c
 import pandas as pd
 import pymisha as pm
 
-df = (pd.read_csv(filename, sep="\t", compression="infer",
+chroms = pm.gintervals_all()["chrom"].tolist()
+df = (pd.read_csv(filename, sep="\t", compression="infer", dtype={"chrom": str},
                   names=["chrom", "start", "end", "avg", "meth", "unmeth"])
         .drop(columns="avg")
-        .query("chrom in @pm.gintervals_all()['chrom'].tolist()")
+        .loc[lambda d: d["chrom"].isin(chroms)]
+        .reset_index(drop=True)                                # row i of df is sequence i below
         .assign(start=lambda d: d["start"] - 1,                # 1-based -> 0-based
-                end  =lambda d: d["start"] + 1))               # half-open
+                end  =lambda d: d["start"] + 1))               # half-open: end = the new start + 1
 
 # Anchor to the C of the CpG: if the reference base at start is 'C' keep it; if it's
 # 'G' (bismark called the minus strand) shift back by one so start points at the C.
@@ -137,64 +141,59 @@ Three points the convention emphasises and that bite if skipped:
 
 ### From bismark BAM
 
-When the upstream is BAM (not `.cov`), parallelise across samples with `multiprocessing.Pool` (remembering to set `pm.CONFIG["multitasking"] = False` inside each worker). The output is the same `.cov / .meth / .unmeth / .avg` quartet, plus any optional pattern-derived suffixes (`n, n0, n1, nx, nc, ncpg, pat_meth, fid, epipoly`) that extend the convention.
+When the upstream is BAM (not `.cov`), parallelise across samples with `multiprocessing.get_context("fork").Pool` (remembering to set `pm.CONFIG["multitasking"] = False` inside each worker). The output is the same `.cov / .meth / .unmeth / .avg` quartet, plus any optional pattern-derived suffixes (`n, n0, n1, nx, nc, ncpg, pat_meth, fid, epipoly`) that extend the convention.
 
 ### Population matrices: 450k / EPIC / PBAT cohorts
 
-When you have a per-position × per-sample matrix (TCGA 450k arrays, PBAT cohort summaries, EWAS outputs), don't create N quartets - use the array form. **Divergence from R:** pymisha has no file-import wrapper (R's `gtrack.array.import` takes a TSV directly). Load the wide TSV with pandas first:
+When you have a per-position × per-sample matrix (TCGA 450k arrays, PBAT cohort summaries, EWAS outputs), don't create N quartets - use the array form. `pm.gtrack_array_import(track, description, src)` reads a wide TSV directly (or existing array tracks, or several of both, joining their columns), as R's `gtrack.array.import`:
 
 ```python
 # Wide TSV: chrom, start, end, sample1, sample2, ..., sampleN
+pm.gtrack_array_import("meth.tcga_brca", "TCGA BRCA 450k beta values", "/path/to/wide.tsv")
+```
+
+When the matrix is already in Python, or needs work first, create the track from it:
+
+```python
 wide = pd.read_csv("/path/to/wide.tsv", sep="\t")
 intervs = wide[["chrom", "start", "end"]]
 sample_cols = [c for c in wide.columns if c not in ("chrom", "start", "end")]
 
-pm.gtrack_array_create("meth.tcga_brca",
+pm.gtrack_array_create("meth.tcga_brca_2",
                        description="TCGA BRCA 450k beta values",
                        intervals=intervs,
                        values=wide[sample_cols].to_numpy(),
                        colnames=sample_cols)
-pm.gtrack_var_set("meth.tcga_brca", "donors", donors_df)     # per-sample metadata
+pm.gtrack_var_set("meth.tcga_brca_2", "donors", donors_df)   # per-sample metadata; a DataFrame without an index of its own
+donors_df = pm.gtrack_var_get("meth.tcga_brca_2", "donors")
 ```
 
-Query with `pm.gtrack_array_extract(track, slice=names_or_indices, intervals=...)` - pulls a sample-subset slice in one call. Build the wide TSV from N per-sample sparse `.avg` tracks via `pm.gextract([samples], intervals=pm.gintervals_all(), file=tmp.tsv)` + pandas load + `gtrack_array_create`.
+Query with `pm.gtrack_array_extract(track, slice=names_or_indices, intervals=...)` - pulls a sample-subset slice in one call. Build the wide TSV from N per-sample sparse `.avg` tracks via `pm.gextract([samples], intervals=pm.gintervals_all(), file=tmp.tsv)` + `gtrack_array_import`.
 
 ## RE fragment-track bootstrap (4C / Hi-C prerequisites)
 
-Before any 2D contact import, the destination DB needs the restriction-enzyme fragment family for the RE used in library prep. Standard layout: `redb.<RE>_{flen, gc, map}` per-fragment 1D tracks plus a `fe<RE>_*` family produced from them.
+A contact import from fend pairs (`fends=`), and tools such as umi4cPackage and schic2, need the restriction-enzyme fragment family of the RE used in library prep: the text files `<RE>.frags`, `<RE>.fends`, ... in `<groot>/seq/redb`, and the tracks `redb.<RE>_{flen, gc, map}` per fragment and `redb.fe<RE>_{flen, gc, map}` per fragment end. One call makes both from the sequence, with the site instead of the enzyme's name (DpnII is `GATC`):
 
 ```python
-# Per-fragment tracks (binsize=0 -> sparse, one value per RE fragment).
-# flen_file / gc_file are produced by an external perl pipeline
-# (e.g. map3c/TG3C/gen_re_frags.pl); not part of pymisha proper.
-pm.gtrack_import("redb.DpnII_flen", "DpnII fragment lengths", flen_file, binsize=0)
-pm.gtrack_import("redb.DpnII_gc",   "DpnII fragment GC",      gc_file,   binsize=0)
-
-# Per-fragment mapability: aggregate a per-base mapability track using
-# the flen track as iterator - each output bin is one RE fragment.
-pm.gtrack_create("redb.DpnII_map", "DpnII fragment mapability",
-                 expr=mapab_per_base_track,
-                 iterator="redb.DpnII_flen")
-
-# Export back to text so re_frags_to_fends.pl can build the fends file
-# consumed by gtrack_2d_import_contacts later.
-pm.gextract("redb.DpnII_map", intervals=pm.gintervals_all(),
-            iterator="redb.DpnII_map", file=fragmap_file)
+# mapab_track: a per-base mapability track (or an expression, or a number), averaged over each
+# fragment. Leave it out if nothing reads the _map tracks (umi4cPackage does).
+pm.gdb_install_redb(groot, "GATC", mapab_track="mapab.length_50")
 ```
 
-The `<redb>/<RE>.fends` file produced downstream (`GATC.fends` for DpnII, etc.) is the `fends=` argument of every `gtrack_2d_import_contacts` call that follows.
+`<groot>/seq/redb/GATC.fends` is the `fends=` argument of every `gtrack_2d_import_contacts` call on fend1/fend2/count files, and of a call on `.pairs` files whose reads are to be placed at fragment ends. Do not mix tracks of fragment ends with tracks of read positions in one comparison. Lab databases that already have `seq/redb` files keep them: fend ids are numbered in the chromosome order of the build, so contact files made with an old `.fends` file need that file, not a new one.
 
 ## scHi-C: pool many single-cell tracks into one 2D track
 
-Universal pattern: partition the cell list across cores, each core `gextract`s its cells' contacts into one TSV stage, then a single `gtrack_2d_import_contacts` call with a **list** of stage files pools everything. Avoids both N separate import calls and concatenating gigabytes through Python.
+Universal pattern: partition the cell list across cores, each core `gextract`s its cells' contacts into one TSV stage, then a single `gtrack_2d_import_contacts` call with a **list** of stage files pools everything. Avoids both N separate import calls and concatenating gigabytes through Python. A contacts track holds each contact in both orientations, `(x, y)` and `(y, x)`, and the import writes both again, so each stage keeps one orientation of each contact.
 
 ```python
-import os, tempfile
-from multiprocessing import Pool
+import multiprocessing, os, tempfile
 
 tmp_dir = tempfile.mkdtemp()
-num_cores = 16
+num_cores = min(16, len(cells))        # a core with no cell would stage nothing
 core_assignment = [i % num_cores for i in range(len(cells))]
+
+chrom_order = {c: i for i, c in enumerate(pm.gintervals_all()["chrom"])}
 
 def stage_core(cur_core):
     pm.CONFIG["multitasking"] = False     # nested-fork safety
@@ -202,27 +201,29 @@ def stage_core(cur_core):
     for i, cell in enumerate(cells):
         if core_assignment[i] != cur_core:
             continue
-        contacts = pm.gextract(cell, intervals=pm.gintervals_2d_all()).iloc[:, :6]
-        parts.append(contacts)
+        c = pm.gextract(cell, intervals=pm.gintervals_2d_all())
+        o1, o2 = c["chrom1"].map(chrom_order), c["chrom2"].map(chrom_order)
+        c = c[(o1 < o2) | ((o1 == o2) & (c["start1"] <= c["start2"]))]   # one orientation
+        parts.append(c.iloc[:, :6].assign(value=c[cell]))
     all_conts = pd.concat(parts, ignore_index=True)
-    all_conts["value"] = 1
     out = os.path.join(tmp_dir, str(cur_core))
     all_conts.to_csv(out, sep="\t", index=False)
     return out
 
-with Pool(num_cores) as p:
+# forked workers have this session's database, vtracks and variables. The default start method of
+# macOS, and of Linux from Python 3.14, gives them none of these: map() hangs
+# or fails.
+with multiprocessing.get_context("fork").Pool(num_cores) as p:
     stage_files = p.map(stage_core, range(num_cores))
 
 pm.gtrack_2d_import_contacts(pool_track,
                              description="Pooled scHi-C contacts",
-                             contacts=stage_files,
-                             fends=os.path.join(redb_dir, "GATC.fends"))
-                             # allow_duplicates defaults to True - the right
-                             # value for pooling; False here would raise on
-                             # the first cross-cell repeat.
+                             contacts=stage_files)
+# The files hold coordinates, so no fends=. allow_duplicates defaults to True, the
+# right value for pooling: False would raise on the first cross-cell repeat.
 ```
 
-Key points: `value=1` per-contact (counts get aggregated by the importer); pandas writes ints in decimal by default - no equivalent of R's `format(..., scientific=FALSE)` needed, but verify on the first chunk if you ever override the float format. `allow_duplicates=True` is correct (and is the default, as in R): when two cells contribute the same fend pair, the importer sums their counts, which is what pooling means. `False` makes the importer raise `ValueError` on the first repeated fend pair, which kills any non-trivial pool; it is appropriate only for pre-scored shaman per-rectangle imports, where each rectangle should be unique.
+Key points: each staged contact carries its count in the cell (the importer adds up the counts of the same position); `fends=` is for files of fend pairs (`fend1`, `fend2`, `count`) and `.pairs` files, and with coordinate files it fails on the first file; pandas writes ints in decimal by default - no equivalent of R's `format(..., scientific=FALSE)` needed, but verify on the first chunk if you ever override the float format. `allow_duplicates=True` is correct (and is the default, as in R): when two cells contribute a contact at the same position, the importer sums their counts, which is what pooling means. `False` makes the importer raise `ValueError` on the first repeated contact, which kills any non-trivial pool; it is appropriate only for pre-scored shaman per-rectangle imports, where each rectangle should be unique.
 
 ## Deep-learning bridge: model predictions → pymisha tracks
 
@@ -284,7 +285,7 @@ lifted = pm.gintervals_force_range(lifted)        # clamp to chrom bounds
 
 Two non-negotiable post-liftover steps: `gintervals_force_range` (lifted intervals can extend past chrom ends - `gintervals()` then rejects them with `end coordinate exceeds chromosome boundaries`) and, if disjoint output is required, `gintervals_canonic` (lifted intervals may overlap). `gintervals_canonic` defaults to `unify_touching_intervals=True`, which merges intervals that share an endpoint as well as overlapping ones - pass `unify_touching_intervals=False` if you need to preserve adjacency as separate rows.
 
-Output always carries `intervalID` (index into the input) and `chain_id` (which chain produced the mapping). The `chain_id` is essential when a source interval lifted via multiple chains (duplications): two rows with the same `intervalID` but different `chain_id` are distinct mappings.
+The output has the coordinates only: `strand` and the other columns of the input are dropped (except `value_col`), and an input interval that no chain covers has no row, without a warning. Compare `lifted["intervalID"].nunique()` with the number of input rows, and join the columns back by `intervalID`. Output always carries `intervalID` (index into the input) and `chain_id` (which chain produced the mapping). The `chain_id` is essential when a source interval lifted via multiple chains (duplications): two rows with the same `intervalID` but different `chain_id` are distinct mappings.
 
 ### Policy chooser
 
@@ -319,7 +320,7 @@ Output always carries `intervalID` (index into the input) and `chain_id` (which 
 When source intervals carry a value (peak score, methylation level, deep-learning prediction, ...) and you need that value in the output, pass `value_col`. Pair with `tgt_overlap_policy="agg"` so target-side conflicts are segmented and contributors aggregated:
 
 ```python
-pm.gintervals_liftover(intervs_with_score, chain,
+pm.gintervals_liftover(intervs_with_score, "mm10ToMm9.over.chain",
                        value_col="score",
                        tgt_overlap_policy="agg",
                        multi_target_agg="mean",      # or sum / max / max.coverage_len / ...
@@ -336,7 +337,7 @@ pm.gintervals_liftover(intervs_with_score, chain,
 
 ### Pre-loaded chains + hand-built chains
 
-`pm.gintervals_load_chain(file, src_overlap_policy=..., tgt_overlap_policy=..., src_groot=..., min_score=...)` parses a chain file once and stamps the policies as attributes on the returned DataFrame. Reusing it across many `gintervals_liftover` calls is much faster than re-parsing per call. Once policies are baked in this way, `gintervals_liftover` rejects attempts to override them - set them at load time.
+`pm.gintervals_load_chain(file, src_overlap_policy=..., tgt_overlap_policy=..., src_groot=..., min_score=...)` parses a chain file once and stamps the policies as attributes on the returned DataFrame. Reusing it across many `gintervals_liftover` calls is much faster than re-parsing per call. `gintervals_liftover` and `gtrack_liftover` then use the policies (and `min_score`) of the loaded chain, and raise `ValueError` when given their own - set them at load time.
 
 `src_groot` is a path to the source-assembly groot; when provided, `gintervals_load_chain` validates that chain source chroms and coordinates exist there. Cheap safety net before a long batch.
 
@@ -346,7 +347,7 @@ pm.gintervals_liftover(intervs_with_score, chain,
 
 Whole-track form. Shares the `multi_target_agg` enum with `gintervals_liftover` (no `value_col` argument - the track's value IS the value column). Same caveat: the default `"mean"` can hide signal when many source bins fold to one target locus; for coverage / count tracks prefer `"sum"` or one of `max.coverage_*` / `min.coverage_*`.
 
-**2D source tracks (since v0.1.94).** `gtrack_liftover` auto-detects 2D source tracks by quadtree signature and routes them through the dedicated C++ 2D path. **RECTS** and **POINTS** source tracks lift end-to-end in C++ today; no aggregation is performed on the 2D side (matches R). **ARRAYS** source tracks are not yet supported (they wait on the ARRAYS native C++ port). 1D dense / sparse source tracks were ported in v0.1.93 (`pm_liftover_track` C++ orchestrator, ~3.5x end-to-end on a 1M-bin + 10k-chain bench); set `PYMISHA_FORCE_PY_LIFTOVER_TRACK=1` to fall back to the pure-Python orchestrator.
+**2D source tracks (since v0.1.94).** `gtrack_liftover` auto-detects 2D source tracks by quadtree signature and routes them through the dedicated C++ 2D path. **RECTS** and **POINTS** source tracks lift end-to-end in C++; points that land on one target point are merged by `multi_target_agg`, and overlapping mapped rectangles are cut into disjoint cells aggregated by it, as in R. **Array** source tracks are refused with `ValueError`, as in R: lift the intervals of one with `gintervals_liftover` and rebuild it with `gtrack_array_create`. 1D dense / sparse source tracks were ported in v0.1.93 (`pm_liftover_track` C++ orchestrator, ~3.5x end-to-end on a 1M-bin + 10k-chain bench); set `PYMISHA_FORCE_PY_LIFTOVER_TRACK=1` to fall back to the pure-Python orchestrator.
 
 ## Validating a multi-file concatenated source before import
 
@@ -369,7 +370,8 @@ ls chunk_*.wig | sort -V | xargs awk 1 > combined.wig
 **No malformed lines.**
 
 ```bash
-LC_ALL=C grep -cvE '^(fixedStep|variableStep|track|#|-?[0-9.eE+-]+$|$)' combined.wig   # should print 0
+# one number per line (fixedStep), or a position and a value (variableStep); should print 0
+LC_ALL=C grep -cvE '^(fixedStep|variableStep|track|browser|#|([0-9]+[[:space:]]+)?[-+]?[0-9.]+([eE][-+]?[0-9]+)?[[:space:]]*$|$)' combined.wig
 ```
 
 **No chrom revisits.** Each known chrom must appear contiguously across the concat - the WIG parser rejects with `not sorted by chromosomes` otherwise. Sanity-check by walking the headers (`grep -nE '^(fixed|variable)Step' | awk ...`).
@@ -384,7 +386,7 @@ Sample multiple chromosomes - a single read at `chr1:0-1000` can be legitimately
 import numpy as np
 
 assert pm.gtrack_exists(name)
-print(pm.gtrack_info(name))              # check bin.size / dimensions / size.in.bytes vs expectation
+print(pm.gtrack_info(name))              # check bin_size / dimensions / size_in_bytes vs expectation
 
 # Sample ~1000 random positions on each of the first few chroms in the gdb.
 # Driving chrom selection from gintervals_all() keeps the check portable to any genome.
@@ -420,7 +422,7 @@ pm.gtrack_attr_set(track, "pileup",     "200")                  # single-end map
 
 `created.by` and `created.date` are populated automatically. List everything attached to a track with `pm.gtrack_attr_export(track)`; query one with `pm.gtrack_attr_get`.
 
-Use `pm.gtrack_var_set(track, var, value)` (not `attr_set`) when you need to attach a structured object - a donors DataFrame for an array track, a per-sample metadata table, an arbitrary dict. `attr` is for short string labels; `var` is for Python objects.
+Use `pm.gtrack_var_set(track, var, value)` (not `attr_set`) when you need to attach a structured object - a donors DataFrame for an array track, a per-sample metadata table, a dict of numbers, strings and arrays (no instances of other classes; a DataFrame without an index of its own). `attr` is for short string labels. R misha reads a DataFrame stored this way, not a dict.
 
 ## Failure modes
 
@@ -433,7 +435,7 @@ Use `pm.gtrack_var_set(track, var, value)` (not `attr_set`) when you need to att
 | `gtrack_import_mappedseq` track gives 5-20× expected counts at peaks | Legacy call site explicitly passed `remove_dups=False` (current default is `True`) | Drop the explicit `False`; rely on the safe default |
 | Paired-end ChIP peaks have a dip at the summit, with humps on either side | Paired-end BAM imported as single-end with a `pileup` shorter than the fragments | Re-import with `paired=True` |
 | `paired=True` track has far fewer fragments than the BAM has pairs | Pairs longer than the aligner's insert-size limit (bowtie2 default `-X 500`) are flagged improper and skipped | Compare TLEN of proper and improper pairs; realign with a larger `-X` |
-| Re-imports under the same name behave inconsistently | Importer doesn't fully overwrite | `gtrack_rm(name, force=True)` before re-import |
+| `Track '...' already exists` | Importers never overwrite a track | `gtrack_rm(name, force=True)` before re-import |
 | `gtrack_liftover` produces NaN-heavy track | Many source bins mapped to overlapping target loci and `multi_target_agg` discarded most | Try `multi_target_agg="mean"` / `"max.coverage_len"` deliberately; inspect the chain coverage |
 | `gtrack_copy(..., db=X)` errors on 2D | Chrom orders differ between source and destination | Reorder the destination DB, or stage via Python (`gextract` + `gtrack_2d_create`) |
 | `BAD_CHROM` (paths that don't ignore unknown chroms) | Source has chroms the gdb doesn't know | Extend the gdb (see `gdb_install_intervals` / `gdb_build_genome`), add aliases, or filter input |
@@ -447,7 +449,7 @@ Use `pm.gtrack_var_set(track, var, value)` (not `attr_set`) when you need to att
 - Using `defval=0` for continuous signal (phyloP, normalized ratios). Downstream `.isna()` filters become useless; everything looks like "data".
 - Skipping post-import sampling because the function returned without error. The most common silent failure is chrom-name mismatch → all-NaN track.
 - Treating `gtrack_copy` as a same-DB-only operation. It supports cross-DB copy via `db="/other/groot"`, including format conversion.
-- Assuming a one-call file-import variant `gtrack_array_import` exists. It does not in pymisha; load to pandas and use `gtrack_array_create`.
+- Reading a wide TSV into pandas only to call `gtrack_array_create`. `gtrack_array_import` reads the file itself.
 
 ## Cross-references
 

@@ -617,3 +617,98 @@ def test_blacklist_download_url_and_unsupported_assembly(install_env, monkeypatc
         out = gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "mm39"},
                                     sets=("blacklist",), force=True)
     assert out["skipped"] == ["blacklist"]
+
+
+def _patch_assets_counting(monkeypatch):
+    """_patch_assets, and the list of the calls of the fetcher of the other sets."""
+    calls = []
+
+    def fetch(recipe, sets, gtf_priority=()):
+        calls.append(sets)
+        return _make_assets()
+
+    monkeypatch.setattr("pymisha.genome._ucsc._ucsc_fetch_assets", fetch)
+    return calls
+
+
+def test_a_blacklist_with_no_row_on_a_chromosome_of_the_database_is_an_error(install_env, monkeypatch, tmp_path):
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    bed = tmp_path / "bl.bed"
+    bed.write_text("chrUn_x\t0\t5\tLow Mappability\nscaffold_9\t1\t9\tHigh Signal Region\n")
+    record["existing"].add("blacklist")
+    with pytest.raises(ValueError, match="No row of the blacklist .* is on a chromosome of the database"):
+        gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "hg38"},
+                              sets=("cgi", "blacklist"), blacklist=str(bed), overwrite=True)
+    # nothing installed before the blacklist was read, and the old one kept
+    assert record["saved"] == []
+    assert record["removed"] == []
+    assert not (groot / "tracks" / ".misha_install.json").exists()
+
+
+def test_blacklist_header_track_and_browser_lines_and_comments_are_skipped(install_env, monkeypatch, tmp_path):
+    groot, record = install_env
+    _patch_assets(monkeypatch)
+    bed = tmp_path / "bl.bed"
+    rows = BLACKLIST_BED.splitlines()[:2]
+    heads = (["chrom\tstart\tend\tname"], ["track\tname=bl"], ["track name=bl"], ["browser position chr1:1-100"],
+             ["# a comment", "browser\thide all"])
+    for head, eol in [(h, "\n") for h in heads] + [(["track name=bl", ""], "\r\n")]:
+        bed.write_bytes(eol.join([*head, *rows, ""]).encode())
+        record["saved"].clear()
+        out = gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "hg38"},
+                                    sets=("cytoband", "blacklist"), blacklist=str(bed), overwrite=True)
+        assert out["installed"]["blacklist"] == 2
+        (df,) = [df for df, name in record["saved"] if name == "blacklist"]
+        assert df.to_dict("list") == {
+            "chrom": ["1", "2"], "start": [100, 10], "end": [200, 50],
+            "type": ["High Signal Region", "Low Mappability"],
+        }
+
+
+def test_a_blacklist_line_that_is_not_a_bed_line_stops_the_call_up_front(install_env, monkeypatch, tmp_path):
+    groot, record = install_env
+    fetched = _patch_assets_counting(monkeypatch)
+    bed = tmp_path / "bl.bed"
+    record["existing"].add("blacklist")
+    bl = BLACKLIST_BED.splitlines()
+
+    def install():
+        gdb_install_intervals(str(groot), source={"source": "ucsc", "assembly": "hg38"},
+                              sets=("cytoband", "blacklist"), blacklist=str(bed), overwrite=True)
+
+    def nothing_done():
+        assert fetched == []        # before the other sets are downloaded
+        assert record["saved"] == []
+        assert record["removed"] == []
+        assert not (groot / "tracks" / ".misha_install.json").exists()
+
+    for lines in ([bl[0], "chr2\tten\t50"], ["chr1\t100\t200", "chr2 10 50"], ["chrom\tstart\tend", "chr1\tx\ty"],
+                  ["chr1\t100\tabc"]):
+        bed.write_text("\n".join(lines) + "\n")
+        with pytest.raises(ValueError, match="Line [0-9]+ of the blacklist .* is not a BED line"):
+            install()
+        nothing_done()
+    bed.write_text("# only a comment\n")
+    with pytest.raises(ValueError, match="has no intervals"):
+        install()
+    nothing_done()
+
+    # the line named: a first line is a header only when the next line is a BED line; a negative
+    # start, an end before the start or a coordinate that is not finite is not a BED line
+    for lines, no in [
+        (["chr1 100 200", "chr2 10 50"], 1),
+        (["# a comment", "chrom\tstart\tend"], 2),
+        (["chrom\tstart\tend", "chr1 100 200"], 1),
+        (["chr1\t-5\t200", bl[1]], 1),
+        (["chrom\tstart\tend", bl[0], "chr2\t-1\t50"], 3),
+        ([bl[0], "chr1\t20\t10"], 2),
+        (["chr1\t5\t-10", bl[1]], 1),
+        ([bl[0], "chr1\tInf\tInf"], 2),
+        ([bl[0], "chr1\t10\tInf"], 2),
+        ([bl[0], "chr1\t-Inf\t10"], 2),
+    ]:
+        bed.write_text("\n".join(lines) + "\n")
+        with pytest.raises(ValueError, match=f"Line {no} of the blacklist .* is not a BED line"):
+            install()
+        nothing_done()

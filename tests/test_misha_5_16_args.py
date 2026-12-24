@@ -164,9 +164,9 @@ def test_band_distances_must_be_finite_and_within_range(band):
 
 def test_band_distances_at_the_limit_and_rounded_as_r():
     assert _band_rect((-1e18, 1e18)) == [0, 100, 0, 100]
-    # R rounds a band distance half away from zero: 10.6 is 11, -10.5 is -11
+    # R rounds a band distance half away from zero: 10.6 is 11, -10.5 is -11 (x - y is -12 or less)
     assert _band_rect((10.6, 50)) == [11, 100, 0, 89]
-    assert _band_rect((-50, -10.5)) == [0, 89, 11, 100]
+    assert _band_rect((-50, -10.5)) == [0, 88, 12, 100]
     with pytest.raises(ValueError, match="finite numbers"):
         pm.gextract("rects_track", pm.gintervals_2d_all(), band=(-np.inf, 0))
     assert len(pm.gextract("rects_track", pm.gintervals_2d_all(), band=(10, 3e9))) == 42  # R 5.16.0

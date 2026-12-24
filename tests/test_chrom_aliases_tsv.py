@@ -4,7 +4,9 @@ the functions that resolve a name, the names they return, and the files gdb_buil
 
 import io
 import json
+import os
 import shutil
+import stat
 import warnings
 import zipfile
 
@@ -102,6 +104,31 @@ FORMAT_CASES = {
     "NA and empty": ("canonical\talias\tsource\nchr1\tNA\tx\nchr2\t\tx\nchrX\t   \tx\n", {"NA": "chr1"}, False),
     "numbers are names": ("canonical\talias\tsource\nchr1\t00123\tx\nchr2\t1e5\tx\n",
                           {"00123": "chr1", "1e5": "chr2"}, False),
+    "lines ended by a carriage return alone": ("canonical\talias\tsource\rchr1\tNC_1\tx\rchr2\tNC_2\tx\r",
+                                               {"NC_1": "chr1", "NC_2": "chr2"}, False),
+    "a carriage return alone, then newlines": ("canonical\talias\tsource\rchr1\tNC_1\tx\nchr2\tNC_2\tx\r",
+                                               {"NC_1": "chr1", "NC_2": "chr2"}, False),
+    "carriage returns alone after a first newline are in the field": (
+        "canonical\talias\tsource\nchr1\tN\rC\tx\nchr2\tNC_2\tx\n", {"N\rC": "chr1", "NC_2": "chr2"}, False),
+    "carriage returns alone after a first crlf are in the field": (
+        "canonical\talias\tsource\r\nchr1\tNC_1\tx\rchr2\tNC_2\tx\r\n", {}, False),
+    "ragged with carriage returns alone": ("canonical\talias\tsource\rchr1\tNC_1\tx\rchr2\tNC_2\rchrX\tNC_X\tx\r",
+                                           {"NC_1": "chr1"}, True),
+    "a quoted field over two lines": ('canonical\talias\tsource\nchr1\t"NC_1\nmore"\tx\nchr2\tNC_2\tx\n',
+                                      {"NC_1\nmore": "chr1", "NC_2": "chr2"}, False),
+    "a quoted field over lines with a blank one": (
+        'canonical\talias\tsource\nchr1\t"NC_1\n\nmore"\tx\nchr2\tNC_2\tx\n', {"NC_1\n\nmore": "chr1", "NC_2": "chr2"},
+        False),
+    "a quoted field over crlf lines": ('canonical\talias\tsource\r\nchr1\t"NC_1\r\nmore"\tx\r\nchr2\tNC_2\tx\r\n',
+                                       {"NC_1\r\nmore": "chr1", "NC_2": "chr2"}, False),
+    "a quoted field over lines ended by a carriage return alone": (
+        'canonical\talias\tsource\rchr1\t"NC_1\rmore"\tx\rchr2\tNC_2\tx\r',
+        {"NC_1\rmore": "chr1", "NC_2": "chr2"}, False),
+    "a quoted last field over two lines": ('canonical\talias\tsource\nchr1\tNC_1\t"x\ny"\nchr2\tNC_2\tx\n',
+                                           {"NC_1": "chr1", "NC_2": "chr2"}, False),
+    "a quote that a later line does not close first": (
+        'canonical\talias\tsource\nchr1\t"NC_1\tx\nchr2\tNC_2\tx\nchrX\t"NC_X"\tx\n',
+        {'"NC_1': "chr1", "NC_2": "chr2", "NC_X": "chrX"}, True),
     "wide, the earlier column wins": ("canonical\tchrName\tgenbankAccession\trefseqAccession\nchr1\tP\tQ\tR\n"
                                       "chr2\tR\tP\tS\n", {"R": "chr1", "S": "chr2", "Q": "chr1", "P": "chr2"}, False),
     "wide, as R's NCBI builds before 5.6.30": (
@@ -316,6 +343,50 @@ def test_liftover_chain_targets_by_aliases(alias_db, tmp_path):
     lifted = pm.gintervals_liftover(pd.DataFrame({"chrom": ["srcA"], "start": [10], "end": [20]}),
                                     pm.gintervals_load_chain(str(chain)))
     assert lifted[["chrom", "start", "end"]].values.tolist() == [["chr1", 10, 20]]
+
+
+def test_edited_windows_masks_and_transplant_sources_by_aliases(alias_db):
+    torch = pytest.importorskip("torch")
+
+    def windows(n):
+        return pd.DataFrame({"chrom": [n["chr1"], n["chr2"]], "start": [100, 200], "end": [120, 220]})
+
+    def mask(n):
+        return pd.DataFrame({"chrom": [n["chr1"], n["chr2"]], "start": [105, 210], "end": [110, 212]})
+
+    def transplant(n):
+        return pm.gseq_edit_transplant(row=0, start=102, end=106,
+                                       source=pd.DataFrame({"chrom": [n["chrX"]], "start": [300], "end": [304]}))
+
+    canonical = _names("canonical")
+    for form in ("toggle", "alias"):
+        n = _names(form)
+        want = pm.gseq_extract_edited(windows(canonical), mask=mask(canonical), device="cpu")
+        assert torch.equal(pm.gseq_extract_edited(windows(n), mask=mask(n), device="cpu"), want)
+        assert not torch.equal(pm.gseq_extract_edited(windows(n), device="cpu"), want)
+        want = pm.gseq_extract_edited(windows(canonical), transplant(canonical), device="cpu")
+        assert torch.equal(pm.gseq_extract_edited(windows(canonical), transplant(n), device="cpu"), want)
+
+        gw = pm.GpuWindows(device="cpu")
+        iv = pd.DataFrame({"chrom": ["chr1", "chr1"], "start": [0, 64], "end": [64, 128]})
+        got = list(gw.batches(iv, 2, mask=pd.DataFrame({"chrom": [n["chr1"]], "start": [70], "end": [80]})))
+        want = list(gw.batches(iv, 2, mask=pd.DataFrame({"chrom": ["chr1"], "start": [70], "end": [80]})))
+        assert len(got) == len(want) == 1
+        assert torch.equal(got[0][0], want[0][0])
+        assert not torch.equal(next(iter(gw.batches(iv, 2)))[0], want[0][0])
+
+
+def test_the_file_is_written_with_the_permissions_of_the_database(tmp_path):
+    from pymisha.genome._chrom_alias import _merge_chrom_aliases_tsv
+
+    # as R writes it (.gwith_umask): with a umask of 077 the other users of the database could not
+    # read the file, and had no aliases
+    old = os.umask(0o077)
+    try:
+        _merge_chrom_aliases_tsv(tmp_path, pd.DataFrame({"ucsc": ["chr1"], "genbank": ["CM_1"]}), "ucsc")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.stat(tmp_path / "chrom_aliases.tsv").st_mode) == 0o666 & ~pm.CONFIG["permissions_umask"]
 
 
 # ------------------------------------------------------------------ the names a function returns

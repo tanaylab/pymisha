@@ -1,7 +1,8 @@
-"""Regressions from the seventh review of the query functions: an expression names the variables,
-functions, modules and attributes of the user's calling frame on the path each function takes;
-gsample over an overlapping scope and NaN values; the overlap check of a 2D scope; a virtual
-track with a dimension projection next to a 2D track. R misha is the reference."""
+"""Regressions from the seventh review of the query functions: an expression names the variables
+of the user's calling frame on the path each function takes (and calls of its functions, its
+modules and attributes, which are refused on every path unless CONFIG['validate_expressions'] is
+False); gsample over an overlapping scope and NaN values; the overlap check of a 2D scope; a
+virtual track with a dimension projection next to a 2D track. R misha is the reference."""
 import math  # noqa: F401 - named in expressions
 from contextlib import contextmanager
 
@@ -71,8 +72,10 @@ def _values(r):
 
 
 @pytest.mark.parametrize("fn", list(CALLS))
-def test_callers_functions_modules_and_attributes(fn):
-    """These evaluate on the C++ path, in the namespace of the caller (R: user functions and $)."""
+def test_callers_functions_modules_and_attributes(fn, monkeypatch):
+    """With CONFIG['validate_expressions'] False these evaluate on the C++ path, in the namespace of
+    the caller (R: user functions and $)."""
+    monkeypatch.setitem(pm.CONFIG, "validate_expressions", False)
     call = CALLS[fn]
     for e, ref in (("_sq(dense_track)", "dense_track * dense_track"),
                    ("log2(dense_track + 1)", "np.log2(dense_track + 1)"),
@@ -80,6 +83,19 @@ def test_callers_functions_modules_and_attributes(fn):
                    ("dense_track * _OBJ.k", "dense_track * 3.0"),
                    ("dense_track * _K.k", "dense_track * 3.0")):
         np.testing.assert_array_equal(_values(call(e)), _values(call(ref)), err_msg=e)
+
+
+@pytest.mark.parametrize("fn", list(CALLS))
+def test_callers_functions_modules_and_attributes_are_refused(fn):
+    """The C++ path refuses them as gextract does (R evaluates user functions and $)."""
+    call = CALLS[fn]
+    for e in ("_sq(dense_track)", "log2(dense_track + 1)", "math.sqrt(4) * dense_track",
+              "dense_track * _OBJ.k", "dense_track * _K.k"):
+        with pytest.raises(ValueError, match="^Unsafe expression") as want:
+            pm.gextract(e, I1, iterator=1000)
+        with pytest.raises(ValueError) as got:
+            call(e)
+        assert str(got.value) == str(want.value), e
 
 
 @pytest.mark.parametrize("fn", list(CALLS))
@@ -96,7 +112,7 @@ def test_cpp_path_never_sees_pymishas_variables(fn):
     """R: not found. Each is a local variable of one of the functions."""
     call = CALLS[fn]
     for name in ("n", "expr", "percentiles", "breaks", "intervals", "iterator", "include_lowest", "i"):
-        with pytest.raises(Exception, match=f"'{name}'"):
+        with pytest.raises(Exception, match=f"Track {name} does not exist"):
             call(f"dense_track * 0 + {name}")
 
 
@@ -248,7 +264,8 @@ def test_script_top_level_variable(tmp_path):
         "b = pm.gintervals_summary('dense_track * 2.0', I, iterator=1000)['Sum'].iloc[0]\n"
         "assert a == b, (a, b)\n"
         "try:\n    pm.gcor('dense_track * w', 'dense_track', intervals=I, iterator=1000)\n"
-        "except Exception as e:\n    assert \"'w'\" in str(e), e\nelse:\n    sys.exit('gcor saw w')\n")
+        "except Exception as e:\n    assert \"Track w does not exist\" in str(e), e\n"
+        "else:\n    sys.exit('gcor saw w')\n")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, timeout=300)
     assert r.returncode == 0, r.stderr + r.stdout

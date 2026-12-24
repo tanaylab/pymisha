@@ -34,6 +34,7 @@ from ._crc64 import (
 from ._crc64 import (
     crc64_init as _crc64_init,
 )
+from ._db_trash import _is_writer_file
 from ._log import get_logger
 from ._shared import _checkroot, _map_forked, _pymisha, _with_umask
 
@@ -381,6 +382,20 @@ def _validate_indexed_genome(
                     remaining -= n
 
 
+def _other_database_of(path: Path, db_root: Path) -> Path | None:
+    """The other database that ``path``, the seq/ or chrom_sizes.txt of the database at
+    ``db_root`` (a resolved path), is a link into: a directory with tracks/, seq/ or
+    chrom_sizes.txt besides it. None when it is the database's own, or on storage of its
+    own elsewhere."""
+    real = Path(os.path.realpath(path))
+    owner = real.parent
+    if owner != db_root and any(
+        (owner / name).exists() for name in ("tracks", "seq", "chrom_sizes.txt") if owner / name != real
+    ):
+        return owner
+    return None
+
+
 def _convert_genome_setup(db_root: Path) -> dict[str, Any]:
     """The chromosomes of a per-chromosome database to convert, as R's
     gdb.convert_to_indexed sets them up: names and sizes by chrom id, as gdb_init gives
@@ -398,11 +413,8 @@ def _convert_genome_setup(db_root: Path) -> dict[str, Any]:
     # conversion would change for every database that shares it. A seq/ or chrom_sizes.txt
     # linked to storage of its own elsewhere is converted there.
     for path in (seq_dir, chrom_sizes_path):
-        real = Path(os.path.realpath(path))
-        owner = real.parent
-        if owner != db_root and any(
-            (owner / name).exists() for name in ("tracks", "seq", "chrom_sizes.txt") if owner / name != real
-        ):
+        owner = _other_database_of(path, db_root)
+        if owner is not None:
             raise ValueError(f"{path} is in the database {owner}: convert that database instead.")
 
     _read_chrom_sizes_rows(chrom_sizes_path)  # validates the file
@@ -584,9 +596,9 @@ def _convert_one_track_worker(
     try:
         from .db import gdb_init
         from .tracks import (
+            _track_core_info,
             gtrack_2d_convert_to_indexed,
             gtrack_convert_to_indexed,
-            gtrack_info,
         )
 
         gdb_init(groot)
@@ -596,7 +608,7 @@ def _convert_one_track_worker(
         if (track_dir / "track.idx").exists():
             return (track, "skipped", None)
         try:
-            info = gtrack_info(track)
+            info = _track_core_info(track, brief=True)
         except Exception as exc:
             # Runs in a forked pool worker: the parent only gets str(exc) back
             # (and warns with it), so the traceback is logged here or nowhere.
@@ -926,8 +938,8 @@ def gdb_convert_to_indexed(
         I/O chunk size for reading sequence files.
     threads : int or None, optional
         Number of worker processes for per-track / per-intervals
-        conversion. ``None`` (default) resolves to
-        ``min(os.cpu_count() or 1, 8)``. ``1`` keeps the serial path.
+        conversion. ``None`` (default) resolves to the CPUs the process
+        may run on, at most 8. ``1`` keeps the serial path.
         Values > 1 fork a `multiprocessing.Pool`; per-task failures
         are emitted as warnings rather than aborting. Falls back to
         serial on Windows.
@@ -975,7 +987,7 @@ def gdb_convert_to_indexed(
         raise ValueError("chunk_size must be a positive integer")
 
     if threads is None:
-        threads = min(os.cpu_count() or 1, 8)
+        threads = min(_shared._process_cpu_count(), 8)
     if not isinstance(threads, int) or threads < 1:
         raise ValueError(
             f"threads must be a positive integer, got {threads!r}"
@@ -1185,12 +1197,12 @@ def gdb_create(
         Path for the new database root directory.
     fasta : str or list of str
         Path(s) to FASTA file(s). Gzipped files (.fa.gz) are supported.
-    genes_file : str, optional
-        Path to genes annotation file. Not yet implemented.
-    annots_file : str, optional
-        Path to annotations file. Not yet implemented.
-    annots_names : list of str, optional
-        Names for annotations. Not yet implemented.
+    genes_file, annots_file, annots_names : optional
+        Accepted because R misha's ``gdb.create`` has them, and ignored: no
+        interval set is made of the files, and no warning is given. Add gene
+        sets to the new database with :func:`gdb_install_intervals`, or read
+        the files with :func:`gintervals_import_genes` and save each set with
+        :func:`gintervals_save`.
     db_format : str, default "indexed"
         Database format: ``"indexed"`` or ``"per-chromosome"``.
     format : str, optional
@@ -1600,7 +1612,8 @@ def _subset_track(track: str, tmp: Path, kept: set[str] | None, link: bool) -> N
     def place(s: str, d: str) -> None:
         _subset_place(s, d, link)
 
-    shutil.copytree(src, dst, copy_function=place, ignore=lambda d, names: skip if Path(d) == src else ())
+    shutil.copytree(src, dst, copy_function=place, ignore=lambda d, names: {
+        *filter(_is_writer_file, names), *(skip if Path(d) == src else ())})
 
 
 @_shared._with_umask()
@@ -1688,7 +1701,7 @@ def gdb_subset(
     """
     from .db import gwith_db
     from .intervals import _interv_file, gintervals_load, gintervals_ls, gintervals_save
-    from .tracks import gtrack_info, gtrack_ls
+    from .tracks import _track_core_info, gtrack_ls
 
     _checkroot()
     _shared._check_writable("make a subset of it")
@@ -1711,7 +1724,7 @@ def gdb_subset(
         kept = {_strip_chr(c) for c in given}
         rows = [row for row in rows if _strip_chr(row[0]) in kept]
         for track in track_names:
-            track_type = gtrack_info(track).get("type")
+            track_type = _track_core_info(track, brief=True).get("type")
             if track_type not in ("dense", "sparse", "array"):
                 raise ValueError(
                     f"Track {track} is a {track_type} track, which gdb_subset cannot cut to a "
@@ -1748,7 +1761,7 @@ def gdb_subset(
             iattr = src / ".iattr" if src.is_dir() else src.with_suffix(".iattr")
             if kept is None:
                 if src.is_dir():
-                    shutil.copytree(src, target)
+                    shutil.copytree(src, target, ignore=lambda _, names: list(filter(_is_writer_file, names)))
                 else:
                     _subset_place(src, target, link)
             else:

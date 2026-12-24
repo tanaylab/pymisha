@@ -11,6 +11,9 @@ These tests define the expected behaviour BEFORE the feature is implemented
 (TDD red phase).
 """
 
+import os
+import tempfile
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -383,8 +386,52 @@ def test_bad_bin_size_iterator_raises_as_r(it, msg):
         pm.gextract("dense_track", scope, iterator=it)
 
 
-def test_minus_one_iterator_takes_the_scope_intervals():
-    """iterator=-1 (not an R value) iterates the scope intervals as they are, as callers use it."""
+def _create(iterator, expr="dense_track", **kw):
+    try:
+        pm.gtrack_create("tmp_bad_iterator", "", expr, iterator=iterator, **kw)
+    finally:
+        if pm.gtrack_exists("tmp_bad_iterator"):
+            pm.gtrack_rm("tmp_bad_iterator", force=True)
+
+
+_D, _BR = "dense_track", [0, 0.1, 0.2, 1]
+_FILE = os.path.join(tempfile.gettempdir(), "pymisha_bad_iterator.tsv")
+BIN_SIZE_CALLS = {
+    "gextract": lambda s, i: pm.gextract(_D, s, iterator=i),
+    "gextract vtrack": lambda s, i: pm.gextract("v_ca", s, iterator=i),
+    "gextract python": lambda s, i: pm.gextract("dense_track + x", s, iterator=i, vars={"x": 1}),
+    "gextract file": lambda s, i: pm.gextract(_D, s, iterator=i, file=_FILE),
+    "gscreen": lambda s, i: pm.gscreen("dense_track > 0", s, iterator=i),
+    "gsummary": lambda s, i: pm.gsummary(_D, s, iterator=i),
+    "gquantiles": lambda s, i: pm.gquantiles(_D, 0.5, s, iterator=i),
+    "gdist": lambda s, i: pm.gdist(_D, _BR, intervals=s, iterator=i),
+    "glookup": lambda s, i: pm.glookup([1, 2, 3], _D, _BR, intervals=s, iterator=i),
+    "gpartition": lambda s, i: pm.gpartition(_D, _BR, s, iterator=i),
+    "gcor": lambda s, i: pm.gcor(_D, _D, intervals=s, iterator=i),
+    "gcor spearman": lambda s, i: pm.gcor(_D, _D, intervals=s, iterator=i, method="spearman"),
+    "gsample": lambda s, i: pm.gsample(_D, 5, s, iterator=i),
+    "gsegment": lambda s, i: pm.gsegment(_D, 10000, 0.5, intervals=s, iterator=i),
+    "gwilcox": lambda s, i: pm.gwilcox(_D, 5000, 20000, 0.5, intervals=s, iterator=i),
+    "gbins_summary": lambda s, i: pm.gbins_summary(_D, _BR, intervals=s, iterator=i),
+    "gbins_quantiles": lambda s, i: pm.gbins_quantiles(_D, _BR, percentiles=0.5, intervals=s, iterator=i),
+    "gintervals_summary": lambda s, i: pm.gintervals_summary(_D, s, iterator=i),
+    "gintervals_quantiles": lambda s, i: pm.gintervals_quantiles(_D, 0.5, s, iterator=i),
+    "gintervals_mapply": lambda s, i: pm.gintervals_mapply(np.nanmean, _D, intervals=s, iterator=i),
+    "giterator_intervals": lambda s, i: pm.giterator_intervals(intervals=s, iterator=i),
+    "gtrack_create": lambda s, i: _create(i),
+    "gtrack_create vtrack": lambda s, i: _create(i, "v_ca"),
+}
+
+
+@pytest.mark.parametrize("it", [-1, -1.0, np.int64(-1), -1.5, -5, 0, 0.5, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("call", list(BIN_SIZE_CALLS))
+def test_a_bin_size_that_is_not_positive_is_refused(call, it):
+    """-1 too, which pymisha's own functions pass the C++ side for the scope intervals as they are
+    (_shared._SCOPE_ITERATOR)"""
     scope = pm.gintervals("1", [0, 1000], [500, 3000])
-    res = pm.gextract("dense_track", scope, iterator=-1)
-    assert res[["start", "end"]].values.tolist() == [[0, 500], [1000, 3000]]
+    pm.gvtrack_create("v_ca", None, "kmer.count", kmer="CA")
+    try:
+        with pytest.raises(pm.error, match=r"^Bin size of a fixed bin iterator \(.*\) must be positive$"):
+            BIN_SIZE_CALLS[call](scope, it)
+    finally:
+        pm.gvtrack_rm("v_ca")

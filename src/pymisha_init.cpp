@@ -200,6 +200,7 @@ PyObject *pm_interv_names(PyObject *self, PyObject *args);
 PyObject *pm_interv_register(PyObject *self, PyObject *args);
 PyObject *pm_interv_unregister(PyObject *self, PyObject *args);
 PyObject *pm_tracks_refresh(PyObject *self, PyObject *args);
+PyObject *pm_unlisted_hint(PyObject *self, PyObject *args);
 PyObject *pm_track_info(PyObject *self, PyObject *args);
 PyObject *pm_track_dimensions(PyObject *self, PyObject *args);
 PyObject *pm_track_path(PyObject *self, PyObject *args);
@@ -215,6 +216,7 @@ PyObject *pm_track_create_expr(PyObject *self, PyObject *args);
 PyObject *pm_set_create_dir_override(PyObject *self, PyObject *args);
 PyObject *pm_invalidate_dir_cache(PyObject *self, PyObject *args);
 PyObject *pm_test_set_mmap_idle(PyObject *self, PyObject *args);
+PyObject *pm_test_dbcache_clock_shift(PyObject *self, PyObject *args);
 PyObject *pm_test_kept_mmaps(PyObject *self, PyObject *args);
 PyObject *pm_clear_dir_caches(PyObject *self, PyObject *args);
 PyObject *pm_readahead_stats(PyObject *self, PyObject *args);
@@ -232,6 +234,7 @@ PyObject *pm_find_neighbors(PyObject *self, PyObject *args);
 PyObject *pm_seq_extract(PyObject *self, PyObject *args);
 PyObject *pm_seq_onehot(PyObject *self, PyObject *args);
 PyObject *pm_seq_onehot_strings(PyObject *self, PyObject *args);
+PyObject *pm_seq_codes(PyObject *self, PyObject *args);
 PyObject *pm_seq_edited(PyObject *self, PyObject *args);
 PyObject *pm_partition(PyObject *self, PyObject *args);
 PyObject *pm_dist(PyObject *self, PyObject *args);
@@ -256,6 +259,8 @@ PyObject *pm_quadtree_query_stats_batch(PyObject *self, PyObject *args);
 PyObject *pm_neighbors_2d(PyObject *self, PyObject *args);
 PyObject *pm_r_2d_sort_order(PyObject *self, PyObject *args);
 PyObject *pm_verify_max_data_size(PyObject *self, PyObject *args);
+PyObject *pm_memory_budget(PyObject *self, PyObject *args);
+PyObject *pm_verify_memory(PyObject *self, PyObject *args);
 PyObject *pm_verify_no_overlaps_2d(PyObject *self, PyObject *args);
 PyObject *pm_2d_known_disjoint(PyObject *self, PyObject *args);
 PyObject *pm_track2d_convert_to_indexed(PyObject *self, PyObject *args);
@@ -272,10 +277,12 @@ PyObject *pm_kmer_count_strings(PyObject *self, PyObject *args);
 PyObject *pm_gseq_shuffle(PyObject *self, PyObject *args);
 PyObject *pm_crc64_update(PyObject *self, PyObject *args);
 PyObject *pm_crc64_finalize(PyObject *self, PyObject *args);
+PyObject *pm_process_cpu_count(PyObject *self, PyObject *args);
+PyObject *pm_cgroup_memory_limit(PyObject *self, PyObject *args);
 PyObject *pm_compute_strands_autocorr(PyObject *self, PyObject *args);
 PyObject *pm_ggenome_implant(PyObject *self, PyObject *args);
 PyObject *pm_intervals_random(PyObject *self, PyObject *args);
-PyObject *pm_parse_wig_or_bedgraph(PyObject *self, PyObject *args);
+PyObject *pm_import_track(PyObject *self, PyObject *args);
 PyObject *pm_is_bigwig(PyObject *self, PyObject *args);
 PyObject *pm_parse_bigwig(PyObject *self, PyObject *args);
 PyObject *pm_parse_bigbed(PyObject *self, PyObject *args);
@@ -297,11 +304,19 @@ PyObject *pm_test_scanner_reuse(PyObject *self, PyObject *args);
 PyObject *pm_test_2d_scanner(PyObject *self, PyObject *args);
 PyObject *pm_split_by_range_shares(PyObject *self, PyObject *args);
 PyObject *pm_test_track_rects_iterator(PyObject *self, PyObject *args);
+PyObject *pm_test_track_rects_whole_pair(PyObject *self, PyObject *args);
 PyObject *pm_test_cartesian_grid_iterator(PyObject *self, PyObject *args);
 PyObject *pm_extract_2d(PyObject *self, PyObject *args);
 PyObject *pm_pileup(PyObject *self, PyObject *args);
+PyObject *pm_gen_insu_track(PyObject *self, PyObject *args);
+PyObject *pm_track_2d_cool_open(PyObject *self, PyObject *args);
+PyObject *pm_track_2d_cool_read(PyObject *self, PyObject *args);
+PyObject *pm_track_2d_cool_coarsen(PyObject *self, PyObject *args);
 PyObject *pm_extract_2d_objects(PyObject *self, PyObject *args);
 PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args);
+PyObject *pm_scan_2d_open(PyObject *self, PyObject *args);
+PyObject *pm_scan_2d_next(PyObject *self, PyObject *args);
+PyObject *pm_tsv_rows(PyObject *self, PyObject *args);
 PyObject *pm_liftover_aggregate(PyObject *self, PyObject *args);
 PyObject *pm_parse_chain_file(PyObject *self, PyObject *args);
 PyObject *pm_read_source_track_1d(PyObject *self, PyObject *args);
@@ -312,6 +327,7 @@ PyObject *pm_liftover_track_2d(PyObject *self, PyObject *args);
 PyObject *pm_track_2d_create(PyObject *self, PyObject *args);
 PyObject *pm_track_2d_import_files(PyObject *self, PyObject *args);
 PyObject *pm_track_2d_import_contacts_files(PyObject *self, PyObject *args);
+PyObject *pm_track_2d_import_cool_pixels(PyObject *self, PyObject *args);
 PyObject *pm_import_mappedseq(PyObject *self, PyObject *args);
 
 static PyMethodDef module_methods[] = {
@@ -338,6 +354,7 @@ static PyMethodDef module_methods[] = {
     {"pm_interv_register", gcall<pm_interv_register>, METH_VARARGS, "Register an interval-set name in the cache"},
     {"pm_interv_unregister", gcall<pm_interv_unregister>, METH_VARARGS, "Remove an interval-set name from the cache"},
     {"pm_tracks_refresh", gcall<pm_tracks_refresh>, METH_VARARGS, "List or drop track names as a rescan would, without rescanning the others"},
+    {"pm_unlisted_hint", gcall<pm_unlisted_hint>, METH_VARARGS, "The end of an error message about names that are tracks on disk the session does not list"},
     {"pm_track_info", gcall<pm_track_info>, METH_VARARGS, "Get track information"},
     {"pm_track_dimensions", gcall<pm_track_dimensions>, METH_VARARGS, "The dimensions of a track, as pm_track_info gives them"},
     {"pm_track_path", gcall<pm_track_path>, METH_VARARGS, "Get track path on disk"},
@@ -352,6 +369,7 @@ static PyMethodDef module_methods[] = {
     {"pm_track_create_expr", gcall<pm_track_create_expr>, METH_VARARGS, "Create track from expression in streaming mode"},
     {"pm_set_create_dir_override", gcall<pm_set_create_dir_override>, METH_VARARGS, "Set thread-local override path for next pm_track_create_*"},
     {"pm_invalidate_dir_cache", gcall<pm_invalidate_dir_cache>, METH_VARARGS, "Drop the memoised track index for one or more track directories"},
+    {"pm_test_dbcache_clock_shift", pm_test_dbcache_clock_shift, METH_VARARGS, "Test-only: shifts this host's clock, as the lock of a database's .db.cache reads it, by ns against the file system's clock"},
     {"pm_test_set_mmap_idle", pm_test_set_mmap_idle, METH_VARARGS, "Test-only: the idle seconds after which the kept dense track mappings are dropped"},
     {"pm_test_kept_mmaps", pm_test_kept_mmaps, METH_VARARGS, "Test-only: the number of kept dense track mappings; with a number of ms, a thread holds their lock that long"},
     {"pm_clear_dir_caches", gcall<pm_clear_dir_caches>, METH_VARARGS, "Drop every memoised track index"},
@@ -368,6 +386,7 @@ static PyMethodDef module_methods[] = {
     {"pm_seq_extract", gcall<pm_seq_extract>, METH_VARARGS, "Extract DNA sequences for intervals"},
     {"pm_seq_onehot", gcall<pm_seq_onehot>, METH_VARARGS, "One-hot encode genomic windows into an array"},
     {"pm_seq_onehot_strings", gcall<pm_seq_onehot_strings>, METH_VARARGS, "One-hot encode strings into an array"},
+    {"pm_seq_codes", gcall<pm_seq_codes>, METH_VARARGS, "Base codes of genomic windows into an array"},
     {"pm_seq_edited", gcall<pm_seq_edited>, METH_VARARGS, "Codes of genomic windows with edits applied"},
     {"pm_partition", gcall<pm_partition>, METH_VARARGS, "Partition track values into bins"},
     {"pm_dist", gcall<pm_dist>, METH_VARARGS, "Calculate distribution of track values over bins"},
@@ -393,6 +412,8 @@ static PyMethodDef module_methods[] = {
     {"pm_quadtree_query_stats_batch", gcall<pm_quadtree_query_stats_batch>, METH_VARARGS, "Batch query quad-tree stats for N rectangles"},
     {"pm_neighbors_2d", gcall<pm_neighbors_2d>, METH_VARARGS, "2D NN iteration on one chrom-pair via in-memory quadtree (Phase NN)"},
     {"pm_r_2d_sort_order", gcall<pm_r_2d_sort_order>, METH_VARARGS, "Row order of R's sort of 2D intervals by chromosome pair"},
+    {"pm_memory_budget", gcall<pm_memory_budget>, METH_VARARGS, "The bytes a call may add under the job's memory limit"},
+    {"pm_verify_memory", gcall<pm_verify_memory>, METH_VARARGS, "The error of a result that does not fit in the job's memory"},
     {"pm_verify_max_data_size", gcall<pm_verify_max_data_size>, METH_VARARGS, "The error of a result over CONFIG['max_data_size']"},
     {"pm_verify_no_overlaps_2d", gcall<pm_verify_no_overlaps_2d>, METH_VARARGS, "Error on overlapping 2D intervals given in R's sorted order (GIntervals2D::verify_no_overlaps)"},
     {"pm_2d_known_disjoint", gcall<pm_2d_known_disjoint>, METH_VARARGS, "True if 2D intervals are known to be disjoint without a quad tree"},
@@ -410,10 +431,12 @@ static PyMethodDef module_methods[] = {
     {"pm_gseq_shuffle", gcall<pm_gseq_shuffle>, METH_VARARGS, "Shuffle sequences keeping their k-mer counts"},
     {"pm_crc64_update", gcall<pm_crc64_update>, METH_VARARGS, "CRC64-ECMA incremental update"},
     {"pm_crc64_finalize", gcall<pm_crc64_finalize>, METH_VARARGS, "CRC64-ECMA finalize"},
+    {"pm_process_cpu_count", pm_process_cpu_count, METH_VARARGS, "The CPUs this process may run on: its affinity mask, at most its cgroup's CPU limit"},
+    {"pm_cgroup_memory_limit", pm_cgroup_memory_limit, METH_VARARGS, "The memory limit of this process's cgroup in bytes; 0 for none"},
     {"pm_compute_strands_autocorr", gcall<pm_compute_strands_autocorr>, METH_VARARGS, "Compute strand cross-correlation"},
     {"pm_ggenome_implant", gcall<pm_ggenome_implant>, METH_VARARGS, "Implant donor sequences into reference FASTA (C++ fast path)"},
     {"pm_intervals_random", gcall<pm_intervals_random>, METH_VARARGS, "Generate random non-overlapping genomic intervals (C++ fast path)"},
-    {"pm_parse_wig_or_bedgraph", gcall<pm_parse_wig_or_bedgraph>, METH_VARARGS, "Parse a WIG/BedGraph file into chrom/start/end/value arrays (C++ fast path)"},
+    {"pm_import_track", gcall<pm_import_track>, METH_VARARGS, "Create a track from the records of a file as they are read"},
     {"pm_is_bigwig", gcall<pm_is_bigwig>, METH_VARARGS, "True if a file is a bigWig: its magic number or a .bw/.bigWig name"},
     {"pm_parse_bigwig", gcall<pm_parse_bigwig>, METH_VARARGS, "Read the full-resolution records of a bigWig, all or those overlapping intervals, into chrom/start/end/value arrays"},
     {"pm_parse_bigbed", gcall<pm_parse_bigbed>, METH_VARARGS, "Read all the records of a bigBed into chrom/start/end arrays and one array per field"},
@@ -438,6 +461,7 @@ static PyMethodDef module_methods[] = {
     {"pm_track_2d_create", gcall<pm_track_2d_create>, METH_VARARGS, "Write the pair files of a 2D track from intervals (gtrack_2d_create)"},
     {"pm_track_2d_import_files", gcall<pm_track_2d_import_files>, METH_VARARGS, "Read 2D intervals files and write the pair files of a 2D track (gtrack_2d_import)"},
     {"pm_track_2d_import_contacts_files", gcall<pm_track_2d_import_contacts_files>, METH_VARARGS, "Read contacts files and write the pair files of a points track (gtrack_2d_import_contacts)"},
+    {"pm_track_2d_import_cool_pixels", gcall<pm_track_2d_import_cool_pixels>, METH_VARARGS, "Write the pair files of a rectangles track from the pixels of a cooler file (gtrack_2d_import_cool)"},
     {"pm_test_2d_iterator", gcall<pm_test_2d_iterator>, METH_VARARGS, "Test-only: drive PMTrackExpressionIntervals2DIterator and return emissions"},
     {"pm_test_fixed_rect_iterator", gcall<pm_test_fixed_rect_iterator>, METH_VARARGS, "Test-only: walk a FixedRect 2D iterator. Args: width, height, intervals_dict, band|None."},
     {"pm_test_fixed_rect_scanner", gcall<pm_test_fixed_rect_scanner>, METH_VARARGS, "Test-only: FixedRect iterator + 2D scanner end-to-end. Args: width, height, track, func, intervals_dict, band|None."},
@@ -445,11 +469,19 @@ static PyMethodDef module_methods[] = {
     {"pm_test_2d_scanner", gcall<pm_test_2d_scanner>, METH_VARARGS, "Test-only: drive PMTrackExpr2DScanner over a 2D track + intervals"},
     {"pm_split_by_range_shares", gcall<pm_split_by_range_shares>, METH_VARARGS, "Test-only: the bp each process gets from the multitask range split"},
     {"pm_test_track_rects_iterator", gcall<pm_test_track_rects_iterator>, METH_VARARGS, "Test-only: walk a TrackRects 2D iterator. Args: track_name, intervals_dict, band|None."},
+    {"pm_test_track_rects_whole_pair", pm_test_track_rects_whole_pair, METH_VARARGS, "Test-only: True makes 2D track iterators read all the objects of each chromosome pair; returns the previous setting"},
     {"pm_test_cartesian_grid_iterator", gcall<pm_test_cartesian_grid_iterator>, METH_VARARGS, "Walk a CartesianGrid 2D iterator. Args: intervals1, expansion1, intervals2|None, expansion2|None, band_idx|None, scope, band|None."},
     {"pm_cartesian_grid_intervals", gcall<pm_test_cartesian_grid_iterator>, METH_VARARGS, "Enumerate the cells of a CartesianGrid 2D iterator over a 2D scope (used by giterator_intervals). Same args as pm_test_cartesian_grid_iterator."},
     {"pm_extract_2d", gcall<pm_extract_2d>, METH_VARARGS, "Extract objects from a 2D RECTS/POINTS track for 2D intervals"},
     {"pm_pileup", gcall<pm_pileup>, METH_VARARGS, "Accumulate cis point weights around anchors"},
-    {"pm_extract_2d_objects", gcall<pm_extract_2d_objects>, METH_VARARGS, "Reduce a 2D RECTS/POINTS track to a per-interval scalar via exists/size/first/last/sample"},
+    {"pm_gen_insu_track", gcall<pm_gen_insu_track>, METH_VARARGS, "Write the Dense files of the insulation of 2D tracks (gtrack_2d_gen_insu_track)"},
+    {"pm_track_2d_cool_open", gcall<pm_track_2d_cool_open>, METH_VARARGS, "Open the pairs of POINTS tracks whose points give the pixels of one chromosome's rows of a cooler file"},
+    {"pm_track_2d_cool_read", gcall<pm_track_2d_cool_read>, METH_VARARGS, "The pixels of a strip of rows of a cooler file, combined and sorted, from a reader of pm_track_2d_cool_open"},
+    {"pm_track_2d_cool_coarsen", gcall<pm_track_2d_cool_coarsen>, METH_VARARGS, "The pixels of a cooler file at a coarser resolution, combined from sorted pixels of one chromosome's rows"},
+    {"pm_extract_2d_objects", gcall<pm_extract_2d_objects>, METH_VARARGS, "Reduce a 2D RECTS/POINTS track to a per-interval scalar via exists/size/first/last/sample/quantile"},
+    {"pm_scan_2d_open", gcall<pm_scan_2d_open>, METH_VARARGS, "Open a scan of pm_extract_2d_scanner in one process, whose rows pm_scan_2d_next returns a part at a time"},
+    {"pm_scan_2d_next", gcall<pm_scan_2d_next>, METH_VARARGS, "The next rows of a scan of pm_scan_2d_open, or None at its end"},
+    {"pm_tsv_rows", gcall<pm_tsv_rows>, METH_VARARGS, "Rows of columns as tab-delimited text, as pandas' to_csv writes them with float_format=\"%.15g\""},
     {"pm_extract_2d_scanner", gcall<pm_extract_2d_scanner>, METH_VARARGS,
      "Run the 2D scanner with an iterator policy. Args: policy_dict, intervals_dict, vars_list, colnames_list, band|None. Returns dict of per-colname value arrays plus _chrom1/_start1/_end1/_chrom2/_start2/_end2 coord arrays."},
     {"pm_import_mappedseq", gcall<pm_import_mappedseq>, METH_VARARGS, "Import mapped sequences (SAM/tab) into a sparse or dense track"},
@@ -475,7 +507,9 @@ PyMODINIT_FUNC PyInit__pymisha(void)
     if (!g_module)
         return NULL;
 
-    s_pm_err = PyErr_NewException("pymisha.error", NULL, NULL);
+    // a ValueError: what the documentation of a function calls a ValueError may be raised here in C++
+    s_pm_err = PyErr_NewExceptionWithDoc("pymisha.error", "An error reported by pymisha's C++ code (a ValueError).",
+                                         PyExc_ValueError, NULL);
     if (!s_pm_err) {
         Py_DECREF(g_module);
         return NULL;

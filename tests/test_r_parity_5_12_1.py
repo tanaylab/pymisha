@@ -462,7 +462,7 @@ class TestLiftover2DEmpty:
         pm.gtrack_liftover("lifted", "x", str(src_db / "tracks" / f"{track}.track"), chain)
         info = pm.gtrack_info("lifted")
         assert info["type"] == "sparse"
-        files = sorted(p.name for p in (tgt_db / "tracks" / "lifted.track").iterdir())
+        files = sorted(p.name for p in (tgt_db / "tracks" / "lifted.track").iterdir() if p.name != ".attributes.lock")
         if db_format == "indexed":
             assert files == [".attributes", "track.dat", "track.idx"]
             assert info["format"] == "indexed"

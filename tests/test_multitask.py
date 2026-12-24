@@ -302,6 +302,46 @@ def test_a_killed_kid_fails_the_call():
             parent.wait()
 
 
+# Ctrl-C while the parent of forked Python workers waits for them, taken by another thread of the
+# process (the kernel may choose any), or while it forks one: an exception raised in the functions
+# Python runs around a fork is only printed. Prints whether the call raised, the seconds it took and
+# the workers that still run.
+_CTRL_C_SCRIPT = """
+import multiprocessing, os, signal, sys, threading, time
+from pymisha import _shared
+
+when, how = sys.argv[1:]
+if when == "waiting":
+    other = threading.Thread(target=threading.Event().wait, daemon=True)
+    other.start()
+    threading.Timer(1, lambda: signal.pthread_kill(other.ident, signal.SIGINT)).start()
+else:
+    forks = []
+    def before():
+        forks.append(1)
+        if len(forks) == 2:
+            os.kill(os.getpid(), signal.SIGINT)
+    os.register_at_fork(before=before)
+t0 = time.monotonic()
+try:
+    if how == "each":
+        _shared._each_forked(lambda _: time.sleep(20), [1, 2, 3], 3, lambda *a: None)
+    else:
+        _shared._run_forked(lambda _: time.sleep(20), [1, 2, 3])
+    print("no interrupt")
+except KeyboardInterrupt:
+    print("KeyboardInterrupt", time.monotonic() - t0 < 10, len(multiprocessing.active_children()))
+"""
+
+
+@pytest.mark.parametrize("how", ["each", "run"])
+@pytest.mark.parametrize("when", ["waiting", "forking"])
+def test_ctrl_c_stops_forked_workers_at_once(when, how):
+    res = subprocess.run([sys.executable, "-W", "ignore", "-c", _CTRL_C_SCRIPT, when, how],
+                         capture_output=True, text=True, timeout=120, cwd=str(Path(__file__).resolve().parent.parent))
+    assert res.stdout == "KeyboardInterrupt True 0\n", res.stdout + res.stderr
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_a_call_leaves_the_other_children_of_the_session_to_their_owner():
     # Every call waited for any child of the session (waitpid(-1)), and so took the exit status
@@ -318,9 +358,9 @@ def test_a_call_leaves_the_other_children_of_the_session_to_their_owner():
 # except in gextract and gscreen). The address space is limited to what the session holds plus
 # 256 MB, which the shared memory of these calls exceeds (it is sized by max_data_size, or half the
 # RAM); a call whose kids hand over a few hundred bytes (gsummary, gdist, Pearson's gcor) still
-# multitasks. With max_data_size at 50 million that is 0.4 to 2.2 GB, which a small host maps when
-# the address space is not limited; the default, sized from the RAM, makes gquantiles' kid blocks
-# (the implicit iterator's bins are not estimated) more than half the RAM of a 7 GB host.
+# multitasks, and so does gquantiles, whose shared memory is sized by the most values the scope can
+# have. With max_data_size at 50 million that is 0.4 to 2.2 GB, which a small host maps when
+# the address space is not limited.
 _NO_SHM_SCRIPT = textwrap.dedent("""
     import resource, sys
     import numpy as np
@@ -367,4 +407,5 @@ def test_a_call_whose_shared_memory_cannot_be_mapped_runs_in_one_process():
     no_shm = {w[1]: w[2:] for w in out if w[0] == "NO_SHM"}
     assert len(forks) == len(no_shm) == 6, proc.stdout
     assert all(v == "True" for v in forks.values()), forks   # they multitask otherwise
+    assert no_shm.pop("gquantiles") == ["True", "True"]
     assert all(v == ["False", "True"] for v in no_shm.values()), no_shm   # one process, the same result

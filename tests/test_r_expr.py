@@ -37,7 +37,8 @@ def test_parallel_extrema(device):
                                                      [0, 0, -2], [np.nan, np.nan, 2]])
 
 
-@pytest.mark.parametrize("expr", ["pmax(x, na.rm=foo)", "ifelse(a < b < c, x, y)", "plogis(x, 1)"])
+@pytest.mark.parametrize("expr", ["pmax(x, na.rm=foo)", "ifelse(a < b < c, x, y)", "plogis(x, 1)",
+                                  "ifelse((a < b < c) & (a > 0), x, y)", "ifelse(a > 0 and b > 0, x, y)"])
 def test_invalid_calls(expr):
     with pytest.raises(ValueError):
         translate(expr)

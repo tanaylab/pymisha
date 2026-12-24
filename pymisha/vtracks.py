@@ -30,6 +30,7 @@ from ._shared import (
     _pandas,
     _potts_params,
     _pymisha,
+    _quantile_interpolate,
 )
 
 _logger = get_logger(__name__)
@@ -193,6 +194,8 @@ def _kmer_params(name: str, func: str, params: Any, kwargs: dict[str, Any]) -> d
 def _quantile_param(payload: dict) -> float:
     # 0 is a valid percentile; only a missing param defaults to the median.
     q = payload.get("params")
+    if isinstance(q, list) and len(q) == 1:
+        q = q[0]    # R's length-1 vector
     return 0.5 if q is None else float(q)
 
 
@@ -371,7 +374,7 @@ def _r_vtrack_checks(name: str, src: Any, func_lc: str, params: Any) -> None:
     gvtrack.create (R's TrackExpressionVars), with R's messages. Sequence
     vtracks (no source) have their own checks."""
     from .intervals import gintervals_exists
-    from .tracks import gtrack_exists, gtrack_info
+    from .tracks import _track_core_info, gtrack_exists
 
     if isinstance(params, (list, tuple, _numpy.ndarray)) and len(params) == 1:
         params = params[0]  # R's length-1 vector
@@ -383,10 +386,11 @@ def _r_vtrack_checks(name: str, src: Any, func_lc: str, params: Any) -> None:
     if isinstance(src, str) and gtrack_exists(src):
         if func_lc not in _R_TRACK_FUNCS:
             raise ValueError(f"Virtual track {name}: invalid function {func_lc} used for a virtual track")
-        ttype = str(gtrack_info(src).get("type", ""))
+        ttype = str(_track_core_info(src, brief=True).get("type", ""))
         is_2d = ttype in _R_2D_TYPES
         if ((not is_2d and func_lc == "area")
-                or (is_2d and func_lc in ("nearest", "stddev", "std", "sum", "lse", "quantile"))
+                or (is_2d and func_lc in ("nearest", "stddev", "std", "sum", "lse"))
+                or (ttype == "computed" and func_lc == "quantile")
                 or (ttype != "dense" and func_lc.startswith("global.percentile"))):
             raise ValueError(f"Virtual track {name}: function {func_lc} is not supported by {ttype} tracks")
         if func_lc == "quantile":
@@ -414,10 +418,11 @@ def _r_vtrack_checks(name: str, src: Any, func_lc: str, params: Any) -> None:
     is_computed = _model_vt.is_model(src) or callable(src)  # checked as a value source
     if not (is_df or is_set or is_computed):
         return
-    has_values = is_computed or (is_df and any(c not in _NON_VALUE_COLS for c in src.columns))
+    has_values = is_computed or (is_df and _value_column(src) is not None)
     if func_lc in _DF_INTERVAL_FUNCS or not has_values:
         if func_lc not in _DF_INTERVAL_FUNCS:
-            raise ValueError(f"Virtual track {name}: invalid function {func_lc} used with intervals")
+            why = " (they have no numeric value column)" if is_df and set(src.columns) - _NON_VALUE_COLS else ""
+            raise ValueError(f"Virtual track {name}: invalid function {func_lc} used with intervals{why}")
         if func_lc in ("distance.center", "distance.edge", "coverage"):
             no_params()
         elif params is not None:
@@ -441,6 +446,22 @@ def _r_vtrack_checks(name: str, src: Any, func_lc: str, params: Any) -> None:
 # Columns that never count as a "value" column when inferring a DataFrame source's
 # default function (mirrors R's TrackExpressionVars value-column detection).
 _NON_VALUE_COLS = {"chrom", "start", "end", "strand", "intervalID", "intervalID1", "intervalID2"}
+
+
+def _value_column(src: pd.DataFrame) -> Any:
+    """The value column of a vtrack's DataFrame source: as in R, the first numeric one that is not
+    a coordinate, the strand or an interval ID; None when there is none. Strings, categories,
+    booleans and dates are not values; an object column is one when all it holds is numbers."""
+    for i, c in enumerate(src.columns):
+        if c in _NON_VALUE_COLS:
+            continue
+        col = src.iloc[:, i]
+        if _pandas.api.types.is_object_dtype(col.dtype):
+            if _pandas.api.types.infer_dtype(col, skipna=True) in ("integer", "floating", "mixed-integer-float"):
+                return c
+        elif _pandas.api.types.is_numeric_dtype(col.dtype) and not _pandas.api.types.is_bool_dtype(col.dtype):
+            return c
+    return None
 
 
 def _vtrack_source_rows(src: pd.DataFrame, error: Any) -> tuple[list[str], np.ndarray, np.ndarray]:
@@ -518,7 +539,7 @@ def _vtrack_source_rows(src: pd.DataFrame, error: Any) -> tuple[list[str], np.nd
     return [str(c) for c in chroms], s_int, e_int
 
 
-def _intervals_source_df(vtrack_name: str, src: pd.DataFrame, func_lc: str) -> pd.DataFrame:
+def _intervals_source_df(vtrack_name: str, src: pd.DataFrame, func_lc: str, params: Any = None) -> pd.DataFrame:
     """The DataFrame source of a vtrack as it is evaluated: checked, with database chromosome
     names, sorted by chromosome and start as R sorts it; for a value function only the
     value column is kept, named "value"."""
@@ -534,18 +555,13 @@ def _intervals_source_df(vtrack_name: str, src: pd.DataFrame, func_lc: str) -> p
                              f'nor as intervals. ("{e}")') from None
 
     is_interval_func = func_lc in _DF_INTERVAL_FUNCS
-    value_cols = [
-        c
-        for c in src.columns
-        if c not in {"chrom", "start", "end", "intervalID", "intervalID1", "intervalID2"}
-    ]
-    if not is_interval_func and not value_cols:
-        raise ValueError("DataFrame source must include one value column")
+    value_col = None if is_interval_func else _value_column(src)
+    if not is_interval_func and value_col is None:
+        raise ValueError("DataFrame source must include one numeric value column")
 
     if is_interval_func:
         src_df = src.copy()
     else:
-        value_col = value_cols[0]
         src_df = src[["chrom", "start", "end", value_col]].copy()
         src_df.columns = ["chrom", "start", "end", "value"]
 
@@ -580,40 +596,54 @@ def _intervals_source_df(vtrack_name: str, src: pd.DataFrame, func_lc: str) -> p
                 f"[{c[i]}:{st[i]}-{en[i]}] overlaps with previous interval [{c[i - 1]}:{st[i - 1]}-{en[i - 1]}]. "
                 "Value-based virtual tracks do not support overlapping intervals.")
 
+    # distance with a margin measures from the center of the interval that holds the position,
+    # so no two may share one: as in R, touching intervals are refused too, and the message
+    # gives half the margin
+    margin = 0.0
+    if func_lc == "distance" and params is not None:
+        margin = float(params[0] if isinstance(params, (list, tuple)) else params)
+    if margin and len(src_df) > 1:
+        c, st, en = src_df["chrom"].to_numpy(), src_df["start"].to_numpy(), src_df["end"].to_numpy()
+        if ((c[1:] == c[:-1]) & (en[:-1] >= st[1:])).any():
+            raise ValueError(f"Virtual track {vtrack_name}: intervals are overlapping and hence incompatible with "
+                             f"distance function having non-zero ({margin / 2:g}) margin")
+
     return src_df
 
 
 def _is_set_source(src: Any) -> TypeGuard[str]:
-    """Whether a vtrack source is the name of an intervals set (a name that is not a track)."""
+    """Whether a vtrack source is the name of an intervals set (a name that is not a track: not
+    in the track names the expressions are parsed with, _shared._track_names_set)."""
     if not isinstance(src, str):
         return False
-    from .tracks import gtrack_exists
+    _shared._checkroot()
+    return src not in _shared._track_names_set()
 
-    return not gtrack_exists(src)
 
-
-def _load_set_source(vtrack_name: str, name: str, func_lc: str) -> pd.DataFrame:
+def _load_set_source(vtrack_name: str, name: str, func_lc: str, params: Any = None) -> pd.DataFrame:
     """The intervals set a vtrack names as its source, as _intervals_source_df returns it.
     R loads the set whenever the vtrack is checked or evaluated, and takes no big set."""
     from .intervals import gintervals_exists, gintervals_is_bigset, gintervals_load
 
     def error(msg: str) -> Exception:
-        err: Exception = _pymisha.error(f"Source of virtual track {vtrack_name} was not recognized neither "
-                                        f'as a track nor as intervals. ("{msg}")')
+        # (the name may be a track another session or process created after the names were listed)
+        err: Exception = _pymisha.error(_shared._with_unlisted_hint(
+            f"Source of virtual track {vtrack_name} was not recognized neither "
+            f'as a track nor as intervals. ("{msg}")', name))
         return err
 
     if not gintervals_exists(name):
         raise error(f"Interval {name} does not exist")
     if gintervals_is_bigset(name):
         raise error(f"{name} is a big intervals set. Big intervals sets are not supported by the function.")
-    return _intervals_source_df(vtrack_name, gintervals_load(name), func_lc)
+    return _intervals_source_df(vtrack_name, gintervals_load(name), func_lc, params)
 
 
 def _vtrack_source(vtrack_name: str, cfg: dict) -> Any:
     """The source of a vtrack to evaluate: the loaded set for a set name, else as stored."""
     src = cfg.get("src")
     if _is_set_source(src):
-        return _load_set_source(vtrack_name, src, str(cfg.get("func", "avg")).lower())
+        return _load_set_source(vtrack_name, src, str(cfg.get("func", "avg")).lower(), cfg.get("params"))
     return src
 
 
@@ -714,11 +744,7 @@ def _infer_default_vtrack_func(src: pd.DataFrame | str | None) -> str:
     source is a track or a value-bearing intervals set.
     """
     if isinstance(src, _pandas.DataFrame):
-        has_value = any(
-            c not in _NON_VALUE_COLS and _pandas.api.types.is_numeric_dtype(src[c])
-            for c in src.columns
-        )
-        return "avg" if has_value else "distance"
+        return "distance" if _value_column(src) is None else "avg"
     if isinstance(src, str):
         from .tracks import _track_exists
 
@@ -769,11 +795,10 @@ _FILTER_SUPPORTED_FUNCS = (
     | _FILTER_EDIT_DISTANCE_FUNCS
 )
 
-# Each value is kept with the stamp of the track it came from (_source_stamp), and read again
-# once another session replaced the track.
-_GLOBAL_PERCENTILE_CACHE: dict[tuple[str, str, int], tuple[Any, np.ndarray]] = {}
-# Cache of a track's frozen pv.percentiles table: src -> (bins, breaks) or None.
-_PV_TABLE_CACHE: dict[tuple[str, str], tuple[Any, tuple[np.ndarray, np.ndarray] | None]] = {}
+# Cache of a track's percentiles table: src -> (bins, breaks). Each is kept with the stamp of the
+# track it came from (_source_stamp), and read or computed again once another session replaced
+# the track.
+_PV_TABLE_CACHE: dict[tuple[str, str], tuple[Any, tuple[np.ndarray, np.ndarray]]] = {}
 
 
 def _source_stamp(src: str) -> Any:
@@ -817,7 +842,7 @@ def _canonicalize_filter_df(df: pd.DataFrame) -> pd.DataFrame:
 def _resolve_filter_sources(filter_obj: pd.DataFrame | str | list[Any] | tuple[Any, ...] | None) -> pd.DataFrame:
     from .extract import gextract
     from .intervals import gintervals_all, gintervals_load, gintervals_ls
-    from .tracks import gtrack_info
+    from .tracks import _track_core_info
 
     if filter_obj is None:
         return _pandas.DataFrame(columns=["chrom", "start", "end"])
@@ -852,7 +877,7 @@ def _resolve_filter_sources(filter_obj: pd.DataFrame | str | list[Any] | tuple[A
 
         track_path = _pymisha.pm_track_path(filter_obj)
         if track_path:
-            info = gtrack_info(filter_obj)
+            info = _track_core_info(filter_obj, brief=True)
             track_type = str(info.get("type", "")).lower()
             if track_type not in {"sparse", "intervals"}:
                 raise ValueError(f"Track '{filter_obj}' is not an intervals-type track")
@@ -861,7 +886,7 @@ def _resolve_filter_sources(filter_obj: pd.DataFrame | str | list[Any] | tuple[A
                 return _pandas.DataFrame(columns=["chrom", "start", "end"])
             return _canonicalize_filter_df(extracted)
 
-        raise ValueError(f"Unknown filter source '{filter_obj}'")
+        raise ValueError(_shared._with_unlisted_hint(f"Unknown filter source '{filter_obj}'", filter_obj))
 
     raise ValueError("filter must be a DataFrame, string, list/tuple, or None")
 
@@ -1084,10 +1109,10 @@ def _compute_filtered_nearest(
     gives NaN there, as its unfiltered nearest does not look outside the interval either."""
     out = _filtered_item_reduce(intervals, payload_eval, filter_df, "avg")
     src = payload_eval.get("src")
-    if not _numpy.isnan(out).any() or not isinstance(src, str):
+    if not _numpy.isnan(out).any() or not isinstance(src, str) or _pymisha.pm_track_path(src) is None:
         return out
     try:
-        if _pymisha.pm_track_info(src).get("bin_size"):
+        if _pymisha.pm_track_info(src, False, True).get("bin_size"):
             return out  # dense
     except _pymisha.error:
         return out
@@ -1302,7 +1327,10 @@ def _read_unmasked_items(seg_df: pd.DataFrame, src: str,
     order = _numpy.argsort(span_s, kind="stable")
     span_s, span_e = span_s[order], span_e[order]
     try:
-        bin_size = _pymisha.pm_track_info(src).get("bin_size")
+        # (a source that is not a track has none, and its error would look for it on disk)
+        bin_size = None
+        if _pymisha.pm_track_path(src) is not None:
+            bin_size = _pymisha.pm_track_info(src, False, True).get("bin_size")
     except _pymisha.error:
         bin_size = None
     if bin_size:
@@ -1641,7 +1669,7 @@ def _compute_filtered_quantile(
         index = (len(v) - 1) * percentile
         i1, i2 = _math.floor(index), _math.ceil(index)
         weight = index - i1
-        out[orig_idx] = float(_numpy.float32(v[i1] * (1 - weight) + v[i2] * weight))
+        out[orig_idx] = float(_numpy.float32(_quantile_interpolate(v[i1], v[i2], weight)))
     return out
 
 
@@ -1874,49 +1902,51 @@ def _compute_filtered_max_pos_by_score(
     return out
 
 
-def _global_percentile_reference_values(src: str, bin_size: int) -> np.ndarray:
-    key = (str(_shared._GROOT), str(src), int(bin_size))
-    stamp = _source_stamp(src)
-    cached = _GLOBAL_PERCENTILE_CACHE.get(key)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
-
-    from .extract import gextract
-    from .intervals import gintervals_all
-
-    extracted = gextract(src, gintervals_all(), iterator=int(bin_size))
-    if extracted is None or len(extracted) == 0:
-        ref = _numpy.array([], dtype=float)
-    else:
-        data_cols = [c for c in extracted.columns if c not in {"chrom", "start", "end", "intervalID"}]
-        if not data_cols:
-            ref = _numpy.array([], dtype=float)
-        else:
-            ref = extracted[data_cols[0]].to_numpy(dtype=float, copy=False)
-            ref = ref[~_numpy.isnan(ref)]
-            ref.sort()
-    _GLOBAL_PERCENTILE_CACHE[key] = (stamp, ref)
-    return ref
+def _pv_percentiles() -> np.ndarray:
+    """The percentiles of R misha's ``.gtrack.prepare.pvals`` with its default options: steps of
+    1e-4 between 0.02 and 0.98, and towards 0 and 1 exponentially smaller ones, down to 1e-9."""
+    middle_size, middle_precision, edge_precision = 0.96, 1e-4, 1e-9
+    edge_size = (1 - middle_size) / 2
+    b = (edge_precision - edge_size) / (middle_precision - edge_size)
+    k = _math.log(edge_precision / (b - 1)) / _math.log(b)
+    n = _math.ceil(_math.log(edge_size + b**k) / _math.log(b) - k)
+    # math's power, as R's: numpy's can differ in the last bit, which makes the first step negative
+    low = _numpy.array([0.0] + [b ** (k + i) - b**k for i in range(n + 1)])
+    # R's 0:(middle.size / middle.precision), whose end may fall just below 9600
+    num_middle = int(_math.floor(middle_size / middle_precision + 1e-10))
+    middle = edge_size + _numpy.arange(num_middle + 1) * middle_precision
+    percentiles: np.ndarray = _numpy.sort(_numpy.r_[low, 1 - low, middle])
+    return percentiles
 
 
-def _percentile_from_reference(values: np.ndarray, ref_sorted: np.ndarray) -> np.ndarray:
-    out = _numpy.full(values.shape, _numpy.nan, dtype=float)
-    if ref_sorted.size == 0:
-        return out
-    valid = ~_numpy.isnan(values)
-    if not valid.any():
-        return out
-    ranks = _numpy.searchsorted(ref_sorted, values[valid], side="right")
-    out[valid] = ranks.astype(float) / float(ref_sorted.size)
-    return out
+def _compute_pv_table(src: str) -> tuple[np.ndarray, np.ndarray]:
+    """The table R misha computes, and stores in ``vars/pv.percentiles``, when a global.percentile
+    virtual track first uses the track: the quantiles of the track's values at _pv_percentiles(),
+    each value with the highest percentile it has. Here it is kept for the session only; reading a
+    track does not write to it."""
+    from .summary import gquantiles
+
+    percentiles = _pv_percentiles()
+    with _warnings.catch_warnings():
+        # the values beyond CONFIG['max_data_size'] are sampled, as in R
+        _warnings.simplefilter("ignore", RuntimeWarning)
+        quantiles = gquantiles(src, percentiles, vars={}, progress=False).to_numpy(dtype=float)
+    if _numpy.isnan(quantiles).all():
+        return _numpy.empty(0), _numpy.empty(0)
+    # R groups the values by their 15 significant digits
+    keys = _numpy.array([f"{q:.15g}" for q in quantiles])
+    last = _numpy.flatnonzero(_numpy.r_[keys[1:] != keys[:-1], True])
+    if len(last) == 1:   # a track of one value
+        return _numpy.ones(2), _numpy.array([quantiles[0], quantiles[-1] + 1])
+    return percentiles[last], quantiles[last]
 
 
-def _load_pv_table(src: str) -> tuple[np.ndarray, np.ndarray] | None:
-    """Read R's frozen ``vars/pv.percentiles`` binned quantile table for *src*.
+def _load_pv_table(src: str) -> tuple[np.ndarray, np.ndarray]:
+    """R's binned percentiles table of dense track *src*: that of its ``vars/pv.percentiles``, or,
+    for a track without one, the table R would write there (_compute_pv_table).
 
     Returns ``(bins, breaks)`` - the percentile values and their track-value
-    thresholds (same length) - or ``None`` if the track has no such file (a
-    pymisha-created track, or one never prepared for percentile queries).
+    thresholds (same length), empty for a track with no values.
     """
     import os
 
@@ -1952,6 +1982,8 @@ def _load_pv_table(src: str) -> tuple[np.ndarray, np.ndarray] | None:
                 elif bins.size == br.size and bins.size >= 2:
                     _check_breaks_na(br)
                     result = (bins, br)
+    if result is None:
+        result = _compute_pv_table(src)
     _PV_TABLE_CACHE[key] = (stamp, result)
     return result
 
@@ -1987,14 +2019,14 @@ def _compute_filtered_global_percentile(
     filter_df: pd.DataFrame | None,
     func: str,
 ) -> np.ndarray:
-    """global.percentile* under filter using raw unmasked bins and global dense reference."""
-    from .tracks import gtrack_info
+    """global.percentile* under filter using raw unmasked bins and the track's percentiles table."""
+    from .tracks import _track_core_info
 
     src = payload_eval.get("src")
     if not isinstance(src, str):
         raise NotImplementedError("global.percentile* under filter requires a dense track source")
 
-    info = gtrack_info(src)
+    info = _track_core_info(src, brief=True)
     track_type = str(info.get("type", "")).lower()
     bin_size = info.get("bin_size") or info.get("bin.size")
     if track_type != "dense" or bin_size is None:
@@ -2014,11 +2046,7 @@ def _compute_filtered_global_percentile(
     for orig_idx, raw_vals in groups:
         stats[orig_idx] = float(stat_fn(raw_vals))
 
-    table = _load_pv_table(src)
-    if table is not None:
-        return _percentile_from_pv_table(stats, table[0], table[1])
-    ref = _global_percentile_reference_values(src, int(bin_size))
-    return _percentile_from_reference(stats, ref)
+    return _percentile_from_pv_table(stats, *_load_pv_table(src))
 
 
 def _compute_global_percentile_unfiltered(
@@ -2026,14 +2054,14 @@ def _compute_global_percentile_unfiltered(
     payload_eval: dict[str, Any],
     func: str,
 ) -> np.ndarray:
-    """global.percentile* without filter using C++ per-interval stats + Python reference CDF."""
-    from .tracks import gtrack_info
+    """global.percentile* without filter using C++ per-interval stats and the track's percentiles table."""
+    from .tracks import _track_core_info
 
     src = payload_eval.get("src")
     if not isinstance(src, str):
         raise NotImplementedError("global.percentile* requires a dense track source")
 
-    info = gtrack_info(src)
+    info = _track_core_info(src, brief=True)
     track_type = str(info.get("type", "")).lower()
     bin_size = info.get("bin_size") or info.get("bin.size")
     if track_type != "dense" or bin_size is None:
@@ -2056,14 +2084,7 @@ def _compute_global_percentile_unfiltered(
         dtype=float,
     )
 
-    # Path A (R parity): map through R's frozen binned pv.percentiles table.
-    # Path B (fallback): the exact empirical CDF over native bins, used when
-    # the track has no pv.percentiles file (e.g. pymisha-created tracks).
-    table = _load_pv_table(src)
-    if table is not None:
-        return _percentile_from_pv_table(stats, table[0], table[1])
-    ref = _global_percentile_reference_values(src, int(bin_size))
-    return _percentile_from_reference(stats, ref)
+    return _percentile_from_pv_table(stats, *_load_pv_table(src))
 
 
 def _project_intervals_by_dim(intervals: pd.DataFrame, dim: int) -> pd.DataFrame:
@@ -2165,9 +2186,9 @@ def _compute_vtrack_values(
         payload.update(_array_slice_spec(vtrack_config))
     src = payload['src'] = _vtrack_source(vtrack_name, payload)
     if isinstance(src, str) and "chrom1" not in intervals.columns:
-        from .tracks import gtrack_exists, gtrack_info
+        from .tracks import _track_core_info, gtrack_exists
 
-        if gtrack_exists(src) and int(gtrack_info(src).get("dimensions", 1) or 1) == 2:
+        if gtrack_exists(src) and int(_track_core_info(src, brief=True).get("dimensions", 1) or 1) == 2:
             # R's TrackExpressionVars::init message
             raise ValueError(f"Virtual track {vtrack_name}: 1D iterator is applied to a 2D track {src}")
     if isinstance(src, _pandas.DataFrame):
@@ -2401,7 +2422,10 @@ def gvtrack_create(
           by name; pass ``gintervals_load(name)``.
         - A DataFrame with columns ``chrom``, ``start``, ``end`` and one
           numeric value column -- acts as an in-memory sparse (value-based)
-          track. Intervals must not overlap.
+          track. Intervals must not overlap. The value column is the first
+          numeric one that is not ``strand`` or an interval ID; strings,
+          categories and booleans are not values, and without a numeric
+          column the source is plain intervals.
         - ``None`` -- for sequence-based functions (``'pwm'``, ``'pwm.max'``,
           ``'pwm.count'``, ``'potts'``, ``'potts.max'``, ``'potts.count'``,
           ``'kmer.count'``, ``'kmer.frac'``, ``'masked.count'``,
@@ -2442,12 +2466,13 @@ def gvtrack_create(
           returned them (``value_scale`` is not read, so ``avg`` of a log
           head is the mean of the logs, the log of the geometric mean).
           With no iterator a query iterates the model's ``bin_size``. A
-          query that needs more than 20,000,000 output bins of one head is
-          refused, except in ``gtrack_create`` and ``gscreen`` without
-          ``device=``, which then run in pieces; not for a virtual track
-          with a filter or iterator intervals that overlap after the shifts,
-          and each iterator interval (or bin of a bin-size iterator) must
-          fit under the cap alone. A statistic over rows in the expression,
+          query that needs more than 20,000,000 output bins of one head runs
+          in pieces, with the values of one run (see :func:`gsummary` and
+          :func:`gquantiles` for theirs); it is refused instead with
+          ``device=``, in :func:`gtrack_smooth`, and for a virtual track with
+          a filter or iterator intervals that overlap after the shifts, and
+          each iterator interval (or bin of a bin-size iterator) must fit
+          under the cap alone. A statistic over rows in the expression,
           such as ``np.mean(START)``, is over the batch of rows evaluated at
           once (``CONFIG['eval_buf_size']``), never the whole query, and a
           query in pieces starts new batches at each piece.
@@ -2472,7 +2497,7 @@ def gvtrack_create(
         intervals-set source (R parity). Supported functions include:
 
         - **Track-based**: ``'avg'``, ``'sum'``, ``'weighted.sum'``, ``'min'``,
-          ``'max'``, ``'stddev'``, ``'nearest'``, ``'quantile'``, ``'coverage'``,
+          ``'max'``, ``'stddev'``, ``'nearest'``, ``'quantile'``,
           ``'exists'``, ``'size'``, ``'first'``, ``'last'``, ``'sample'``,
           ``'lse'``, ``'global.percentile'``. ``'sum'`` adds the value of every
           bin or interval the window touches, in full; ``'weighted.sum'`` adds
@@ -2481,9 +2506,25 @@ def gvtrack_create(
           NaN when the window holds no value. A dense track of bin size 20
           under a 312 bp window gives ``'sum'`` of 16 or 17 bins by the
           window's phase and ``'weighted.sum'`` of 312 bp. Also for a value-based
-          (DataFrame) source.
+          (DataFrame) source. In the other functions too (``'avg'``,
+          ``'stddev'``, ``'quantile'``, ``'lse'``, ...) a bin or interval that
+          the window overlaps in part counts as much as one inside it, as in
+          R misha.
+          ``'quantile'`` is exact for a window of up to
+          ``CONFIG['max_data_size']`` values. A larger window is sampled, as in
+          R misha: a percentile among its 100,000 lowest or highest values is
+          exact, any other an estimate that changes from call to call.
+          ``'global.percentile'`` (of the average; ``'global.percentile.min'``
+          and ``'global.percentile.max'`` of the minimum and the maximum) is the
+          percentile among all the values of a dense track, from R misha's table
+          of quantiles in steps of 1e-4, finer towards 0 and 1: the track's
+          ``pv.percentiles`` variable, or the same table, computed once a
+          session, for a track without one.
         - **Distance-based** (intervals source): ``'distance'``,
-          ``'distance.center'``, ``'distance.edge'``, ``'neighbor.count'``
+          ``'distance.center'``, ``'distance.edge'``, ``'neighbor.count'``,
+          ``'coverage'`` (the fraction of the window the intervals cover).
+          ``'distance'`` takes a margin in ``params``; with one other than 0
+          the source intervals must not overlap or touch
         - **Position-based**: ``'first.pos.abs'``, ``'first.pos.relative'``,
           ``'last.pos.abs'``, ``'last.pos.relative'``,
           ``'min.pos.abs'``, ``'min.pos.relative'``,
@@ -2491,11 +2532,19 @@ def gvtrack_create(
           ``'sample.pos.abs'``, ``'sample.pos.relative'``
         - **2D track**: ``'area'``, ``'weighted.sum'``, ``'exists'``,
           ``'size'``, ``'first'``, ``'last'``, ``'sample'``,
-          ``'global.percentile'``. ``'avg'``, ``'min'``, ``'max'`` and
+          ``'quantile'``, ``'avg'``, ``'min'``, ``'max'``. ``'avg'``, ``'min'``, ``'max'`` and
           ``'weighted.sum'`` skip NaN values, as the 1D summarizers do, and
           give NaN when no value overlaps the interval; ``'avg'`` is the mean
           over the area that has a value. ``'area'`` counts every rectangle,
-          NaN ones included.
+          NaN ones included. ``'exists'``, ``'size'``, ``'first'``,
+          ``'last'``, ``'sample'`` and ``'quantile'`` take each object (a
+          rectangle or a point) once, however small its part inside the
+          interval; with a band, that part must itself meet the band.
+          ``'quantile'`` (not on computed tracks) is the quantile of the
+          stored values of these objects, NaN values skipped, so 0.5 is the
+          median of the contacts that exist, not of all the cells of the
+          map, and NaN when there is no value. It is exact for up to
+          ``CONFIG['max_data_size']`` objects and sampled beyond, as above.
         - **Motif/PWM** (src=None): ``'pwm'``, ``'pwm.max'``,
           ``'pwm.max.pos'``, ``'pwm.count'``
         - **Potts / pairwise energy** (src=None): ``'potts'``,
@@ -2512,7 +2561,11 @@ def gvtrack_create(
         pointed at, so a span is ``pos .. pos + len(pssm) - 1`` in forward
         coordinates in every case. Ties break by scan order, which is
         strand-dependent: ``strand=-1`` scans a reverse-complemented buffer
-        and so keeps the most 3' tied anchor. (This convention holds from
+        and so keeps the most 3' tied anchor. A tie is one of the computed
+        scores, sums of single-precision log-probabilities in motif order:
+        windows of the same bases tie, while windows of different bases whose
+        scores are equal in exact arithmetic can differ in the last bits, and
+        the larger computed score then wins, as in R misha. (This convention holds from
         pymisha 0.12.0 / misha 5.11.25; older builds returned an off-by-one
         position for ``strand=-1`` and reverse-complemented coordinates from
         ``pwm.edit_distance.pos``.)
@@ -2522,7 +2575,10 @@ def gvtrack_create(
     params : float, str, dict, or None, optional
         Function-specific parameter. For example, a percentile in [0, 1]
         for ``'quantile'`` or a max-distance integer for
-        ``'neighbor.count'``. For the pwm, edit distance, potts and kmer
+        ``'neighbor.count'``, which counts the source intervals at most
+        that far from the interval, the ones exactly that far included
+        (the distance ``'distance.edge'`` reports, 0 where they overlap
+        or touch; a fractional distance is rounded down). For the pwm, edit distance, potts and kmer
         functions, a dict of the keyword arguments below (R's ``params``
         list), as an alternative to passing them as keyword arguments; a
         call may not use both.
@@ -2629,9 +2685,15 @@ def gvtrack_create(
           functions: ``'above'`` (default) finds minimum edits to raise
           score above threshold; ``'below'`` finds minimum edits to
           lower score below threshold. With ``'below'`` and
-          ``bidirect=True`` both strands must end up below, so the harder
-          strand decides; a strand that cannot be brought below within
-          ``max_edits`` makes the window NaN.
+          ``bidirect=True`` both readings of a window must end up below,
+          and a substitution changes both, so the substitutions are
+          searched for over the two readings at once (minimising each
+          reading on its own and taking the larger count undercounts). A
+          window that cannot be brought below on both readings within
+          ``max_edits`` is NaN; a reading that ``score_min`` or
+          ``score_max`` leaves out is not a current match and does not have
+          to end below. With ``max_indels > 0`` the readings are
+          aligned apart and the larger of the two counts is still used.
         - ``score_min`` (float or None) -- Minimum PWM score filter for
           edit distance functions. Windows below this are skipped. The
           score is the window's ungapped score (the PSSM-length window from
@@ -2647,7 +2709,9 @@ def gvtrack_create(
           (minus the last k-1 at a chromosome end), the first L-k+1 of an
           interval of length L with ``extend=False``; with ``strand=0``
           positions on both strands are counted, so the fraction stays in
-          [0, 1].
+          [0, 1]. Where no anchor fits (an interval shorter than the k-mer
+          with ``extend=False``, or a chromosome end) ``'kmer.count'`` and
+          ``'kmer.frac'`` are 0, where ``'pwm.count'`` is NaN, as in R misha.
         - ``spat_factor`` (list of float) -- Spatial weighting factors
           for PWM functions.
         - ``spat_bin`` (int) -- Bin width for spatial weighting.
@@ -2844,8 +2908,7 @@ def gvtrack_create(
     whole number, also as a float (``1e9``). The least recently used
     entries go first. A lower value takes effect at the next query of a
     model; 0 switches the cache off and empties it then. :func:`gvtrack_cache_clear` empties it. Queries run in pieces
-    (:func:`gtrack_create` and :func:`gscreen` over 20,000,000 output bins)
-    neither read nor fill it.
+    (over 20,000,000 output bins of a model) neither read nor fill it.
 
     Returns
     -------
@@ -2886,6 +2949,10 @@ def gvtrack_create(
     Create a quantile virtual track with a median (0.5) parameter:
 
     >>> pm.gvtrack_create("vt_q50", "dense_track", func="quantile", params=0.5)
+
+    The median of the contacts of a 2D track in each cell:
+
+    >>> pm.gvtrack_create("vt_med", "rects_track", func="quantile", params=0.5)
 
     Create a distance virtual track from an intervals source:
 
@@ -2988,9 +3055,9 @@ def gvtrack_create(
                          "that supports only 2D iterators")
 
     if isinstance(src, _pandas.DataFrame):
-        src = _intervals_source_df(vtrack_name, src, func_lc)
+        src = _intervals_source_df(vtrack_name, src, func_lc, params)
     elif _is_set_source(src):
-        _load_set_source(vtrack_name, src, func_lc)  # checked here as R does; the name is what is stored
+        _load_set_source(vtrack_name, src, func_lc, params)  # checked here as R does; the name is what is stored
 
     config = {
         'src': src,
@@ -3107,7 +3174,17 @@ def gvtrack_create(
     if str(config.get("func", "")).startswith("pwm"):
         _check_pwm_flags(vtrack_name, func_lc, config)
         if config.get("pssm") is not None:
-            config["pssm"] = _coerce_pssm_matrix(config["pssm"])
+            pssm = config["pssm"]
+            # R and gseq_pwm refuse these; the C++ parser reads any matrix with 4 rows as (4, w)
+            if isinstance(pssm, _pandas.DataFrame):
+                if not {"A", "C", "G", "T"} <= {str(c).upper() for c in pssm.columns}:
+                    raise ValueError("pssm must have columns named A, C, G, T")
+            else:
+                shape = _numpy.shape(pssm)
+                if len(shape) != 2 or shape[1] != 4:
+                    raise ValueError("pssm must be a matrix with 4 columns (A, C, G, T), one row per motif position, "
+                                     f"not of shape {shape}")
+            config["pssm"] = _coerce_pssm_matrix(pssm)
 
         # A missing `strand` under `bidirect=False` reached C++ as strand 0,
         # where `scan_fwd = bidirect || strand == 1` and
@@ -3176,10 +3253,10 @@ def gvtrack_create(
         pssm = config.get('pssm')
         if isinstance(pssm, _pandas.DataFrame):
             # Check if we have A, C, G, T columns (case-insensitive)
-            cols = [c.upper() for c in pssm.columns]
+            cols = [str(c).upper() for c in pssm.columns]
             if {'A', 'C', 'G', 'T'}.issubset(set(cols)):
                 # Reorder to standard ACGT
-                col_map = {c.upper(): c for c in pssm.columns}
+                col_map = {str(c).upper(): c for c in pssm.columns}
                 pssm = pssm[[col_map['A'], col_map['C'], col_map['G'], col_map['T']]]
                 config['pssm'] = pssm
 
@@ -3221,7 +3298,8 @@ def gvtrack_ls(pattern: str = "", ignore_case: bool = False, perl: bool = False,
         If True, pattern matching is case-insensitive.
     perl : bool, default False
         Accepted as in R: the pattern is a Python regular expression either
-        way, a dialect close to R's ``perl = TRUE``.
+        way, a dialect close to R's ``perl = TRUE``; POSIX classes such as
+        ``[[:digit:]]`` stand for their ASCII characters.
     fixed : bool, default False
         If True, the pattern is a string searched for as it is, not a
         regular expression; *ignore_case* and *perl* are then ignored with
@@ -3437,9 +3515,9 @@ def _vtrack_src_is_2d(cfg: dict) -> bool:
     src = cfg.get("src")
     if not isinstance(src, str):
         return False
-    from .tracks import gtrack_exists, gtrack_info
+    from .tracks import _track_core_info, gtrack_exists
 
-    return gtrack_exists(src) and str(gtrack_info(src).get("type", "")) in _R_2D_TYPES
+    return gtrack_exists(src) and str(_track_core_info(src, brief=True).get("type", "")) in _R_2D_TYPES
 
 
 def gvtrack_iterator_2d(
@@ -3554,6 +3632,9 @@ def gvtrack_filter(vtrack_name: str, mask: pd.DataFrame | str | list[Any] | None
     without any, for a sparse, array or value-based source, the value whose
     unmasked part is nearest (never one inside the mask; the left one at the
     same distance). ``'weighted.sum'`` counts the unmasked bp of each value.
+
+    A filter on a virtual track of a 2D track is not supported: the call that
+    evaluates the virtual track raises ``ValueError``, as R misha does.
 
     For the sequence-scoring families a masked base is a hard boundary: a
     match cannot span one. Each unmasked part of the iterator interval is
@@ -3867,13 +3948,13 @@ def gvtrack_array_slice(
             f"(src is not a track name)"
         )
 
-    from .tracks import gtrack_exists, gtrack_info
+    from .tracks import _track_core_info, gtrack_exists
 
     if not gtrack_exists(src):
-        raise ValueError(
-            f"gvtrack_array_slice: vtrack '{vtrack}' source track '{src}' does not exist"
-        )
-    info = gtrack_info(src)
+        raise ValueError(_shared._with_unlisted_hint(
+            f"gvtrack_array_slice: vtrack '{vtrack}' source track '{src}' does not exist", src
+        ))
+    info = _track_core_info(src, brief=True)
     if info.get("type") != "array":
         raise ValueError(
             f"gvtrack_array_slice: vtrack '{vtrack}' source track '{src}' is not an array track "

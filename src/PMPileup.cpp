@@ -45,6 +45,7 @@ void pileup(PMGenomeTrack2D &track, const Windows &windows, int64_t length, int6
 {
     constexpr int64_t strip = 131072;
     const int64_t span = side * step;
+    std::vector<quadtree::PointHit> points;
     // Skip gaps between windows. Merge overlapping windows only up to the strip limit.
     int64_t x0 = std::max<int64_t>(0, windows.front().start);
     while (x0 < length) {
@@ -61,15 +62,16 @@ void pileup(PMGenomeTrack2D &track, const Windows &windows, int64_t length, int6
         }
         const int64_t y0 = std::max<int64_t>(0, first->start);
         const int64_t y1 = std::min(length, last->start + span);
-        auto points = track.query_objects(x0, y0, x1, y1, nullptr);
+        points.clear();
+        track.query_points(x0, y0, x1, y1, points);
         check_interrupt();
-        for (size_t p = 0; p < points.vals.size(); ++p) {
+        for (size_t p = 0; p < points.size(); ++p) {
             if (!(p % 65536))
                 check_interrupt();
-            const double val = points.vals[p];
+            const double val = points[p].val;
             if (std::isnan(val))
                 continue;
-            const int64_t x = points.x1s[p], y = points.y1s[p];
+            const int64_t x = points[p].x, y = points[p].y;
             const int64_t hi = std::max(x, y), lo = std::min(x, y);
             // start <= min(x,y) and start + span > max(x,y).
             for (auto w = after(windows, hi - span); w != windows.end() && w->start <= lo; ++w) {

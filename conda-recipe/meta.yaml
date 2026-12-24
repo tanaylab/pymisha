@@ -17,17 +17,19 @@ requirements:
   build:
     - {{ compiler("cxx") }}
     - sysroot_linux-64 2.17  # [linux64]
+  # One package per Python, not one per numpy: the extension is built against numpy 2, which also
+  # runs under numpy 1.26 (pymisha's floor, as in pyproject.toml) and under every 2.x release.
   host:
     - python
     - pip
     - setuptools >=45
     - wheel
-    - numpy
+    - numpy >=2
     - zlib
   run:
     - python
-    - {{ pin_compatible("numpy") }}
-    - pandas >=2.2
+    - numpy >=1.26,<3
+    - pandas >=2.2.1
     - pyyaml
     - zlib
 

@@ -13,6 +13,7 @@ from typing import Any
 import pandas as pd
 
 from . import _shared
+from ._db_trash import _read_file, _replaced_file, _stat_file
 from ._shared import _checkroot
 
 _RO_ATTRS_FILE = ".ro_attributes"
@@ -79,7 +80,7 @@ def _dedupe_and_validate_attrs(attrs: Any) -> list[str]:
 
 
 def _read_python_readonly_format(path: Path) -> list[str] | None:
-    raw = path.read_bytes()
+    raw = _read_file(path)
     if not raw.startswith(_PY_RO_MAGIC):
         return None
 
@@ -170,7 +171,7 @@ def gdb_get_readonly_attrs() -> list[str] | None:
     """
     _checkroot()
     path = _readonly_attrs_path()
-    if not path.exists():
+    if _stat_file(path) is None:
         return None
 
     attrs = _read_python_readonly_format(path)
@@ -223,29 +224,22 @@ def gdb_set_readonly_attrs(attrs: list[str] | tuple[str, ...] | str | None) -> N
     rscript = _find_trusted_rscript()
     if rscript is not None:
         # warn = 2: close() only warns when writing the last buffer fails, and
-        # Rscript would then exit 0 over a truncated file. Written under a
-        # temporary name: R may fail before it opens the file, and the old one
-        # must survive that.
-        tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-        cmd = [
-            rscript,
-            "-e",
-            "options(warn = 2); "
-            "args <- commandArgs(TRUE); "
-            "f <- args[1]; "
-            "attrs <- args[-1]; "
-            "con <- file(f, 'wb'); "
-            "serialize(attrs, con); "
-            "close(con)",
-            str(tmp),
-            *attrs,
-        ]
-        try:
+        # Rscript would then exit 0 over a truncated file.
+        with _replaced_file(path) as tmp:
+            cmd = [
+                rscript,
+                "-e",
+                "options(warn = 2); "
+                "args <- commandArgs(TRUE); "
+                "f <- args[1]; "
+                "attrs <- args[-1]; "
+                "con <- file(f, 'wb'); "
+                "serialize(attrs, con); "
+                "close(con)",
+                tmp,
+                *attrs,
+            ]
             subprocess.run(cmd, check=True, capture_output=True, text=True)
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
         return
 
     warnings.warn(
@@ -255,6 +249,6 @@ def gdb_set_readonly_attrs(attrs: list[str] | tuple[str, ...] | str | None) -> N
         stacklevel=2,
     )
     payload = _PY_RO_MAGIC + "\n".join(attrs).encode("utf-8")
-    with _shared._write_file(path) as fh:
+    with _replaced_file(path) as tmp, open(tmp, "wb") as fh:
         fh.write(payload)
     return

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
 import io
 import math
@@ -358,6 +359,7 @@ def gtrack_import_fragments(
                     encoding_errors="backslashreplace", keep_default_na=False,
                     names=["chrom", "start", "end", "barcode"],
                     dtype={"chrom": "category", "start": np.int64, "end": np.int64, "barcode": "category"},
+                    quoting=csv.QUOTE_NONE,
                 )
             except (ValueError, pd.errors.ParserError) as e:
                 raise ValueError(f"{file} is not a fragments file (chrom, start, end, barcode): {e}") from e

@@ -635,3 +635,196 @@ class TestBigWigExport:
         outfile = str(tmp_path / "nonexistent" / "dense.bw")
         with pytest.raises(FileNotFoundError):
             pm.gtrack_export_bigwig("dense_track", outfile)
+
+
+class TestBigWigExportMany:
+    """gtrack_export_bigwig with a list of tracks."""
+
+    TRACKS = ["dense_track", "sparse_track", "array_track", "dense_track * 2 + 1", "bw_many_vt"]
+
+    @pytest.fixture(autouse=True)
+    def _vtrack(self):
+        pm.gvtrack_create("bw_many_vt", "dense_track", func="max")
+        yield
+        pm.gvtrack_rm("bw_many_vt")
+
+    @staticmethod
+    def single_exports(tmp_path, tracks, **kwargs):
+        """The bytes of the file of each track exported alone."""
+        out = []
+        for i, t in enumerate(tracks):
+            f = str(tmp_path / f"single{i}.bw")
+            pm.gtrack_export_bigwig(t, f, **kwargs)
+            with open(f, "rb") as fh:
+                out.append(fh.read())
+            os.unlink(f)
+        return out
+
+    @pytest.mark.parametrize("scope", ["genome", "intervals"])
+    def test_each_file_is_the_one_its_track_alone_writes(self, tmp_path, scope):
+        kwargs = {}
+        if scope == "intervals":
+            ivs = pd.concat([pm.gintervals("1", 1000, 50000), pm.gintervals("1", 30000, 80000),
+                             pm.gintervals("X", 5, 99999)], ignore_index=True)
+            kwargs = {"intervals": ivs, "iterator": 37}
+        expected = self.single_exports(tmp_path, self.TRACKS, **kwargs)
+        # 7 workers for 5 tracks; 2 workers compress on max_processes // 2 threads
+        for workers, procs in ((1, 4), (2, 1), (2, 8), (7, 4)):
+            out = tmp_path / f"w{workers}_{procs}"
+            out.mkdir()
+            paths = [str(out / f"{i}.bw") for i in range(len(self.TRACKS))]
+            with pm.gwith_config(max_processes=procs):
+                pm.gtrack_export_bigwig(self.TRACKS, paths, workers=workers, **kwargs)
+            for p, want in zip(paths, expected, strict=True):
+                with open(p, "rb") as fh:
+                    assert fh.read() == want, (workers, procs, p)
+            assert sorted(os.listdir(out)) == sorted(f"{i}.bw" for i in range(len(self.TRACKS)))
+
+    def test_a_directory_takes_a_file_named_after_each_track(self, tmp_path):
+        tracks = ["dense_track", "sparse_track", "bw_many_vt"]
+        expected = self.single_exports(tmp_path, tracks)
+        out = tmp_path / "out"
+        out.mkdir()
+        pm.gtrack_export_bigwig(tuple(tracks), str(out), workers=2)
+        assert sorted(os.listdir(out)) == sorted(f"{t}.bw" for t in tracks)
+        for t, want in zip(tracks, expected, strict=True):
+            assert (out / f"{t}.bw").read_bytes() == want
+
+        # an expression has no file name: it takes a list of paths
+        with pytest.raises(ValueError, match="not a track name"):
+            pm.gtrack_export_bigwig(["dense_track", "dense_track * 2"], str(out))
+        with pytest.raises(FileNotFoundError, match="does not exist"):
+            pm.gtrack_export_bigwig(tracks, str(tmp_path / "no_such_dir"))
+        with pytest.raises(NotADirectoryError):
+            pm.gtrack_export_bigwig(tracks, str(out / "dense_track.bw"))
+
+    def test_the_arguments_are_checked_before_any_track_is_exported(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        a, b = str(out / "a.bw"), str(out / "b.bw")
+        with pytest.raises(ValueError, match="empty list"):
+            pm.gtrack_export_bigwig([], [])
+        with pytest.raises(ValueError, match="2 paths for 3 tracks"):
+            pm.gtrack_export_bigwig(["dense_track", "sparse_track", "array_track"], [a, b])
+        with pytest.raises(TypeError):
+            pm.gtrack_export_bigwig(["dense_track", 3], [a, b])
+        with pytest.raises(TypeError):
+            pm.gtrack_export_bigwig(["dense_track", "sparse_track"], [a, 3])
+        with pytest.raises(TypeError):
+            pm.gtrack_export_bigwig(["dense_track"], 3)
+        with pytest.raises(TypeError):
+            pm.gtrack_export_bigwig(3, a)
+        for workers in (0, -1, True, 1.5, "2"):
+            with pytest.raises(ValueError, match="workers must be a positive integer"):
+                pm.gtrack_export_bigwig(["dense_track"], [a], workers=workers)
+        # the same file twice, also through a symbolic link
+        with pytest.raises(ValueError, match="both be written"):
+            pm.gtrack_export_bigwig(["dense_track", "dense_track"], str(out))
+        os.symlink(a, out / "link.bw")
+        with pytest.raises(ValueError, match="both be written"):
+            pm.gtrack_export_bigwig(["dense_track", "sparse_track"], [a, str(out / "link.bw")])
+        # a path whose directory does not exist, after one that does
+        with pytest.raises(FileNotFoundError):
+            pm.gtrack_export_bigwig(["dense_track", "sparse_track"], [a, str(tmp_path / "none" / "b.bw")], workers=2)
+        with pytest.raises(IsADirectoryError):
+            pm.gtrack_export_bigwig(["dense_track", "sparse_track"], [a, str(tmp_path)])
+        assert os.listdir(out) == ["link.bw"]
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_a_track_that_fails_does_not_stop_the_others(self, tmp_path, workers):
+        tracks = ["dense_track", "rects_track", "dense_track + bw_no_such_variable", "sparse_track"]
+        good = [tracks[0], tracks[3]]
+        expected = self.single_exports(tmp_path, good)
+        out = tmp_path / "out"
+        out.mkdir()
+        paths = [str(out / f"{i}.bw") for i in range(len(tracks))]
+        (out / "2.bw").write_text("keep me")
+        with pytest.raises(RuntimeError, match="2 of 4 tracks failed") as err:
+            pm.gtrack_export_bigwig(tracks, paths, workers=workers)
+        msg = str(err.value)
+        assert "'rects_track'" in msg and "2D tracks are not supported" in msg
+        assert msg.split("\n")[2].startswith("  'dense_track + bw_no_such_variable'")
+        assert "Track bw_no_such_variable does not exist" in msg.split("\n")[2]
+        assert isinstance(err.value.__cause__, ValueError)
+        assert sorted(os.listdir(out)) == ["0.bw", "2.bw", "3.bw"]
+        assert (out / "2.bw").read_text() == "keep me"
+        assert (out / "0.bw").read_bytes() == expected[0]
+        assert (out / "3.bw").read_bytes() == expected[1]
+
+    def test_a_killed_export_leaves_no_file(self, tmp_path, monkeypatch):
+        import signal
+
+        from pymisha import track_export
+
+        export = track_export._export_bigwig
+
+        def killed(track, file, intervals, iterator, tmp=None):
+            if track != "sparse_track":
+                return export(track, file, intervals, iterator, tmp=tmp)
+            with open(tmp, "wb") as fh:
+                fh.write(b"partial")
+            os.kill(os.getpid(), signal.SIGKILL)
+            raise AssertionError("not killed")
+
+        monkeypatch.setattr(track_export, "_export_bigwig", killed)
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(RuntimeError, match=r"'sparse_track' .*ended unexpectedly \(signal 9\)"):
+            pm.gtrack_export_bigwig(["dense_track", "sparse_track", "array_track"], str(out), workers=2)
+        assert sorted(os.listdir(out)) == ["array_track.bw", "dense_track.bw"]
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_the_warnings_name_their_track(self, tmp_path, workers):
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.warns(UserWarning) as got:
+            pm.gtrack_export_bigwig(["sparse_track", "dense_track", "bw_many_vt"], str(out),
+                                    intervals=pm.gintervals("1", 60, 90), workers=workers)
+        messages = [str(w.message) for w in got if "no values" in str(w.message)]
+        assert messages == ["'sparse_track': The track has no values in the intervals; the bigWig file holds no data"]
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_ctrl_c_stops_every_export(self, tmp_path, monkeypatch, workers):
+        # The signal is sent by another process, to this one only (as Jupyter interrupts its
+        # kernel), while the first track is exported: in C++ calls, which then raise
+        # "Command interrupted!", with one worker; in a forked worker, with two.
+        import signal
+        import subprocess
+        import threading
+        import time
+
+        from pymisha import track_export
+        from pymisha._shared import _pymisha
+
+        if threading.current_thread() is not threading.main_thread():
+            pytest.skip("signals are handled on the main thread only")
+        export = track_export._export_bigwig
+        n = 1_000_000
+        starts = np.arange(n, dtype=np.int64) * 10
+        values = np.random.default_rng(60427).random(n)
+
+        def slow(track, file, intervals, iterator, tmp=None):
+            if track != "dense_track":
+                return export(track, file, intervals, iterator, tmp=tmp)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                state = _pymisha.pm_bigwig_create(tmp, ["chr1"], np.array([4_000_000_000]))
+                _pymisha.pm_bigwig_append(tmp, state, np.zeros(n, dtype=np.int64), starts, starts + 5, values)
+            raise AssertionError("not interrupted")
+
+        monkeypatch.setattr(track_export, "_export_bigwig", slow)
+        out = tmp_path / "out"
+        out.mkdir()
+        saved = signal.signal(signal.SIGINT, signal.default_int_handler)
+        sender = subprocess.Popen(["/bin/sh", "-c", f"sleep 1; kill -INT {os.getpid()}"])
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(KeyboardInterrupt), pm.gwith_config(max_processes=1):
+                pm.gtrack_export_bigwig(["dense_track", "sparse_track"], str(out), workers=workers)
+        finally:
+            sender.wait()
+            signal.signal(signal.SIGINT, saved)
+        assert time.monotonic() - t0 < 15
+        # no file of the track stopped; with one worker, the next track was not started
+        left = os.listdir(out)
+        assert left == [] if workers == 1 else left in ([], ["sparse_track.bw"])

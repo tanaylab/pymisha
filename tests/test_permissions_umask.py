@@ -18,7 +18,11 @@ import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pytest
+
+import pymisha as pm
+from pymisha._shared import _with_umask
 
 EXPECTED = {
     "groot": 0o770,
@@ -122,3 +126,18 @@ def test_none_leaves_the_process_umask_alone(tmp_path):
         assert inside == before
     finally:
         CONFIG["permissions_umask"] = old
+
+
+@pytest.mark.parametrize("umask,bits", [("0007", 0o007), ("027", 0o027), (0o077, 0o077), (np.int64(7), 0o007)])
+def test_umask_as_octal_digits(umask, bits, tmp_path):
+    """R misha's gpermissions.umask is a string of octal digits, "0007"."""
+    with pm.gwith_config(permissions_umask=umask), _with_umask():
+        (tmp_path / "f").touch()
+    assert stat.S_IMODE((tmp_path / "f").stat().st_mode) == 0o666 & ~bits
+
+
+@pytest.mark.parametrize("umask", ["rwx", "0008", "", 7.0, True, -1, 0o1000, [7]])
+def test_bad_umask_is_named(umask):
+    with (pm.gwith_config(permissions_umask=umask),
+          pytest.raises(ValueError, match=r"CONFIG\['permissions_umask'\] must be None"), _with_umask()):
+        pass

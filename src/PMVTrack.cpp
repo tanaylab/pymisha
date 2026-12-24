@@ -583,7 +583,8 @@ static void value_var_track(GenomeTrackInMemory &track, const std::vector<GInter
         track.register_function(GenomeTrack1D::STDDEV);
         track.register_function(GenomeTrack1D::SIZE);
     } else if (func == "quantile")
-        track.register_quantile(10000, 1000, 1000);
+        track.register_quantile(g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE,
+                                PyMisha::QUANTILE_EDGE_DATA_SIZE);
     else if (func == "nearest") {
         track.register_function(GenomeTrack1D::NEAREST);
         // with a filter the parts' means are merged through their value counts
@@ -779,7 +780,7 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
     if (func == "quantile") {
         // as R misha's TrackVarProcessor::aggregate_quantile_with_filter
         StreamPercentiler<float> combined_sp;
-        combined_sp.init(g_pymisha->max_data_size(), 100000, 100000);
+        combined_sp.init(g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE, PyMisha::QUANTILE_EDGE_DATA_SIZE);
         for (const auto &part : parts) {
             track.read_interval(part);
             const auto &sp = track.get_percentiler();
@@ -869,9 +870,10 @@ PMIntervalsVtrack::PMIntervalsVtrack(PyObject *spec, const std::string &func) : 
         unify_overlaps(m_sintervs);
     } else {
         m_kind = NEIGHBOR_COUNT;
-        const double dist = m_param;
-        if (dist < 0)
+        if (m_param < 0)
             TGLError("neighbor.count distance cannot be negative");
+        // distances between intervals are whole numbers: a fraction reaches no further source
+        const double dist = std::floor(m_param);
         const GenomeChromKey &chromkey = g_pmdb->chromkey();
         m_nc_intervs.assign(chromkey.get_num_chroms(), {});
         m_nc_max_end.assign(chromkey.get_num_chroms(), {});
@@ -998,9 +1000,11 @@ double PMIntervalsVtrack::eval(const GInterval &interval)
             return 0;
         const auto &intervs = m_nc_intervs[interval.chromid];
         const auto &ends = m_nc_ends[interval.chromid];
-        size_t num_before_end = std::lower_bound(intervs.begin(), intervs.end(), interval.end,
-            [](const std::pair<int64_t, int64_t> &iv, int64_t coord) { return iv.first < coord; }) - intervs.begin();
-        size_t num_ended = std::upper_bound(ends.begin(), ends.end(), interval.start) - ends.begin();
+        // A source at distance exactly dist counts, as distance.edge and gintervals_neighbors
+        // report it: its expanded interval may touch the query rather than overlap it.
+        size_t num_before_end = std::upper_bound(intervs.begin(), intervs.end(), interval.end,
+            [](int64_t coord, const std::pair<int64_t, int64_t> &iv) { return coord < iv.first; }) - intervs.begin();
+        size_t num_ended = std::lower_bound(ends.begin(), ends.end(), interval.start) - ends.begin();
         return (double)(num_before_end - num_ended);
     }
     }
@@ -1050,16 +1054,17 @@ double PMIntervalsVtrack::neighbor_count(const std::vector<GInterval> &parts) co
     const auto &intervs = m_nc_intervs[chromid];
     const auto &max_end = m_nc_max_end[chromid];
 
-    // every interval before the first whose running max end passes the first part's start ends by it
+    // every interval before the first whose running max end reaches the first part's start ends
+    // before it (a source at distance exactly dist counts, as distance.edge reports it)
     size_t i = std::partition_point(max_end.begin(), max_end.end(),
-                                    [&](int64_t end) { return end <= parts.front().start; }) - max_end.begin();
+                                    [&](int64_t end) { return end < parts.front().start; }) - max_end.begin();
     size_t count = 0;
     auto part = parts.begin();
-    for (; i < intervs.size() && intervs[i].first < parts.back().end; ++i) {
-        // the interval overlaps a part only if it overlaps the first part ending after its start
-        while (part->end <= intervs[i].first)
+    for (; i < intervs.size() && intervs[i].first <= parts.back().end; ++i) {
+        // the interval meets a part only if it meets the first part ending at or after its start
+        while (part->end < intervs[i].first)
             ++part;
-        if (part->start < intervs[i].second)
+        if (part->start <= intervs[i].second)
             ++count;
     }
     return (double)count;
@@ -1380,7 +1385,9 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
         }
 
         if (func == "stddev" || func == "std") track1d->register_function(GenomeTrack1D::STDDEV);
-        if (func == "quantile") track1d->register_quantile(10000, 1000, 1000);
+        if (func == "quantile")
+            track1d->register_quantile(g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE,
+                                       PyMisha::QUANTILE_EDGE_DATA_SIZE);
         if (func == "exists") track1d->register_function(GenomeTrack1D::EXISTS);
         if (func == "size") track1d->register_function(GenomeTrack1D::SIZE);
         if (func == "sample") track1d->register_function(GenomeTrack1D::SAMPLE);

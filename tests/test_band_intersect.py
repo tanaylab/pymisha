@@ -164,3 +164,29 @@ class TestGintervals2dBandIntersect:
         assert r['start2'] == 0    # y1 unchanged
         assert r['end1'] == 100    # x2 unchanged
         assert r['end2'] == 80     # y2 adjusted
+
+
+class TestBandShrinkAgainstBruteForce:
+    """The band-cut box is the bounding box of the base pairs inside the band.
+
+    A band ``(d1, d2)`` holds the points with ``d1 <= x - y < d2``, so the
+    bounding box must stop one base before the ``d2`` diagonal.
+    """
+
+    @staticmethod
+    def _brute(x1, x2, y1, y2, d1, d2):
+        pts = [(x, y) for x in range(x1, x2) for y in range(y1, y2) if d1 <= x - y < d2]
+        if not pts:
+            return None
+        return [min(p[0] for p in pts), max(p[0] for p in pts) + 1,
+                min(p[1] for p in pts), max(p[1] for p in pts) + 1]
+
+    @pytest.mark.parametrize("rect", [(10, 20, 0, 5), (0, 10, 0, 10), (5, 25, 0, 7), (0, 30, 10, 20)])
+    @pytest.mark.parametrize("band", [(0, 1), (0, 10), (3, 8), (-5, 5), (2, 20)])
+    def test_box_matches_brute_force(self, rect, band):
+        x1, x2, y1, y2 = rect
+        intervals = pm.gintervals_2d(["chr1"], [x1], [x2], ["chr1"], [y1], [y2])
+        res = pm.gintervals_2d_band_intersect(intervals, band=band)
+        got = (None if res is None or len(res) == 0
+               else res[["start1", "end1", "start2", "end2"]].values.tolist()[0])
+        assert got == self._brute(x1, x2, y1, y2, band[0], band[1])

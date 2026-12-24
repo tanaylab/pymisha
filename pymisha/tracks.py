@@ -5,6 +5,7 @@ from __future__ import annotations
 import bz2
 import contextlib
 import contextvars
+import csv
 import datetime as _datetime
 import errno
 import fnmatch
@@ -20,13 +21,15 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import struct
 import sys
 import tempfile
 import threading
 import warnings
 import zipfile
-from collections.abc import Iterable
+import zlib
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, overload
 from urllib.parse import urlparse
@@ -34,13 +37,21 @@ from urllib.parse import urlparse
 import numpy as np
 import pandas as pd
 
-from . import _shared, _vt_edits
+from . import _ranks, _shared, _vt_edits
 from ._db_trash import (
+    _STAGING_NAME,
+    _attributes_lock,
     _gdb_staging_name,
     _gdb_trash,
     _gdb_trash_sweep_old,
+    _is_writable,
+    _is_writer_file,
     _namespace_publication_lock,
     _publication_locks,
+    _read_file,
+    _replaced_file,
+    _retry_stale,
+    _stat_file,
 )
 from ._log import PymishaWarning, get_logger, user_stacklevel
 from ._name_validation import validate_dotted_name
@@ -92,6 +103,22 @@ def _is_bam_file(path: str, payload: bool = False) -> bool:
         return False
 
 
+def _read_attributes_file(path: str) -> dict[str, str]:
+    """The attributes in a ``.attributes`` file (key\\0value\\0...), refused where R misha
+    refuses it (GenomeTrack::load_attrs): when it ends within a value or before one, or holds an
+    empty name or value or a name twice. Text after the last NUL that a name would start
+    is left out, as in R."""
+    parts = _read_file(path).split(b"\x00")
+    rest = parts.pop()
+    names, values = parts[::2], parts[1::2]
+    if len(names) != len(values) or not all(parts) or len(set(names)) != len(names):
+        raise ValueError(f"Invalid format of attributes file {path}")
+    if rest:
+        _logger.debug("%s ends within an attribute name: %r", path, rest)
+    return {k.decode("utf-8", errors="replace"): v.decode("utf-8", errors="replace")
+            for k, v in zip(names, values, strict=True)}
+
+
 def _load_track_attributes(track_name: str) -> dict[str, str]:
     """
     Load track attributes from .attributes file (binary) or .attributes.yaml.
@@ -100,21 +127,12 @@ def _load_track_attributes(track_name: str) -> dict[str, str]:
     if not track_path:
         return {}
 
-    attrs = {}
+    try:
+        return _read_attributes_file(os.path.join(track_path, ".attributes"))
+    except FileNotFoundError:
+        pass
 
-    bin_path = os.path.join(track_path, ".attributes")
-    if os.path.exists(bin_path):
-        try:
-            with open(bin_path, 'rb') as f:
-                data = f.read()
-            raw_parts = data.split(b'\x00')
-            str_parts: list[str] = [p.decode('utf-8', errors='replace') for p in raw_parts if p]
-            for i in range(0, len(str_parts) - 1, 2):
-                attrs[str_parts[i]] = str_parts[i + 1]
-            return attrs
-        except (UnicodeDecodeError, ValueError):
-            pass
-
+    attrs: dict[str, str] = {}
     yaml_path = os.path.join(track_path, ".attributes.yaml")
     if os.path.exists(yaml_path):
         try:
@@ -266,7 +284,7 @@ def _check_computed_tracks(exprs: str | list[str]) -> None:
         cached = _COMPUTED_TRACK_CACHE.get(tname)
         if cached is None:
             try:
-                info = _pymisha.pm_track_info(tname)
+                info = _pymisha.pm_track_info(tname, False, True)
             except _pymisha.error:
                 # The token is not a track name (a vtrack, a numpy call, ...).
                 _logger.debug("no track info for %r; not a COMPUTED track", tname, exc_info=True)
@@ -371,7 +389,8 @@ def gtrack_ls(*patterns: str, pattern: str | None = None, ignore_case: bool = Fa
         If True, pattern matching is case-insensitive.
     perl : bool, default False
         Accepted as in R: the patterns are Python regular expressions
-        either way, a dialect close to R's ``perl = TRUE``.
+        either way, a dialect close to R's ``perl = TRUE``; POSIX classes
+        such as ``[[:digit:]]`` stand for their ASCII characters.
     fixed : bool, default False
         If True, each pattern is a string searched for as it is, not a
         regular expression; *ignore_case* and *perl* are then ignored with
@@ -546,7 +565,7 @@ def gtrack_info(track: str, validate: bool = False) -> dict[str, Any]:
     Returns a dictionary containing track properties such as type,
     dimensions, bin size, total size in bytes, and any user-defined
     attributes. The fields vary depending on the track type (Dense,
-    Sparse, Rectangles, Points).
+    Sparse, Array, Rectangles, Points).
 
     Parameters
     ----------
@@ -563,9 +582,10 @@ def gtrack_info(track: str, validate: bool = False) -> dict[str, Any]:
     -------
     dict
         Dictionary of track properties. Common keys include ``"type"``
-        (``"dense"``, ``"sparse"``, ``"rectangles"``, ``"points"``),
-        ``"bin_size"`` (for dense tracks), ``"total_size"``, and
-        ``"attributes"`` (dict of user-set attributes, if any).
+        (``"dense"``, ``"sparse"``, ``"array"``, ``"rectangles"``, ``"points"``),
+        ``"dimensions"`` (1 or 2), ``"size_in_bytes"``, ``"format"``
+        (``"indexed"`` or ``"per-chromosome"``), ``"bin_size"`` (dense tracks
+        only) and ``"attributes"`` (dict of the track's attributes, if any).
 
     Raises
     ------
@@ -629,15 +649,18 @@ def _track_dims(track: str) -> int:
         return memo[track]
     dims = _pymisha.pm_track_dimensions(track) if _track_exists(track) else 0
     if dims < 0:    # an unreadable 2D header: as gtrack_info reports it
-        dims = int(_track_core_info(track).get("dimensions", 1) or 1)
+        dims = int(_track_core_info(track, brief=True).get("dimensions", 1) or 1)
     if memo is not None:
         memo[track] = dims
     return dims
 
 
-def _track_core_info(track: str, validate: bool = False) -> dict[str, Any]:
-    """gtrack_info without the attributes."""
-    info: dict[str, Any] = dict(_pymisha.pm_track_info(track, validate))
+def _track_core_info(track: str, validate: bool = False, brief: bool = False) -> dict[str, Any]:
+    """gtrack_info without the attributes, with its errors. brief: only ``type``,
+    ``dimensions``, ``format`` and (Dense) ``bin_size``, as gtrack_info gives them, without the
+    size of the files, which stats each of them (455 for a track of hg38)."""
+    _checkroot()
+    info: dict[str, Any] = dict(_pymisha.pm_track_info(track, validate, brief))
 
     if 'attributes_path' in info:
         del info['attributes_path']
@@ -698,7 +721,7 @@ def gtrack_dataset(track: str | list[str]) -> str | None | list[str | None]:
     Raises
     ------
     ValueError
-        If track is None or the track does not exist.
+        If track is None.
 
     See Also
     --------
@@ -731,7 +754,7 @@ def _save_track_attributes(track_name: str, attrs: dict[str, str]) -> None:
     """
     track_path = _pymisha.pm_track_path(track_name)
     if not track_path:
-        raise ValueError(f"Track '{track_name}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track_name}' does not exist", track_name))
 
     bin_path = os.path.join(track_path, ".attributes")
 
@@ -741,20 +764,43 @@ def _save_track_attributes(track_name: str, attrs: dict[str, str]) -> None:
 
     if not attrs:
         # If no attributes, remove the file if it exists
-        if os.path.exists(bin_path):
+        with contextlib.suppress(FileNotFoundError):
             os.remove(bin_path)
         return
 
-    # Build binary format: key\0value\0key\0value\0...
-    parts = []
-    for key, value in sorted(attrs.items()):
-        parts.append(key.encode('utf-8'))
-        parts.append(b'\x00')
-        parts.append(str(value).encode('utf-8'))
-        parts.append(b'\x00')
+    _write_attributes_file(bin_path, attrs)
 
-    with _shared._write_file(bin_path) as f:
-        f.write(b''.join(parts))
+
+@contextlib.contextmanager
+def _changed_track_attributes(track_name: str):
+    """The attributes of a track, for the body to change: read under the lock of the file
+    (`_attributes_lock`), and written, if they changed, before it is released."""
+    track_path = _pymisha.pm_track_path(track_name)
+    if not track_path:
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track_name}' does not exist", track_name))
+    with _attributes_lock(os.path.join(track_path, ".attributes")):
+        attrs = _load_track_attributes(track_name)
+        old = dict(attrs)
+        yield attrs
+        if attrs != old:
+            _save_track_attributes(track_name, attrs)
+
+
+def _check_attributes_writable(track: str) -> None:
+    """Raise PermissionError if the attributes of a track cannot be written."""
+    path = os.path.join(_pymisha.pm_track_path(track), ".attributes")
+    path = os.path.realpath(path) if os.path.islink(path) else path
+    for p in (path, os.path.dirname(path)):   # the file is replaced through its directory
+        if _stat_file(p) is not None and not _is_writable(p):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), p)
+
+
+def _write_attributes_file(path: str | Path, attrs: dict[str, str]) -> None:
+    """Write (replace) a ``.attributes`` file: key\\0value\\0key\\0value\\0..., sorted by key."""
+    _shared._check_attribute_text(*(str(s) for item in attrs.items() for s in item))
+    data = b"".join(s.encode("utf-8") + b"\x00" for key, value in sorted(attrs.items()) for s in (key, str(value)))
+    with _replaced_file(path) as tmp, open(tmp, "wb") as f:
+        f.write(data)
 
 
 def _track_exists(track_name: str) -> bool:
@@ -963,9 +1009,9 @@ def _normalize_intervals_df(intervals: Any, strict: bool = True) -> pd.DataFrame
     if bad.size:
         i = int(bad[0])
         if strict:
-            _canonicalize_known_chroms(out.iloc[:i].assign(start=start[:i], end=end[:i]), strict=True)
+            _canonicalize_known_chroms(out.iloc[:i].assign(start=start[:i], end=end[:i]))
             if not missing[i]:
-                _canonicalize_known_chroms(out.iloc[i:i + 1].assign(start=0, end=0), strict=True)
+                _canonicalize_known_chroms(out.iloc[i:i + 1].assign(start=0, end=0))
         if missing[i]:
             raise ValueError(f"Invalid format of interval at index {i + 1}")
         chrom = out["chrom"].iat[i]
@@ -1095,13 +1141,6 @@ def _verify_chroms_matched(unknown: dict[str, Any], n_matched: int, file_path: s
     )
 
 
-def _report_skipped_chroms(parsed: pd.DataFrame, file_path: str) -> None:
-    """Report the chromosome names of *parsed* that the database does not have (see
-    _report_unknown_chroms)."""
-    _, unknown, n_matched = _resolve_import_chroms(parsed["chrom"])
-    _report_unknown_chroms(unknown, n_matched, file_path)
-
-
 def _report_unknown_chroms(unknown: dict[str, Any], n_matched: int, file_path: str) -> None:
     """Report the chromosome names an import that did produce data dropped: *unknown*, an
     _unknown_chroms; *n_matched*, the number of chromosomes imported (misha 5.11.18).
@@ -1135,90 +1174,52 @@ def _report_unknown_chroms(unknown: dict[str, Any], n_matched: int, file_path: s
         )
 
 
-def _known_chroms_records(parsed: pd.DataFrame, file_path: str) -> tuple[pd.DataFrame, dict[str, Any], int]:
-    """The records of an imported file on the database's chromosomes, named as the database
-    names them, with the _unknown_chroms of the other names and the number of database
-    chromosomes the file names. A file that names chromosomes and matches none is an error."""
-    canon, unknown, n_matched = _resolve_import_chroms(parsed["chrom"])
-    _verify_chroms_matched(unknown, n_matched, file_path)
-    keep = np.array([c is not None for c in canon], dtype=bool)
-    out = parsed.loc[keep].copy()
-    out["chrom"] = canon[keep]
-    return out.reset_index(drop=True), unknown, n_matched
-
-
-def _canonicalize_known_chroms(df: pd.DataFrame, *, strict: bool = False) -> pd.DataFrame:
-    """Rename alias chroms to the DB's names. With *strict* (track creation, as
-    in misha) an unknown chrom or an end past the chrom end raises; without it
-    (WIG import) rows on unknown chroms are dropped."""
+def _canonicalize_known_chroms(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename alias chroms to the DB's names. As in misha's track creators, an unknown chrom or an
+    end past the chrom end raises."""
     from .intervals import gintervals_all
 
     chrom_sizes = gintervals_all()
     known = set(chrom_sizes["chrom"].astype(str).tolist())
-    if strict:
-        # misha checks the rows in turn: the first row with either is the error
-        raw = _shared._chrom_names(df["chrom"]).astype(str)
-        canon = {}
-        for name in raw.unique():
-            try:
-                c = _pymisha.pm_normalize_chroms([name])[0]
-            except (_pymisha.error, IndexError):
-                c = None
-            canon[name] = c if c in known else None
-        out = df.copy()
-        out["chrom"] = raw.map(canon).to_numpy()
-        size_of = dict(zip(chrom_sizes["chrom"].astype(str), chrom_sizes["end"], strict=True))
-        unknown = out["chrom"].isna().to_numpy()
-        sizes = out["chrom"].map(size_of).to_numpy(dtype=np.float64)
-        bad = np.flatnonzero(unknown | (out["end"].to_numpy() > sizes))
-        if bad.size:
-            i = bad[0]
-            if unknown[i]:
-                raise ValueError(f'Chromosome "{raw.iat[i]}" does not exist')
-            r = out.iloc[i]
-            raise ValueError(f"Interval ({r['chrom']}, {r['start']}, {r['end']}): "
-                             "end coordinate exceeds chromosome boundaries")
-        return out.reset_index(drop=True)
-
-    # Batch-normalize: collect unique chromosome names, normalize once
-    raw_chroms = df["chrom"].astype(str)
-    unique_raw = raw_chroms.unique()
-
-    # Build mapping: raw -> canonical (or None if normalization fails)
-    canon_map = {}
-    # Batch call for all unique chroms at once
-    for raw in unique_raw:
+    # misha checks the rows in turn: the first row with either is the error
+    raw = _shared._chrom_names(df["chrom"]).astype(str)
+    canon = {}
+    for name in raw.unique():
         try:
-            c = _pymisha.pm_normalize_chroms([raw])[0]
-            canon_map[raw] = c if c in known else None
+            c = _pymisha.pm_normalize_chroms([name])[0]
         except (_pymisha.error, IndexError):
-            _logger.debug("chromosome %r does not normalize to a known name; dropping its rows",
-                          raw, exc_info=True)
-            canon_map[raw] = None
-
-    # Vectorized apply via map
-    canonical = raw_chroms.map(canon_map)
-    mask = canonical.notna()
-    out = df.loc[mask.to_numpy()].copy()
-    out["chrom"] = canonical.loc[mask.to_numpy()].to_numpy()
+            c = None
+        canon[name] = c if c in known else None
+    out = df.copy()
+    out["chrom"] = raw.map(canon).to_numpy()
+    size_of = dict(zip(chrom_sizes["chrom"].astype(str), chrom_sizes["end"], strict=True))
+    unknown = out["chrom"].isna().to_numpy()
+    sizes = out["chrom"].map(size_of).to_numpy(dtype=np.float64)
+    bad = np.flatnonzero(unknown | (out["end"].to_numpy() > sizes))
+    if bad.size:
+        i = bad[0]
+        if unknown[i]:
+            raise ValueError(f'Chromosome "{raw.iat[i]}" does not exist')
+        r = out.iloc[i]
+        raise ValueError(f"Interval ({r['chrom']}, {r['start']}, {r['end']}): "
+                         "end coordinate exceeds chromosome boundaries")
     return out.reset_index(drop=True)
 
 
 def _set_created_attrs(track: str, description: str, created_by: str, attrs: dict[str, str] | None = None) -> None:
     # Bypass readonly check for internal track creation attrs
-    existing_attrs = _load_track_attributes(track)
-    existing_attrs["created.by"] = created_by
-    existing_attrs["created.date"] = _datetime.datetime.now().ctime()
-    existing_attrs["created.user"] = _getpass.getuser()
-    existing_attrs["description"] = str(description)
-    if attrs is not None:
-        if not isinstance(attrs, dict):
-            raise ValueError("attrs must be a dict of attribute name -> value")
-        for k, v in attrs.items():
-            if not isinstance(k, str) or not k:
-                raise ValueError("attrs keys must be non-empty strings")
-            existing_attrs[k] = "" if v is None else str(v)
-    _save_track_attributes(track, existing_attrs)
+    with _changed_track_attributes(track) as existing_attrs:
+        existing_attrs["created.by"] = created_by
+        existing_attrs["created.date"] = _datetime.datetime.now().ctime()
+        existing_attrs["created.user"] = _getpass.getuser()
+        existing_attrs["description"] = str(description)
+        if attrs is not None:
+            if not isinstance(attrs, dict):
+                raise ValueError("attrs must be a dict of attribute name -> value")
+            for k, v in attrs.items():
+                if not isinstance(k, str) or not k:
+                    raise ValueError("attrs keys must be non-empty strings")
+                existing_attrs[k] = "" if v is None else str(v)
 
 
 @_shared._with_umask()   # database writes carry misha's permissions
@@ -1253,53 +1254,94 @@ def _write_created_attrs_at_path(
     payload = {k: v for k, v in payload.items() if v is not None and v != ""}
     if not payload:
         return
-    parts: list[bytes] = []
-    for key, value in sorted(payload.items()):
-        parts.append(key.encode("utf-8"))
-        parts.append(b"\x00")
-        parts.append(str(value).encode("utf-8"))
-        parts.append(b"\x00")
-    bin_path = os.path.join(track_path, ".attributes")
-    with open(bin_path, "wb") as f:
-        f.write(b"".join(parts))
+    _write_attributes_file(os.path.join(track_path, ".attributes"), payload)
 
 
-def _open_text_auto(path: str | Path) -> Any:
-    """*path* as text, decompressed by its suffix; bytes that are not UTF-8 are read with
-    errors="surrogateescape", for _import_fields."""
-    lower = str(path).lower()
-    if lower.endswith(".gz"):
-        return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", errors="surrogateescape")
-    if lower.endswith(".bz2"):
-        return io.TextIOWrapper(bz2.open(path, "rb"), encoding="utf-8", errors="surrogateescape")
-    if lower.endswith((".xz", ".lzma")):
-        return io.TextIOWrapper(lzma.open(path, "rb"), encoding="utf-8", errors="surrogateescape")
-    if lower.endswith(".zip"):
-        zf = zipfile.ZipFile(path, "r")
-        names = [n for n in zf.namelist() if not n.endswith("/")]
-        if len(names) == 0:
-            zf.close()
-            raise ValueError(f"Zip file '{path}' does not contain a regular file")
-        stream = io.TextIOWrapper(zf.open(names[0], "r"), encoding="utf-8", errors="surrogateescape")
-        base_close = stream.close
+class _UnzippedImport(io.RawIOBase):
+    """The one file in *path*, a .gz or .zip file of gtrack_import, unzipped as it is read. A file that
+    does not unzip is a ValueError."""
 
-        def _close_with_zip(*args, **kwargs):
-            try:
-                return base_close(*args, **kwargs)
-            finally:
-                zf.close()
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._path = path
+        with self._unzip_errors():
+            if path.lower().endswith(".zip"):
+                with zipfile.ZipFile(path) as zf:   # the open member keeps the archive open
+                    names = [n for n in zf.namelist() if not n.endswith("/")]
+                    if len(names) != 1:   # gunzip, which misha uses, reads a zip of one file only
+                        raise zipfile.BadZipFile(f"{len(names)} files in the archive")
+                    self._stream: Any = zf.open(names[0])
+            else:
+                self._stream = gzip.GzipFile(path)
 
-        stream.close = _close_with_zip  # type: ignore[method-assign]
-        return stream
-    return open(path, encoding="utf-8", errors="surrogateescape")
+    @contextlib.contextmanager
+    def _unzip_errors(self) -> Any:
+        try:
+            yield
+        except (OSError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
+            raise ValueError(f"Failed to unzip file {self._path}: {exc}") from exc
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        with self._unzip_errors():
+            data = self._stream.read(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+    def close(self) -> None:
+        if not self.closed and hasattr(self, "_stream"):
+            self._stream.close()
+        super().close()
 
 
-def _close_text_auto(stream: Any) -> None:
-    stream.close()
+def _is_zipped_import(path: str) -> bool:
+    return path.lower().endswith((".gz", ".zip"))
+
+
+def _open_import(path: str) -> Any:
+    """*path*, a file of gtrack_import, as a binary stream: a .gz or .zip file is unzipped as it is
+    read, without a copy on disk."""
+    return io.BufferedReader(_UnzippedImport(path), 1 << 20) if _is_zipped_import(path) else open(path, "rb")
+
+
+# Lines of a BED or tab-delimited file that gtrack_import parses at a time
+_IMPORT_BATCH_LINES = 1 << 18
+
+
+def _track_line_batches(path: str, skip_prefixes: tuple[str, ...]) -> Iterable[tuple[list[str], list[int]]]:
+    """The lines of *path* that are not blank and do not start with *skip_prefixes*, in batches of up to
+    _IMPORT_BATCH_LINES, with the (1-based) number of each in the file.
+
+    Cheap line-level pass (strip + startswith only, no field parsing), shared
+    by the BED and tabular parsers so the expensive splitting/numeric coercion
+    can be vectorized downstream.
+    """
+    binary = _open_import(path) if _is_zipped_import(path) else _open_binary_auto(path)
+    # bytes that are not UTF-8 are for _import_fields
+    stream = io.TextIOWrapper(binary, encoding="utf-8", errors="surrogateescape")
+    with contextlib.closing(stream):
+        kept: list[str] = []
+        numbers: list[int] = []
+        for lineno, raw in enumerate(stream, 1):
+            if (s := raw.strip()) and not s.startswith(skip_prefixes):
+                kept.append(raw)
+                numbers.append(lineno)
+                if len(kept) >= _IMPORT_BATCH_LINES:
+                    yield kept, numbers
+                    kept, numbers = [], []
+        if kept:
+            yield kept, numbers
+
+
+class _NotUniform(Exception):
+    """A batch of lines that the fast parser of a BED or tab-delimited file does not read: the file is
+    read again from its start, all of it with the general parser, whose reading of a line may differ."""
 
 
 def _import_tab_lines(kept: list[str], chrom_col: int) -> str:
-    """Lines read by _open_text_auto, joined, for a parser that splits them at tabs: each field
+    """Lines read by _track_line_batches, joined, for a parser that splits them at tabs: each field
     read as _import_fields reads it, the chromosome name at *chrom_col*, the others with
     errors="replace"."""
     text = "".join(kept)
@@ -1309,38 +1351,6 @@ def _import_tab_lines(kept: list[str], chrom_col: int) -> str:
                    for line in kept)
 
 
-def _filter_track_lines(path: str, skip_prefixes: tuple[str, ...]) -> list[str]:
-    """Read *path* and return non-blank lines not starting with *skip_prefixes*.
-
-    Cheap line-level pass (strip + startswith only, no field parsing), shared
-    by the BED and tabular parsers so the expensive splitting/numeric coercion
-    can be vectorized downstream.
-    """
-    stream = _open_text_auto(path)
-    try:
-        return [
-            raw for raw in stream
-            if (s := raw.strip()) and not s.startswith(skip_prefixes)
-        ]
-    finally:
-        _close_text_auto(stream)
-
-
-def _filter_track_lines_numbered(path: str, skip_prefixes: tuple[str, ...]) -> tuple[list[str], list[int]]:
-    """_filter_track_lines, with the (1-based) line number of each line kept."""
-    stream = _open_text_auto(path)
-    kept: list[str] = []
-    numbers: list[int] = []
-    try:
-        for lineno, raw in enumerate(stream, 1):
-            if (s := raw.strip()) and not s.startswith(skip_prefixes):
-                kept.append(raw)
-                numbers.append(lineno)
-        return kept, numbers
-    finally:
-        _close_text_auto(stream)
-
-
 def _clip_warning(path: str, num_clipped: int, num_dropped: int, first: str) -> str:
     """The warning of an import about the records past the end of their chromosome (R misha's
     gtrackimportwig): *first* names the first of them in the file."""
@@ -1348,51 +1358,23 @@ def _clip_warning(path: str, num_clipped: int, num_dropped: int, first: str) -> 
             f"and {num_dropped} record(s) starting at or past the chromosome end were dropped; the first: {first}")
 
 
-def _clip_to_chroms(
-    df: pd.DataFrame, path: str, step: NumpyArray | None = None
-) -> tuple[pd.DataFrame, str | None]:
-    """Records (chrom: database names, start, end, value, line) of an imported file that run past
-    the end of their chromosome are clipped to it, and records that start at or past the end are
-    dropped, as R misha's importers do, with the warning that gives the counts and the first such
-    record in the file. An inverted record (start >= end) is left for the caller to reject, unless
-    it is a WIG step record (*step*), whose end is start + span capped at 2^63 - 1.
-    Returns the records without the line column, and the warning (None if no record was past the
-    end)."""
-    from .intervals import gintervals_all
-
-    lines = df["line"].to_numpy(dtype=np.int64)
-    df = df.drop(columns="line")
-    if not len(df):
-        return df, None
-    size = df["chrom"].map(gintervals_all().set_index("chrom")["end"]).to_numpy(dtype=np.int64)
-    start = df["start"].to_numpy(dtype=np.int64)
-    end = df["end"].to_numpy(dtype=np.int64)
-    past = (end > size) & ((start < end) if step is None else ((start < end) | step))
-    if not past.any():
-        return df, None
-    drop = past & (start >= size)
-    i = np.flatnonzero(past)[np.argmin(lines[past])]
-    msg = _clip_warning(path, int((past & ~drop).sum()), int(drop.sum()),
-                        f"line {lines[i]}: ({df['chrom'].iat[i]}, {start[i]}, {end[i]}), chromosome size {size[i]}")
-    out = df.assign(end=np.where(past, size, end)).loc[~drop].reset_index(drop=True)
-    return out, msg
-
-
-def _parse_bed(path: str) -> pd.DataFrame:
-    kept = _filter_track_lines(path, ("#", "track", "browser"))
-    if not kept:
+def _bed_frames(path: str, general: bool) -> Iterable[pd.DataFrame]:
+    """The records of a BED file (chrom, start, end, value), a batch at a time."""
+    empty = True
+    for kept, _ in _track_line_batches(path, ("#", "track", "browser")):
+        # Fast path for tab-delimited BED (the UCSC standard): the C parser with
+        # per-column `names` pads ragged BED3..BED12 rows and the numeric coercion
+        # is vectorized (~1.8x vs the per-row Python loop, which did int(float(...))
+        # per field). Space-delimited / non-numeric-coord files take the general
+        # parser.
+        general = general or (empty and "\t" not in kept[0])
+        empty = False
+        df = _parse_bed_generic(kept) if general else _parse_bed_fast_tab(kept)
+        if df is None:
+            raise _NotUniform
+        yield df
+    if empty:
         raise ValueError(f"BED file '{path}' contains no intervals")
-
-    # Fast path for tab-delimited BED (the UCSC standard): the C parser with
-    # per-column `names` pads ragged BED3..BED12 rows and the numeric coercion
-    # is vectorized (~1.8x vs the per-row Python loop, which did int(float(...))
-    # per field). Space-delimited / non-numeric-coord files return None and
-    # fall through to the general parser below.
-    if "\t" in kept[0]:
-        df = _parse_bed_fast_tab(kept)
-        if df is not None:
-            return df
-    return _parse_bed_generic(kept)
 
 
 def _parse_bed_fast_tab(kept: list[str]) -> pd.DataFrame | None:
@@ -1406,7 +1388,10 @@ def _parse_bed_fast_tab(kept: list[str]) -> pd.DataFrame | None:
     df = pd.read_csv(
         io.StringIO(_import_tab_lines(kept, 0)), sep="\t", header=None,
         names=range(maxc), usecols=usecols, dtype={0: str}, engine="c",
+        quoting=csv.QUOTE_NONE,   # a " is a character like any other, as in misha
     )
+    if len(df) != len(kept):
+        return None
     start, end = df[1], df[2]
     # Non-numeric / NaN coordinate -> not clean tab-delimited BED (e.g.
     # space-delimited, or a row with < 3 fields); defer to the generic parser,
@@ -1452,58 +1437,111 @@ def _parse_bed_generic(kept: list[str]) -> pd.DataFrame:
     return pd.DataFrame({"chrom": chrom, "start": start, "end": end, "value": value})
 
 
-def _bed_fit_chroms(parsed: pd.DataFrame, path: str) -> tuple[pd.DataFrame, str | None]:
-    """misha's .gtrack_bed_fit_chroms. BED files from other tools often have records that run
-    past the end of the chromosome, or that are empty: clips the first to the chromosome end and
-    drops the records left empty (zero length, or starting at or past the end), which the track
-    creators would reject, and returns the warning that gives the counts, if any. An inverted
-    record is left for the creator to reject. A file with no record left is an error. The
-    chromosomes of *parsed* must be the database's."""
-    from .intervals import gintervals_all
-
-    sizes_of = gintervals_all().set_index("chrom")["end"]
-    sizes = parsed["chrom"].map(sizes_of).to_numpy(dtype=np.int64)
-    start = parsed["start"].to_numpy(dtype=np.int64)
-    end = parsed["end"].to_numpy(dtype=np.int64)
-    past = (end > sizes) & (start <= end)
-    fitted = np.where(past, sizes, end)
-    empty = (end == start) | (past & (fitted <= start))
-    num_clipped = int((past & ~empty).sum())
-    if len(empty) and empty.all():
-        raise ValueError(f"BED file {path}: all of its {len(empty)} record(s) are empty (zero length, or "
-                         "starting at or past the end of their chromosome): nothing to import")
-    if not num_clipped and not empty.any():
-        return parsed, None
-    out = parsed.assign(end=fitted).loc[~empty].reset_index(drop=True)
-    return out, (f"BED file {path}: {num_clipped} record(s) running past the end of their chromosome were "
-                 f"clipped to it, and {int(empty.sum())} empty record(s) (zero length, or starting at or past "
-                 "the chromosome end) were dropped")
-
-
 def _unzip_import_file(path: str, tmpdir: str) -> str:
-    """misha's gtrack.import unzips a .gz / .zip file into a temporary file named like it
-    without that suffix, and imports that. Returns the unzipped file."""
+    """Unzips a .gz / .zip file into *tmpdir*, for a reader that needs the file on disk. Returns the
+    unzipped file, named like *path* without that suffix."""
     out = os.path.join(tmpdir, re.sub(r"\.(gz|zip)$", "", os.path.basename(path), flags=re.IGNORECASE))
     try:
-        if path.lower().endswith(".zip"):
-            with zipfile.ZipFile(path) as zf:
-                names = [n for n in zf.namelist() if not n.endswith("/")]
-                if len(names) != 1:   # gunzip, which misha uses, reads a zip of one file only
-                    raise zipfile.BadZipFile(f"{len(names)} files in the archive")
-                with zf.open(names[0]) as fin, open(out, "wb") as fout:
-                    shutil.copyfileobj(fin, fout)
-        else:
-            with gzip.open(path, "rb") as fin, open(out, "wb") as fout:
-                shutil.copyfileobj(fin, fout)
-    except (OSError, EOFError, zipfile.BadZipFile) as exc:
+        with _open_import(path) as fin, open(out, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1 << 20)
+    except OSError as exc:
         raise ValueError(f"Failed to unzip file {path}: {exc}") from exc
     return out
 
 
-def _parse_wig_or_bedgraph(path: str) -> pd.DataFrame:
-    """The records of a plain-text WIG / bedGraph file (gtrack_import unzips first), in C++."""
-    cols = _pymisha.pm_parse_wig_or_bedgraph(str(path))
-    return pd.DataFrame({c: cols[c] for c in ("chrom", "start", "end", "value", "step", "line")})
+class _ImportBatches:
+    """The records of a BED or tab-delimited file as the batches of pm_import_track, from the frames of
+    its parser (chrom, start, end, value, and the line for a tab-delimited file).
+
+    As in misha, the records on chromosomes the database does not have are dropped, those that run past
+    the end of their chromosome are clipped to it, and those that start at or past the end are dropped,
+    as are the empty records of a BED file (its .gtrack_bed_fit_chroms). Once the file is read, a file
+    that names chromosomes and matches none is an error, as are a BED file whose records are all empty
+    and a record that is not an interval. Afterwards, *unknown* and *n_matched* are the _unknown_chroms
+    of the file and the number of database chromosomes it names, and *warning* tells of the records
+    clipped and dropped (None if none)."""
+
+    def __init__(self, frames: Iterable[pd.DataFrame], path: str, bed: bool) -> None:
+        from .intervals import gintervals_all
+
+        chroms = gintervals_all()
+        ids = _pymisha.pm_chrom_ids(chroms["chrom"].astype(str).tolist())
+        self._frames = frames
+        self._path = path
+        self._bed = bed
+        self._sizes = np.zeros(len(ids), dtype=np.int64)
+        self._sizes[ids] = chroms["end"].to_numpy(dtype=np.int64)
+        self._name_of = dict(zip(ids, chroms["chrom"].astype(str), strict=True))
+        self._unknown_names: dict[str, None] = {}
+        self._first_clipped = ""
+        self.unknown = _unknown_chroms([])
+        self.n_matched = 0
+        self.warning: str | None = None
+
+    def _chrom_ids(self, chroms: pd.Series) -> NumpyArray:
+        """The ids of the chromosomes, -1 for those the database does not have, whose names are noted:
+        no more of them than _unknown_chroms tells apart."""
+        codes, uniques = pd.factorize(pd.Series(chroms, dtype=object).astype(str))
+        names = [str(n) for n in uniques]
+        ids = np.asarray(_pymisha.pm_chrom_ids(names), dtype=np.int64)
+        for i in np.flatnonzero(ids < 0):
+            if len(self._unknown_names) <= _MAX_TRACKED_CHROMS or _is_primary_chrom_name(names[i]):
+                self._unknown_names[names[i]] = None
+        res: NumpyArray = ids[codes]
+        return res
+
+    def __iter__(self) -> Any:
+        matched: set[int] = set()
+        bad = None
+        num_records = num_clipped = num_dropped = 0
+        for df in self._frames:
+            if not len(df):
+                continue
+            ids = self._chrom_ids(df["chrom"])
+            known = ids >= 0
+            ids = ids[known]
+            matched.update(np.unique(ids).tolist())
+            start = df["start"].to_numpy(dtype=np.int64)[known]
+            end = df["end"].to_numpy(dtype=np.int64)[known]
+            size = self._sizes[ids]
+
+            # a record that ends before its start is left as it is, and is an error below
+            past = (end > size) & ((start <= end) if self._bed else (start < end))
+            drop = past & (start >= size)
+            if self._bed:
+                drop |= start == end
+            elif past.any() and not self._first_clipped:
+                i = np.flatnonzero(past)[0]
+                self._first_clipped = (f"line {df['line'].to_numpy()[known][i]}: ({self._name_of[ids[i]]}, {start[i]}, "
+                                       f"{end[i]}), chromosome size {size[i]}")
+            num_records += len(ids)
+            num_clipped += int((past & ~drop).sum())
+            num_dropped += int(drop.sum())
+            end = np.where(past, size, end)
+            invalid = np.flatnonzero(~drop & ((start < 0) | (start >= end)))
+            if bad is None and invalid.size:   # reported after the errors of the rest of the file
+                i = invalid[0]
+                bad = {"chrom": [self._name_of[ids[i]]], "start": [start[i]], "end": [end[i]]}
+            if bad is None:
+                keep = ~drop
+                yield ids[keep], start[keep], end[keep], df["value"].to_numpy(dtype=np.float64)[known][keep]
+
+        self.unknown = _unknown_chroms(self._unknown_names)
+        self.n_matched = len(matched)
+        _verify_chroms_matched(self.unknown, self.n_matched, self._path)
+        if self._bed and num_records and num_dropped == num_records:
+            raise ValueError(f"BED file {self._path}: all of its {num_records} record(s) are empty (zero length, or "
+                             "starting at or past the end of their chromosome): nothing to import")
+        if bad is not None:
+            _normalize_intervals_df(pd.DataFrame(bad), strict=False)   # raises misha's error
+        if not num_clipped and not num_dropped:
+            return
+        if self._bed:
+            self.warning = (f"BED file {self._path}: {num_clipped} record(s) running past the end of their chromosome "
+                            f"were clipped to it, and {num_dropped} empty record(s) (zero length, or starting at or "
+                            "past the chromosome end) were dropped")
+        else:
+            self.warning = _clip_warning(self._path, num_clipped, num_dropped, self._first_clipped)
 
 
 class _NotWig(ValueError):
@@ -1517,111 +1555,72 @@ class _NotTabular(ValueError):
     value column), as R misha's GenomeArraysCsv finds when it reads the file in."""
 
 
-def _read_wig_or_tabular(src: str, path: str) -> tuple[pd.DataFrame, dict[str, Any], int, str | None]:
-    """The records of a text file that is not BED, bigWig or Parquet, read as R misha's
-    gtrackimportwig reads it, whatever its name: as WIG / bedGraph, or, if it is not one, as a
-    tab-delimited file with a header (chrom, start, end and one value column). Returns what
-    _check_wig_records returns; *path* is what messages call the file (src may be its unzipped
-    copy)."""
+def _tabular_frames(path: str, general: bool) -> Iterable[pd.DataFrame]:
+    """The records of a tab-delimited file, a batch at a time, with the line of each in a column "line".
+    A file with no line but its header has none."""
+    header = None
+    num_rows = num_records = 0
+    plain_index = True
+    for kept, linenos in _track_line_batches(path, ("#",)):
+        if header is None:
+            header = kept.pop(0)
+            linenos.pop(0)
+            general = general or "\t" not in header
+            first = True
+        else:
+            first = False
+        lines = np.asarray(linenos, dtype=np.int64)
+        kept.insert(0, header)
+        if general:
+            frame = _parse_tabular_generic(kept, lines)
+        else:
+            # Fast path for tab-delimited tables (the common case): one vectorized
+            # C-engine read + numeric coercion instead of a per-row Python loop. Any
+            # parser hiccup (e.g. rows wider than the header) defers to the general
+            # parser, which preserves the original lenient per-row behavior.
+            df = _read_tabular_fast(kept, path)
+            # pandas takes the first field of the rows for an index when the first row is wider
+            # than the header: a batch must be read as the first one was
+            if first and df is not None:
+                plain_index = isinstance(df.index, pd.RangeIndex)
+            if df is None or len(df) != len(lines) or isinstance(df.index, pd.RangeIndex) != plain_index:
+                raise _NotUniform
+            frame = _tabular_finish(df, path, lines, kept)
+        num_rows += len(lines)
+        num_records += len(frame)
+        yield frame
+    if num_rows and not num_records:
+        raise _NotTabular(f"File '{path}' contains no data rows")
+
+
+def _read_tabular_fast(kept: list[str], path: str) -> pd.DataFrame | None:
+    """The rows of *kept*, a header and lines separated by tabs, None if pandas does not read them."""
+    names = kept[0].rstrip("\r\n").split("\t")
+    header = [c.strip() for c in names]
+    chrom_col = header.index("chrom") if "chrom" in header else -1
     try:
-        return _check_wig_records(_parse_wig_or_bedgraph(src), path)
-    except (_pymisha.error, _NotWig) as exc:
-        wig_error = exc
-    try:
-        records = _parse_tabular_track(src)
-    except _NotTabular as exc:
-        raise ValueError(f"Unrecognized format of file {path}.\nWIG parser error: {wig_error}\n"
-                         f"CSV parser error: {exc}") from None
-    parsed, unknown, n_matched = _known_chroms_records(records, path)
-    parsed, warning = _clip_to_chroms(parsed, path)
-    return parsed, unknown, n_matched, warning
+        # Inferred dtypes: the C parser converts start/end/value directly
+        # (reading as str + pd.to_numeric is markedly slower). A chromosome is text, also in a
+        # batch where all of them look like numbers ("1" would become "1.0" next to an empty one).
+        df = pd.read_csv(io.StringIO(_import_tab_lines(kept, chrom_col)), sep="\t", header=0, engine="c",
+                         dtype={names[chrom_col]: str} if chrom_col >= 0 else None,
+                         quoting=csv.QUOTE_NONE)   # a " is a character like any other, as in misha
+    except ValueError:
+        # pandas' ParserError / EmptyDataError / dtype coercion all derive
+        # from ValueError; the lenient per-row parser takes it from here.
+        _logger.debug("the fast tab-delimited parse of %s failed; using the general parser",
+                      path, exc_info=True)
+        return None
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
 
 
-def _check_wig_records(
-    parsed: pd.DataFrame, path: str
-) -> tuple[pd.DataFrame, dict[str, Any], int, str | None]:
-    """misha's rules for WIG / bedGraph records, which a bigWig's records follow too.
-
-    A chromosome's records must be together: a block of a chromosome that
-    resumes after another one, known to the database or not, is an error. A
-    file that names chromosomes and matches none is an error. An empty
-    bedGraph record is an error. A record that runs past the chromosome end
-    is clipped to it, and one that starts at or past the end is dropped. A
-    chromosome's records must be sorted and not overlapping. Returns the
-    records of the database chromosomes, the _unknown_chroms of the other
-    names, the number of database chromosomes the file names and the warning
-    about the records past the end of their chromosome (None if none).
-    """
-    from .intervals import gintervals_all
-
-    if len(parsed) == 0:   # no records at all: an empty track, as in misha
-        return parsed.drop(columns=["step", "line"]), _unknown_chroms([]), 0, None
-    canon, unknown, n_matched = _resolve_import_chroms(parsed["chrom"])
-    # the chromosome of each block, -1 for one the database does not have
-    codes = pd.factorize(pd.Series(canon, dtype=object))[0]
-    runs = codes[np.r_[True, codes[1:] != codes[:-1]]]
-    runs = runs[runs >= 0]
-    if len(np.unique(runs)) < len(runs):
-        raise _NotWig(f"Invalid format of WIG file {path}: file is not sorted by chromosomes")
-    _verify_chroms_matched(unknown, n_matched, path)
-
-    keep = codes >= 0
-    df = parsed.loc[keep].reset_index(drop=True)
-    df["chrom"] = canon[keep]
-    sizes = gintervals_all().set_index("chrom")["end"]
-    size = df["chrom"].map(sizes).to_numpy(dtype=np.int64)
-    step = df.pop("step").to_numpy(dtype=bool)
-    start = df["start"].to_numpy(dtype=np.int64)
-    end = df["end"].to_numpy(dtype=np.int64)
-
-    bad = np.flatnonzero(~step & (start >= end))
-    if bad.size:
-        i = bad[0]
-        raise ValueError(f"WIG file {path}: invalid record {df['chrom'].iat[i]}:{start[i]}-{end[i]} "
-                         f"(chromosome size {size[i]})")
-    df, warning = _clip_to_chroms(df, path, step)
-    chrom = df["chrom"].to_numpy()
-    start = df["start"].to_numpy(dtype=np.int64)
-    end = df["end"].to_numpy(dtype=np.int64)
-    same = chrom[1:] == chrom[:-1]
-    bad = np.flatnonzero(same & (start[1:] < end[:-1]))
-    if bad.size:
-        i = bad[0] + 1
-        raise ValueError(f"WIG file {path}: records of {chrom[i]} are overlapping or unsorted at {start[i]}")
-    return df, unknown, n_matched, warning
+# NaN as strtod() reads it, in R misha's reader
+_NAN_TEXT = re.compile(r"\s*[+-]?nan(\(\w*\))?\s*", re.IGNORECASE)
 
 
-def _parse_tabular_track(path: str) -> pd.DataFrame:
-    """The records of a tab-delimited file, with the line of each in a column "line"."""
-    kept, numbers = _filter_track_lines_numbered(path, ("#",))
-    if not kept:   # no records at all: an empty track, as in misha
-        return _empty_records().assign(line=pd.Series([], dtype=np.int64))
-    lines = np.asarray(numbers[1:], dtype=np.int64)
-
-    # Fast path for tab-delimited tables (the common case): one vectorized
-    # C-engine read + numeric coercion instead of a per-row Python loop. Any
-    # parser hiccup (e.g. rows wider than the header) defers to the general
-    # parser, which preserves the original lenient per-row behavior.
-    if "\t" in kept[0]:
-        header = [c.strip() for c in kept[0].split("\t")]
-        chrom_col = header.index("chrom") if "chrom" in header else -1
-        try:
-            # Inferred dtypes: the C parser converts start/end/value directly
-            # (reading as str + pd.to_numeric is markedly slower).
-            df = pd.read_csv(io.StringIO(_import_tab_lines(kept, chrom_col)), sep="\t", header=0, engine="c")
-        except ValueError:
-            # pandas' ParserError / EmptyDataError / dtype coercion all derive
-            # from ValueError; the lenient per-row parser takes it from here.
-            _logger.debug("the fast tab-delimited parse of %s failed; using the general parser",
-                          path, exc_info=True)
-            df = None
-        if df is not None and len(df) == len(lines):
-            df.columns = [str(c).strip() for c in df.columns]
-            return _tabular_finish(df, path, lines)
-    return _parse_tabular_generic(kept, path, lines)
-
-
-def _tabular_finish(df: pd.DataFrame, path: str, lines: NumpyArray) -> pd.DataFrame:
+def _tabular_finish(df: pd.DataFrame, path: str, lines: NumpyArray, kept: list[str]) -> pd.DataFrame:
+    """The records of the rows *df* that pandas read of the lines *kept*, a header and a line per row."""
     req = ["chrom", "start", "end"]
     for c in req:
         if c not in df.columns:
@@ -1631,18 +1630,22 @@ def _tabular_finish(df: pd.DataFrame, path: str, lines: NumpyArray) -> pd.DataFr
         raise ValueError("Tabular track file must contain exactly one value column besides chrom/start/end")
     c_val = val_cols[0]
 
-    # Drop short rows (a missing field reads as NaN) - mirrors the original
-    # `len(fields) < len(cols)` skip - then coerce, raising on a non-numeric
-    # field in a full row (mirrors the original int()/float() raise).
+    # A record whose value is NaN or empty is one, as in R misha, and dropped are the short rows (a
+    # missing field reads as NaN) and those with NA in a field; then coerce, raising on a non-numeric
+    # field in a full row.
     sel = df[[*req, c_val]]
-    keep = sel.notna().all(axis=1)
-    if len(sel) and not keep.any():
-        raise _NotTabular(f"File '{path}' contains no data rows")
+    all_values = pd.to_numeric(sel[c_val], errors="coerce")
+    nan_value = np.zeros(len(sel), dtype=bool)
+    ncol, i_val = len(df.columns), df.columns.get_loc(c_val)
+    for i in np.flatnonzero((all_values.isna() & sel[req].notna().all(axis=1)).to_numpy()):
+        fields = kept[i + 1].rstrip("\r\n").split("\t")
+        nan_value[i] = len(fields) >= ncol and (not fields[i_val] or _NAN_TEXT.fullmatch(fields[i_val]) is not None)
+    keep = sel.notna().all(axis=1) | nan_value
     sel = sel[keep]
     start = pd.to_numeric(sel["start"], errors="coerce")
     end = pd.to_numeric(sel["end"], errors="coerce")
-    value = pd.to_numeric(sel[c_val], errors="coerce")
-    if start.isna().any() or end.isna().any() or value.isna().any():
+    value = all_values[keep]
+    if start.isna().any() or end.isna().any() or value[~nan_value[keep.to_numpy()]].isna().any():
         raise ValueError(f"Malformed numeric field in tabular track '{path}'")
     return pd.DataFrame({
         "chrom": sel["chrom"].astype(str).to_numpy(),
@@ -1653,7 +1656,8 @@ def _tabular_finish(df: pd.DataFrame, path: str, lines: NumpyArray) -> pd.DataFr
     })
 
 
-def _parse_tabular_generic(kept: list[str], path: str, lines: NumpyArray) -> pd.DataFrame:
+def _parse_tabular_generic(kept: list[str], lines: NumpyArray) -> pd.DataFrame:
+    """The records of the lines *kept*, a header and rows; a row with fewer fields than the header is dropped."""
     header_line = _import_text(kept[0].strip(), "replace")
     header = header_line.split("\t") if "\t" in header_line else header_line.split()
     cols = [c.strip() for c in header]
@@ -1677,32 +1681,58 @@ def _parse_tabular_generic(kept: list[str], path: str, lines: NumpyArray) -> pd.
         out["end"].append(int(float(fields[idx["end"]])))
         out["value"].append(float(fields[idx[c_val]]))
         out["line"].append(int(lineno))
-    if len(out["chrom"]) == 0:
-        if len(kept) > 1:
-            raise _NotTabular(f"File '{path}' contains no data rows")
-        return _empty_records().assign(line=pd.Series([], dtype=np.int64))
     return pd.DataFrame(out)
 
 
-def _parse_bigwig(path: str, name: str) -> tuple[pd.DataFrame, dict[str, Any], int, str | None]:
-    """Read a bigWig's full-resolution records with misha's reader; zoom levels are not used.
+def _import_frames(track: str, frames: Callable[[str, bool], Iterable[pd.DataFrame]], path: str,
+                   create: Callable[[str, Any], Any], bed: bool = False) -> _ImportBatches:
+    """Create *track* from the records of a BED or tab-delimited file, read by *frames* (_bed_frames,
+    _tabular_frames), with *create* (gtrack_import's call of pm_import_track). The records come in any
+    order. Returns what was found in the file."""
+    def read(general: bool) -> _ImportBatches:
+        batches = _ImportBatches(frames(path, general), path, bed)
+        with _atomic_track_create(track):
+            create("records", batches)
+        return batches
 
-    Records come back sorted, non-overlapping and within their chromosome
-    (clipped to it, or dropped if they start at or past its end), as
-    _check_wig_records makes the text ones. A truncated or corrupt file is an
-    error, as is one whose chromosomes are all unknown to the database. Returns
-    the records, the _unknown_chroms of the file, the number of database
-    chromosomes it has data for and the warning about the records past the end
-    of their chromosome (None if none); messages name *name*, the file the user
-    gave (path may be its unzipped copy).
-    """
-    res = _pymisha.pm_parse_bigwig(path)
-    _verify_chroms_matched(res, res["num_matched"], name)
+    try:
+        return read(general=False)
+    except _NotUniform:
+        return read(general=True)
+
+
+def _import_wig_or_bigwig(track: str, path: str, create: Callable[[str, Any], Any],
+                          bigwig: str | None = None) -> tuple[dict[str, Any], int, str | None]:
+    """Create *track* from the WIG / bedGraph text of *path*, or from a bigWig, *bigwig* (*path* or its
+    unzipped copy). Returns the _unknown_chroms of the file, the number of database chromosomes it has data
+    for and the warning about the records past the end of their chromosome (None if none). Raises _NotWig
+    if the text is not that of a WIG / bedGraph file."""
+    with _atomic_track_create(track):
+        if bigwig is not None:
+            res = create("bigwig", bigwig)
+        else:
+            with _open_import(path) as stream:
+                res = create("wig", stream)
+        if res["not_wig"]:
+            raise _NotWig(res["not_wig"])
+        _verify_chroms_matched(res, res["num_matched"], path)
+        if res["error"]:
+            raise ValueError(res["error"])
+        if res["bad_record"] is not None:
+            _normalize_intervals_df(pd.DataFrame([res["bad_record"]], columns=["chrom", "start", "end"]), strict=False)
     warning = None
     if res["num_clipped"] or res["num_dropped"]:
-        warning = _clip_warning(name, res["num_clipped"], res["num_dropped"], res["first_clipped"])
-    records = pd.DataFrame({c: res[c] for c in ("chrom", "start", "end", "value")})
-    return records, res, res["num_matched"], warning
+        warning = _clip_warning(path, res["num_clipped"], res["num_dropped"], res["first_clipped"])
+    return res, res["num_matched"], warning
+
+
+def _unzipped_is_bigwig(path: str) -> bool:
+    """Whether the content of a .gz / .zip file is a bigWig, as misha tells it of the unzipped file: by its
+    name or its first bytes."""
+    if path.lower().rsplit(".", 1)[0].endswith((".bw", ".bigwig")):
+        return True
+    with _open_import(path) as stream:
+        return stream.read(4) in (b"\x26\xfc\x8f\x88", b"\x88\x8f\xfc\x26")
 
 
 def _ensure_track_absent(track: str) -> None:
@@ -1791,9 +1821,8 @@ def _empty_records() -> pd.DataFrame:
                          "end": pd.Series([], dtype=np.int64), "value": pd.Series([], dtype=np.float64)})
 
 
-def _create_sparse(track: str, description: str, intervals: Intervals, values: Any = None,
-                   r_import: bool = False) -> None:
-    """gtrack_create_sparse (*r_import*: called by gtrack_import). No intervals make an empty track."""
+def _create_sparse(track: str, description: str, intervals: Intervals, values: Any = None) -> None:
+    """gtrack_create_sparse. No intervals make an empty track."""
     _checkroot()
     _validate_track_name(track)
 
@@ -1802,7 +1831,7 @@ def _create_sparse(track: str, description: str, intervals: Intervals, values: A
             raise ValueError('values is missing and intervals has no "value" column')
         values = intervals["value"].to_numpy()
 
-    data = _normalize_intervals_df(intervals, strict=not r_import)
+    data = _normalize_intervals_df(intervals)
     vals = np.asarray(_host(values), dtype=np.float64)
     if len(vals) != len(data):
         raise ValueError(f"Number of intervals ({len(data)}) does not match the number of values ({len(vals)})")
@@ -1810,7 +1839,7 @@ def _create_sparse(track: str, description: str, intervals: Intervals, values: A
         data = _empty_records()
     else:
         data["value"] = vals
-        data = _canonicalize_known_chroms(data, strict=not r_import)
+        data = _canonicalize_known_chroms(data)
         data = data.sort_values(["chrom", "start", "end"], kind="mergesort").reset_index(drop=True)
         prev = data.groupby("chrom")["end"].shift(1)
         overlap = data["start"] < prev
@@ -1824,18 +1853,19 @@ def _create_sparse(track: str, description: str, intervals: Intervals, values: A
     # On indexed DBs the C++ writer (pm_track_create_sparse) already
     # produced track.dat + track.idx directly, so we skip the post-create
     # convert step. Byte-identical to the per-chrom + convert pipeline.
-    #
-    # Avoid the dbreload-then-set-attrs-then-dbreload sequence: we know
-    # the final track_dir from `_track_dir_for_create`, so we can write
-    # the .attributes file directly and trigger a single dbreload that
-    # registers both the track and its attrs in one pass. Saves ~215 ms
-    # per call on hg38 (15k tracks).
-    track_dir = _track_dir_for_create(track)
+    _publish_created_track(track, description, f'gtrack.create_sparse("{track}", description, intervals, values)')
+
+
+def _publish_created_track(track: str, description: str, created_by: str, attrs: dict[str, str] | None = None) -> None:
+    """Write the creation attributes of a track just written and register it.
+
+    Avoids the dbreload-then-set-attrs-then-dbreload sequence: we know
+    the final track_dir from `_track_dir_for_create`, so we can write
+    the .attributes file directly and trigger a single dbreload that
+    registers both the track and its attrs in one pass. Saves ~215 ms
+    per call on hg38 (15k tracks)."""
     try:
-        _write_created_attrs_at_path(
-            track_dir, description,
-            f'gtrack.create_sparse("{track}", description, intervals, values)',
-        )
+        _write_created_attrs_at_path(_track_dir_for_create(track), description, created_by, attrs)
         _pm_dbreload(_target_root(), tracks=[track])
     except Exception as exc:
         warnings.warn(
@@ -1882,6 +1912,15 @@ _CREATE_DENSE_FUNCS = (
     "count",
     "coverage",
 )
+
+
+def _dense_func(func: Any) -> str:
+    """The name the C++ side gives a per-bin reduction, checked."""
+    if not isinstance(func, str) or func not in _CREATE_DENSE_FUNCS:
+        raise ValueError(
+            f"Invalid 'func': must be one of {_CREATE_DENSE_FUNCS}, got {func!r}"
+        )
+    return "weighted.median" if func == "median" else func
 
 
 def gtrack_create_dense(
@@ -1940,7 +1979,9 @@ def gtrack_create_dense(
         ``"coverage"``
             ``sum(v_i * ov_i / binsize)`` - per-base average signal in
             the bin. With ``values=[1]*N`` and ``defval=0`` this
-            produces a ChIP-seq-style pileup track in one call.
+            produces a ChIP-seq-style pileup track in one call. The last
+            bin of a chromosome that is not a multiple of *binsize* long is
+            divided by the bases it has, not by *binsize*.
 
     Returns
     -------
@@ -1976,26 +2017,18 @@ def gtrack_create_dense(
 
 
 def _create_dense(track: str, description: str, intervals: Intervals, values: Any, binsize: int,
-                  defval: float = np.nan, func: str = "weighted.mean", r_import: bool = False) -> None:
-    """gtrack_create_dense. No intervals make a track of defval. With *r_import* (gtrack_import),
-    the weighted mean multiplies each value by its overlap in float32, as misha's import does
-    (gtrack.create_dense multiplies in double). The other funcs have no counterpart in misha's
-    import and keep gtrack_create_dense's arithmetic."""
+                  defval: float = np.nan, func: str = "weighted.mean") -> None:
+    """gtrack_create_dense. No intervals make a track of defval."""
     _checkroot()
     _validate_track_name(track)
 
-    if not isinstance(func, str) or func not in _CREATE_DENSE_FUNCS:
-        raise ValueError(
-            f"Invalid 'func': must be one of {_CREATE_DENSE_FUNCS}, got {func!r}"
-        )
-    func_canonical = "weighted.median" if func == "median" else func
-
+    _dense_func(func)
     binsize = int(binsize)
     if binsize <= 0:
         raise ValueError("binsize must be a positive integer")
     defval = float(defval)
 
-    data = _normalize_intervals_df(intervals, strict=not r_import)
+    data = _normalize_intervals_df(intervals)
     vals = np.asarray(_host(values), dtype=np.float64)
     if len(vals) != len(data):
         raise ValueError("Length of values must match the number of intervals")
@@ -2004,11 +2037,11 @@ def _create_dense(track: str, description: str, intervals: Intervals, values: An
     else:
         # _normalize_intervals_df already returns a copy; no need to copy again
         data["value"] = vals
-        data = _canonicalize_known_chroms(data, strict=not r_import)
+        data = _canonicalize_known_chroms(data)
 
     with _atomic_track_create(track):
         _pymisha.pm_track_create_dense(
-            track, _df2pymisha(data), int(binsize), float(defval), func_canonical, r_import
+            track, _df2pymisha(data), int(binsize), float(defval), _dense_func(func)
         )
 
     # On indexed DBs the C++ writer (pm_track_create_dense) already
@@ -2024,25 +2057,7 @@ def _create_dense(track: str, description: str, intervals: Intervals, values: An
             f'gtrack.create_dense("{track}", description, intervals, values, '
             f'{binsize}, {defval:g}, func="{func}")'
         )
-    track_dir = _track_dir_for_create(track)
-    try:
-        # Write created.* + type/binsize in one go, then a single dbreload
-        # registers track + attrs together. Saves ~215 ms vs the
-        # dbreload-attrs-dbreload pattern on hg38 (15k tracks).
-        _write_created_attrs_at_path(
-            track_dir,
-            description,
-            created_by,
-            {"type": "dense", "binsize": str(binsize)},
-        )
-        _pm_dbreload(_target_root(), tracks=[track])
-    except Exception as exc:
-        warnings.warn(
-            f"post-create steps failed for track '{track}': {exc}; "
-            "the track was created but may have incomplete attributes",
-            stacklevel=user_stacklevel(),
-        )
-        raise
+    _publish_created_track(track, description, created_by, {"type": "dense", "binsize": str(binsize)})
 
 
 def _bin_overlap_sums(starts: np.ndarray, ends: np.ndarray, weights: np.ndarray,
@@ -2151,7 +2166,7 @@ def gtrack_create_dense_direct(
         raise ValueError("Length of values must match the number of intervals")
 
     data["value"] = vals
-    data = _canonicalize_known_chroms(data, strict=True)
+    data = _canonicalize_known_chroms(data)
 
     # Get chromosome sizes
     from .intervals import gintervals_all
@@ -2225,14 +2240,7 @@ def gtrack_create_dense_direct(
             "type": "dense",
             "binsize": str(binsize),
         }
-        parts = []
-        for key, value in sorted(attrs.items()):
-            parts.append(key.encode("utf-8"))
-            parts.append(b"\x00")
-            parts.append(str(value).encode("utf-8"))
-            parts.append(b"\x00")
-        with open(track_dir / ".attributes", "wb") as f:
-            f.write(b"".join(parts))
+        _write_attributes_file(track_dir / ".attributes", attrs)
 
     if reload:
         try:
@@ -2332,21 +2340,29 @@ class _TrackWriter:
         sizes = gintervals_all()
         self._sizes = {str(c): int(e) for c, e in zip(sizes["chrom"], sizes["end"], strict=True)}
         self._written: set[str] = set()
-        # The mode is set on each file: a call on another thread can change the process umask
-        # while this one writes.
-        umask: Any = _shared.CONFIG.get("permissions_umask")
+        # The mode of each file is checked: a call on another thread can change the process umask
+        # while this one writes (_save).
+        umask = _shared._config_umask()
         if umask is None:
             umask = os.umask(0o022)
             os.umask(umask)
-        self._mode = 0o666 & ~int(umask)
+        self._mode = 0o666 & ~umask
         self._lock = threading.Lock()
         self._closed = False
+        self._pid = os.getpid()
+
+    def _open(self, path: str, flags: int) -> int:
+        return os.open(path, flags, self._mode)
 
     def _save(self, chrom: str, columns: Iterable[np.ndarray]) -> None:
+        # A file is created with the writer's mode, which the process umask can only narrow, and
+        # its mode is set only when it did not get it (a process umask that removes a bit of it, a
+        # default ACL): setting it on every file is a round trip to the file server for each.
         header = struct.pack("<I", self._binsize)
         for stage_dir, dense in zip(self._staging, columns, strict=True):
-            with open(stage_dir / chrom, "wb") as fout:
-                os.fchmod(fout.fileno(), self._mode)
+            with open(stage_dir / chrom, "wb", opener=self._open) as fout:
+                if stat.S_IMODE(os.fstat(fout.fileno()).st_mode) != self._mode:
+                    os.fchmod(fout.fileno(), self._mode)
                 fout.write(header)
                 dense.tofile(fout)
 
@@ -2375,7 +2391,11 @@ class _TrackWriter:
         ValueError
             If the chromosome was already written, the shapes do not match, or an interval
             starts after its end (an empty interval, start equal to end, is skipped).
+        RuntimeError
+            If called in another process than the one that created the writer, such as a
+            forked one: what that process writes would be lost.
         """
+        _check_writer_pid(self._pid)
         _check_writer_root(self._groot)
         try:
             name = str(_pymisha.pm_normalize_chroms([str(chrom)])[0])
@@ -2424,6 +2444,7 @@ class _TrackWriter:
     def _write_dense(self, name: str, columns: Iterable[np.ndarray]) -> None:
         """Write a chromosome from float32 columns already on the track's bins, one per
         track. *columns* may be a generator, so one column is in memory at a time."""
+        _check_writer_pid(self._pid)
         with self._lock:
             if self._closed:
                 raise RuntimeError("the tracks were rolled back: nothing more can be written")
@@ -2442,6 +2463,15 @@ class _TrackWriter:
             if chrom not in self._written:
                 empty = np.full(math.ceil(size / self._binsize), np.nan, dtype=np.float32)
                 self._save(chrom, [empty] * len(self._tracks))
+
+
+def _check_writer_pid(pid: int) -> None:
+    """Refuse a write to a writer, or the end of its block, in another process than the one that
+    created it (pid): what a forked process writes is not recorded in the writer of that one,
+    which would publish those chromosomes as NaN. Threads of that process pass."""
+    if os.getpid() != pid:
+        raise RuntimeError(f"the writer was created in another process (pid {pid}): write to it and end its "
+                           "block in that process")
 
 
 def _check_writer_root(groot: str | None) -> None:
@@ -2494,6 +2524,9 @@ def gtrack_writer(
     description: str = "",
     overwrite: bool = False,
     attrs: dict[str, Any] | None = None,
+    rank: int | None = None,
+    world_size: int | None = None,
+    staging: str | os.PathLike[str] | None = None,
 ) -> Any:
     """
     Create Dense tracks one chromosome at a time.
@@ -2511,6 +2544,21 @@ def gtrack_writer(
     database ``write`` raises (and works again once its database is set back), and a
     block that ends then raises and creates no track.
 
+    ``write`` and the end of the block work only in the process that created the writer;
+    its threads can write. In another process, such as one forked by
+    :mod:`multiprocessing`, ``write`` raises ``RuntimeError``, since what that process
+    writes would be lost, and a block that ends there neither publishes nor rolls back:
+    it raises ``RuntimeError``, or the exception that ended it, and leaves what was
+    written to the process that created the writer.
+
+    To write from several processes, on one node or several, start ``world_size``
+    processes (with ``torchrun``, a Slurm array, ...) and open the writer in each
+    with its ``rank`` and the same ``world_size`` and ``staging``. Each process
+    writes the chromosomes it chooses into ``staging`` and creates no track. Once
+    every process has ended its block, one call of :func:`gtrack_writer_finish`
+    creates the tracks. :func:`gtrack_create_from_model` runs in processes the same
+    way.
+
     Parameters
     ----------
     tracks : str or list of str
@@ -2527,24 +2575,70 @@ def gtrack_writer(
     attrs : dict, optional
         Attributes to set on the tracks, ``{name: value}``. A value that is a dict is
         looked up by track name, ``{name: {track: value}}``. Empty values are skipped.
-        The dict is read when the block ends, so the block can add values to it.
+        The dict is read when the block ends, so the block can add values to it;
+        with ``staging`` it is read when the call starts.
+    rank, world_size : int, optional
+        The number of this process, from 0 to ``world_size - 1``, and the number
+        of processes, as ``torch.distributed`` names them. Give both with
+        ``staging``. The processes choose which chromosomes each one writes; a
+        chromosome is written whole by one process, and one that no process
+        writes is all NaN.
+    staging : str or path-like, optional
+        The directory the processes write into, the same for all of them, on a
+        filesystem that every process and the call of :func:`gtrack_writer_finish`
+        see, outside the database's tracks directory. On the database's filesystem
+        the finish call links the files into the tracks instead of copying them.
+        It is created if missing and outlives the call. It must be empty or hold
+        only the files of this same run: a directory with files of a run with
+        other arguments, or with other files, is refused.
 
     Yields
     ------
     writer
         An object with one method, ``write(chrom, starts, ends, values)``; see
         :meth:`_TrackWriter.write`. A chromosome that is never written is all NaN.
+        With ``staging``, the end of the block records what this process wrote
+        and creates no track.
 
     Raises
     ------
     ValueError
         If a track exists and *overwrite* is False, a name is given twice, or
-        *binsize* is not positive.
+        *binsize* is not positive. With ``staging``, also if the directory holds
+        the files of another run or other files, the run was already published,
+        or an interval set has the name of a track, before anything is written;
+        and when the block ends, if ``attrs`` changed in it, or if this ``rank``
+        was started again in another process meanwhile.
     BlockingIOError
         If another writer is publishing in the same tracks namespace.
+    RuntimeError
+        If the block ends in another process than the one that created the writer.
+
+    Notes
+    -----
+    With ``staging``, a process writes its chromosomes as the files of the
+    tracks into a directory of its own inside ``staging``, and records the
+    arguments of the run there: the tracks, ``binsize``, the number of
+    processes, the database's chromosomes and their sizes, the directories of
+    the tracks relative to the database's root, ``description``, ``overwrite``
+    and ``attrs``. The path of the database and the version of pymisha are not
+    recorded, so the processes may run on nodes that mount the database at
+    different paths. A process whose arguments differ from those another
+    process recorded is refused when it starts. Two processes that write the
+    same chromosome are not refused then: :func:`gtrack_writer_finish` refuses
+    them. A block that raises removes the process's files and records the
+    failure; a process that is killed leaves its files and is seen as
+    unfinished. Run that rank again: it starts over and replaces what it wrote
+    before, and the files of the other ranks are kept. If the process it
+    replaces is still running, that process removes its files when its block
+    ends and raises ``ValueError`` (or the exception that ended the block)
+    without recording anything. pymisha never removes a staging directory, nor
+    the files of another run in it: to change the arguments, give another
+    directory or remove this one.
 
     See Also
     --------
+    gtrack_writer_finish : Create the tracks of the processes.
     gtrack_create_dense : Create one Dense track from intervals and values.
     gtrack_import_parquet : Create Dense tracks from the columns of Parquet files.
 
@@ -2572,14 +2666,108 @@ def gtrack_writer(
     binsize = _writer_binsize(binsize)
     if attrs is not None and not isinstance(attrs, dict):
         raise ValueError("attrs must be a dict of attribute name -> value")
-    with _stage_tracks(names, overwrite) as staging:
-        writer = _TrackWriter(names, staging, binsize, _shared._GROOT)
+    fn = "gtrack_writer"
+    ranked = _ranks.rank_args(rank, world_size, staging, fn)
+    if ranked is not None:
+        rank_, world, path = ranked
+        _ranks.outside_tracks(path, fn)
+        run = _ranks.run_of(names, world, description, overwrite, attrs, fn, binsize=binsize)
+        with _ranks.rank_files(_ranks.WRITER, run, rank_, path, fn, groot=_shared._GROOT) as writer:
+            yield writer
+            if _writer_attrs(names, attrs) != run["attrs"]:
+                raise ValueError(f"{fn}: attrs changed in the block, but with staging they are read when "
+                                 "the call starts; give them to the call")
+        return
+    with _stage_tracks(names, overwrite) as stage_dirs:
+        writer = _TrackWriter(names, stage_dirs, binsize, _shared._GROOT)
         try:
             yield writer
         except BaseException:
             writer._close()     # before the rollback removes what it writes into
             raise
         _end_writer(writer, description, _writer_attrs(names, attrs))
+
+
+def gtrack_writer_finish(staging: str | os.PathLike[str]) -> list[str]:
+    """
+    Create the tracks that the processes of a :func:`gtrack_writer` run wrote into ``staging``.
+
+    Call it once every process (``rank`` 0 to ``world_size - 1``) has ended
+    its block, in the database the processes ran in (which may be mounted at
+    another path here) and in the directory (:func:`gdir_cd`) they ran in.
+    The database is recognized by its chromosomes and their sizes. The
+    tracks take the ``binsize``, ``description`` and ``attrs`` the processes
+    were given, and are published as one unit, as :func:`gtrack_writer`
+    publishes them: if anything fails, no track is created, and the tracks
+    being replaced (``overwrite=True``) are kept. A chromosome that no
+    process wrote is all NaN.
+
+    Parameters
+    ----------
+    staging : str or path-like
+        The ``staging`` directory of the processes.
+
+    Returns
+    -------
+    list of str
+        The names of the tracks created, in the order given to the processes.
+
+    Raises
+    ------
+    ValueError
+        If a process has not run, has not finished (it is still running, or
+        was killed) or failed; if the processes were given different
+        arguments; if two processes wrote the same chromosome; if the
+        chromosomes of the working database, their sizes or the directory the
+        tracks would be created in are not those of the processes; if the run
+        was already published; if ``staging`` holds files :func:`gtrack_writer`
+        did not write (those of a :func:`gtrack_create_from_model` run among
+        them); or, as in :func:`gtrack_writer`, if a track exists and the
+        processes were not given ``overwrite=True``.
+
+    Notes
+    -----
+    A chromosome file of a track is a hard link to the file in ``staging``
+    where the two are on one filesystem, and a copy otherwise. Nothing in
+    ``staging`` changes until the tracks are published, so after a failure
+    the call can be made again once its cause is fixed (for two processes
+    that wrote one chromosome, once one of them has run again without it).
+    Once the tracks are published, their files are removed from ``staging``,
+    and the records of the run stay there with one of the publication: a
+    second call, or a process of another run given the same directory, is
+    refused. The directory itself is not removed.
+
+    See Also
+    --------
+    gtrack_writer : Write the tracks, or one process's chromosomes of them.
+    gtrack_create_from_model_finish : The same for the processes of :func:`gtrack_create_from_model`.
+
+    Examples
+    --------
+    >>> import shutil, tempfile
+    >>> import numpy as np
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> staging = tempfile.mkdtemp()
+
+    Each rank runs in a process of its own, started by a launcher, and writes
+    the chromosomes it chose; here they run one after the other, and no rank
+    writes chrX:
+
+    >>> mine = {0: "chr1", 1: "chr2"}
+    >>> sizes = {"chr1": 500000, "chr2": 300000}
+    >>> for rank in range(2):
+    ...     with pm.gtrack_writer("pred", binsize=1000, rank=rank, world_size=2, staging=staging) as w:
+    ...         starts = np.arange(0, sizes[mine[rank]], 1000)
+    ...         w.write(mine[rank], starts, starts + 1000, np.full(len(starts), rank))
+    >>> pm.gtrack_writer_finish(staging)
+    ['pred']
+    >>> pm.gextract("pred", pm.gintervals(["chr1", "chr2", "chrX"], 0, 1000))["pred"].tolist()
+    [0.0, 1.0, nan]
+    >>> pm.gtrack_rm("pred", force=True)
+    >>> shutil.rmtree(staging)
+    """
+    return _ranks.publish(_ranks.WRITER, staging, "gtrack_writer_finish")
 
 
 def _writer_attrs(names: list[str], attrs: dict[str, Any] | None) -> list[dict[str, str]]:
@@ -2595,6 +2783,7 @@ def _writer_attrs(names: list[str], attrs: dict[str, Any] | None) -> list[dict[s
 def _end_writer(writer: _TrackWriter, description: str, track_attrs: list[dict[str, str]]) -> None:
     """The end of a writer's block before publication: the chromosomes not written become
     NaN, and each track gets its attributes."""
+    _check_writer_pid(writer._pid)   # before anything is written into the staging of that process
     with _shared._with_umask():
         writer._fill_unwritten()
         for name, stage_dir, attrs in zip(writer._tracks, writer._staging, track_attrs, strict=True):
@@ -2633,7 +2822,8 @@ def _stage_tracks(names: list[str], overwrite: bool):
                     _ensure_track_absent(name)
 
     staging = [f.parent / _gdb_staging_name(f.name) for f in finals]
-    asides = [f.parent / f".{f.name}.replaced.{os.getpid()}.{secrets.token_hex(4)}" for f in finals]
+    pid = os.getpid()
+    asides = [f.parent / f".{f.name}.replaced.{pid}.{secrets.token_hex(4)}" for f in finals]
     publishing: dict[int, os.stat_result] = {}
     with contextlib.ExitStack() as publication:
         try:
@@ -2680,6 +2870,10 @@ def _stage_tracks(names: list[str], overwrite: bool):
                             _index_created_track(name, remove_old=True)
                         _pm_dbreload(root, tracks=names)
         except BaseException:
+            if os.getpid() != pid:
+                # a forked process that ends its copy of the block leaves the staging to the
+                # process that created it
+                raise
             # BaseException: an interrupt must not leave part of the tracks behind either
             swapped = []
             for i, staged_stat in publishing.items():
@@ -2773,10 +2967,10 @@ def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> 
         raise ValueError("track must be a non-empty string")
     if expr is None:
         raise ValueError("expr cannot be None")
-    if not _pymisha.pm_track_info(track):
-        raise ValueError(f"Track '{track}' does not exist")
+    if not _pymisha.pm_track_info(track, False, True):
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
-    info = gtrack_info(track)
+    info = _track_core_info(track, brief=True)
     if info.get("type") != "dense":
         raise ValueError(f"gtrack_modify only supports dense tracks, got '{info.get('type')}'")
 
@@ -2821,13 +3015,9 @@ def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> 
 
     # Update created.by attribute (bypass readonly check for internal update)
     modify_str = f'gtrack.modify({track}, {str(expr)}, intervs)'
-    attrs = _load_track_attributes(track)
-    existing = attrs.get("created.by", "")
-    if existing:
-        attrs["created.by"] = existing + "\n" + modify_str
-    else:
-        attrs["created.by"] = modify_str
-    _save_track_attributes(track, attrs)
+    with _changed_track_attributes(track) as attrs:
+        existing = attrs.get("created.by", "")
+        attrs["created.by"] = f"{existing}\n{modify_str}" if existing else modify_str
 
 
 def gtrack_smooth(
@@ -2961,7 +3151,7 @@ def gtrack_smooth(
             f'{weight_thr}, {smooth_nans}, {alg})'
         )
         _set_created_attrs(track, description, created_by)
-        new_info = gtrack_info(track)
+        new_info = _track_core_info(track, brief=True)
         if new_info.get("type") == "dense":
             gtrack_attr_set(track, "type", "dense")
             if "bin_size" in new_info:
@@ -3025,6 +3215,13 @@ def gtrack_create(
     Rectangles) is determined by the iterator policy. The description is
     stored as a track attribute.
 
+    The values are those :func:`gextract` gives for the same iterator. When
+    its bin size is not a multiple of a source track's bin size, a new bin
+    gets the plain mean of all the source bins it touches, however small the
+    overlap (as in R misha); for the mean over the bases, use a
+    ``weighted.sum`` virtual track divided by the bin size (where the source
+    has no NaN).
+
     Parameters
     ----------
     track : str
@@ -3086,6 +3283,7 @@ def gtrack_create(
     _checkroot()
     if expr is None:
         raise ValueError("expr cannot be None")
+    _shared._check_bin_size(iterator)
     _validate_track_name(track)
     created_by = (f'gtrack.create("{track}", description, {str(expr)!r}, '
                   f'iterator={_r_deparse_iterator(iterator)})')
@@ -3114,9 +3312,8 @@ def gtrack_create(
 
     if _expr_is_2d(expr, iterator):
         _gtrack_create_2d_from_expr(track, description, str(expr), iterator, band)
-        attrs = _load_track_attributes(track)
-        attrs["created.by"] = created_by
-        _save_track_attributes(track, attrs)
+        with _changed_track_attributes(track) as attrs:
+            attrs["created.by"] = created_by
         return
 
     if band is not None:
@@ -3163,15 +3360,15 @@ def _track_create_pieces(track: str, expr: str, pieces: list[pd.DataFrame], iter
     -1 for a Sparse one): the file one scan of the whole scope writes."""
     from . import _model_vt
 
-    with _atomic_track_create(track) as tmp_dir, _model_vt.in_pieces():
+    with _atomic_track_create(track) as tmp_dir, \
+            _model_vt.run_pieces([expr], pieces, iterator, progress_desc="gtrack_create") as each:
         with _shared._with_umask():     # as the C++ writer makes it in a whole run
             tmp_dir.mkdir()
-        for i, piece in enumerate(pieces):
+        for i, (piece, it) in enumerate(each):
             piece_dir = tmp_dir / f".piece{i}"
-            with _model_vt.prepared([expr], piece, iterator) as it:
-                vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
-                _pymisha.pm_set_create_dir_override(str(piece_dir))
-                _pymisha.pm_track_create_expr(track, expr, _df2pymisha(piece), it, _shared.CONFIG, vtracks_dict)
+            vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
+            _pymisha.pm_set_create_dir_override(str(piece_dir))
+            _pymisha.pm_track_create_expr(track, expr, _df2pymisha(piece), it, _shared.CONFIG, vtracks_dict)
             for f in piece_dir.iterdir():
                 if not (tmp_dir / f.name).exists():
                     os.rename(f, tmp_dir / f.name)
@@ -3189,7 +3386,7 @@ def _gtrack_create_finish(track: str, description: str, created_by: str) -> None
     try:
         _pm_dbreload(_target_root(), tracks=[track])
         _set_created_attrs(track, description, created_by)
-        info = gtrack_info(track)
+        info = _track_core_info(track, brief=True)
         if info.get("type") == "dense":
             gtrack_attr_set(track, "type", "dense")
             if "bin_size" in info:
@@ -3309,7 +3506,10 @@ def gtrack_create_pwm_energy(
     pssmid : int
         PSSM id within the set.
     prior : float
-        Dirichlet prior for the PSSM.
+        Dirichlet prior for the PSSM. The rows of the PSSM file are turned
+        into probabilities first and the prior added to those, as the ``pwm``
+        virtual track does, so a file whose rows do not sum to 1 gives the
+        same values through either.
     iterator : int
         Fixed-bin iterator bin size for the new track. Must be a
         positive integer.
@@ -3355,9 +3555,8 @@ def gtrack_create_pwm_energy(
     _validate_track_name(track)
     _ensure_track_absent(track)
 
+    _shared._check_bin_size(iterator)
     iterator = int(iterator)
-    if iterator <= 0:
-        raise ValueError("iterator must be a positive integer")
 
     pssm, bidirect = _load_pssm_from_db(pssmset, int(pssmid))
 
@@ -3386,9 +3585,8 @@ def gtrack_create_pwm_energy(
             f'"{pssmset}", {int(pssmid)}, {float(prior):g}, iterator={_r_num(iterator)})'
         )
         # Bypass readonly check for internal overwrite
-        attrs = _load_track_attributes(track)
-        attrs["created.by"] = created_by
-        _save_track_attributes(track, attrs)
+        with _changed_track_attributes(track) as attrs:
+            attrs["created.by"] = created_by
     except Exception:
         # Clean up if track was partially created. Stays broad: this runs while
         # another exception is in flight and must not replace it.
@@ -3418,9 +3616,9 @@ def gtrack_import(
     Create a track from a WIG, BigWig, BedGraph, BED, or tab-delimited file.
 
     Parses the input file and creates either a Sparse or Dense track
-    depending on *binsize*. The format is found as R misha finds it.
-    Compressed files (``.gz``, or a ``.zip`` holding one file) are unzipped
-    to a temporary file first, and the format is detected on it. A Parquet
+    depending on *binsize*. The format is found as R misha finds it, for a
+    compressed file (``.gz``, or a ``.zip`` holding one file) from its
+    unzipped content. A Parquet
     file is recognized by its first bytes, a BED file by its name (``.bed``,
     ``.bed.gz``, ``.bed.zip``), a bigWig by its first bytes or its name
     (``.bw``, ``.bigwig``). Any other file is read as WIG / bedGraph,
@@ -3428,6 +3626,11 @@ def gtrack_import(
     must have a header with columns ``chrom``, ``start``, ``end``, and
     exactly one value column; a file that is neither is an error giving
     both readers' reasons.
+    A record whose value is NaN is an interval of a Sparse track, with the
+    value NaN, and counts as no value in a Dense one. An empty value in a
+    tab-delimited file is NaN; a row with ``NA`` is dropped.
+    A ``"`` in a BED or tab-delimited file is a character like any other, so a
+    header or a chromosome name in quotes is not taken for the name in them.
     A WIG / bedGraph / tab-delimited file with no records at all makes an
     empty track; one whose records are all on chromosomes the database
     lacks is an error. Records on a chromosome the database lacks are
@@ -3464,6 +3667,19 @@ def gtrack_import(
     be > 0, and the column's field metadata becomes attributes of the track
     as in :func:`gtrack_import_parquet` (*attrs* wins over it). Use
     :func:`gtrack_import_parquet` for several columns.
+
+    **Memory and temporary files.** The file is read, unzipped and written to
+    the track a block at a time, and records on a chromosome the database
+    lacks are skipped as they are read: the memory does not grow with the
+    file. A WIG or bedGraph file takes a few MB, a bigWig its index (about
+    130 MB for one with a value for every base of the human genome), and a
+    BED or tab-delimited file, whose records may come in any order, up to
+    about 300 MB. No copy of the file is made on disk, with two exceptions, which
+    are written to the directory that Python's ``tempfile`` module uses (the
+    environment variable ``TMPDIR``, or ``/tmp``) and removed when the call
+    ends: a compressed bigWig is unzipped there, and a BED or tab-delimited
+    file of more than 2 million records is sorted there, which takes 24 bytes
+    per record.
 
     Parameters
     ----------
@@ -3535,41 +3751,50 @@ def gtrack_import(
         raise ValueError(
             f"func={func!r} requires a positive binsize; the sparse import path has no per-bin reduction"
         )
+    defval = float(defval)
+    cpp_func = _dense_func(func)
 
-    bed_warning = None
-    clip_warning = None
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # As in misha, a .gz / .zip file is unzipped first and its format found on the
-        # plain copy, so a compressed bigWig reads like any other. The records on chromosomes
-        # the database does not have are dropped, and reported once the track is created.
-        lower = file_path.lower()
-        src = _unzip_import_file(file_path, tmpdir) if lower.endswith((".gz", ".zip")) else file_path
-        if lower.endswith((".bed", ".bed.gz", ".bed.zip")):
-            parsed, unknown, n_matched = _known_chroms_records(_parse_bed(src), file_path)
-            parsed, bed_warning = _bed_fit_chroms(parsed, file_path)
-        elif _pymisha.pm_is_bigwig(src):
-            parsed, unknown, n_matched, clip_warning = _parse_bigwig(src, file_path)
-        else:
-            parsed, unknown, n_matched, clip_warning = _read_wig_or_tabular(src, file_path)
+    def create(fmt: str, source: Any) -> Any:
+        _apply_create_parallel_writers_from_config()
+        return _pymisha.pm_import_track(track, fmt, source, _import_text(file_path), max(binsize, 0), defval, cpp_func,
+                                        tempfile.gettempdir())
 
-    # r_import: misha's import arithmetic, and a file without records makes an empty track
-    if binsize > 0:
-        # func validation (allowed values) is delegated to _create_dense.
-        _create_dense(track, description, parsed[["chrom", "start", "end"]], parsed["value"], binsize, defval,
-                      func=func, r_import=True)
+    # The records are read and written a block at a time. As in misha, those on chromosomes the
+    # database does not have are dropped, and reported once the track is created.
+    lower = file_path.lower()
+    zipped = _is_zipped_import(file_path)
+    if lower.endswith((".bed", ".bed.gz", ".bed.zip")):
+        found = _import_frames(track, _bed_frames, file_path, create, bed=True)
+        unknown, n_matched, warning = found.unknown, found.n_matched, found.warning
+    elif zipped and _unzipped_is_bigwig(file_path):
+        with tempfile.TemporaryDirectory() as tmpdir:   # a bigWig is not read from its start to its end
+            unknown, n_matched, warning = _import_wig_or_bigwig(track, file_path, create,
+                                                                bigwig=_unzip_import_file(file_path, tmpdir))
+    elif not zipped and _pymisha.pm_is_bigwig(file_path):
+        unknown, n_matched, warning = _import_wig_or_bigwig(track, file_path, create, bigwig=file_path)
     else:
-        _create_sparse(track, description, parsed[["chrom", "start", "end"]], parsed["value"], r_import=True)
-    if clip_warning is not None:
-        warnings.warn(clip_warning, stacklevel=user_stacklevel())
-    _report_unknown_chroms(unknown, n_matched, file_path)
-    if bed_warning is not None:
-        warnings.warn(bed_warning, stacklevel=user_stacklevel())
+        # read as R misha's gtrackimportwig reads it, whatever its name: as WIG / bedGraph, or, if
+        # it is not one, as a tab-delimited file with a header
+        try:
+            unknown, n_matched, warning = _import_wig_or_bigwig(track, file_path, create)
+        except _NotWig as wig_error:
+            try:
+                found = _import_frames(track, _tabular_frames, file_path, create)
+            except _NotTabular as exc:
+                raise ValueError(f"Unrecognized format of file {file_path}.\nWIG parser error: {wig_error}\n"
+                                 f"CSV parser error: {exc}") from None
+            unknown, n_matched, warning = found.unknown, found.n_matched, found.warning
 
     func_suffix = "" if func == "weighted.mean" else f', func="{func}"'
     created_by = (
         f'gtrack.import("{track}", description, "{file_path}", '
-        f"{binsize}, {float(defval):g}, attrs{func_suffix})"
+        f"{binsize}, {defval:g}, attrs{func_suffix})"
     )
+    _publish_created_track(track, description, created_by,
+                           {"type": "dense", "binsize": str(binsize)} if binsize > 0 else None)
+    if warning is not None:
+        warnings.warn(warning, stacklevel=user_stacklevel())
+    _report_unknown_chroms(unknown, n_matched, file_path)
     _set_created_attrs(track, description, created_by, attrs=attrs)
 
 
@@ -3587,7 +3812,10 @@ def _download_ftp_matches(path_pattern: str, tmpdir: str) -> list[str]:
             raise ValueError(
                 f"FTP host '{host}' is not in PYMISHA_ALLOWED_FTP_HOSTS allow-list"
             )
-    max_file_bytes = int(os.environ.get("PYMISHA_MAX_FTP_FILE_BYTES", str(512 * 1024 * 1024)))
+    limit = os.environ.get("PYMISHA_MAX_FTP_FILE_BYTES", "").strip() or str(512 * 1024 * 1024)
+    if not limit.isdecimal():
+        raise ValueError(f"PYMISHA_MAX_FTP_FILE_BYTES must be a number of bytes, not {limit!r}")
+    max_file_bytes = int(limit)
     remote_path = parsed.path or "/"
     if "/" not in remote_path.strip("/"):
         remote_dir = "/"
@@ -3614,7 +3842,8 @@ def _download_ftp_matches(path_pattern: str, tmpdir: str) -> list[str]:
                 raise ValueError(f"Could not determine FTP file size for '{remote}'")
             if remote_size > max_file_bytes:
                 raise ValueError(
-                    f"FTP file '{remote}' is too large ({remote_size} bytes > {max_file_bytes})"
+                    f"FTP file '{remote}' is too large ({remote_size} bytes > {max_file_bytes}): set the "
+                    "environment variable PYMISHA_MAX_FTP_FILE_BYTES to a higher limit to download it"
                 )
             local = Path(tmpdir) / os.path.basename(remote)
             with open(local, "wb") as f:
@@ -3653,8 +3882,6 @@ def _import_set_forked(jobs: list[tuple[str, str]], n_workers: int, description:
     """gtrack_import_set's (file, track) *jobs* in *n_workers* forked processes. The database is
     reloaded here once, for all the tracks. The files of a worker that was killed or crashed
     fail, but those whose track it had finished; what it left half-written is removed."""
-    # ponytail: every worker holds one parsed file in memory; lower max_processes (gwith_config)
-    # for files that do not fit n_workers at a time.
     groups = [jobs[i::n_workers] for i in range(n_workers)]
     try:
         results, _dead = _shared._run_forked(
@@ -3703,9 +3930,10 @@ def gtrack_import_set(
 
     With ``CONFIG['multitasking']`` on, the files are imported in up to
     ``CONFIG['max_processes']`` processes, one file at a time each, and give
-    the tracks a one-process import gives. Each process holds the records of
-    its file in memory; for files too large to hold that many at once, lower
-    the number for the call: ``with pm.gwith_config(max_processes=4): ...``.
+    the tracks a one-process import gives. To import fewer files at a time,
+    lower the number for the call:
+    ``with pm.gwith_config(max_processes=4): ...``. The memory and the
+    temporary files of each process are those of :func:`gtrack_import`.
     A file that fails is reported in a warning with its name and the reason,
     and leaves no track.
 
@@ -3716,7 +3944,9 @@ def gtrack_import_set(
         every imported track.
     path : str
         Local file glob pattern (e.g., ``"/data/*.wig"``) or FTP URL
-        (e.g., ``"ftp://host/path/*.wig.gz"``).
+        (e.g., ``"ftp://host/path/*.wig.gz"``). An FTP file of more than
+        512 MiB is refused; the environment variable
+        ``PYMISHA_MAX_FTP_FILE_BYTES`` sets another limit, in bytes.
     binsize : int
         Bin size for Dense tracks. If 0, Sparse tracks are created.
     track_prefix : str or None, optional
@@ -3837,7 +4067,7 @@ _PARQUET_COMPRESSED = (".gz", ".bz2", ".xz", ".lzma", ".zip")
 
 
 def _open_binary_auto(path: str) -> Any:
-    """*path* as a binary stream, decompressed as :func:`_open_text_auto` decompresses it."""
+    """*path* as a binary stream, decompressed by its suffix."""
     lower = path.lower()
     if lower.endswith(".gz"):
         return gzip.open(path, "rb")
@@ -4295,7 +4525,7 @@ def gtrack_mv(src: str, dest: str) -> None:
     if src == dest:
         raise ValueError("Source and destination track names are the same")
     if not _track_exists(src):
-        raise ValueError(f"Track '{src}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{src}' does not exist", src))
     if _track_exists(dest):
         raise ValueError(f"Track '{dest}' already exists")
     # (as track creation: a track and an interval set of one name make the database unloadable)
@@ -4393,13 +4623,18 @@ def _copy_track_dir(src_dir: Path, dest_dir: Path) -> None:
     with _shared._with_umask():
         dest_dir.mkdir(exist_ok=True)
     for entry in src_dir.iterdir():
+        if _is_writer_file(entry.name):
+            continue
         target = dest_dir / entry.name
         if entry.is_dir():
-            shutil.copytree(entry, target, copy_function=shutil.copy2)
+            shutil.copytree(entry, target, copy_function=shutil.copy2,
+                            ignore=lambda _, names: list(filter(_is_writer_file, names)))
         else:
             shutil.copy2(entry, target)
     for root, _, names in os.walk(src_dir):
         for name in names:
+            if _is_writer_file(name):
+                continue
             rel = os.path.relpath(os.path.join(root, name), src_dir)
             dest = dest_dir / rel
             if not dest.exists() or dest.stat().st_size != os.path.getsize(os.path.join(root, name)):
@@ -4554,7 +4789,7 @@ def _gtrack_copy_one(
 
     dest_db: Path = dest_info["db"]
     if not _track_exists(srcname):
-        raise ValueError(f"Track '{srcname}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{srcname}' does not exist", srcname))
 
     src_db_raw = gtrack_dataset(srcname)
     src_db = Path(src_db_raw) if src_db_raw else Path(_shared._GROOT or "")
@@ -4651,7 +4886,8 @@ def _gtrack_copy_one(
             src_files = list(listed["chrom"]) + list(listed["file"])
             # a computed track's pair files, or none named by a chromosome: its files
             if track_type == "computed" or not src_files:
-                src_files = [f for f in os.listdir(src_dir) if f not in _TRACK_INTERNAL_FILES]
+                src_files = [f for f in os.listdir(src_dir)
+                             if f not in _TRACK_INTERNAL_FILES and not _is_writer_file(f)]
         dest_set = set(dest_chroms)
         if src_files and not any(
             f in dest_set or (f[3:] if f.startswith("chr") else f"chr{f}") in dest_set for f in src_files
@@ -4935,8 +5171,9 @@ def gtrack_rm(track: str, force: bool = False, db: str | None = None) -> None:
     Remove a track from disk.
 
     Permanently deletes the track directory and all associated files
-    (per-chromosome data, attributes, variables). Empty parent
-    directories are cleaned up automatically.
+    (per-chromosome data, attributes, variables). The directories of its
+    namespace are left in place, also when it was the last track in them;
+    remove one with :func:`gdir_rm`.
 
     Parameters
     ----------
@@ -4982,7 +5219,7 @@ def gtrack_rm(track: str, force: bool = False, db: str | None = None) -> None:
         if not path:
             if force:
                 return
-            raise ValueError(f"Track '{track}' does not exist")
+            raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
         db_root = gtrack_dataset(track)
         track_dir = Path(path)
     else:
@@ -5378,7 +5615,7 @@ def gtrack_path(track: str) -> str:
     _checkroot()
     path: str | None = _pymisha.pm_track_path(track)
     if path is None:
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
     return path
 
 
@@ -5421,8 +5658,8 @@ def _prefetch_ranges(track: str, scope: Any, chrom_names: list[str]) -> list[tup
     *scope* only the bins of its intervals, rounded out to _PREFETCH_CHUNK. chrom_names: the
     session's chromosomes by id, by which an indexed track is keyed."""
     if not _track_exists(track):
-        raise ValueError(f"Track {track} does not exist")
-    info = _track_core_info(track)
+        raise ValueError(_shared._with_unlisted_hint(f"Track {track} does not exist", track))
+    info = _track_core_info(track, brief=True)
     track_dir = _pymisha.pm_track_path(track)
     is_2d = int(info.get("dimensions") or 1) == 2
     bin_size = int(info.get("bin_size") or 0) if info.get("type") == "dense" else 0
@@ -5570,8 +5807,6 @@ def gtrack_prefetch(tracks: str | list[str], intervals: Intervals | str | None =
     >>> pm.gtrack_prefetch("dense_track", pm.gintervals("1", 0, 10000), progress=False) > 0
     True
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     from .intervals import gintervals_all
 
     _checkroot()
@@ -5586,9 +5821,24 @@ def gtrack_prefetch(tracks: str | list[str], intervals: Intervals | str | None =
     tasks = _prefetch_tasks(ranges)
     if not tasks:
         return 0
+    total = sum(n for _, _, n in tasks)
+    with _shared._progress_context(progress, total=total, desc="gtrack_prefetch") as cb:
+        return _prefetch_read(tasks, int(threads),
+                              None if not cb else lambda done: cb(done, total, int(100 * done / total)))
+
+
+def _prefetch_read(tasks: list[tuple[str, int, int]], threads: int,
+                   on_read: Callable[[int], Any] | None = None, stop: Callable[[], bool] | None = None) -> int:
+    """Reads the (file, offset, length) *tasks* with *threads* threads, each into a buffer of
+    _PREFETCH_BUF bytes, and returns the bytes read. *on_read* is called with the bytes read so
+    far after each task; a task that starts once *stop* returns True reads nothing."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     local = threading.local()
 
     def read(task: tuple[str, int, int]) -> int:
+        if stop is not None and stop():
+            return 0
         buf = getattr(local, "buf", None)
         if buf is None:
             buf = local.buf = memoryview(bytearray(_PREFETCH_BUF))
@@ -5603,15 +5853,13 @@ def gtrack_prefetch(tracks: str | list[str], intervals: Intervals | str | None =
                 done += n
         return done
 
-    total = sum(n for _, _, n in tasks)
     done = 0
-    pool = ThreadPoolExecutor(min(int(threads), len(tasks)))
+    pool = ThreadPoolExecutor(min(threads, len(tasks)))
     try:
-        with _shared._progress_context(progress, total=total, desc="gtrack_prefetch") as cb:
-            for fut in as_completed([pool.submit(read, t) for t in tasks]):
-                done += fut.result()
-                if cb:
-                    cb(done, total, int(100 * done / total))
+        for fut in as_completed([pool.submit(read, t) for t in tasks]):
+            done += fut.result()
+            if on_read:
+                on_read(done)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
     return done
@@ -5659,7 +5907,7 @@ def gtrack_attr_get(track: str, attr: str) -> str:
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
     attrs = _load_track_attributes(track)
     return attrs.get(attr, "")
@@ -5702,7 +5950,7 @@ def gtrack_convert_to_indexed(track: str, remove_old: bool = False) -> None:
 
     # If this is a 2D track, dispatch to gtrack_2d_convert_to_indexed
     if _track_exists(track):
-        info = gtrack_info(track)
+        info = _track_core_info(track, brief=True)
         track_type = info.get("type")
         if track_type in ("rectangles", "points"):
             return gtrack_2d_convert_to_indexed(
@@ -5725,7 +5973,7 @@ def _index_created_track(track: str, remove_old: bool) -> None:
     in: R misha writes it indexed directly, in the session's chrom ids, without
     gtrack.convert_to_indexed's check of the database it is in. A 2D one is converted as
     gtrack_convert_to_indexed converts it."""
-    if gtrack_info(track).get("type") in ("rectangles", "points"):
+    if _track_core_info(track, brief=True).get("type") in ("rectangles", "points"):
         gtrack_2d_convert_to_indexed(track, remove_old=remove_old, force=False)
         return
     track_dir = _pymisha.pm_track_path(track)
@@ -5835,9 +6083,9 @@ def gtrack_2d_convert_to_indexed(track: str, remove_old: bool = True, force: boo
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
-    info = gtrack_info(track)
+    info = _track_core_info(track, brief=True)
     track_type = info.get("type")
     if track_type not in ("rectangles", "points"):
         raise ValueError(
@@ -5888,7 +6136,10 @@ def gtrack_attr_set(track: str, attr: str, value: str) -> None:
     Raises
     ------
     ValueError
-        If track does not exist or the attribute is read-only.
+        If the track does not exist, or the attribute is read-only and *value* is
+        not the one it has.
+    BlockingIOError
+        If another process keeps the lock of the attributes for 60 seconds.
 
     See Also
     --------
@@ -5915,37 +6166,39 @@ def gtrack_attr_set(track: str, attr: str, value: str) -> None:
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
     from .db_attrs import gdb_get_readonly_attrs
     readonly_attrs = set(gdb_get_readonly_attrs() or [])
     if attr in readonly_attrs:
-        raise ValueError(f"Attribute '{attr}' is read-only")
+        if _load_track_attributes(track).get(attr, "") != str(value):
+            raise ValueError(f"Attribute '{attr}' is read-only")
+        return
 
-    # Load existing attributes
-    attrs = _load_track_attributes(track)
+    _shared._check_attribute_text(attr, str(value))
 
-    # Set or remove attribute
-    if value == "":
-        if attr in attrs:
-            del attrs[attr]
-    else:
-        attrs[attr] = str(value)
-
-    # Save back
-    _save_track_attributes(track, attrs)
+    with _changed_track_attributes(track) as attrs:
+        if value == "":
+            attrs.pop(attr, None)
+        else:
+            attrs[attr] = str(value)
 
 
 def gtrack_attr_import(table: pd.DataFrame, remove_others: bool = False) -> None:
     """
     Bulk import track attributes from a DataFrame.
 
+    The whole table is checked before any track is changed.
+
     Parameters
     ----------
     table : DataFrame
         DataFrame with track names as index and attribute names as columns.
-        Values are converted to strings. Empty string values are skipped
-        (attribute not set for that track).
+        Values are converted to strings. An empty string removes the
+        attribute from the track; a missing value (NaN, None) leaves it as
+        it is. A column of a read-only attribute is accepted if it holds the
+        values the tracks have, so a table of :func:`gtrack_attr_export` can
+        be imported.
     remove_others : bool, default False
         If True, remove all non-readonly attributes not present in the table
         for tracks listed in the table.
@@ -5957,8 +6210,11 @@ def gtrack_attr_import(table: pd.DataFrame, remove_others: bool = False) -> None
     Raises
     ------
     ValueError
-        If table is empty, any track in the index does not exist, or
-        any attribute is read-only.
+        If table is empty, any track in the index does not exist, the
+        table changes a read-only attribute, or the attributes file of a
+        track is damaged (cut off, for example).
+    BlockingIOError
+        If another process keeps the lock of the attributes for 60 seconds.
 
     See Also
     --------
@@ -6005,34 +6261,40 @@ def gtrack_attr_import(table: pd.DataFrame, remove_others: bool = False) -> None
     # Validate all tracks exist
     for track in tracks:
         if not _track_exists(track):
-            raise ValueError(f"Track '{track}' does not exist")
+            raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
     from .db_attrs import gdb_get_readonly_attrs
     readonly_attrs = set(gdb_get_readonly_attrs() or [])
-    for attr in attrs:
-        if attr in readonly_attrs:
-            raise ValueError(f"Attribute '{attr}' is read-only")
 
     # Convert all values to strings; note the missing cells first, since how
     # astype(str) spells them ("nan", "None", NaN) depends on the pandas version
     missing = table.isna()
     table = table.astype(str)
 
+    # every row is checked before any is written
+    changes = {track: {attr: table.at[track, attr] for attr in attrs
+                       if not missing.at[track, attr]} for track in tracks}
     for track in tracks:
-        existing_attrs = _load_track_attributes(track)
+        existing = _load_track_attributes(track)
+        for attr, val in list(changes[track].items()):
+            _shared._check_attribute_text(attr, val)
+            if attr in readonly_attrs:
+                if val != existing.get(attr, ""):
+                    raise ValueError(f"Attribute '{attr}' is read-only: the table changes it for track '{track}'")
+                del changes[track][attr]
+        _check_attributes_writable(track)
 
-        if remove_others:
-            # Remove attrs not in table columns, but keep readonly attributes.
-            new_attrs = {k: v for k, v in existing_attrs.items() if k in readonly_attrs}
-        else:
-            new_attrs = dict(existing_attrs)
-
-        for attr in attrs:
-            val = table.at[track, attr]
-            if not missing.at[track, attr] and val != "":
-                new_attrs[attr] = val
-
-        _save_track_attributes(track, new_attrs)
+    for track in tracks:
+        with _changed_track_attributes(track) as track_attrs:
+            if remove_others:
+                # Remove attrs not in table columns, but keep readonly attributes.
+                for attr in [a for a in track_attrs if a not in readonly_attrs]:
+                    del track_attrs[attr]
+            for attr, val in changes[track].items():
+                if val == "":
+                    track_attrs.pop(attr, None)
+                else:
+                    track_attrs[attr] = val
 
 
 def gtrack_attr_export(tracks: str | list[str] | None = None,
@@ -6092,7 +6354,7 @@ def gtrack_attr_export(tracks: str | list[str] | None = None,
         # Validate tracks exist
         for track in tracks:
             if not _track_exists(track):
-                raise ValueError(f"Track {track} does not exist")
+                raise ValueError(_shared._with_unlisted_hint(f"Track {track} does not exist", track))
 
     # Collect all attributes
     all_attrs: dict[str, dict[str, str]] = {}  # track -> {attr: value}
@@ -6131,7 +6393,7 @@ def _track_var_dir(track_name: str) -> str:
     """Return the path to the vars/ directory for a track, creating it if needed."""
     track_path = _pymisha.pm_track_path(track_name)
     if not track_path:
-        raise ValueError(f"Track '{track_name}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track_name}' does not exist", track_name))
     return os.path.join(track_path, "vars")
 
 
@@ -6150,7 +6412,8 @@ def gtrack_var_ls(track: str, pattern: str = "", ignore_case: bool = False, perl
         If True, pattern matching is case-insensitive.
     perl : bool, default False
         Accepted as in R: the pattern is a Python regular expression either
-        way, a dialect close to R's ``perl = TRUE``.
+        way, a dialect close to R's ``perl = TRUE``; POSIX classes such as
+        ``[[:digit:]]`` stand for their ASCII characters.
     fixed : bool, default False
         If True, the pattern is a string searched for as it is, not a
         regular expression; *ignore_case* and *perl* are then ignored with
@@ -6189,13 +6452,14 @@ def gtrack_var_ls(track: str, pattern: str = "", ignore_case: bool = False, perl
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
     var_dir = _track_var_dir(track)
     if not os.path.isdir(var_dir):
         return []
 
-    files = os.listdir(var_dir)
+    # (the temporary files of _replaced_file aside)
+    files = [f for f in os.listdir(var_dir) if not _STAGING_NAME.fullmatch(f)]
     if not files:
         return []
 
@@ -6240,32 +6504,38 @@ def gtrack_var_get(track: str, var: str) -> Any:
     gtrack_var_ls : List variables for a track.
     gtrack_var_rm : Delete a variable.
     """
-    import pickle
-
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
     _validate_track_var_name(var)
 
     var_dir = _track_var_dir(track)
     filepath = os.path.join(var_dir, var)
 
-    if not os.path.exists(filepath):
+    if _stat_file(filepath) is None:
         raise ValueError(
             f"Variable '{var}' does not exist for track '{track}'"
         )
+    # read again if another host replaces it meanwhile
+    return _retry_stale(_read_track_var, track, var, filepath)
+
+
+def _read_track_var(track: str, var: str, filepath: str) -> Any:
+    """The value in the file of a track variable (gtrack_var_get)."""
+    import pickle
+
+    from ._r_serialize import looks_like_rds
 
     with open(filepath, "rb") as f:
-        header = f.read(2)
+        head = f.read(6)
+        header = head[:2]
         f.seek(0)
 
-        # Detect R serialization formats. R serialize v2 ASCII starts
-        # with b'A\n', XDR binary with b'X\n', v3 with b'B\n', and
-        # gzip-compressed RDS with the gzip magic number b'\x1f\x8b'.
-        # PyMisha reads XDR-binary and gzipped XDR natively; the ASCII
-        # variants are uncommon and not supported.
-        if header in (b"X\n", b"\x1f\x8b"):
+        # R's serialization starts with b'X\n' (XDR binary, what R misha writes), b'A\n'
+        # (ASCII) or b'B\n' (native binary), and saveRDS() may compress it (gzip, bzip2,
+        # xz). The ASCII and native binary forms are uncommon and not read.
+        if header not in (b"A\n", b"B\n") and looks_like_rds(head):
             from ._r_serialize import read as _r_read
             try:
                 return _r_read(filepath)
@@ -6278,10 +6548,10 @@ def gtrack_var_get(track: str, var: str) -> Any:
 
         if header in (b"A\n", b"B\n"):
             raise ValueError(
-                f"Track variable '{var}' on track '{track}' is in R's ASCII "
-                f"serialize format, which pymisha does not read. Re-serialize "
-                f"in R with `serialize(value, con, ascii=FALSE)` (or use "
-                f"`saveRDS`) and try again."
+                f"Track variable '{var}' on track '{track}' is in R's "
+                f"{'ASCII' if header[:1] == b'A' else 'native binary (or ASCII)'} "
+                f"serialize format, which pymisha does not read. Write it "
+                f"in R with `gtrack.var.set` (or `saveRDS`) and try again."
             )
 
         try:
@@ -6293,6 +6563,44 @@ def gtrack_var_get(track: str, var: str) -> Any:
         f"Cannot read variable '{var}' for track '{track}': "
         f"unknown or unsafe format"
     )
+
+
+def _var_as_r(value: Any) -> Any:
+    """What gtrack_var_set writes as R misha writes a variable, for *value*: a DataFrame, and the
+    values of R's vectors that gtrack_var_get gives back as they were. None for a value to pickle.
+    A DataFrame that R's format cannot hold is a TypeError."""
+    if type(value) is np.ndarray:
+        ok = value.ndim == 1 and (value.dtype in (np.float64, np.bool_) or (
+            value.dtype == np.int32 and not (value == np.iinfo(np.int32).min).any()))   # R's NA
+        return value if ok else None
+    if type(value) is list:
+        return value if value and all(type(x) is str and "\0" not in x for x in value) else None
+    if not isinstance(value, pd.DataFrame):
+        return None
+    if not value.index.equals(pd.RangeIndex(len(value))):
+        raise TypeError("a DataFrame with an index cannot be stored: use reset_index()")
+    if not all(isinstance(c, str) for c in value.columns) or value.columns.has_duplicates:
+        raise TypeError("the column names of a DataFrame to store must be different strings")
+    columns: dict[str, np.ndarray] = {}
+    for name, col in value.items():
+        dt = col.dtype
+        missing = col.isna().to_numpy()
+        if pd.api.types.is_float_dtype(dt):
+            columns[str(name)] = col.to_numpy(dtype=np.float64, na_value=np.nan)
+            continue
+        if pd.api.types.is_bool_dtype(dt) and not missing.any():
+            columns[str(name)] = col.to_numpy(dtype=np.bool_)
+            continue
+        if pd.api.types.is_integer_dtype(dt) and not missing.any() and col.between(-2**53, 2**53).all():
+            columns[str(name)] = col.to_numpy(dtype=np.int64)
+            continue
+        text = col.to_numpy(dtype=object, copy=True)
+        text[missing] = None
+        if not all(x is None or type(x) is str and "\0" not in x for x in text):
+            raise TypeError(f"column {name!r} ({dt}) cannot be stored: a column is of floating-point numbers, of "
+                            "integers (to 2**53) or booleans without missing values, or of strings")
+        columns[str(name)] = text
+    return pd.DataFrame(columns, index=value.index)
 
 
 @_shared._with_umask()   # database writes carry misha's permissions
@@ -6307,7 +6615,12 @@ def gtrack_var_set(track: str, var: str, value: Any) -> None:
     var : str
         Variable name.
     value : object
-        Value to store. Can be any pickle-able Python object.
+        Value to store: a DataFrame, or numbers, strings, bytes, None, numpy
+        arrays and numbers, and lists, tuples, sets and dicts of these. A
+        DataFrame has no index of its own (see ``DataFrame.reset_index``)
+        and columns of numbers, booleans or strings. Categories are stored
+        as strings, and whole numbers come back as int32, or as float64 when
+        one of them needs more bits.
 
     Returns
     -------
@@ -6317,12 +6630,20 @@ def gtrack_var_set(track: str, var: str, value: Any) -> None:
     ------
     ValueError
         If the track does not exist.
+    TypeError
+        If *value* is, or holds, an object of another type.
 
     See Also
     --------
     gtrack_var_get : Read a variable's value.
     gtrack_var_ls : List variables for a track.
     gtrack_var_rm : Delete a variable.
+
+    Notes
+    -----
+    R misha's ``gtrack.var.get`` reads a DataFrame, a one-dimensional array
+    of float64, int32 or bool, and a list of strings. Any other value is
+    stored as a Python pickle, which R does not read.
 
     Examples
     --------
@@ -6335,13 +6656,20 @@ def gtrack_var_set(track: str, var: str, value: Any) -> None:
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
     _validate_track_var_name(var)
+    r_value = _var_as_r(value)
 
     var_dir = _track_var_dir(track)
     os.makedirs(var_dir, exist_ok=True)
 
     filepath = os.path.join(var_dir, var)
+    if r_value is not None:
+        from ._r_serialize import write as _r_write
+
+        with _replaced_file(filepath) as tmp:
+            _r_write(tmp, r_value)
+        return
     try:
         payload = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception as exc:
@@ -6352,7 +6680,7 @@ def gtrack_var_set(track: str, var: str, value: Any) -> None:
         raise TypeError(
             "value contains unsupported objects for secure track-variable serialization"
         ) from exc
-    with _shared._write_file(filepath) as f:
+    with _replaced_file(filepath) as tmp, open(tmp, "wb") as f:
         f.write(payload)
 
 
@@ -6391,7 +6719,7 @@ def gtrack_var_rm(track: str, var: str) -> None:
     _checkroot()
 
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
     _validate_track_var_name(var)
 
     var_dir = _track_var_dir(track)
@@ -6410,10 +6738,9 @@ def _normalize_2d_intervals(intervals: pd.DataFrame) -> tuple[pd.DataFrame, pd.D
     """
     Validate and normalize a 2D intervals DataFrame.
 
-    Returns a copy with columns: chrom1, start1, end1, chrom2, start2, end2,
-    and ``_row``, the input row of each interval. Chromosome names are
-    normalized via pm_normalize_chroms; intervals on a chromosome the database
-    does not have are dropped.
+    Returns a copy with columns: chrom1, start1, end1, chrom2, start2, end2.
+    Chromosome names are normalized via pm_normalize_chroms; a chromosome the
+    database does not have is an error, as in R's gtrack.2d.create.
     """
     if not isinstance(intervals, pd.DataFrame):
         raise ValueError("intervals must be a DataFrame")
@@ -6422,7 +6749,6 @@ def _normalize_2d_intervals(intervals: pd.DataFrame) -> tuple[pd.DataFrame, pd.D
         raise ValueError(f"intervals must contain columns: {', '.join(sorted(required))}")
 
     out = intervals[["chrom1", "start1", "end1", "chrom2", "start2", "end2"]].copy()
-    out["_row"] = np.arange(len(out))
     out["chrom1"] = _shared._chrom_names(out["chrom1"], "chrom1").astype(str)
     out["chrom2"] = _shared._chrom_names(out["chrom2"], "chrom2").astype(str)
     for col in ("start1", "end1", "start2", "end2"):
@@ -6431,23 +6757,14 @@ def _normalize_2d_intervals(intervals: pd.DataFrame) -> tuple[pd.DataFrame, pd.D
     # Normalize chromosome names
     all_chroms = list(set(out["chrom1"].tolist() + out["chrom2"].tolist()))
     try:
-        norm = _pymisha.pm_normalize_chroms(all_chroms)
-        cmap = dict(zip(all_chroms, norm, strict=False))
-    except _pymisha.error:
-        # Falling back to the identity map can drop every row as "unknown
-        # chromosome", so this one is worth a warning rather than a debug line.
-        _logger.warning("chromosome normalization failed; using the names as given", exc_info=True)
-        cmap = {c: c for c in all_chroms}
+        cmap = dict(zip(all_chroms, _pymisha.pm_normalize_chroms(all_chroms), strict=True))
+    except _pymisha.error as exc:
+        raise ValueError(str(exc)) from exc
     out["chrom1"] = out["chrom1"].map(cmap)
     out["chrom2"] = out["chrom2"].map(cmap)
 
-    # Filter to known chroms
     from .intervals import gintervals_all
-    chrom_sizes_df = gintervals_all()
-    known = set(chrom_sizes_df["chrom"].astype(str).tolist())
-    mask = out["chrom1"].isin(known) & out["chrom2"].isin(known)
-    out = out[mask].reset_index(drop=True)
-    return out, chrom_sizes_df
+    return out, gintervals_all()
 
 
 def _chrom_ids_2d(intervals: pd.DataFrame, chrom_sizes_df: pd.DataFrame) -> tuple[Any, Any, list[str], list[int]]:
@@ -6485,7 +6802,8 @@ def gtrack_2d_create(track: str, description: str, intervals: pd.DataFrame, valu
     ------
     ValueError
         If the track already exists, values length does not match
-        intervals, no valid intervals remain after normalization, or
+        intervals, there are no intervals, an interval is on a chromosome
+        the database does not have (no track is created then), or
         overlapping intervals are detected within the same chromosome pair.
 
     See Also
@@ -6539,9 +6857,9 @@ def gtrack_2d_create(track: str, description: str, intervals: pd.DataFrame, valu
         )
     intervals_df, chrom_sizes_df = _normalize_2d_intervals(intervals)
     if len(intervals_df) == 0:
-        raise ValueError("No valid intervals after normalization")
+        raise ValueError("No intervals: a 2D track needs at least one")
     # R reads each value into a float, as the track stores it
-    values_f32 = values_arr[intervals_df["_row"].to_numpy()].astype(np.float32)
+    values_f32 = values_arr.astype(np.float32)
 
     # Overlapping intervals are refused, pair by pair
     for _, group in intervals_df.groupby(["chrom1", "chrom2"], sort=False):
@@ -6710,6 +7028,14 @@ def gtrack_2d_import(track: str, description: str, file: str | list[str]) -> Non
         raise
 
 
+def _skipped_pairs(res: dict[str, Any], min_mapq: int) -> str:
+    """The read pairs that an import of .pairs files with a fends file skipped, by the first reason that applies."""
+    return (f"{res['num_duplicates']} marked as duplicates (pair_type DD), "
+            + (f"{res['num_low_mapq']} with a MAPQ below {min_mapq}, " if min_mapq else "")
+            + f"{res['num_unassigned']} with a read that has no fragment end within 5,000 bp, "
+            f"{res['num_same_fragment']} with both reads in one fragment")
+
+
 @_shared._with_umask()   # database writes carry misha's permissions
 def gtrack_2d_import_contacts(
     track: str,
@@ -6733,12 +7059,14 @@ def gtrack_2d_import_contacts(
         in "intervals-value" tab-separated format (header: chrom1, start1,
         end1, chrom2, start2, end2, then the value column) or a ``.pairs``
         file of the 4DN pairs format, plain, gzipped or bgzipped (see
-        Notes). Otherwise they must be in "fends-value" format (columns:
-        fend1, fend2, count).
+        Notes). Otherwise they must be either all in "fends-value" format
+        (columns: fend1, fend2, count) or all ``.pairs`` files, whose read
+        pairs are assigned to fragment ends (see Notes).
     fends : str or None
-        Path to a fragment-ends file with columns: fend, chr, coord.
+        Path to a fragment-ends file with columns: fend, chr, coord, such as
+        the ``.fends`` file that :func:`gdb_install_redb` writes.
     allow_duplicates : bool, default True
-        If True, duplicate contacts (same midpoint pair) are summed.
+        If True, duplicate contacts (same midpoint or fragment-end pair) are summed.
         If False, duplicates raise ``ValueError``.
     min_mapq : int, default 0
         Minimal mapping quality of an imported read pair of a ``.pairs``
@@ -6772,11 +7100,15 @@ def gtrack_2d_import_contacts(
       line they are columns 2 - 5, the positions the specification
       reserves for them. Each line is one contact of value 1 at
       (pos1 - 1, pos2 - 1): ``pos`` is 1-based (the 5' end of the read in
-      the files of pairtools), so the strand columns are not read, and the
-      track is the one that importing the same lines as 1 bp intervals
-      ``[pos - 1, pos)`` of value 1 in "intervals-value" format gives. A
+      the files of pairtools), so without *fends* the strand columns are not
+      read, and the track is the one that importing the same lines as 1 bp
+      intervals ``[pos - 1, pos)`` of value 1 in "intervals-value" format
+      gives. A
       line with ``!`` as a chromosome (an unmapped read, as pairtools
-      writes it) is skipped. A
+      writes it) is skipped. If the ``#columns`` line names a ``pair_type``
+      column, the lines whose ``pair_type`` is exactly ``DD`` (the
+      duplicates that ``pairtools dedup --mark-dups`` keeps in the file) are
+      skipped and a log message gives their number. A
       chromosome whose size in a ``#chromsize`` line differs from the
       database's is reported with a warning. A plain or bgzipped ``.pairs``
       file is read in parts of about 32 MB, so that one file is read by
@@ -6784,6 +7116,41 @@ def gtrack_2d_import_contacts(
       process. A bgzipped file must end with the BGZF end-of-file block, and
       every block is checked against its CRC32, so that a truncated file is
       an error.
+    * With *fends*, each read pair of a ``.pairs`` file is one contact of
+      value 1 between two fragment ends, by the rule of the script
+      ``sampair2adj.pl`` of the schic2 pipeline (map3c):
+
+      - Fends 2f and 2f + 1 are the first and the last base of restriction
+        fragment f, which covers [start, end). A fend without the other end
+        of its fragment, and overlapping fragments, are an error.
+      - The read is looked up by a base 20 bp into it: x = pos + 20 on the
+        ``+`` strand and x = pos - 19 on the ``-`` strand. It belongs to the
+        fragment with the nearest end, in bins of 10 bp: the ends of a
+        fragment are the bins of start + 10 and of end - 10, and of two ends
+        at the same distance from the bin of x the one at the higher
+        coordinate is taken. A read near a site can therefore be assigned to
+        the fragment on the other side of it, and a read just past the last
+        site of a chromosome, where no fragment is listed, to the last
+        fragment.
+      - Fragments shorter than 15 bp get no reads.
+      - A read 500 bins (5,000 bp) or more from the nearest fragment end has
+        no fragment, and its pair is skipped.
+      - The contact is placed at the end the read points to: the last base of
+        the fragment (fend 2f + 1) on the ``+`` strand, its first base (fend
+        2f) on the ``-`` strand.
+      - A pair whose reads are both in one fragment (a self-ligation or an
+        undigested fragment) is skipped, whatever its strands. Pairs of
+        neighbouring fragments are kept, and there is no filter by distance.
+
+      The strands are read from the ``strand1`` and ``strand2`` columns
+      (columns 6 and 7 without a ``#columns`` line), which the file must
+      have. *min_mapq* and ``pair_type`` ``DD`` work as without *fends*. A
+      log message gives the number of contacts and of skipped lines. The
+      track is the one ``sampair2adj.pl`` gives for the same reads, with three
+      differences. The script removes read pairs with equal positions: run
+      ``pairtools dedup`` first. Its default minimal MAPQ is 38. And it
+      misplaces the 5' end of reads with soft clips or with insertions and
+      deletions, which the positions of a ``.pairs`` file do not.
     * Each chromosome pair is written as R misha writes it - the contacts
       summed and inserted in R's order, a pair of at least
       4 x ``CONFIG['max_data_size']`` records in parts (R's gmax.data.size;
@@ -6811,13 +7178,16 @@ def gtrack_2d_import_contacts(
     ValueError
         If the track already exists, no contact files are provided, a file is
         malformed, no contact is left to import, duplicates are found when
-        *allow_duplicates* is False, or *min_mapq* is above 0 and a file is not
-        a ``.pairs`` file with ``mapq1`` and ``mapq2`` columns.
+        *allow_duplicates* is False, *min_mapq* is above 0 and a file is not
+        a ``.pairs`` file with ``mapq1`` and ``mapq2`` columns, or *fends* is
+        given with a ``.pairs`` file without strand columns or with both
+        ``.pairs`` files and other files.
 
     See Also
     --------
     gtrack_2d_create : Create a 2D track from a DataFrame.
     gtrack_2d_import : Import a 2D track from a tab-delimited file.
+    gdb_install_redb : Write the restriction fragments and fragment ends of an enzyme.
     gtrack_rm : Delete a track.
 
     Examples
@@ -6826,6 +7196,7 @@ def gtrack_2d_import_contacts(
     >>> _ = pm.gdb_init_examples()
     >>> # pm.gtrack_2d_import_contacts("hic", "HiC", ["contacts.tsv"])
     >>> # pm.gtrack_2d_import_contacts("hic", "HiC", "sample.pairs.gz", min_mapq=30)
+    >>> # pm.gtrack_2d_import_contacts("hic", "HiC", "sample.pairs.gz", fends="seq/redb/GATC.fends")
     """
     _checkroot()
     _validate_track_name(track)
@@ -6847,8 +7218,6 @@ def gtrack_2d_import_contacts(
     min_mapq = int(min_mapq)
     if min_mapq < 0:
         raise ValueError("min_mapq cannot be negative")
-    if min_mapq > 0 and fends is not None:
-        raise ValueError("min_mapq filters the contacts of .pairs files, which are read with fends=None")
 
     if fends is not None and not os.path.exists(fends):
         raise ValueError(f"Fends file not found: {fends}")
@@ -6856,8 +7225,7 @@ def gtrack_2d_import_contacts(
         if not os.path.exists(cfile):
             raise ValueError(f"Contacts file not found: {cfile}")
 
-    # the chromosome names of the fends file, if there is one, else those of the contacts
-    srcname = _import_src_name(contacts) if fends is None else str(fends)
+    contacts_name = _import_src_name(contacts)
     max_data_size, max_mem_usage = _import_2d_limits()
     with _atomic_track_create(track) as track_dir:
         track_dir.mkdir(parents=True, exist_ok=True)
@@ -6868,20 +7236,40 @@ def gtrack_2d_import_contacts(
             )
         except _pymisha.error as exc:
             raise ValueError(str(exc)) from exc
+        # .pairs files whose reads are assigned to the fragment ends of the fends file
+        pairs_fends = res["fends_chroms"]
+        # the chromosome names of the fends file if the contacts are pairs of fends, else those of the contacts
+        srcname = contacts_name if fends is None or pairs_fends else str(fends)
         _verify_chroms_matched(res, res["num_matched"], srcname)
+        if pairs_fends:
+            _verify_chroms_matched(pairs_fends, pairs_fends["num_matched"], str(fends))
         if not res["num_pairs"]:
-            if fends is not None:
+            if fends is not None and not pairs_fends:
                 raise ValueError(
-                    f"No contact of {_import_src_name(contacts)} could be placed: none was read, or their fragment "
+                    f"No contact of {contacts_name} could be placed: none was read, or their fragment "
                     f"ends are missing from {srcname} or lie on chromosomes that the genome database does not "
                     "have. A 2D track needs at least one contact.")
+            duplicates = (f" ({res['num_duplicates']} line(s) marked as duplicates, pair_type DD, were skipped)"
+                          if res["num_duplicates"] else "")
+            if res["num_unassigned"] or res["num_same_fragment"]:
+                raise ValueError(f"No read pair of {srcname} joins two restriction fragments of {fends}, so nothing is "
+                                 f"left to import: {_skipped_pairs(res, min_mapq)}. A 2D track needs at least one "
+                                 "contact.")
             if res["num_matched"]:
                 mapq = f" and a MAPQ of at least {min_mapq} on both reads" if min_mapq else ""
                 raise ValueError(f"No contact of {srcname} has both of its chromosomes in the genome database"
-                                 f"{mapq}, so nothing is left to import: a 2D track needs at least one contact")
-            raise ValueError(f"No contacts were read from {srcname}: a 2D track needs at least one")
+                                 f"{mapq}, so nothing is left to import: a 2D track needs at least one contact"
+                                 f"{duplicates}")
+            raise ValueError(f"No contacts were read from {srcname}: a 2D track needs at least one{duplicates}")
     # the chromosomes that got data, not all the names that matched
     _report_unknown_chroms(res, res["num_data_chroms"], srcname)
+    if pairs_fends:
+        _report_unknown_chroms(pairs_fends, res["num_data_chroms"], str(fends))
+        _logger.info("%d read pair(s) of %s were assigned to the fragment ends of %s. Skipped: %s.",
+                     res["num_contacts"], srcname, fends, _skipped_pairs(res, min_mapq))
+    elif res["num_duplicates"]:
+        _logger.info("%d line(s) in %s are marked as duplicates (pair_type DD) and were skipped.",
+                     res["num_duplicates"], srcname)
     for pairs_file, chroms in res["chromsize_mismatches"]:
         warnings.warn(
             f"The #chromsize lines of {pairs_file} give other sizes than the genome database for {chroms}: the "
@@ -6913,6 +7301,152 @@ def gtrack_2d_import_contacts(
 
 
 
+# the regularization of big in the insulation ratio, k_reg of the R copies
+_INSU_K_REG = 10
+
+
+def gtrack_2d_gen_insu_track(
+    track_nm: str | list[str],
+    scale: int,
+    res: int,
+    min_diag_d: int = 1000,
+    *,
+    new_track: str,
+    ignore_below: int = 0,
+    description: str | None = None,
+) -> None:
+    """Create a Dense track of the insulation of 2D contact tracks.
+
+    For each bin ``[s, e)`` of ``res`` bp the insulation is
+    ``log2(ins / (big + 10))``: ``ins`` sums the contacts across the bin,
+    those in ``[s - scale, e) x [s, e + scale)``, and ``big`` the
+    contacts in the square ``[s - scale, e + scale) x [s - scale, e + scale)``
+    around it.
+    Both count only cis contacts ``(x, y)`` with
+    ``min_diag_d < y - x <= 2 * scale``, each by its value; a rectangle of a
+    rectangles track counts by its value times its area in the window, as a
+    ``weighted.sum`` virtual track counts it. A bin is NaN where either sum is
+    0. Low values mark the borders between domains: pass the track to
+    :func:`gtrack_2d_get_insu_borders` or :func:`gtrack_2d_get_insu_doms`.
+
+    The values are those of the ``gtrack.2d.gen_insu_track`` function of the
+    lab's Hi-C code that analysis scripts copy, with the copies' patch for
+    missing values and their sum of several tracks
+    (``gtrack.2d.gen_joint_insu_prof``), except that a bin with no contact
+    across it is NaN where a patched one-track copy writes ``-Inf``. The
+    copies write a Sparse track of the same bins. They read each window sum
+    as a float, so where the values are not whole numbers theirs differ from
+    these in the last digits. The values are those the copies give with R
+    misha up to 5.24; with later versions, whose 2D band ends one base
+    earlier, the copies miss the contacts at ``x = e - 1`` and at ``y = s``.
+
+    Parameters
+    ----------
+    track_nm : str or list of str
+        2D rectangles or points tracks; with several, their contacts are
+        summed.
+    scale : int
+        How far the windows reach on each side of the bin, in bp.
+    res : int
+        Bin size of the new track, in bp.
+    min_diag_d : int, default 1000
+        Contacts with ``y - x <= min_diag_d`` (near the diagonal) are not
+        counted. Less than ``2 * scale``.
+    new_track : str
+        Name of the new track.
+    ignore_below : int, default 0
+        As in the lab's Hi-C code: contacts with ``y - x <= ignore_below``
+        are not counted either, and ``ins`` leaves out the last
+        ``ignore_below`` bases of the bin for ``x`` and its first
+        ``ignore_below`` bases for ``y``: it sums
+        ``[s - scale, e - ignore_below) x [s + ignore_below, e + scale)``.
+        When it is less than ``min_diag_d``, only the second applies. Less
+        than ``2 * scale`` and than ``res - 1``.
+    description : str, optional
+        Description of the new track; by default one that names the tracks
+        and the parameters.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If a track is not a 2D rectangles or points track, a parameter is
+        not a whole number in its range, or ``new_track`` exists or is not a
+        valid name.
+
+    See Also
+    --------
+    gtrack_2d_get_insu_borders : Borders: the bins below a threshold.
+    gtrack_2d_get_insu_doms : Domains: the bins above a threshold.
+    gquantiles : A threshold from the distribution of the values.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gtrack_2d_gen_insu_track("rects_track", 20000, 1000, new_track="rects_insu")
+    >>> thresh = pm.gquantiles("rects_insu", percentiles=0.1).iloc[0]
+    >>> pm.gtrack_2d_get_insu_borders("rects_insu", thresh, iterator=1000)
+      chrom   start     end
+    0  chr1   35000   37000
+    1  chr1   61000   63000
+    2  chr1  473000  474000
+    >>> pm.gtrack_2d_get_insu_doms("rects_insu", thresh, iterator=1000).head(3)
+      chrom  start     end
+    0  chr1      0   35000
+    1  chr1  37000   61000
+    2  chr1  63000  473000
+    >>> pm.gtrack_rm("rects_insu", force=True)
+    """
+    from .windows import _whole
+
+    _checkroot()
+    tracks = [track_nm] if isinstance(track_nm, str) else track_nm
+    if not isinstance(tracks, (list, tuple)) or not tracks or not all(isinstance(t, str) for t in tracks):
+        raise ValueError("track_nm must be a track name or a nonempty list of track names")
+    for t in tracks:
+        if not gtrack_exists(t):
+            raise ValueError(f"Track {t} does not exist")
+        if gtrack_info(t).get("type") not in ("rectangles", "points"):
+            raise ValueError(f"Track {t} is not a 2D rectangles or points track")
+    scale = _whole(scale, "scale", 1)
+    res = _whole(res, "res", 1)
+    min_diag_d = _whole(min_diag_d, "min_diag_d", 0)
+    if scale > 2**40 or res >= 2**32:
+        raise ValueError("scale or res is too large")
+    if min_diag_d >= 2 * scale:
+        raise ValueError("min_diag_d must be less than 2 * scale")
+    ignore_below = _whole(ignore_below, "ignore_below", 0)
+    if ignore_below >= 2 * scale:
+        raise ValueError("ignore_below must be less than 2 * scale")
+    if ignore_below and res <= ignore_below + 1:
+        raise ValueError("ignore_below must be less than res - 1")
+    if not isinstance(new_track, str):
+        raise ValueError("new_track must be a track name")
+    _validate_track_name(new_track)
+    if description is None:
+        description = f"Insulation of {', '.join(tracks)}: scale {scale}, res {res}, min_diag_d {min_diag_d}"
+        if ignore_below:
+            description += f", ignore_below {ignore_below}"
+
+    with _atomic_track_create(new_track) as tmp_dir:
+        with _shared._with_umask():
+            tmp_dir.mkdir()
+        _pymisha.pm_gen_insu_track(list(tracks), str(tmp_dir), scale, res, min_diag_d, ignore_below,
+                                   float(_INSU_K_REG))
+
+    names = ", ".join(f'"{t}"' for t in tracks)
+    ignored = f", ignore_below = {ignore_below}" if ignore_below else ""
+    created_by = (
+        f"gtrack.2d.gen_insu_track({names if len(tracks) == 1 else f'c({names})'}, {scale}, {res}, "
+        f'min_diag_d = {min_diag_d}, new_track = "{new_track}"{ignored}, description)'
+    )
+    _gtrack_create_finish(new_track, description, created_by)
+
+
 def gtrack_2d_get_insu_doms(
     insu_track: str,
     thresh: float,
@@ -6930,8 +7464,9 @@ def gtrack_2d_get_insu_doms(
     Parameters
     ----------
     insu_track : str
-        Name of a 1D track of per-bin insulation values, or a track
-        expression; it is written into the screen expression as given.
+        Name of a 1D track of per-bin insulation values (such as
+        :func:`gtrack_2d_gen_insu_track` writes), or a track expression; it
+        is written into the screen expression as given.
     thresh : float
         Threshold; bins with value > ``thresh`` (or ``NaN``) are kept. It is
         written into the expression with ``str()``.
@@ -6941,12 +7476,14 @@ def gtrack_2d_get_insu_doms(
     Returns
     -------
     pandas.DataFrame
-        ``chrom``, ``start``, ``end`` of the domain intervals.
+        ``chrom``, ``start``, ``end`` of the domain intervals; None if there
+        are none.
 
     See Also
     --------
     gtrack_2d_get_insu_borders : The complementary borders-of-domains
         extraction.
+    gtrack_2d_gen_insu_track : Insulation track from 2D contact tracks.
     gscreen : Underlying interval-screening engine.
 
     Examples
@@ -6983,8 +7520,9 @@ def gtrack_2d_get_insu_borders(
     Parameters
     ----------
     insu_track : str
-        Name of a 1D track of per-bin insulation values, or a track
-        expression; it is written into the screen expression as given.
+        Name of a 1D track of per-bin insulation values (such as
+        :func:`gtrack_2d_gen_insu_track` writes), or a track expression; it
+        is written into the screen expression as given.
     thresh : float
         Threshold; bins with value < ``thresh`` (and not ``NaN``) are kept.
         It is written into the expression with ``str()``.
@@ -6994,11 +7532,13 @@ def gtrack_2d_get_insu_borders(
     Returns
     -------
     pandas.DataFrame
-        ``chrom``, ``start``, ``end`` of the border intervals.
+        ``chrom``, ``start``, ``end`` of the border intervals; None if there
+        are none.
 
     See Also
     --------
     gtrack_2d_get_insu_doms : The complementary domains extraction.
+    gtrack_2d_gen_insu_track : Insulation track from 2D contact tracks.
     gscreen : Underlying interval-screening engine.
 
     Examples
@@ -7049,6 +7589,21 @@ def gtrack_array_create(
     colnames : str or list of str
         Column names; ``len(colnames) == values.shape[1]``.
 
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If the track already exists, intervals overlap, or the shape of
+        *values* does not match *intervals* and *colnames*.
+
+    See Also
+    --------
+    gtrack_array_import : Create an array track from files or other array tracks.
+    gtrack_array_extract : Read the values.
+
     Examples
     --------
     >>> import pymisha as pm
@@ -7091,7 +7646,7 @@ def gtrack_array_create(
     if len(intervals) == 0:
         raise ValueError("intervals is empty")
     ivs = _normalize_intervals_df(intervals).copy().reset_index(drop=True)
-    ivs = _canonicalize_known_chroms(ivs, strict=True)
+    ivs = _canonicalize_known_chroms(ivs)
     if len(ivs) != len(intervals):
         raise ValueError(
             "intervals contains rows mapping to unknown chromosomes"
@@ -7286,11 +7841,31 @@ def gtrack_array_get_colnames(track: str) -> list[str]:
 
     R parity for ``gtrack.array.get_colnames``. The names live in
     ``<track_dir>/.colnames`` as an R-serialized named integer vector.
+
+    Parameters
+    ----------
+    track : str
+        Name of an array track.
+
+    Returns
+    -------
+    list of str
+        The column names, in column order.
+
+    Raises
+    ------
+    ValueError
+        If the track does not exist or is not an array track.
+
+    See Also
+    --------
+    gtrack_array_set_colnames : Rename the columns.
+    gtrack_array_extract : Read the values.
     """
     _checkroot()
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
-    info = gtrack_info(track)
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
+    info = _track_core_info(track, brief=True)
     if info.get("type") != "array":
         raise ValueError(
             f"gtrack_array_get_colnames: '{track}' is not an array track "
@@ -7306,11 +7881,32 @@ def gtrack_array_set_colnames(track: str, colnames: str | list[str]) -> None:
 
     R parity for ``gtrack.array.set_colnames``. Writes
     ``<track_dir>/.colnames`` in a format both R misha and pymisha read.
+
+    Parameters
+    ----------
+    track : str
+        Name of an array track.
+    colnames : str or list of str
+        One name per column of the track, in column order.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If the track does not exist or is not an array track, or the number of
+        names is not the number of columns.
+
+    See Also
+    --------
+    gtrack_array_get_colnames : The current names.
     """
     _checkroot()
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
-    info = gtrack_info(track)
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
+    info = _track_core_info(track, brief=True)
     if info.get("type") != "array":
         raise ValueError(
             f"gtrack_array_set_colnames: '{track}' is not an array track "
@@ -7361,7 +7957,8 @@ def gtrack_array_extract(
         the same columns but no ``intervalID`` (an empty set when no
         interval has values), and return ``None`` (R parity for
         ``gtrack.array.extract(intervals.set.out=)``). Cannot be used with
-        ``file=``.
+        ``file=``. As in R, an invalid name or the name of an existing set
+        is refused before anything is extracted.
 
     Returns
     -------
@@ -7372,9 +7969,16 @@ def gtrack_array_extract(
     _checkroot()
     if file is not None and intervals_set_out is not None:
         raise ValueError("Cannot use both file and intervals_set_out arguments")
+    if intervals_set_out is not None:   # as R's .gintervals.check_new_set, before the extraction
+        from .intervals import gintervals_exists
+
+        validate_dotted_name(intervals_set_out, "interval set name")
+        if gintervals_exists(intervals_set_out):
+            raise ValueError(f"Intervals set '{intervals_set_out}' already exists")
+        _shared._check_writable("save interval sets")
     if not _track_exists(track):
-        raise ValueError(f"Track '{track}' does not exist")
-    info = gtrack_info(track)
+        raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
+    info = _track_core_info(track, brief=True)
     if info.get("type") != "array":
         raise ValueError(
             f"gtrack_array_extract: '{track}' is not an array track "

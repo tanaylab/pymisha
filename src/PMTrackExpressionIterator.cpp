@@ -8,6 +8,7 @@
 #include "TGLException.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <unistd.h>
 
@@ -24,7 +25,7 @@ PMFixedBinIterator::PMFixedBinIterator(const std::vector<GInterval> &intervals, 
       m_idx(0)
 {
     if (bin_size <= 0) {
-        TGLError("Invalid bin size: %ld", bin_size);
+        TGLError("Invalid bin size: %" PRId64, bin_size);
     }
     calc_size();
 }

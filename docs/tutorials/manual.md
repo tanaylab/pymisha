@@ -70,8 +70,8 @@ By default, loading a dataset with tracks that already exist will raise an error
 ```python
 # If working_db has "my_track" and dataset1 also has "my_track":
 pm.gdataset_load("dataset1")
-# Error: Cannot load dataset 'dataset1': tracks 'my_track' already exist in working database.
-# Use force=True to override (working db wins).
+# ValueError: Cannot load dataset with collisions. Use force=True to override.
+# tracks already exist: ['my_track']
 ```
 
 Use `force=True` to allow collisions, with clear precedence rules:
@@ -200,11 +200,9 @@ pm.gdataset_unload("/shared/annotations")
 
 # Safe to call even if not loaded (no error by default)
 pm.gdataset_unload("/nonexistent/path")
-
-# Error if validate=True and not loaded
-pm.gdataset_unload("/nonexistent/path", validate=True)
-# Error: Dataset '/nonexistent/path' is not loaded
 ```
+
+With `validate=True` it raises `ValueError` for a dataset that is not loaded.
 
 When unloading datasets that had track collisions (loaded with `force=True`), shadowed tracks are restored with proper precedence: working database first, then datasets in load order.
 
@@ -275,6 +273,7 @@ hg38/                          <- Genomic Database root directory
          intervals.idx                <- index file
       rpt.track/                   <- track = rpt (per-chromosome format)
          .attributes                  <- track attributes (optional)
+         .attributes.lock             <- held while the attributes are changed
          chr1                         <- chrom files
          chr2
          chr3
@@ -327,7 +326,7 @@ chr1	NC_000001.11	refseq
 chr1	CM000663.2	genbank
 ```
 
-R misha's NCBI builds before 5.6.30 wrote a wide file instead, with a `canonical` column and any of the alias columns `refseqAccession`, `genbankAccession`, `sequenceName` and `chrName` (an earlier one of these wins when two rows give the same name); it is read too. A canonical name is the chromosome's name in the database (in a per-chromosome database, the name with the `chr` prefix of its files); a row of another chromosome is ignored. A chromosome's own name and its built-in aliases (`1` for `chr1`, `M`, `MT` and `chrM`) cannot be taken by the file, and when two rows give the same alias the first wins. Fields are read as R's `data.table::fread` reads them: spaces around a field are dropped, and a field may be quoted. The rows end at a blank line or at a line with another number of fields than the header, with a warning.
+R misha's NCBI builds before 5.6.30 wrote a wide file instead, with a `canonical` column and any of the alias columns `refseqAccession`, `genbankAccession`, `sequenceName` and `chrName` (an earlier one of these wins when two rows give the same name); it is read too. A canonical name is the chromosome's name in the database (in a per-chromosome database, the name with the `chr` prefix of its files); a row of another chromosome is ignored. A chromosome's own name and its built-in aliases (`1` for `chr1`, `M`, `MT` and `chrM`) cannot be taken by the file, and when two rows give the same alias the first wins. Fields are read as R's `data.table::fread` reads them: spaces around a field are dropped, and a field may be quoted, also over several lines. Lines end with `\n` or `\r\n`, or with `\r` alone in a file whose first line ends so. The rows end at a blank line or at a line with another number of fields than the header, with a warning.
 
 The file is read when a name is first met that is neither a chromosome nor a built-in alias, so it does not slow opening a database (a file of 23 million rows takes about 15 seconds to read). `gdb_init` reads it again after it changes.
 
@@ -437,7 +436,7 @@ print(info["format"])  # "indexed" or "per-chromosome"
 
 A track file that is not in the operating system's page cache is read from the disk or the file server when a function first needs it, a few pages at a time. On a network file system each such read waits for a round trip, and for the file server's disks when it does not hold the data in its own cache.
 
-Scans read ahead by themselves where they read scattered parts of a file. Before a scan reads a buffer of intervals, it asks the kernel for the pages that the buffer will read, of every track at once (`madvise` or `posix_fadvise` with `WILLNEED`), so that these reads go out together instead of one after another. This covers Dense tracks and `sum` and `avg` virtual tracks of Dense tracks read with an intervals iterator or a fixed-bin iterator (as `gextract_windows` and `ml.WindowDataset` read them), and the sequence that `gseq_extract`, `gseq_onehot` and `gextract_windows` read. Only the pages of the intervals are asked for, at most 64 MB a buffer, and a scan along a chromosome is left to the kernel's own read-ahead after its first two buffers. The values do not change. Other tracks and virtual track functions are read as before. The environment variable `PYMISHA_DISABLE_READAHEAD=1` turns this off.
+Scans read ahead by themselves where they read scattered parts of a file. Before a scan reads a buffer of intervals, it asks the kernel for the pages that the buffer will read, of every track at once (`madvise` or `posix_fadvise` with `WILLNEED`), so that these reads go out together instead of one after another. This covers Dense tracks and `sum` and `avg` virtual tracks of Dense tracks read with an intervals iterator or a fixed-bin iterator (as `gextract_windows` and `ml.WindowDataset` read them), and the sequence that `gseq_extract`, `gseq_onehot` and `gextract_windows` read. Only the pages of the intervals are asked for, at most 64 MB a buffer, and a scan along a chromosome is left to the kernel's own read-ahead after its first two buffers. The values do not change. 2D tracks are asked for in the units their files are written in, chunks of about 160 KB that hold the nodes and the objects of one part of the chromosome pair: a chunk is asked for whole when a query first enters it, and a scan of all the objects of a region asks for up to 16 MB of the chunks that follow, never more than it has read so far. Other tracks and virtual track functions are read as before. `gextract_2d_to_npy` in up to 16 processes reads the track files of each chromosome ahead of it. The environment variable `PYMISHA_DISABLE_READAHEAD=1` turns this off.
 
 `pm.gtrack_prefetch(tracks)` reads whole files of tracks ahead, with 32 threads by default, so that later reads are served from memory:
 
@@ -644,7 +643,7 @@ Two fundamental types of tracks exist: **1D** and **2D**.
 
 ### 1D Track
 
-A **1D track** (one-dimensional track) maps numeric values V_0, ..., V_n to non-overlapping 1D intervals. PyMisha supports two formats of 1D tracks: **Dense** (also called **Fixed Bin**) and **Sparse**.
+A **1D track** (one-dimensional track) maps numeric values V_0, ..., V_n to non-overlapping 1D intervals. PyMisha supports three formats of 1D tracks: **Dense** (also called **Fixed Bin**), **Sparse**, and **Array**, a Sparse track with several named columns of values (`pm.gtrack_array_create()`, `pm.gtrack_array_import()`).
 
 For a **Dense** track, the size of the genomic interval is always fixed and called the **bin size**. Numeric values are stored for all genomic intervals that cover the genome, although some values can be `NaN`. A Dense track file appears as a continuous chunk of values V_0, ..., V_n, where V_i maps to an interval `[binsize * i, binsize * (i+1))`. Dense track files do not store interval coordinates, allowing them to represent large amounts of numeric data compactly. The size of a Dense track is inversely proportional to the bin size. Random access to a value at a given coordinate has constant complexity, O(1).
 
@@ -669,6 +668,7 @@ Creation functions:
 
 - Rectangles tracks: `pm.gtrack_create()`, `pm.gtrack_2d_create()`
 - Points tracks: `pm.gtrack_2d_import_contacts()`
+- Rectangles tracks of a contact matrix in a cooler file (`.cool`, `.mcool`): `pm.gtrack_2d_import_cool()`
 
 ### Track as an Intervals Set
 
@@ -705,9 +705,13 @@ pm.gtrack_ls("dense*")
 
 Some attributes are read-only, like `created.by` and `created.date`. Use `pm.gdb_get_readonly_attrs()` and `pm.gdb_set_readonly_attrs()` to manage the read-only list.
 
+In a table given to `pm.gtrack_attr_import()` an empty string removes the attribute from the track, and a missing value leaves it as it is. A column of a read-only attribute is accepted as long as it changes nothing, so an exported table can be edited and imported back.
+
+Several processes, on one host or on several that share the database, can change the attributes of a track at the same time without losing each other's changes: each change is made under a lock, a hidden file `.attributes.lock` in the track's directory (`.iattr.lock` beside the attributes of interval sets). A process that waits more than 60 seconds for the lock raises `BlockingIOError`. The file is replaced as a whole, so a failed or interrupted write leaves the previous attributes. On a file system mounted with locks local to each host (NFS with `local_lock=flock` or `nolock`) processes on different hosts do not exclude each other.
+
 ### Track Variables
 
-Track variables store statistics, computation results, historical data, etc., related to a track. Unlike attributes, they can store data in any format (e.g., DataFrames, arrays, arbitrary Python objects).
+Track variables store statistics, computation results, historical data, etc., related to a track. Unlike attributes, they can store structured data: DataFrames, arrays, numbers, strings, and lists and dicts of these (not instances of other classes). R misha's `gtrack.var.get()` reads the DataFrames, one-dimensional arrays (float64, int32 or bool) and lists of strings; the rest is stored as Python pickles.
 
 Variable management:
 
@@ -715,7 +719,7 @@ Variable management:
 - List variables: `pm.gtrack_var_ls()`
 
 ```python
-# Set a track variable (can be any picklable Python object)
+# Set a track variable
 pm.gtrack_var_set("dense_track", "my_stats", {"mean": 0.5, "std": 0.1})
 
 # Get a track variable
@@ -735,7 +739,7 @@ Both track attributes and variables store track metadata, but they have distinct
 | Property | Track Attributes | Track Variables |
 |---|---|---|
 | Use Case | Track metadata as short strings (e.g., description) | Arbitrary track-associated data |
-| Value Type | String | Any Python object |
+| Value Type | String | DataFrames, numbers, strings, numpy arrays, and containers of them |
 | Single Value Retrieval | `pm.gtrack_attr_get()` | `pm.gtrack_var_get()` |
 | Single Value Modification | `pm.gtrack_attr_set()` | `pm.gtrack_var_set()` |
 | Bulk Retrieval | `pm.gtrack_attr_export()` | N/A |
@@ -750,7 +754,40 @@ Both track attributes and variables store track metadata, but they have distinct
 
 *Track expression* is a key concept in PyMisha. Track expressions are widely used in various functions (`pm.gscreen()`, `pm.gextract()`, `pm.gdist()`, etc.).
 
-A track expression is a string that closely resembles a valid Python expression. Just like any other Python expression, it may include conditions, functions, and variables defined beforehand. `"1 > 2"`, `"np.mean([1, 2, 3])"`, and `"myvar < 17"` are all valid track expressions. Unlike regular Python expressions, a track expression might also contain track names or *virtual track* names.
+A track expression is a string that closely resembles a valid Python expression. It may include conditions, numpy functions, and variables defined beforehand. `"1 > 2"`, `"np.mean([1, 2, 3])"`, and `"myvar < 17"` are all valid track expressions. Unlike regular Python expressions, a track expression might also contain track names or *virtual track* names.
+
+Every function that takes a track expression checks it before evaluating it, and refuses one that holds anything other than the following with `ValueError: Unsafe expression '<expression>': <reason>` (`Track <name> does not exist, ...` for a name it does not know):
+
+- names of tracks and virtual tracks, `CHROM`, `START` and `END`, `np` and `numpy`, `True`, `False` and `None`, and the variables of the code that calls the function: its local variables, then the global variables of its module (or `vars=`, where the function has it), but no name of the form `__name__` (`gcor` sees no variable of its caller, as in R misha);
+- numbers and strings, lists, tuples, dicts and sets, indexing and slicing;
+- the operators `+ - * / // % **`, `^` (power, as in R), `& | ~`, the comparisons (`in` and `is` too), `and`, `or`, `not` and `x if condition else y`;
+- calls of `abs`, `min`, `max`, `round`, `float`, `int` and `bool`, and of numpy's functions as `np.<name>` or through a numpy module (`np.log2`, `np.where`, `np.nan_to_num`, `np.linalg.norm`), with the methods of numpy's ufuncs (`np.maximum.reduce`). The numpy functions that read or write files, run tests, load libraries or change a setting of numpy for the whole process (`np.load`, `np.save`, `np.seterr`, `np.random.seed`, ...), those that call a function they are given (`np.apply_along_axis`, `np.vectorize`, `np.frompyfunc`, `np.piecewise`, `np.fromfunction`, `np.fromiter`, ...) and numpy's private modules are refused.
+
+So a call of a function of your own (`f(mytrack)`) or of another module (`math.log(mytrack)`), an attribute of anything other than numpy (`mytrack.mean()`, `obj.k`), a lambda and a comprehension are refused: compute a value before the call and use it as a variable, or apply the function to the result.
+
+`pm.CONFIG['validate_expressions'] = False` turns the check off, as R misha evaluates any R code in an expression: every function then evaluates whatever Python accepts, with your own functions, other modules, attributes, lambdas, comprehensions and Python's builtins, and the variables of the calling code as plain Python sees them. Leave it on (the default) when expressions come from untrusted input, such as the parameters of a web tool: with it off, an expression can run any code. Some limits stay with it off: `gcor` and `giterator_intervals_2d` see no variable of their caller, `device=` evaluates only what the check allows (numpy functions, and variables that are numbers), and `gextract_to_npy`, `gextract_2d_to_npy` and `gextract_matrix` of 2D intervals take element-wise expressions only.
+
+The language of the expression is Python's, with R's rules where the two differ silently:
+
+- `a^b` is R's power, of doubles: `"(mytrack > 0) * 10^3"` is 0 or 1000. It binds and associates as in R (`-2^2` is -4, `2^3^2` is 512). `a ** b` is Python's: the same but for integers, which stay integers (`START^3` does not overflow, `START ** 3` does past 2^63).
+- `&` and `|` bind looser than the comparisons, as in R: `"mytrack > 1 & mytrack < 2"` needs no parentheses. `~`, Python's sign for R's `!`, binds tighter: write `"~(mytrack > 1)"`.
+- `<`, `<=`, `>`, `>=`, `==` and `!=` give NaN where either side is NaN, as R gives `NA`. So does `~` of such a value; `&` and `|` do unless the other side decides the result: `False & NaN` is False and `True | NaN` is True.
+- `gscreen` keeps an iterator interval only where the expression is true. `"~(mytrack > 0.1)"` and `"mytrack != 0.1"` therefore leave out the intervals where `mytrack` is NaN; add `| np.isnan(mytrack)` to keep them. `gextract` gives 1, 0 and NaN for a logical expression, and `gsummary` counts the NaNs.
+- In arithmetic a comparison is 1, 0 or NaN: `"(a > 0) + (b > 0)"` counts, from 0 to 2.
+
+What is numpy's stays numpy's. A numpy function gets a comparison as 1, 0 and NaN (`np.isnan(mytrack > 1)` is true where `mytrack` is NaN; `np.logical_and`, `np.logical_or` and `np.logical_not` follow the rules of `&`, `|` and `~`), but what it reads as a condition counts as true only where it is true: `np.where(mytrack > 1, a, b)` gives `b` where `mytrack` is NaN, where R's `ifelse` gives `NA`. `gextract`, `gscreen` and `gextract_variants` take `ifelse` itself, with a numeric test or a single comparison. `np.greater` and the other comparison functions of numpy, `and`, `or`, `not`, `in`, `is`, and a chained comparison (`0 < k < 1`, of numbers only) are Python's: no NaN.
+
+R's other spellings are errors that name the Python one:
+
+| R | track expression |
+|---|---|
+| `!x`, `&&`, `\|\|` | `~(x)`, `&`, `\|` |
+| `is.na(x)`, `is.finite(x)` | `np.isnan(x)`, `np.isfinite(x)` |
+| `log2(x)`, `sqrt(x)`, `ceiling(x)` | `np.log2(x)`, `np.sqrt(x)`, `np.ceil(x)` |
+| `ifelse(test, yes, no)` | `np.where(test, yes, no)`, which gives `no` where `test` is NaN |
+| `pmin(x, y)`, `pmax(x, y)` | `np.minimum(x, y)`, `np.maximum(x, y)` |
+| `x %% y`, `x %/% y` | `x % y`, `x // y` |
+| `TRUE`, `FALSE`, `NA`, `Inf` | `True`, `False`, `np.nan`, `np.inf` |
 
 How does a track expression get evaluated? A track expression is accompanied by an *iterator* that determines a set of intervals the expression iterates over. For each iterator interval, the track expression is evaluated. The value of a track expression `"np.mean([1, 2, 3])"` is constant regardless of the iterator interval. However, suppose the track expression contains a track name `mytrack`, like `"mytrack * 3"` -- then the story becomes very different. The library first recognizes that `mytrack` is not a regular Python variable but rather a track name. A new variable named `mytrack` is made available in the expression's evaluation context. For each iterator interval, this variable is assigned the corresponding value of the track. This value obviously depends on the iterator interval. Once `mytrack` is assigned the corresponding value, the track expression is evaluated.
 
@@ -765,12 +802,14 @@ So how exactly is the value of the `mytrack` variable determined given the itera
 
 What would be the value of the variable `mytrack` for a given iterator interval? The resulting value is an average of all values of track `mytrack` covered by the iterator interval. For example, if the iterator interval is `[230, 620)`, the result is an average of 25, 17, and 44. If the iterator interval is `[0, 300)`, the result is an average of 10 and 25. If the iterator interval is `[300, 400)`, the result is NaN.
 
+Each value counts once, however much of its interval lies inside the iterator interval: `[230, 620)` holds 20 bp of the first of its three intervals, 60 bp of the second and 20 bp of the third, and the result is their plain mean. The same holds for the bins of a Dense track when the iterator is not aligned with them, in every function that evaluates expressions, as in R misha. For the mean over the bases, divide a `weighted.sum` virtual track by the width.
+
 The same evaluation logic applies for Dense tracks. For Rectangles (2D) tracks, the value is calculated as a *weighted* average of the values covered by the iterator interval, where the weight equals the intersection area of the iterator interval and the 2D interval containing the value.
 
 | Track Type | Value |
 |---|---|
-| Dense | Average of non-NaN values covered by iterator interval |
-| Sparse | Average of non-NaN values covered by iterator interval |
+| Dense | Plain average of the non-NaN values of the bins the iterator interval touches |
+| Sparse | Plain average of the non-NaN values of the track intervals the iterator interval touches |
 | Rectangles | Weighted average of non-NaN values covered by iterator interval. Each weight equals the intersection area between the iterator interval and the track interval containing the value. |
 
 ### Virtual Tracks
@@ -789,7 +828,7 @@ This creates a new virtual track named `myvtrack`. It can be used in track expre
 pm.gvtrack_create("myvtrack", "dense_track", "global.percentile")
 ```
 
-In this example, when `myvtrack` is evaluated in a track expression, it will return the percentile of V_avg among all values of `dense_track`, where V_avg is an average (or weighted average) of the track values covered by the iterator interval.
+In this example, when `myvtrack` is evaluated in a track expression, it will return the percentile of V_avg among all values of `dense_track`, where V_avg is an average (or weighted average) of the track values covered by the iterator interval. The percentile is read from a table of the track's quantiles (steps of 1e-4, finer towards 0 and 1), as in R misha: from the track's `pv.percentiles` variable if R stored one, else from the same table, computed when the session first needs it. pymisha does not store it in the track, as R does.
 
 Virtual tracks also allow altering the iterator interval "on the fly":
 
@@ -840,6 +879,8 @@ intervals_with_values = pd.DataFrame({
 pm.gvtrack_create("myvtrack", intervals_with_values, "avg")
 pm.gvtrack_create("myvtrack_max", intervals_with_values, "max")
 ```
+
+The value column may have any name. If there are several numeric columns, the first one that is not `strand` or `intervalID` is used; strings and booleans are not values, and a track summarizer of a DataFrame with no numeric column is an error.
 
 Value-based tracks support all track-based summarizer functions (e.g., `avg`, `min`, `max`, `sum`, `stddev`, `quantile`, `nearest`, `exists`, `size`, `first`, `last`, `sample`, and position functions). However, they have one important restriction: **intervals must not overlap**. Value-based tracks behave like sparse tracks and require non-overlapping intervals.
 
@@ -912,13 +953,17 @@ Most functions that accept track expressions have an additional parameter named 
 | 1D intervals | 1D Intervals | `"annotations"` | Iterate over the supplied intervals. *Note: intervals are sorted and overlapping intervals are unified.* |
 | Sparse track name | 1D Intervals | `"sparse_track"` | Iterate over the intervals of a sparse track |
 | `[int, int]` | 2D Intervals | `[1000, 2000]` | 2D iterator intervals cover the whole 2D chromosomal space by rectangles of fixed size: Width x Height |
-| 2D intervals | 2D Intervals | `pm.gintervals_2d(1, 2)` | Iterate over the supplied 2D intervals. *Note: intervals are sorted and overlapping is forbidden.* |
+| 2D intervals | 2D Intervals | `pm.gintervals_2d(1, 2)` | Iterate over the supplied 2D intervals, one row for each, overlapping ones too. |
 | Rectangles track name | 2D Intervals | `"rects_track"` | Iterate over the intervals of a Rectangles track |
 | Cartesian grid iterator | 2D Intervals | `pm.giterator_cartesian_grid(...)` | Iterate over a 2D cartesian grid (see `pm.giterator_cartesian_grid()`) |
-| `None` | Implicit | `None` | Implicitly determine the iterator policy from tracks in the expression. If no track names are present or two tracks determine different policies, an error is raised. |
+| `None` | Implicit | `None` | Implicitly determine the iterator policy from the tracks in the expression and the source tracks of its virtual tracks. If there are none, or two of them determine different policies (tracks of different formats or bin sizes), an error is raised. |
 
 !!! warning
     Small 2D rectangles used without a limiting scope might result in an immense number of iterator intervals.
+
+A Rectangles or Points track used as the iterator, including as the implicit iterator of an expression of a 2D track (`pm.gextract("hic_track", region)`), reads in each chromosome pair only the parts of the track that hold objects the scope intervals of that pair meet. The rows and their order are those of reading the whole pair, but the time and memory follow the rows rather than the size of the pair, also when the intervals are far apart: 2,000 random 100 kb x 100 kb squares of chr19 of an hg38 Hi-C track (100 million points on the pair, 0.6 million in the squares) take 0.2 s and 0.2 GB.
+
+The objects are read one after another and are not collected first. `gextract(..., file=)`, `gquantiles`, `gsummary` and `gcis_decay` of a 2D track over whole chromosome pairs take the rows a million at a time: on that pair of 100 million points `gcis_decay` takes 9 s and 0.3 GB, and `gquantiles`, which keeps the 100 million values, 6 s and 1.1 GB. This holds for expressions that are a track or a virtual track of one; a `gextract` that returns a DataFrame, and an expression such as `track * 2`, hold all the rows.
 
 Use `pm.giterator_intervals()` to retrieve the iterator intervals given a track expression, scope, and an iterator:
 
@@ -1032,7 +1077,7 @@ The multitasking behavior is controlled through the `pm.CONFIG` dictionary:
 ```python
 # View current settings
 print(pm.CONFIG['multitasking'])    # True/False -- enable/disable parallelism
-print(pm.CONFIG['max_processes'])   # Upper bound on worker processes: 70% of the cores, 1 to 32, as R misha
+print(pm.CONFIG['max_processes'])   # Upper bound on worker processes, 1 to 32 (see below)
 
 # Adjust settings
 pm.CONFIG['multitasking'] = True
@@ -1055,9 +1100,11 @@ with pm.gwith_config(multitasking=False):       # one process
     q = pm.gquantiles("dense_track", [0.5, 0.9])
 ```
 
-The functions take no argument for the number of processes; the block is the per-call control. It also bounds the functions that import several files at once: `pm.gtrack_import_set()` imports its files in up to `max_processes` processes, each holding one file's records in memory.
+The functions take no argument for the number of processes; the block is the per-call control. It also bounds the functions that import several files at once: `pm.gtrack_import_set()` imports its files in up to `max_processes` processes, one file at a time each.
 
-A call divides its scope among at most `min(2 * cores, max_processes)` processes, as R misha does: by whole chromosomes, or, with a bin size as the iterator, into ranges of at least 500 kb and 50,000 bins each (`gextract`, `gscreen`, `gsummary`, `gdist` and Pearson's `gcor`). A process takes whole chromosomes until it holds more than `pm.CONFIG['min_scope4process']` bp (10,000). The rows come back in the order one process gives them. Each process is a fork of the Python session, and the functions the session registered with `os.register_at_fork(after_in_child=...)` run in it when it starts; it then evaluates the expressions without Python: names of tracks and virtual tracks, numbers, `+ - * /`, comparisons and `& |`. An expression with anything else (a numpy function, `CHROM`, `START`, `END`) is computed in one process. So is a call whose processes' shared memory (sized by `max_data_size`, or half the RAM) cannot be mapped, where R misha reports an error.
+The default of `max_processes` is 70% of the machine's cores, as in R misha, when the process may run on all of them. When it may run on fewer - by its CPU affinity (`taskset`, the CPUs of a batch job) or its cgroup's CPU limit (a container's `--cpus`) - the default is all of those: 4 processes for a job of 4 cores. It is at least 1 and at most 32 either way. R misha counts all the cores of the machine whatever the process may use. The default is set when pymisha is imported; a later change of the affinity does not change it. A call divides its scope among at most `min(2 * cores, max_processes)` processes, as R misha does, where the cores are those the process may run on: by whole chromosomes, or, with a bin size as the iterator, into ranges of at least 500 kb and 50,000 bins each (`gextract`, `gscreen`, `gsummary`, `gdist` and Pearson's `gcor`). A process takes whole chromosomes until it holds more than `pm.CONFIG['min_scope4process']` bp (10,000). The rows come back in the order one process gives them. Each process is a fork of the Python session, and the functions the session registered with `os.register_at_fork(after_in_child=...)` run in it when it starts; it then evaluates the expressions without Python: names of tracks and virtual tracks, numbers, `np.nan` and `np.inf`, `+ - * /`, comparisons, `& | ~` of comparisons, and the functions that fill missing values: `np.where` with a logical condition, `np.isnan`, `np.isinf`, `np.isfinite` and `np.nan_to_num` (with numbers as its `nan=`, `posinf=` and `neginf=`), with numpy's values and result types (`np.where` of two integers gives integers). An expression with anything else (another numpy function, `abs`, `^`, `**`, arithmetic on a comparison, `CHROM`, `START`, `END`, or integers of `np.where` that may reach 2^53, where numpy's int64 and a double differ) is computed in one process. So is a call whose processes' shared memory (sized by `max_data_size`, or half the RAM or the job's memory limit) cannot be mapped, where R misha reports an error.
+
+`max_processes` also bounds the threads that compress the columns of a Parquet file written by `gextract(..., file="x.parquet")`: as many as the cores above, counted when the file is opened, at most `max_processes` and 8. With more than one, the rows of a part of the scope are compressed and written while the next part is computed. The file is the same, byte for byte, for any number of threads, and with multitasking on or off.
 
 ### Finding Calls That Ran in One Process
 
@@ -1086,7 +1133,7 @@ The usual reasons, and what to write instead when the scan is heavy enough for t
 
 ### Limiting the Memory Consumption
 
-For certain functions, multitasking might result in higher memory consumption. The `pm.CONFIG['max_data_size']` parameter is the maximal number of records (rows of a result, values) that a call holds in memory: `gextract`, `gscreen` and the like fail above it, and `gquantiles` samples. It is a count, not a size in bytes. pymisha sets it at import as R misha sets `gmax.data.size`, from RAM and cores: `min(RAM in bytes * 0.7 / (70% of the cores), 1e10)`, so the same calls fail or sample on the same host (about 2.8e9 on a 4-core, 8 GB laptop). A result too big for memory can be written to a file instead (`gextract(..., file="x.tsv")` or `file="x.parquet"`), which the limit does not bound.
+For certain functions, multitasking might result in higher memory consumption. The `pm.CONFIG['max_data_size']` parameter is the maximal number of records (rows of a result, values) that a call holds in memory: `gextract`, `gscreen` and the like fail above it, and `gquantiles` samples. It is a count, not a size in bytes. pymisha sets it at import as R misha sets `gmax.data.size`, from RAM and cores: `min(RAM in bytes * 0.7 / (70% of the machine's cores), 1e10)`, so the same calls fail or sample on the same host (about 2.8e9 on a 4-core, 8 GB laptop). A result too big for memory can be written to a file instead (`gextract(..., file="x.tsv")` or `file="x.parquet"`), which the limit does not bound.
 
 ```python
 # View the current limit, in records
@@ -1096,7 +1143,27 @@ print(pm.CONFIG['max_data_size'])   # Default: as R misha's gmax.data.size, from
 pm.CONFIG['max_data_size'] = 1000000
 ```
 
-`None` or `float('inf')` means no limit. A negative or NaN value is an error, as is a `pm.CONFIG['multitasking']` that is not `True` or `False`.
+`None` or `float('inf')` means no limit. A negative or NaN value is an error, as is a `pm.CONFIG['multitasking']` that is not `True` or `False`, and a `pm.CONFIG['max_processes']` or `pm.CONFIG['eval_buf_size']` that is not a number of at least 1.
+
+**Under a memory limit.** A batch job or a container may be given less memory than the machine has, by a memory limit of its cgroup (v1 `memory.limit_in_bytes`, v2 `memory.max`; the lowest of the process's cgroup and its ancestors). When that is below the machine's RAM, the defaults come from it:
+
+- `max_data_size` is the lower of the value above and `limit * 0.7 / processes`, where the processes are the default of `max_processes` before its cap of 32;
+- `max_mem_usage` is 80% of the limit, also when that is less than 10 GB;
+- the shared memory that the processes of a call hand their results over in is at most half the limit (and at most `max_mem_usage`): a larger result is an error, and `pm.gquantiles()` samples its values, with a warning.
+
+Values you set in `pm.CONFIG` are not changed. The limit is read once, when pymisha is imported.
+
+`max_data_size` is a count of records, not bytes. So that the kernel does not kill the job without a Python error, a call under such a limit also compares the memory its result takes - its records times their measured size at the peak of the call, with the copies made on the way - with what `max_mem_usage` leaves beside the memory the session already holds. What does not fit is an error, before the work is done where the number of records is known in advance:
+
+```text
+gextract: the result (at least 40000000 rows, which take about 130 bytes each while it is made) needs more memory
+than is left under the memory limit of the job.
+The limit is 4.00 GB, of which pymisha uses at most CONFIG['max_mem_usage'] (3.12 GB); the session already holds 0.09 GB.
+```
+
+A row of `gextract` takes about 114 bytes and 16 more for each expression, an interval of `gscreen` about 110 to 125, a value of `gextract_matrix` or `gextract_windows` its own size: a job of 4 GB holds about 25 million rows of one track. `gextract(..., file=...)` writes a result of any size, a part at a time. Some calls use less memory instead of failing: `pm.gquantiles()` samples the values that do not fit (about 200 million in 4 GB with several processes and 400 million in one), with a warning, and `gquantiles`, `gdist` and scans of large sparse tracks run in one process where several do not fit.
+
+The check counts this process and those it forks. It does not count other processes of the same job, nor calls that hold data other than their result, such as the import of a large bedGraph, bigWig or BED file or a liftover: such a job can still be killed. `max_mem_usage` is the setting that moves the check; `None` turns it off.
 
 Some functions such as `pm.gscreen()` or `pm.gextract()` consume memory proportional to `max_data_size` in multitasking mode.
 
@@ -1109,11 +1176,11 @@ Each child process is a fork of the Python session. A fork copies the page table
 
 ### Other Considerations
 
-A multitasked call returns the same values as a call in one process, except the sums of `pm.gsummary()` and of Pearson's `pm.gcor()`, merged across the processes in R misha's order (they can differ in the last digits), and `pm.gquantiles()`. Each process of `pm.gquantiles()` samples at most `max_data_size` divided by the number of processes values, as in R misha, so its quantiles are approximate (with a warning) whenever a process has more values than that, also where one process would give them exactly. They then depend on the number of processes, and so on the number of CPU cores.
+A multitasked call returns the same values as a call in one process, except the sums of `pm.gsummary()` and of Pearson's `pm.gcor()`, merged across the processes in R misha's order (they can differ in the last digits). `pm.gquantiles()` of more than `max_data_size` values is computed from a random sample of them, except the quantiles among the 100,000 lowest or highest values, which are exact; a warning says when a quantile is approximate. Up to `max_data_size` values it is exact, also with multitasking, where each process holds up to that many values (R misha gives a process `max_data_size` divided by the number of processes). Where the scope may have more values than fit in half the RAM, or half the job's memory limit (at most `max_mem_usage`), a process holds at most its share of that, and samples beyond it. Under a memory limit the share is that of the memory `max_mem_usage` leaves, and values that fit in one process only are read in one.
 
 ## Progress
 
-The functions with a `progress` argument (`gextract`, `gscreen`, `gsummary`, `gquantiles` and others) show their progress as that argument says, and by default as `pm.CONFIG['progress']` says: `True` for the bar of `pm.CONFIG['progress_style']` (`'rich'` by default), `'tqdm'`, `'rich'` or `'text'` for that style, or a function, which is called as `f(done, total, percent)`. The other calls that scan print their progress as R misha does: `N%...` on stderr, about every 3 seconds once the scan has run for a second, also when it runs in several processes.
+The functions with a `progress` argument (`gextract`, `gscreen`, `gsummary`, `gquantiles` and others) show their progress as that argument says, and by default as `pm.CONFIG['progress']` says: `True` for the bar of `pm.CONFIG['progress_style']` (`'rich'` by default), `'tqdm'`, `'rich'` or `'text'` for that style, or a function, which is called as `f(done, total, percent)`; another value in `pm.CONFIG['progress']` is an error. The other calls that scan print their progress as R misha does: `N%...` on stderr, about every 3 seconds once the scan has run for a second, also when it runs in several processes.
 
 `pm.CONFIG['progress'] = False` turns off both, and `progress=False` does so for one call:
 
@@ -1121,3 +1188,42 @@ The functions with a `progress` argument (`gextract`, `gscreen`, `gsummary`, `gq
 pm.CONFIG['progress'] = False                                   # no progress, no "N%..." either
 pm.gsummary("dense_track", pm.gintervals_all(), iterator=1, progress=False)   # for this call only
 ```
+
+## Configuration Reference
+
+### `CONFIG`
+
+`pm.CONFIG` is a plain dictionary, read by each call when it starts. `pm.CONFIG[key] = value` changes a setting for the rest of the session, `with pm.gwith_config(key=value):` for a block, which is the safer form in library code. A value that `multitasking`, `max_processes`, `max_data_size`, `max_mem_usage`, `eval_buf_size`, `validate_expressions`, `progress`, `permissions_umask`, `multicontig_2d_mode` or `model_cache_size` does not accept is a `ValueError` of the first call that reads it. An assignment to a key that is not in this table has no effect and gives no error (a typo goes unnoticed), while `gwith_config` raises `KeyError` for one.
+
+| Key | Default | Accepted values | Meaning |
+|---|---|---|---|
+| `multitasking` | `True` | `True`, `False` | Compute in several processes. See [Multitasking](#multitasking). |
+| `max_processes` | All the cores the process may run on when they are fewer than the machine's, else 70% of the machine's; from 1 to 32 | number of at least 1 | The most processes a call may use, and the most threads that compress a Parquet file. `pm.gmax_processes(n)` sets it too. |
+| `multitasking_strategy` | `"auto"` | `"auto"`, `"tiles"`, `"tracks"` | How a `gextract` of several expressions is divided: `"tiles"` gives each process a part of the scope, `"tracks"` some of the expressions. `"auto"` takes `"tracks"` for at least 8 expressions over at least 1,000 intervals with an iterator of intervals. |
+| `min_scope4process` | `10000` | integer, in bp | A process takes whole chromosomes until it holds more than this many bp; with a bin size as the iterator it gets at least the larger of this and 500,000 bp. `0` also divides 2D scopes however small. |
+| `max_data_size` | `min(RAM * 0.7 / (70% of the machine's cores), 1e10)`, as R misha's `gmax.data.size` (over `max_processes` where that is more: a process given more than 70% of the cores and not all); under a cgroup memory limit below the RAM at most `limit * 0.7 / processes` | non-negative number; `None` or `float("inf")` for no limit | The most records (rows of a result, values) a call holds in memory. See [Limiting the Memory Consumption](#limiting-the-memory-consumption). |
+| `max_mem_usage` | 80% of the RAM, at least 10,000,000; under a cgroup memory limit below the RAM, 80% of the limit | non-negative number, in KB; `None` or `float("inf")` for no limit | Memory for the shared memory of a multitasked call, and for the chromosome pairs that the 2D imports write at once. Under a cgroup memory limit, also the most a call may take together with what the session holds. |
+| `eval_buf_size` | `1000` | number of at least 1 | The iterator intervals an expression is evaluated on at a time. See [Track Expression Evaluation under Optimization](#track-expression-evaluation-under-optimization). |
+| `validate_expressions` | `True` | `True`, `False` | Refuse an expression that holds more than the [listed names, operators and functions](#track-expressions). |
+| `progress` | `True` | `True`, `False`, `"rich"`, `"tqdm"`, `"text"`, a function `f(done, total, percent)` | What the functions with a `progress` argument show when it is not given. `False` also silences the `N%...` lines. See [Progress](#progress). |
+| `progress_style` | `"rich"` | `"rich"`, `"tqdm"`, `"text"` | The bar that `progress=True` shows. A package that is not installed is replaced by text. |
+| `permissions_umask` | `0o007` | integer umask, a string of octal digits (`"0007"`), or `None` | The umask held while files of the database are written: by default the group may write them and others have no access. `None` leaves the umask of the process, for the files Python writes. |
+| `multicontig_2d_threshold` | `100` | integer | The number of chromosomes above which the whole-genome 2D scope is no longer every pair of chromosomes. |
+| `multicontig_2d_mode` | `None` | `None`, `"full"`, `"diagonal"` | That scope above the threshold: every pair, or the pairs of a chromosome with itself. With `None` a 2D computation without explicit intervals raises, and `gintervals_2d_all()` warns and returns the cis pairs. |
+| `model_cache_size` | `1073741824` (1 GiB) | non-negative whole number, in bytes | Memory for the kept outputs of models with a `cache_key` ([Machine Learning](../guides/ml.md#the-cache-of-model-outputs)). `0` turns the cache off. |
+| `track_create_parallel_writers` | `None` | `None`, or an integer from 1 to 16 | Threads that write the files of the chromosomes without data when a Sparse track is created in a per-chromosome database. `None` is 4, or 1 with multitasking off. |
+| `multitasking_stdout` | `False` | `True`, `False` | Let the worker processes print to stdout, for debugging. |
+| `debug` | `False` | `True`, `False` | Print debugging messages of the C++ code. |
+
+### Environment Variables
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `PYMISHA_DISABLE_READAHEAD` | the scans, `gextract_2d_to_npy` | `1` turns off [reading track files ahead](#reading-track-files-ahead). |
+| `PYMISHA_GENOME_REGISTRY` | `gdb_build_genome`, `gdb_install_intervals`, `gdb_list_genomes`, `gdb_genome_info`, `gdb_init_genome` | Path of a YAML genome registry, looked up after `registry=` and before `./misha.yaml` and the bundled one. A path that does not exist is skipped with a warning. |
+| `MISHA_GENOMES` | `gdb_init_genome` | Path of the YAML file of genome names, used when neither `./.misha.yaml` nor `~/.misha.yaml` exists (as misha.ext). |
+| `PYMISHA_EXAMPLES_DB` | `gdb_examples_path`, `gdb_init_examples` | Root of the example database to use instead of the bundled one. |
+| `PYMISHA_MAX_FTP_FILE_BYTES` | `gtrack_import_set` | The largest file downloaded from an `ftp://` path, in bytes: 536870912 (512 MiB) by default. A larger file is an error. |
+| `PYMISHA_ALLOWED_FTP_HOSTS` | `gtrack_import_set` | Comma-separated host names; with it, an `ftp://` path on any other host is an error. |
+
+The following choose a slower or an older way to compute the same values. They exist for tests and for tracking down a difference, and may change between releases: `PYMISHA_DISABLE_SLIDING_REDUCER` (any value: sliding windows over a Dense track are recomputed at each step), `MISHA_DISABLE_DENSE_BULK_READ=1` (Dense tracks are read one iterator interval at a time), `MISHA_DISABLE_PWM_SKIP=1` (PWM scans score every window in full), `MISHA_DISABLE_SPATIAL_SLIDING=1` (the same for spatially weighted PWM scans), `PYMISHA_USE_SCANNER_FOR_INTERVALS=1` (another code path for bare 2D tracks without an iterator), the Python implementations of liftover, `PYMISHA_FORCE_PY_CHAIN_PARSER=1`, `PYMISHA_FORCE_PY_CHAIN_INTERVALS_RESOLVE=1`, `PYMISHA_FORCE_PY_MAP_INTERVALS=1`, `PYMISHA_FORCE_PY_READ_SOURCE_TRACK=1` and `PYMISHA_FORCE_PY_LIFTOVER_TRACK=1`, and `MISHA_TEST_FORK_4K_BYTES`, which stands in for the memory of the session in the warning about [a large Python session](#multitasking-from-a-large-python-session). When pymisha is built from source, `setup.py` reads `PYMISHA_ASSERTS`, `PYMISHA_UBSAN` and `PYMISHA_COVERAGE`, which build a slower extension for debugging.

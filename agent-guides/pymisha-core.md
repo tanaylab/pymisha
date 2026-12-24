@@ -39,7 +39,7 @@ Three storage shapes:
 
 `pm.gtrack_ls("pattern")` lists tracks; `pm.gtrack_exists(name)` is the idempotency guard. If a track you know exists on disk doesn't appear in `gtrack_ls` (for example, someone else added it after your session attached the DB, or you just dropped a file in by hand), run `pm.gdb_reload()` to rescan and refresh the cached track / intervals index.
 
-**On-disk format.** Older trackdbs store one file per chromosome inside each track's directory. Newer trackdbs use an **indexed** format - `track.dat` + `track.idx` per track - which scales to thousands of contigs without dragging the filesystem. The pymisha API hides this entirely: `gextract`, `gscreen`, etc. work on both formats. **Do not reason from per-chromosome files on disk; always go through the API.** Convert an existing trackdb (or a single track) to the indexed form with `pm.gdb_convert_to_indexed(convert_tracks=True, convert_intervals=True)` (both flags default to `False`, so the bare call is a no-op), `pm.gtrack_convert_to_indexed(track)`, or `pm.gtrack_2d_convert_to_indexed(track, ...)` - important for fragmented assemblies (Zoonomia-style multi-contig genomes) where the per-chromosome layout is unworkable.
+**On-disk format.** Older trackdbs store one file per chromosome inside each track's directory. Newer trackdbs use an **indexed** format - `track.dat` + `track.idx` per track - which scales to thousands of contigs without dragging the filesystem. The pymisha API hides this entirely: `gextract`, `gscreen`, etc. work on both formats. **Do not reason from per-chromosome files on disk; always go through the API.** Convert an existing trackdb (or a single track) to the indexed form with `pm.gdb_convert_to_indexed(convert_tracks=True, convert_intervals=True)` (both flags default to `False`: the bare call converts the sequence files only), `pm.gtrack_convert_to_indexed(track)`, or `pm.gtrack_2d_convert_to_indexed(track, ...)` - important for fragmented assemblies (Zoonomia-style multi-contig genomes) where the per-chromosome layout is unworkable.
 
 ### 1.3 Intervals
 
@@ -58,7 +58,7 @@ pm.gvtrack_create("k27_flank", src="epi.k27me3.es", func="sum",
                   sshift=-2000, eshift=2000)
 ```
 
-Common aggregators (`func=`): `"sum"`, `"area"`, `"avg"`, `"max"`, `"min"`, `"lse"` (log-sum-exp), `"stdev"`, `"quantile"`, `"global.percentile.max"`, `"weighted.sum"`. Non-track sources: `"distance"` / `"distance.center"` / `"distance.edge"` (three distance-to-nearest-interval flavors - see [§4.3](#43-distance-flavors)), `"pwm"` / `"pwm.max"` / `"pwm.edit_distance"` (PSSM energies - see [pymisha-advanced.md](pymisha-advanced.md)), `"kmer.frac"` (sequence content).
+Common aggregators (`func=`): `"sum"`, `"avg"`, `"max"`, `"min"`, `"lse"` (log-sum-exp), `"stddev"`, `"quantile"`, `"weighted.sum"`, on Dense tracks `"global.percentile.max"`, on 2D tracks `"area"`, `"size"`. Non-track sources: `"distance"` / `"distance.center"` / `"distance.edge"` (three distance-to-nearest-interval flavors - see [§4.3](#43-distance-flavors)), `"pwm"` / `"pwm.max"` / `"pwm.edit_distance"` (PSSM energies - see [pymisha-advanced.md](pymisha-advanced.md)), `"kmer.frac"` (sequence content).
 
 The source can also be a sequence model or a Python function of intervals: predictions read at query time next to stored tracks. See [pymisha-advanced.md §6d](pymisha-advanced.md#6d-models-and-functions-as-virtual-tracks). A sequence or model virtual track can read an edited genome (`edits=`), for a knock-out next to the reference in one `gextract`: [§6e](pymisha-advanced.md#6e-virtual-tracks-on-edited-sequence-edits).
 
@@ -100,17 +100,17 @@ pm.CONFIG["multitasking_strategy"] = "auto"      # or "tracks" for many-track sc
 
 Attach the genome you need once at the top and stay on it. Switching `gsetroot` mid-script while intervals from the previous genome are still in scope is the most reliable way to produce silent coordinate drift.
 
-**`multitasking` and external parallelism.** pymisha's `CONFIG["multitasking"] = True` forks worker processes internally. When you then wrap pymisha calls in `multiprocessing.Pool` (or `joblib.Parallel` with `prefer="processes"`, or `concurrent.futures.ProcessPoolExecutor`), the nested forks can deadlock or oversubscribe cores. Set `pm.CONFIG["multitasking"] = False` inside the worker body and let the outer layer do the parallelism.
+**`multitasking` and external parallelism.** pymisha's `CONFIG["multitasking"] = True` forks worker processes internally. When you then wrap pymisha calls in `multiprocessing.Pool` (or `joblib.Parallel` with `prefer="processes"`, or `concurrent.futures.ProcessPoolExecutor`), the nested forks can deadlock or oversubscribe cores. Set `pm.CONFIG["multitasking"] = False` inside the worker body and let the outer layer do the parallelism. Start the workers with `multiprocessing.get_context("fork")`: the default start method of macOS, and of Linux from Python 3.14, gives a worker no database and no vtracks (see A3b in pymisha-anti-patterns).
 
-**Multitasked values.** A multitasked call returns the same values as a call in one process, except the sums of `gsummary` and Pearson's `gcor` (merged across the processes, last-digit differences) and `gquantiles`: each of its processes samples at most `max_data_size / processes` values, as in R misha, so past that its quantiles are approximate (with a warning) even where one process would give them exactly. For exact quantiles of a large scope, raise `max_data_size` or set `multitasking = False` for the call.
+**Multitasked values.** A multitasked call returns the same values as a call in one process, except the sums of `gsummary` and Pearson's `gcor` (merged across the processes, last-digit differences). `gquantiles` is exact up to `max_data_size` values, with multitasking or without; beyond that it is approximate (with a warning), except for the quantiles among the 100,000 lowest or highest values. For exact quantiles of a larger scope, raise `max_data_size`.
 
 **Memory balance.** `max_data_size` caps the *result size* (rows) of any single `gextract`, all its processes together. It does not change how much memory a result under it takes; lowering it only makes a larger call fail early. With `multitasking = True` (the "tiles" strategy) each process collects its rows in its own memory and then copies them to shared memory, and the parent copies them out of it into the result, so a large result takes about twice its size at its peak, which can surface as `MemoryError` or an OOM kill. If you hit it: drop `multitasking` for the call, or partition by chromosome.
 
 **Many-track strategy.** `pm.CONFIG["multitasking_strategy"] = "auto" | "tracks" | "tiles"` controls how the engine parallelizes a multi-track `gextract`. `"tiles"` (the historical default) splits the scope among the processes, each extracting every expression over its part - good for a few heavy tracks. `"tracks"` parallelizes across the *expressions* in `["...", "..."]` instead - dramatically faster for thousands of motif / feature tracks where each is cheap individually. `"auto"` picks `"tracks"` for at least 8 expressions over at least 1000 intervals with an iterator of intervals (a DataFrame or an intervals set), as R misha does. For motif-scan workloads (hundreds of PSSMs over the genome) set `"tracks"` explicitly.
 
-**What the processes run.** Each is a fork of the session: the session's `os.register_at_fork(after_in_child=...)` functions run in it when it starts. It then evaluates names of tracks and virtual tracks, numbers, `+ - * /`, comparisons and `& |` itself, without Python. An expression with anything else (`np.log2(...)`, `CHROM`, `START`, `END`) is computed in one process; for a heavy one, extract the tracks with `gextract` and compute in numpy.
+**What the processes run.** Each is a fork of the session: the session's `os.register_at_fork(after_in_child=...)` functions run in it when it starts. It then evaluates names of tracks and virtual tracks, numbers, `np.nan`, `np.inf`, `+ - * /`, comparisons, `& | ~` of comparisons, `np.where` with a logical condition, `np.isnan`, `np.isinf`, `np.isfinite` and `np.nan_to_num` (numbers as its `nan=`, `posinf=`, `neginf=`) itself, without Python, with numpy's values and result types: the usual fill, `"np.where(np.isnan(t), 0, t)"`, multitasks. An expression with anything else (`np.log2(...)`, `abs(...)`, `^`, `**`, arithmetic on a comparison, `CHROM`, `START`, `END`) is computed in one process; for a heavy one, extract the tracks with `gextract` and compute in numpy.
 
-**The number of processes of one call.** `with pm.gwith_config(max_processes=N): ...` is the per-call control (`multitasking=False` for one process); the functions take no `processes=` argument. Do not set `pm.CONFIG["max_processes"]` or call `pm.gmax_processes(n)` around a call and leave it: that changes every later call of the session. `gtrack_import_set` imports its files in up to `max_processes` processes, each holding the records of one file in memory, so lower it in the block for very large files.
+**The number of processes of one call.** The default `max_processes` is all the CPUs the process may run on when its affinity or cgroup CPU limit gives it fewer than the node has (a Slurm job, a container), and 70% of the CPUs on a whole node; 1 to 32, counted when pymisha is imported. `with pm.gwith_config(max_processes=N): ...` is the per-call control (`multitasking=False` for one process); the functions take no `processes=` argument. Do not set `pm.CONFIG["max_processes"]` or call `pm.gmax_processes(n)` around a call and leave it: that changes every later call of the session. `gtrack_import_set` imports its files in up to `max_processes` processes, one file at a time each; the memory of an import does not grow with the file.
 
 **Did the call multitask?** A call that could have used several processes and ran in one is recorded with the reason by the `pymisha.multitasking` logger at INFO (silent by default; `gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gintervals_quantiles`, `glookup`, `gtrack_create`, `gtrack_smooth`):
 
@@ -144,8 +144,9 @@ Pick the verb by *what's returned*, not by alphabetical proximity.
 | Verb | Returns | When |
 |---|---|---|
 | `gextract` | DataFrame | Values to look at, plot, or join. |
-| `gextract_matrix` | `(N, L)` / `(N, L, E)` float64 array | Per-bin values over equal-width windows, one row per window in input order. |
+| `gextract_matrix` | `(N, L)` / `(N, L, E)` float64 array; 2D: `(N, n1, n2)` / `(N, n1, n2, E)` | Per-bin values over equal-width windows, one row per window in input order; 2D windows with `iterator=(w, h)`: one matrix of cells each (contact maps). |
 | `gextract_to_npy` | directory of `<chrom>.npy`, each `(n_bins, E)` float32, + `metadata.json` | Genome-wide binned values of many tracks for training code to memory-map; bounded memory. |
+| `gextract_2d_to_npy` | directory of `<chrom>.npy`, each `(n_bins, band)` float32, + `metadata.json` | A 2D expression (Hi-C contacts) in square bins near the diagonal of every chromosome, for contact-map targets (`ml.WindowDataset(contacts=)`); bounded memory, several processes. |
 | `gextract_windows` | `ExtractedWindows(x, y, intervals, dropped)` | Model inputs: one-hot DNA `(N, 4, L)` uint8 + signals `(N, T, L')` float32 around loci, with jitter, strand, exclusion and count filters. |
 | `gscreen`  | intervals frame | Filter to a region set (peaks above threshold). |
 | `gquantiles` | quantile cutoffs | Pick a threshold, normalize. Argument is `percentiles=` (0..1), **not** `probs=`. |
@@ -172,13 +173,14 @@ Pick the verb by *what's returned*, not by alphabetical proximity.
 | `func` | Use when |
 |---|---|
 | `"sum"`  | Count signals (ATAC, ChIP, contacts). Adds across bins in the window. |
-| `"area"` | Width-aware sum for sparse / 2D sources where bin widths vary. |
-| `"weighted.sum"` | Sparse / 2D contact aggregation against rectangles. |
+| `"weighted.sum"` | 1D: each value times its bp inside the window, the per-base sum. 2D: each value times the area it overlaps, which for a contacts track is the sum of the counts. |
+| `"area"` | 2D only: the area covered by the track's rectangles, whatever their values (for a contacts track, the number of contacted positions). |
+| `"quantile"` | With the percentile in `params`. 2D: of the values of the objects in the cell, each once: 0.5 is the median of the contacts that exist, not of all the cells of the map. |
 | `"avg"`  | Continuous signal where you want a per-bin mean. **Do not use for count tracks.** |
 | `"max"`  | Peak detection (PWM energies, percentile maxima). |
 | `"min"`  | Local-min insulation border calling, diagnostic windows. |
 | `"lse"`  | log-sum-exp - for summing motif energies (log-space). Composes correctly under nested aggregation. |
-| `"global.percentile.max"` | Genome-wide percentile of max-in-window. Comparable across tracks. |
+| `"global.percentile.max"` | Genome-wide percentile of max-in-window (Dense tracks). Comparable across tracks. |
 
 ### Argument-name gotchas (silent footguns)
 
@@ -200,7 +202,7 @@ peaks = pm.gintervals(chroms=["chr1", "chr2"],
 
 # 2D - three canonical forms.
 pm.gintervals_2d(chroms1, starts1, ends1, chroms2, starts2, ends2)   # explicit rectangles
-pm.gintervals_2d(chroms1=chrs, chroms2=chrs)                          # whole-chrom cartesian
+pm.gintervals_2d(chroms1=chrs, chroms2=chrs)                          # whole chroms, pairwise: chrs[i] x chrs[i]
 pm.gintervals_2d(chroms1=chrom, chroms2=chrom)                        # one whole chrom (cis)
 ```
 
@@ -255,9 +257,9 @@ If you want to *keep* duplicate / overlapping rows (paired matches, parallel row
 **Set operations.**
 
 ```python
-pm.gintervals_union(a, b)         # union
-pm.gintervals_intersect(a, b)     # intersection
-pm.gintervals_diff(a, b)          # a minus b
+pm.gintervals_union(set_a, set_b)         # union
+pm.gintervals_intersect(set_a, set_b)     # intersection
+pm.gintervals_diff(set_a, set_b)          # set_a minus set_b
 ```
 
 **Fixed-width peaks (center ± W).**
@@ -276,14 +278,14 @@ peaks = pm.gintervals(chroms=peaks["chrom"],
 peaks = pm.gintervals_canonic(peaks)
 ```
 
-**Clip to genome bounds.** `pm.gintervals_force_range(intervs)` clamps `start >= 0` and `end <= chrom_len`. Use after any expansion that may push past chromosome ends. It shortens windows silently, so for fixed-width windows (model inputs, `gextract_matrix`) drop the rows whose width changed: `win = pm.gintervals_force_range(win); win = win[win["end"] - win["start"] == width]`.
+**Clip to genome bounds.** `pm.gintervals_force_range(intervs)` clamps `start >= 0` and `end <= chrom_len`. Use after any expansion that may push past chromosome ends. It shortens windows silently, so for fixed-width windows (model inputs, `gextract_matrix`) drop the rows whose width changed: `win = pm.gintervals_force_range(win); win = win[win["end"] - win["start"] == width]`, or keep them unclipped with `pm.gextract_matrix(..., pad=True)` (bins outside the chromosome are NaN).
 
 **Symmetric expansion.** `pm.gintervals_expand(peaks, 100)` adds N bp to each side and clamps with `gintervals_force_range` in one call (pymisha >= 0.25.0).
 
 **Persist.**
 
 ```python
-pm.gintervals_save("intervs.my.peaks", peaks)
+pm.gintervals_save(peaks, "intervs.my.peaks")     # intervals first: R's gintervals.save takes the name first
 my_peaks = pm.gintervals_load("intervs.my.peaks")
 ```
 
@@ -357,10 +359,10 @@ near = pm.gintervals_neighbors(peaks, ctcf_motifs,
                                na_if_notfound=True)
 # Replace peaks coords with the motif coords when a match exists:
 snapped = peaks.copy()
-match = near["chrom1"].notna()
-snapped.loc[match, ["chrom", "start", "end"]] = (
-    near.loc[match, ["chrom1", "start1", "end1"]].to_numpy()
-)
+match = near["chrom1"].notna().to_numpy()
+for col in ["chrom", "start", "end"]:          # start1 and end1 are float: unmatched rows hold NaN
+    hit = near.loc[match, col + "1"]
+    snapped.loc[match, col] = (hit if col == "chrom" else hit.astype(int)).to_numpy()
 ```
 
 Same row count and order as the input; coordinates are rewritten only for rows that found a match. Use when downstream code needs canonical landmark coordinates (anchor-pair pile-ups, motif-centered meta-profiles); use `gintervals_annotate` when you just want to attach the landmark's distance/identity without changing the query's coordinates.
@@ -422,12 +424,11 @@ pm.gvtrack_create("atac", "atac.es",       "sum", sshift=-250,  eshift=250)
 
 per_peak = (pm.gextract(["k27", "atac"],
                         intervals=peaks, iterator=peaks,
-                        colnames=["k27_flank", "atac_summit"])
-            .sort_values("intervalID")
+                        colnames=["k27_flank", "atac_summit"], keep_order=True)
             .drop(columns="intervalID"))
 ```
 
-`.sort_values("intervalID").drop(columns="intervalID")` recovers input row order and drops the helper column.
+`keep_order=True` returns the rows in input row order (`.sort_values("intervalID", kind="stable")` does the same on the default result); `.drop(columns="intervalID")` drops the helper column. With a bin iterator the rows of each input interval stay together, in genome order.
 
 **Attach the input intervals' columns directly (no Python join).** When you want the input `peaks` columns - coords, gene names, scores - on every output row, pass `intervals_join="intervals"`:
 
@@ -440,7 +441,7 @@ per_peak = pm.gextract(["k27", "atac"],
 # + every other column of `peaks` (e.g. gene_id, score, ...)
 ```
 
-`intervalID` is dropped; conflicting names from `peaks` get a `"1"` suffix (`chrom` -> `chrom1`). Output rows are in genomic-sort order, not original `peaks` order. The C++ side copies the input columns by `intervalID` index, so this avoids the Python-side `pd.merge` round-trip and is the recommended path. Use `intervals_join="none"` to just drop `intervalID` without attaching anything. Only available when returning to memory; combining with `file=` or `intervals_set_out=` raises an error.
+`intervalID` is dropped; conflicting names from `peaks` get a `"1"` suffix (`chrom` -> `chrom1`). Output rows are in genomic-sort order, not original `peaks` order, unless you add `keep_order=True`. The C++ side copies the input columns by `intervalID` index, so this avoids the Python-side `pd.merge` round-trip and is the recommended path. Use `intervals_join="none"` to just drop `intervalID` without attaching anything. Only available when returning to memory; combining with `file=` or `intervals_set_out=` raises an error.
 
 **NaN handling - crucial gotcha.** Sparse tracks return NaN at unmeasured bins; many dense tracks also have NaNs. Fill at extract time, inside the expression string:
 
@@ -451,7 +452,7 @@ pm.gextract(["np.where(np.isnan(epi.atac.es), 0, epi.atac.es)",
             colnames=["atac", "meth"])
 ```
 
-Treat this as a default, not an edge case. Expressions are Python, not R: each track or vtrack name is bound to a NumPy array of bin values, functions come from `np.` (`np.where`, `np.isnan`, `np.log2`, `np.minimum`) plus `abs`, `min`, `max` and `round`, and R's `is.na` or `log2` are refused. R's `ifelse`, `plogis`, `pmax` and `pmin` (with `na.rm`) are accepted and keep R's missing-value rules: `ifelse` gives NaN where its condition is NaN, which a bare `np.where` does not. `&`, `|` and `~` work element-wise, and comparisons bind tighter than them as in R, so `"a > 5 & b < 3"` needs no parentheses.
+Treat this as a default, not an edge case. Expressions are Python, not R: each track or vtrack name is bound to a NumPy array of bin values, functions come from `np.` (`np.where`, `np.isnan`, `np.log2`, `np.minimum`) plus `abs`, `min`, `max` and `round`, and R's `is.na` or `log2` are refused. R's `ifelse`, `plogis`, `pmax` and `pmin` (with `na.rm`) are accepted and keep R's missing-value rules: `ifelse` gives NaN where its condition is NaN, which a bare `np.where` does not. `&`, `|` and `~` work element-wise, and comparisons bind tighter than them as in R, so `"a > 5 & b < 3"` needs no parentheses. Comparisons and `& | ~` follow R's `NA` rules: `"a > 5"` is NaN where `a` is NaN, and `gscreen` keeps a bin only where the expression is true, so `gscreen("~(a > 5)")` drops the NaN bins too (add `| np.isnan(a)` to keep them). `^` is power, as in R.
 
 **Expression functions must be vectorized.** The engine passes track *arrays* to your expression and expects a same-length array back. Arithmetic, comparisons, `abs` and NumPy's element-wise functions all work (`np.where`, `np.minimum`, `np.maximum`, `np.fmin` / `np.fmax`, `np.log`, `np.log2`, `np.exp`). The pitfall is functions that reduce the array, like `min(track)`, `max(track)` or `np.mean(track)`: those collapse the evaluation buffer to one number, which NumPy then broadcasts across every bin of the buffer (A14f). There's no `pmean`; for per-element averaging across two tracks, spell out the NaN cases: `"np.where(np.isnan(a), b, np.where(np.isnan(b), a, (a + b) / 2))"`. (`(a + b) / 2` alone is wrong: it propagates NaN whenever *either* input is NaN, so any position where one track has data and the other doesn't comes out as NaN instead of the value you have.)
 
@@ -480,7 +481,7 @@ win32 = peaks.assign(start=summit - 1056, end=summit + 1056)                    
 arr = pm.gextract_matrix(["atac.es", "k27"], win32, iterator=32)                     # (N, 66, 2)
 ```
 
-Row `i` is input row `i` (unsorted, duplicated and overlapping rows are fine); columns are in genomic order whatever the strand; the third axis follows the order of `expr` (`colnames` is only checked, a numpy array has no axis names). All windows must have the same width and `iterator` must divide it. Unlike gextract's integer iterator, the bins start at each window's start (as `giterator_intervals(..., interval_relative=True)`), so any start works. Values are what gextract gives for each bin as an iterator interval, NaN included; a dense-track bin that overlaps several track bins gets their plain mean, not weighted by overlap. A window past a chromosome end is an error, as in gextract. Same as R misha's `gextract.matrix`.
+Row `i` is input row `i` (unsorted, duplicated and overlapping rows are fine); columns are in genomic order whatever the strand; the third axis follows the order of `expr` (`colnames` is only checked, a numpy array has no axis names). All windows must have the same width and `iterator` must divide it. Unlike gextract's integer iterator, the bins start at each window's start (as `giterator_intervals(..., interval_relative=True)`), so any start works. Values are what gextract gives for each bin as an iterator interval, NaN included; a dense-track bin that overlaps several track bins gets their plain mean, not weighted by overlap. A window past a chromosome end is an error, as in gextract and R misha's `gextract.matrix`, unless `pad=True`: then a bin not wholly inside its chromosome is NaN and the others keep their values (1D windows only). 2D windows of one size with `iterator=(w, h)` (and `band=`) give one `n1 x n2` matrix of cells per window, which R's `gextract.matrix` does not take: see [pymisha-advanced.md](pymisha-advanced.md#2-2d-contact-pile-ups).
 
 **Genome-wide binned tracks on disk (`gextract_to_npy`).** To hand many tracks to training code, do not `gextract` the whole genome into one DataFrame (about 10 GB for chr1-chr3 of hg38, 12 tracks at 20 bp): write per-chromosome arrays and memory-map them.
 
@@ -514,11 +515,11 @@ Windows are centred at `start + (end - start) // 2`; strand -1 rows are reverse 
 m = pm.gextract("cpgs.meth", intervals=pm.gintervals_all(), iterator="cpgs.cov")
 ```
 
-**Per-interval descriptive stats in one call.** When you want `nbins / n_nan / min / max / sum / mean / sd` per input region, `gintervals_summary(expr, intervals, iterator)` returns one row per interval with all of them appended:
+**Per-interval descriptive stats in one call.** When you want the number of bins (and of NaN ones), min, max, sum, mean and sd per input region, `gintervals_summary(expr, intervals, iterator)` returns one row per interval with all of them appended:
 
 ```python
 stats = pm.gintervals_summary("epi.k27me3.es", intervals=peaks, iterator=20)
-# stats has chrom/start/end + nbins, nbins.nan, min, max, sum, mean, stdev
+# stats has chrom/start/end + "Total intervals", "NaN intervals", "Min", "Max", "Sum", "Mean", "Std dev"
 ```
 
 This subsumes a multi-expression `gextract` for the standard descriptive-stats case. Reach for the multi-expression form only when you need non-stat aggregates (custom expressions, NA-fills, ratios) at the same time.
@@ -534,9 +535,11 @@ pm.gextract("score > 5", intervals=pm.gintervals_all(), iterator=20,
 
 ```python
 mat = pm.gintervals_to_mat(profs)               # N peaks x K tracks; MultiIndex (chrom, start, end)
-# or with explicit row IDs:
-mat = pm.gintervals_to_mat(profs, id_col="gene")
-out = pm.gintervals_from_mat(mat.iloc[order])   # back to intervals + values
+# or with row IDs from a column, such as one that intervals_join="intervals" attached:
+named = profs.assign(peak=[f"peak{i}" for i in profs["intervalID"]])
+mat = pm.gintervals_to_mat(named, id_col="peak", value_cols=["k27", "k4", "atac"])
+order = np.argsort(mat["k27"].to_numpy())        # or the leaf order of a clustering
+out = pm.gintervals_from_mat(mat.iloc[order])    # back to intervals + values, in that order
 ```
 
 Pass `labels=False` to skip MultiIndex construction (faster on million-row inputs when you don't need to look at the labels). Pass `value_cols=["t1", "t2"]` to subset which numeric columns go into the matrix. Round-trip is lossless on chrom names containing underscores (`chrUn_KI270442v1`, scaffolds) - the intervals are carried in `df.attrs["intervals"]`, not parsed back from labels.
@@ -548,7 +551,7 @@ Pass `labels=False` to skip MultiIndex construction (faster on million-row input
 - Reducing functions (`min(track)`, `max(track)`, `np.mean(track)`) inside an expression - they collapse the per-bin array to one value (A14f).
 - `iterator=peaks` when you want sub-region resolution. Use `iterator=20`.
 - Forgetting that `iterator=20` is chromosome-relative, not interval-relative.
-- Skipping `.sort_values("intervalID")` when downstream code assumes input row order.
+- Skipping `keep_order=True` (or `.sort_values("intervalID")`) when downstream code assumes input row order.
 
 ### 4.5 Aggregate signal in a flanking window
 
@@ -581,14 +584,14 @@ per_peak = pm.gextract(["k27_flank", "atac_summit", "ctcf_max"],
 
 ### 4.6 Call regions of interest
 
-`gscreen(expr, intervals, iterator, intervals_set_out)`. Bins where the expression evaluates to non-zero / non-NaN become intervals (adjacent bins auto-merged).
+`gscreen(expr, intervals, iterator, intervals_set_out)`. Bins where the logical expression is true become intervals (adjacent bins auto-merged); a number in its place (`"track * 2"`) is an error, and a bin where a compared track is NaN is not selected.
 
 **Pick threshold from a quantile, then screen.** Almost never hardcode a threshold - derive it from the empirical distribution:
 
 ```python
 thr = pm.gquantiles("epi.k27me3.es",
                     percentiles=0.99,
-                    intervals=pm.gintervals_all())
+                    intervals=pm.gintervals_all()).iloc[0]     # a Series, one value per percentile
 
 peaks = pm.gscreen(f"epi.k27me3.es > {thr:g}",
                    intervals=pm.gintervals_all(),

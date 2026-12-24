@@ -3,6 +3,7 @@
 
 #include "GenomeTrackArray.h"
 #include "TrackIndex.h"
+#include "pymisha.h"
 
 const char *GenomeTrackArray::SLICE_FUNCTION_NAMES[GenomeTrackArray::NUM_S_FUNCS] =
     { "avg", "min", "max", "stddev", "sum", "quantile" };
@@ -110,6 +111,8 @@ void GenomeTrackArray::read_intervals_map()
         TGLError<GenomeTrackArray>("Invalid format of array track file %s", m_bfile.file_name().c_str());
     }
 
+    if (g_pymisha && num_intervals > m_intervals.capacity())
+        g_pymisha->hold_memory((num_intervals - m_intervals.capacity()) * (sizeof(GInterval) + sizeof(int64_t)));
     m_intervals.resize(num_intervals);
     m_vals_pos.resize(num_intervals);
 

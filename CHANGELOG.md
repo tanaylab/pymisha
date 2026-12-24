@@ -1,5 +1,155 @@
 # Changelog
 
+## v0.38.0 (2026-12-23)
+
+Several results change; recompute anything that depends on them.
+
+### Breaking
+
+Results that change:
+
+* `^` in a track expression is power, as in R: `"(t > 0) * 10^3"` is 0 or 1000. It was Python's exclusive or.
+* A comparison with NaN is missing in a track expression, as in R: `"t > 0.1"` gives NaN where `t` is NaN (it gave 0), and `gscreen("~(t > 0.1)")` or `gscreen("t != 0.1")` no longer selects the bins without data. In arithmetic a comparison counts as 1 or 0, so `"(a > 0) + (b > 0)"` counts to 2.
+* `neighbor.count` counts a source interval at exactly the given distance, as `gintervals_neighbors` does. A fractional distance is rounded down.
+* A 2D iterator interval cut by a band ends one base earlier on the `d2` side, where it reached past the band. This changes the coordinates of cut intervals and the values of 2D virtual tracks with shifts.
+* `exists`, `size`, `first`, `last` and `sample` of a 2D virtual track under a band leave out objects whose part inside the query is outside the band.
+* `gwilcox` returns chromosome coordinates for a scope that does not start at 0 (they were counted from the start of the scope), and cuts its intervals at the end of the scope.
+* `gsegment(onetailed=False)` runs a two-tailed test; the argument had no effect.
+* `gintervals_import_genes` returns the UTRs of each transcript, from its coding region; every `utr5` and `utr3` interval was 1 bp.
+* Quantiles that fall on an infinite value are that infinity, not NaN.
+* `quantile` virtual tracks are exact up to `CONFIG["max_data_size"]` values; above 10,000 they were a random estimate that changed between calls.
+* `global.percentile`, `.min` and `.max` of a track without stored percentiles use the table R misha would compute, so they no longer depend on whether R used the track before.
+* `pwm.edit_distance` and `gseq_pwm_edits` with `direction="below"` and `bidirect=True` find the edits that lower both strands together; the count could be too small. `gseq_pwm_edits` reports them on the forward strand.
+* `pwm.max.edit_distance` with `direction="below"` and `bidirect=True` ignores a strand that `score_min` or `score_max` leaves out.
+* `gseq_kmer_dist` with a mask leaves out the right bases of minus-strand intervals; it left out their mirror image.
+* `gsynth_sample` draws bases without a context (the first bases of an interval, or after an N) from the model's base composition instead of uniformly.
+* `gintervals_random(seed=)` follows the seed on small genomes too.
+* `ml.gsample_matched` leaves out windows with more than 10% N (`max_n_frac=`, `None` for no limit).
+* The value column of a DataFrame virtual track is its first numeric one, never `strand` or a text column.
+* `gtrack_lookup` writes a Dense track whenever its iterator is one of bins, as R.
+* `gtrack_import` keeps the records of a tab-delimited file whose value is NaN, as intervals of a Sparse track.
+* `gtrack_2d_import_contacts` skips the lines of `.pairs` files that `pairtools dedup --mark-dups` marked as duplicates (`DD`).
+
+Calls that now raise, most of them as in R misha:
+
+* An `iterator` of -1, NaN or infinity in every function, and 0 or a negative number in `gsample`, `gbins_summary`, `gbins_quantiles`, `gsegment` and `gwilcox`. For one row per scope interval, give the intervals as the iterator.
+* No iterator for an expression over tracks of different formats (Dense with Sparse or Array) where some are read through virtual tracks; it took one value per scope interval, or the bins of the Dense track.
+* Unsafe expressions in every function. `gcor`, `gsample`, `gpartition`, `glookup`, `gbins_summary`, `gbins_quantiles`, `gintervals_summary`, `gintervals_quantiles`, `gsegment`, `gwilcox`, `gtrack_create`, `gtrack_modify`, `gtrack_smooth` and `gtrack_lookup` evaluated any Python code. Numpy functions that call a function, such as `np.apply_along_axis`, and names of the form `__name__` are refused too. `CONFIG["validate_expressions"] = False` evaluates any Python code, as R does.
+* A file with a quoted header (`"chrom"`, as R's `write.table()` writes by default) in `gtrack_import` and `gtrack_array_import`: write it with `quote = FALSE`.
+* A Dense track given as an interval set or a scope; it is still an iterator.
+* Zero-length or inverted intervals in `gintervals_neighbors` and the functions built on it.
+* Overlapping or touching sources of a `distance` virtual track with a margin, and overlapping domains in `gcis_decay`.
+* A filter on a virtual track of a 2D track; it was ignored.
+* A PSSM of a pwm virtual track without the four columns A, C, G and T.
+* An unknown chromosome in `gtrack_2d_create`; the row was dropped.
+* A chain file whose blocks do not fill the span of their header, and an overlap policy or `min_score` given to a liftover with a chain that is already loaded.
+* An Array track in `gtrack_liftover`; it wrote an empty track.
+* `gsynth_train` with an explicit prior that is negative, not finite or has a row that sums to 0; `gsynth_bin_map` with a target that is not a bin or an entry without `from`.
+* Codes that are not integers in `gseq_edit_ism`.
+* `gintervals_summary` and `gintervals_quantiles` without intervals; they returned None.
+* An invalid `max_processes`, `eval_buf_size`, `progress` or `multicontig_2d_mode` in `CONFIG`.
+
+### Changes
+
+* pymisha needs pandas 2.2.1 or newer.
+* `pymisha.error` is a `ValueError`, so `except ValueError` catches it.
+* Where the process may use only some of the node's CPUs (a batch job, `taskset`, a container), `CONFIG["max_processes"]` defaults to that number, at most 32. On a whole node it is still 70% of the cores. The default thread counts follow the same CPUs.
+* In a job or container with a memory limit, `CONFIG["max_data_size"]` and `CONFIG["max_mem_usage"]` default to what the limit allows. A result that does not fit raises an error that says how much memory it needs, where the job was killed; `gquantiles` samples instead, with a warning.
+* `gquantiles` with multitasking is exact up to `CONFIG["max_data_size"]` values, as in one process. Beyond it, quantiles among the 100,000 lowest or highest values are exact.
+* `gdb_init` and `gsetroot` remove leftovers of interrupted writes only from a database whose `tracks` directory you own.
+* A database with a directory under `tracks/` linked from another file system is scanned at every open; a change there could be missed when the clocks of the two disagree.
+* `gtrack_create_dirs` applies `mode=`.
+* `gsummary` and negated `gscreen` of a comparison are slower in one process, by up to about 40%, because missing values are now told apart; `gtrack_attr_set` takes about 3 ms instead of 1 ms on a network file system.
+* Track and interval set directories can hold empty `.attributes.lock` and `.iattr.lock` files; tools that list these directories will see them.
+
+### Features
+
+Hi-C and other 2D tracks:
+
+* `gtrack_2d_import_cool` imports a `.cool` or `.mcool` matrix, raw or balanced, and `gtrack_2d_export_cool` writes 2D points tracks to these formats. They need h5py (`pip install "pymisha[cool]"`).
+* `gtrack_2d_gen_insu_track` computes an insulation track from contact tracks, for `gtrack_2d_get_insu_doms` and `gtrack_2d_get_insu_borders`.
+* `gdb_install_redb` creates the restriction fragment files and tracks of an enzyme for any genome.
+* `gtrack_2d_import_contacts(fends=)` takes `.pairs` files and places each read at its fragment end.
+* `gextract_matrix` takes 2D intervals of one size with `iterator=(w, h)` and `band=`, and returns one matrix per interval.
+* `gextract_2d_to_npy` writes a 2D expression, in square bins near the diagonal of every chromosome, as `.npy` arrays.
+* `quantile` virtual tracks of 2D tracks.
+
+Machine learning:
+
+* `ml.WindowDataset(contacts=)` adds the contact map of each window, from a `gextract_2d_to_npy` directory.
+* `ml.WindowDataset` serves training loops with their own sampler: `ds.windows(indices)` gives the windows of these samples, `ds.read(indices)` or `ds.read(windows)` reads them, and `ds.n_windows` is the number of samples in an epoch.
+* `seq=` in `gseq_onehot`, `gextract_windows`, `ml.WindowDataset` and `gtrack_create_from_model` reads the bases from a FASTA or another database with the same chromosomes, and the tracks from the open one.
+* `gtrack_create_from_model` takes `binsize=` for tracks of another bin size than the model's, `intervals=` to score part of the genome, and `heads=` as a dict of head to track name.
+* `gtrack_writer` runs across processes and nodes, with `rank=`, `world_size=` and `staging=`; `gtrack_writer_finish(staging)` then creates all the tracks or none.
+* Queries of model virtual tracks that need more than 20 million output bins run in pieces in `gextract`, `gsummary`, `gquantiles`, `gdist` and the functions built on them; they were refused.
+
+Other:
+
+* `gextract(keep_order=True)` returns the rows in the order of the input intervals.
+* `gextract_matrix(pad=True)` takes windows that run past a chromosome end, with NaN there.
+* `gtrack_export_bigwig` takes a list of tracks and exports `workers=` of them at a time.
+* `ifelse()` in an expression takes a compound test, such as `ifelse(a > 0 & b > 0, x, y)`, and tests on `CHROM`.
+* An expression that joins a virtual track of a track with one on the sequence or on intervals needs no iterator: the track gives it.
+* `gtrack_var_set` stores DataFrames and numpy numbers. R misha reads the DataFrames, one-dimensional arrays and lists of strings it writes, and `gtrack_var_get` reads R variables compressed with bzip2 or xz.
+* `gtrack_attr_import` removes an attribute given as an empty string, and takes a table with read-only attributes if they do not change, so the table of `gtrack_attr_export` can be edited and imported back.
+* `gdb_install_intervals` keeps the annotation columns of the `cgi` and `cytoband` sets.
+* Name patterns of the listing functions take POSIX classes such as `[[:digit:]]`.
+* `CONFIG["permissions_umask"]` takes a string of octal digits (`"0007"`).
+* `iterator=` takes `FixedRectPolicy` and `TrackRectsPolicy` objects.
+* Errors in an expression name the missing track, or the Python spelling of an R function or operator. If the track is on disk but not listed, they say to call `gdb_reload()`.
+
+### Performance
+
+* Queries that iterate a 2D track read only the parts of it that the intervals reach, and `gextract(file=)`, `gquantiles`, `gsummary` and `gcis_decay` no longer hold all the contacts: the median of 339 million contacts takes 17 s and 2.9 GB instead of 308 s and 63 GB.
+* `gpileup` is more than twice as fast.
+* `gtrack_import` reads and writes a block at a time, so memory no longer grows with the file: 2.6 billion WIG records take 170 MB, where they needed over 300 GB.
+* `gextract`, `gseq_extract`, `gseq_kmer_dist`, `gseq_pwm_edits`, `gintervals_summary` and `gintervals_quantiles` of intervals out of genome order are about as fast as of sorted ones: 21 ms instead of 488 ms for `gseq_extract` of 3,000 intervals.
+* `gextract(file="x.parquet")` compresses and writes in several threads, up to 4 times faster.
+* Expressions with `np.where`, `np.isnan`, `np.isinf`, `np.isfinite` and `np.nan_to_num` run in several processes.
+* Creating virtual tracks and short calls with many of them are faster on tracks with a file per chromosome: `gextract` of 64 virtual tracks over one window takes 7 ms instead of 15 ms.
+* Short `device=` calls are 2 to 4 times faster on such tracks.
+* `gseq_onehot`, `gextract_windows` and `ml.WindowDataset` encode sequence up to 6 times faster, and the input of models is prepared about 10 times faster.
+* `gtrack_writer` takes about a fifth less time for many tracks on a network file system.
+* `gseq_kmer_dist` needs about a fifth of the memory on long intervals.
+
+### Fixes
+
+* `gtrack_import`, `gtrack_import_fragments`, `gtrack_array_import` and the readers of chromosome sizes and aliases take a `"` as any other character; rows between two of them were lost without a word.
+* Ctrl-C stops `gextract(file=)`, `gquantiles`, `gsummary` and `gcis_decay` over a 2D track within a million rows. Other 2D scans in one process still run to their end first.
+* `gintervals_update` changes only the given chromosome, refuses other columns than the set's, and updates large sets a file at a time.
+* Attributes, and interval sets kept in one file, that several processes change at once keep every change. A failed or interrupted write of attributes, track variables, column names or an updated interval set leaves the old file, and reading them while another host replaces them no longer fails.
+* `gtrack_attr_set` accepts a read-only attribute's present value, and a damaged attributes file raises an error instead of losing attributes.
+* `gtrack_writer` refuses to write or finish in a forked process; the values were lost.
+* `gtrack_create_from_model` across nodes:
+    * a process started again no longer fails because its earlier run is still ending;
+    * nodes that see the database at different paths work when `tracks/` is a link;
+    * a track name taken by an interval set is refused before scoring, also with `overwrite=True`.
+* `ml.WindowDataset(drop_last=True)` gives every rank the same number of batches; `from_spec` rebuilds a dataset with a Potts virtual track without couplings; stale `signal_start` and `signal_end` columns of the input are dropped in every mode.
+* `gsynth_sample`, `gsynth_random` and `gsynth_replace_kmer` refuse an output path that is a file of the database; they overwrote it.
+* `gdb_install_intervals` reads the blacklist file before anything is downloaded or installed, skips its header, `track` and `browser` lines, and refuses a file with a bad line.
+* Chromosome aliases of `chrom_aliases.tsv` work in `gseq_extract_edited` and in the masks of `GpuWindows.batches`. The file is written with the database's permissions, and quoted fields over several lines and old Mac line ends are read.
+* Opening a database:
+    * links under `tracks/` that lead back into it no longer list tracks twice or keep the open from ending;
+    * a lock left by a killed session is recognized when the clocks of the host and the file server disagree;
+    * a corrupt `.db.cache` gives a rescan instead of "Out of memory".
+* Hidden files under `tracks/` that are not leftovers of a track writer are no longer removed.
+* `gvtrack_filter` with a list of sources, and `pandas.concat` of `gintervals_canonic` results, no longer raise.
+* `gintervals_rm` keeps listing a set of the same name in a loaded dataset, and `gdataset_load(force=True)` counts names shared with other datasets as R does.
+* `exists` and `size` of a 2D virtual track shifted off the chromosome are 0, not NaN, in an expression with a variable.
+* `gtrack_array_extract` checks `intervals_set_out` before it extracts.
+* Interval functions given the name of a set that does not exist say so; some raised `AttributeError`.
+* `pymisha.__version__` in a source checkout is the checkout's version; it was that of another installed copy.
+* Ctrl-C stops a call that runs forked workers (`gtrack_export_bigwig(workers=)`, `gtrack_import_set`, `gextract` by tracks, `gextract_2d_to_npy`) at once; it could wait for a worker to end, or be lost.
+* `gextract_to_npy` interrupted on a network file system raises the interrupt and removes its temporary files.
+* With `device=` and numpy older than 2.3, powers to 0.5 and 2 match numpy's.
+
+### Docs and packaging
+
+* Wheels and conda packages for Python 3.13 and 3.14. The conda packages work with every numpy from 1.26 to 2.x; each accepted one minor release.
+* The manual has the language of track expressions, tables of every `CONFIG` key and environment variable, and the settings under a memory limit; the parity page lists the values that differ from R misha.
+* The genomes tutorial shows how to import or compute a mappability track.
+* The insulation, directionality index, pile-up and single-cell Hi-C pooling recipes of the agent guides were wrong and are corrected (the pooling recipe hung on macOS and on Python 3.14), and the code blocks of the guides run as written.
+
 ## v0.37.0 (2026-12-22)
 
 ### Features
@@ -18,7 +168,7 @@
 ### Performance
 
 * `gdb_init` and `gsetroot` read track names from the database's `.db.cache`, shared with R misha, and rescan only when something changed: a warm open of a 160,000-track database takes 0.25 s instead of 5.5 s.
-* Scans ask for the pages of a whole buffer before reading it: scattered reads of Dense tracks and sequence that are not in the page cache are 5 to 8 times faster on NFS. `PYMISHA_DISABLE_READAHEAD=1` turns it off.
+* Scans of Dense tracks and of `sum` and `avg` virtual tracks of them, and the sequence reads of `gseq_extract`, `gseq_onehot` and `gextract_windows`, ask for the pages of a buffer (at most 64 MB) before reading it: in one process, scattered reads that are not in the page cache are 5 to 8 times faster on NFS. `PYMISHA_DISABLE_READAHEAD=1` turns it off.
 
 ### Changes
 
@@ -29,7 +179,7 @@
 
 ### Fixes
 
-* 2D `gextract`, `gscreen`, `gsummary` and `gquantiles` give the same results, limits and errors with `CONFIG["multitasking"]` on as off; `gextract(file=)` holds a bounded number of rows; Ctrl-C raises `KeyboardInterrupt`.
+* 2D `gextract`, `gscreen`, `gsummary` and `gquantiles` give the same results, limits and errors with `CONFIG["multitasking"]` on as off; `gextract(file=)` holds a bounded number of rows; Ctrl-C raises `KeyboardInterrupt`, in one process only once the running scan has ended.
 * `progress=False` prints nothing; C++ scans and multitasking calls printed `N%...` all the same.
 * `ggenome_implant(create_trackdb=True)` refuses an existing `trackdb_path` unless `overwrite=True`; it deleted the directory.
 * `gintervals_annotate(intervals_set_out=)` saves the annotated intervals; it saved an internal table.
@@ -121,7 +271,7 @@
 
 ### Features
 
-* `gvtrack_create` takes a model or a function as `src`. A model (an object with `seq_len`, `bin_size`, `track_names` and `score(codes)`, codes 0..3 = A, C, G, T and 4 = N or past a chromosome end, as in `gseq_extract_edited`) is run on the windows the query needs, placed as whole-genome inference places them; a function gets the iterator intervals and returns one value per row. Both work in `gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gtrack_create`, `gtrack_smooth` and `gextract_variants`.
+* `gvtrack_create` takes a model or a function as `src`. A model (an object with `seq_len`, `bin_size`, `track_names` and `score(codes)`, codes 0..3 = A, C, G, T and 4 = N or past a chromosome end, as in `gseq_extract_edited`) is run on the windows the query needs, placed as whole-genome inference places them with a bin size as the iterator and centred on each interval with an intervals iterator; a function gets the iterator intervals and returns one value per row. Both work in `gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gtrack_create`, `gtrack_smooth` and `gextract_variants`.
     * `head=` picks one of the model's outputs by name.
     * `stride=` sets the step between the model's windows for one virtual track.
     * A model may have an odd number of output bins, and `score` may return a dict by head name with heads of one value per window next to profile heads. If `score` has a parameter named `heads`, it gets the heads the query reads.
@@ -143,7 +293,7 @@
 * `gtrack_writer`, `gintervals_save` and replacing an interval set lock the tracks directory while they publish: a second publication in the same session is refused, another process waits up to 60 s. `gtrack_writer` rolls back only the tracks it published.
 * `gintervals_save` refuses the name of an existing track, as in R.
 * `gextract_to_npy` refuses expressions that are not element-wise and sampling virtual tracks, and checks scope coordinates and chromosome names.
-* `WindowDataset` drops its cache when virtual tracks or track contents change.
+* `WindowDataset` drops its cache when virtual tracks or track contents change in the same session; a `gtrack_modify` in another process is not noticed.
 
 ### Fixes
 
@@ -270,7 +420,7 @@
 * FASTA genomes: numbers in the `.fai` are digits only up to 2^63-1, and contig names must be UTF-8 without spaces or control characters; `gsetroot` on an unreadable FASTA raises `pymisha.error` naming it.
 * Device reads never cross a chromosome boundary: a sequence file shorter than `chrom_sizes.txt` reads N past its end, and a FASTA changed since `gsetroot` is refused with a message to call `gsetroot` again.
 * On a device, a missing `.seq` file fails only calls that read that chromosome, and a sequence file replaced by a rename that keeps its size and mtime is read again.
-* Device calls no longer slow down with the number of contigs.
+* With a bin size as the iterator, `gextract_torch` and the summary functions with `device=` no longer slow down with the number of contigs; with a DataFrame iterator, and in `gextract(device=)` and `gextract_windows(device=)`, the time still grows with it.
 * `gdb_mark_cache_dirty()` does nothing on a FASTA genome, as in R.
 * `&` and `|` inside a call's arguments no longer swallow the other arguments: `np.where((a > 0.1) & (a < 0.3), 1, 0)` works.
 * With `vars=`, `gsummary`, `gquantiles`, `gdist`, `gscreen` and 2D extraction accept `abs`, `min`, `max`, `round`, `float`, `int` and `bool`, a result of the wrong length or shape raises the same error as without `vars`, errors in the expression are `pymisha.error`, and `np.add.outer(...)` no longer crashes Python.

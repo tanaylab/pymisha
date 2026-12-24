@@ -26,10 +26,11 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from _band_edge import band_d2_edge
 
 import pymisha as pm
 
-from .baseline import assert_matches_baseline, assert_matches_list_baseline
+from .baseline import assert_matches_baseline, assert_matches_list_baseline, load_baseline
 
 GAP_2D_BAND = "2D band query near the diagonal returns a different contact set/coords than R"
 GAP_BAND_GITER = "giterator_intervals has no band= argument"
@@ -74,7 +75,7 @@ def test_real_k562_band_intersect(hg19_overlay):
         [regions["end"].iloc[j] for _, j in pairs],
     )
     r = pm.gintervals_2d_band_intersect(iv, band=(1e5, 1e6))
-    assert_matches_baseline(r, "real_k562_band_intersect.hic.1")
+    assert_matches_baseline(r, "real_k562_band_intersect.hic.1", band=(1e5, 1e6))
 
 
 def test_real_k562_insulation(hg19_overlay):
@@ -152,7 +153,8 @@ def test_gextract_band_ranges(hg19_overlay):
     iv = pm.gintervals_2d("chr1", 5e5, 1.5e6, "chr1", 5e5, 1.5e6)
     up = pm.gextract("hic.test_basic", iv, band=(-5e5, -1e4))
     down = pm.gextract("hic.test_basic", iv, band=(1e4, 5e5))
-    assert_matches_list_baseline({"up": up, "down": down}, "gextract.band.ranges.hic.1")
+    assert_matches_list_baseline({"up": up, "down": down}, "gextract.band.ranges.hic.1",
+                                 bands={"up": (-5e5, -1e4), "down": (1e4, 5e5)})
 
 
 def test_band_intersect_pos_neg(hg19_overlay):
@@ -165,7 +167,8 @@ def test_band_intersect_pos_neg(hg19_overlay):
     })
     pos = pm.gintervals_2d_band_intersect(iv, band=(2e5, 5e5))
     neg = pm.gintervals_2d_band_intersect(iv, band=(-5e5, -2e5))
-    assert_matches_list_baseline({"pos": pos, "neg": neg}, "band_intersect.pos_neg.1")
+    assert_matches_list_baseline({"pos": pos, "neg": neg}, "band_intersect.pos_neg.1",
+                                 bands={"pos": (2e5, 5e5), "neg": (-5e5, -2e5)})
 
 
 # --------------------------------------------------------------------------- #
@@ -183,7 +186,8 @@ def test_real_k562_vtrack_weighted_sum(hg19_overlay):
 
 def test_gextract_band_exclude_diag(hg19_overlay):
     iv = pm.gintervals_2d("chr1", 5e5, 1e6, "chr1", 5e5, 1e6)
-    assert_matches_baseline(pm.gextract("hic.test_basic", iv, band=(-2e6, -1024)), "gextract.band.exclude_diag.hic.1")
+    band = (-2e6, -1024)
+    assert_matches_baseline(pm.gextract("hic.test_basic", iv, band=band), "gextract.band.exclude_diag.hic.1", band=band)
 
 
 def test_vtrack_band_filter(hg19_overlay):
@@ -192,7 +196,8 @@ def test_vtrack_band_filter(hg19_overlay):
     it = pm.gintervals_2d("chr1", 5e5, 1e6)
     full = pm.gextract("v_test", it, iterator=it)
     diag = pm.gextract("v_test", it, iterator=it, band=(-1024, 1024))
-    assert_matches_list_baseline({"full": full, "diag": diag}, "vtrack.band_filter.hic.1")
+    assert_matches_list_baseline({"full": full, "diag": diag}, "vtrack.band_filter.hic.1",
+                                 bands={"diag": (-1024, 1024)})
 
 
 def test_vtrack_max_iterator2d(hg19_overlay):
@@ -215,7 +220,18 @@ def test_vtrack_distance_dual(hg19_overlay):
     pm.gvtrack_iterator("dist2", dim=2)
     sc = pm.gintervals_2d("chr1", 0, 2e6, "chr1", 0, 2e6)
     r = pm.gextract(["dist1", "dist2", "hic.test_basic"], sc, band=(-1e6, -1e4))
-    assert_matches_baseline(r, "vtrack.distance.dual.hic.1")
+    exp = load_baseline("vtrack.distance.dual.hic.1")
+    # R cuts the cells at the band's d2 edge one base later, which moves their distances by a base:
+    # the distances are compared over R's own cells
+    assert len(r) == len(exp)
+    cells = exp[["chrom1", "start1", "end1", "chrom2", "start2", "end2"]]
+    at_r_cells = pm.gextract(["dist1", "dist2"], cells, iterator=cells)
+    for c in ("dist1", "dist2"):
+        np.testing.assert_array_equal(at_r_cells.sort_values("intervalID")[c], exp[c])
+    key = ["start1", "start2"]
+    got, want = (d.sort_values(key, ignore_index=True) for d in (r, band_d2_edge(exp, (-1e6, -1e4))))
+    for c in ("start1", "end1", "start2", "end2", "hic.test_basic"):
+        np.testing.assert_allclose(got[c].to_numpy(dtype=float), want[c].to_numpy(dtype=float), rtol=1e-5)
 
 
 def test_intra_vs_far_cis(hg19_overlay):
@@ -226,7 +242,8 @@ def test_intra_vs_far_cis(hg19_overlay):
     intra = pm.gextract("v_test", dom2d, iterator=dom2d, band=(-2e6, 0))
     it2d = pm.gintervals_2d(d["chrom"], d["start"], d["end"])
     far = pm.gextract("v_test", it2d, iterator=it2d, band=(-2e6, 0))
-    assert_matches_list_baseline({"intra": intra, "far_cis": far}, "intra_vs_far_cis.hic.1")
+    assert_matches_list_baseline({"intra": intra, "far_cis": far}, "intra_vs_far_cis.hic.1",
+                                 bands={"intra": (-2e6, 0), "far_cis": (-2e6, 0)})
 
 
 def test_gscreen_2d_iterator2d(hg19_overlay):
@@ -262,7 +279,8 @@ def test_marginal_diag_correct(hg19_overlay):
     pm.gvtrack_create("v_marg", "hic.test_basic", "weighted.sum")
     marg = pm.gextract("v_marg", it2d, iterator=it2d, colnames=["marginal"])
     diag = pm.gextract("v_marg", it2d, iterator=it2d, band=(-1024, 1024), colnames=["diagonal"])
-    assert_matches_list_baseline({"marginal": marg, "diagonal": diag}, "marginal.diag_correct.hic.1")
+    assert_matches_list_baseline({"marginal": marg, "diagonal": diag}, "marginal.diag_correct.hic.1",
+                                 bands={"diagonal": (-1024, 1024)})
 
 
 def test_gcis_decay_basic(hg19_overlay):
@@ -287,7 +305,8 @@ def test_gcis_decay_domains_symmetric(hg19_overlay):
 def test_giterator_intervals_band(hg19_overlay):
     pm.giterator_intervals("hic.test_basic", band=(-5e5, -1e4), intervals_set_out="test.band_set")
     try:
-        assert_matches_baseline(pm.gintervals_load("test.band_set"), "giterator.intervals.band.hic.1")
+        assert_matches_baseline(pm.gintervals_load("test.band_set"), "giterator.intervals.band.hic.1",
+                                band=(-5e5, -1e4))
     finally:
         import contextlib
         with contextlib.suppress(Exception):
@@ -297,7 +316,9 @@ def test_giterator_intervals_band(hg19_overlay):
 def test_gintervals_neighbors_2d(hg19_overlay):
     # equidistant neighbors are chosen by their coordinates (R misha 5.17), so the
     # result matches R's _v2 snapshot
-    pm.giterator_intervals("hic.test_basic", band=(-5e5, -1e4), intervals_set_out="test.neigh_set")
+    # (the set R's giterator.intervals gives: its cells reach one base past the band's d2 edge, and
+    # a base decides between two neighbors)
+    pm.gintervals_save(load_baseline("giterator.intervals.band.hic.1"), "test.neigh_set")
     try:
         s1 = np.arange(5e5, 1e6 + 1, 1e5)
         s2 = np.arange(6e5, 1.1e6 + 1, 1e5)

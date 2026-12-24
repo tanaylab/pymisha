@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ._shared import _checkroot, _write_file
+from ._db_trash import _attributes_lock, _read_file, _replaced_file, _retry_stale
+from ._shared import _check_attribute_text, _checkroot
 
 
 def _iattr_path(intervals_set: str) -> Path:
@@ -24,7 +25,7 @@ def _iattr_path(intervals_set: str) -> Path:
     # in the database this interval set belongs to, or under the working directory (gdir_cd)
     interv_path = _intervals_dir(intervals_set)
 
-    if interv_path.is_dir():
+    if _retry_stale(interv_path.is_dir):
         # Big set: store inside the directory
         return interv_path / ".iattr"
     # Small set: sibling .iattr file
@@ -33,10 +34,10 @@ def _iattr_path(intervals_set: str) -> Path:
 
 def _iattr_read(path: Path | str) -> dict[str, str]:
     """Read a binary ``.iattr`` file into a dict of ``{key: value}``."""
-    path = Path(path)
-    if not path.exists():
+    try:
+        data = _read_file(path)
+    except (FileNotFoundError, NotADirectoryError):
         return {}
-    data = path.read_bytes()
     if not data:
         return {}
 
@@ -61,8 +62,7 @@ def _iattr_write(path: Path | str, attrs: dict[str, str]) -> None:
     """Write a dict of ``{key: value}`` to a binary ``.iattr`` file."""
     path = Path(path)
     if not attrs:
-        if path.exists():
-            path.unlink()
+        path.unlink(missing_ok=True)
         return
 
     chunks: list[bytes] = []
@@ -71,7 +71,7 @@ def _iattr_write(path: Path | str, attrs: dict[str, str]) -> None:
         chunks.append(b"\x00")
         chunks.append(str(value).encode("utf-8"))
         chunks.append(b"\x00")
-    with _write_file(path) as fh:
+    with _replaced_file(path) as tmp, open(tmp, "wb") as fh:
         fh.write(b"".join(chunks))
 
 
@@ -159,6 +159,8 @@ def gintervals_attr_set(intervals_set: str, attr: str, value: str) -> None:
     ValueError
         If the interval set does not exist or belongs to a read-only
         dataset.
+    BlockingIOError
+        If another process keeps the lock of the attributes for 60 seconds.
 
     See Also
     --------
@@ -304,6 +306,8 @@ def gintervals_attr_import(table: pd.DataFrame, remove_others: bool = False) -> 
         If *table* is ``None``, has invalid format, references non-existent
         interval sets or sets of a read-only dataset, or contains duplicate
         interval set names or attribute names.
+    BlockingIOError
+        If another process keeps the lock of the attributes for 60 seconds.
 
     See Also
     --------
@@ -354,19 +358,24 @@ def gintervals_attr_import(table: pd.DataFrame, remove_others: bool = False) -> 
     # Coerce all values to string
     table = table.astype(str)
 
+    # every row is checked before any is written
     for iset in isets:
         _check_writable(iset)
-
-        path = _iattr_path(iset)
-        existing = _iattr_read(path)
-
-        new_attrs: dict[str, str] = {} if remove_others else dict(existing)
-
         for a in attr_names:
-            val = table.loc[iset, a]
-            if pd.isna(val) or val == "":
-                new_attrs.pop(a, None)
-            else:
-                new_attrs[a] = val
+            _check_attribute_text(str(a), str(table.loc[iset, a]))
 
-        _iattr_write(path, new_attrs)
+    for iset in isets:
+        path = _iattr_path(iset)
+        with _attributes_lock(path):
+            existing = _iattr_read(path)
+            new_attrs: dict[str, str] = {} if remove_others else dict(existing)
+
+            for a in attr_names:
+                val = table.loc[iset, a]
+                if pd.isna(val) or val == "":
+                    new_attrs.pop(a, None)
+                else:
+                    new_attrs[a] = val
+
+            if new_attrs != existing:
+                _iattr_write(path, new_attrs)

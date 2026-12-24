@@ -630,15 +630,16 @@ def test_gscreen_model_in_pieces_intervals_set_out(monkeypatch):
             pm.gintervals_rm("screen_out", force=True)
 
 
-def test_gsummary_still_refused_over_cap(monkeypatch):
+def test_gsummary_gquantiles_gdist_in_pieces_over_cap(monkeypatch):
+    # (test_model_vt_pieces.py checks them, and the other functions, in detail)
     pm.gvtrack_create("g", GcModel(1024, 16, 32), head="gc")
-    monkeypatch.setattr(_model_vt, "MAX_BINS", 300)
-    with pytest.raises(ValueError, match="output bins of the model"):
-        pm.gsummary("g", iterator=100)
-    with pytest.raises(ValueError, match="output bins of the model"):
-        pm.gquantiles("g", [0.5], iterator=100)
-    with pytest.raises(ValueError, match="output bins of the model"):
-        pm.gdist("g", [0, 10, 20], iterator=100)
+    whole = (pm.gsummary("g", iterator=100), pm.gquantiles("g", [0.5], iterator=100),
+             pm.gdist("g", [0, 10, 20], iterator=100))
+    seen = _count_pieces(monkeypatch, 300)
+    pd.testing.assert_series_equal(pm.gsummary("g", iterator=100), whole[0])
+    pd.testing.assert_series_equal(pm.gquantiles("g", [0.5], iterator=100), whole[1])
+    np.testing.assert_array_equal(pm.gdist("g", [0, 10, 20], iterator=100), whole[2])
+    assert len(seen) == 3 and min(seen) > 10
 
 
 @pytest.mark.parametrize("track", ["sparse_track", "array_track"])
@@ -668,7 +669,7 @@ def test_one_iterator_interval_over_cap(monkeypatch):
         assert not pm.gtrack_exists("tt")
     finally:
         _rm("tt")
-    with pytest.raises(ValueError, match="write the model's output to a track with gtrack_create"):
+    with pytest.raises(ValueError, match="one iterator interval needs"):
         pm.gextract("g", fr, iterator=fr)
 
 
@@ -805,9 +806,9 @@ def test_track_dir_mode_in_pieces(monkeypatch):
         _rm("whole", "pieces")
 
 
-def test_gscreen_iterator_minus_one_no_scope():
+def test_gscreen_intervals_iterator_no_scope():
     pm.gvtrack_create("g", GcModel(32, 4, 4), head="gc")
-    assert pm.gscreen("g >= 0", iterator=-1) is not None
+    assert pm.gscreen("g >= 0", iterator=pm.gintervals_all()) is not None
 
 
 @pytest.mark.parametrize("cap", [None, 50])

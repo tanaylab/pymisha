@@ -198,3 +198,11 @@ class TestGsegmentRParity:
         finally:
             with contextlib.suppress(Exception):
                 pm.gintervals_rm(set_name)
+
+
+def test_two_tailed_halves_maxpval():
+    """onetailed=False compares with maxpval / 2, as R misha does."""
+    one = pm.gsegment("dense_track", 5000, maxpval=0.01)
+    two = pm.gsegment("dense_track", 5000, maxpval=0.01, onetailed=False)
+    pd.testing.assert_frame_equal(two, pm.gsegment("dense_track", 5000, maxpval=0.005))
+    assert len(two) < len(one)

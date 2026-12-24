@@ -222,7 +222,7 @@ def test_gextract_torch_float_iterator_truncated():
     assert v["dense_track"].tolist() == pytest.approx(ref["dense_track"].tolist())
     dev = pm.gextract("dense_track", SCOPE, iterator=100.7, device="cpu")
     assert dev["start"].tolist() == [0, 100, 200]
-    with pytest.raises(pm.error, match="finite"):
+    with pytest.raises(pm.error, match="Bin size of a fixed bin iterator .nan. must be positive"):
         pm.gextract_torch("dense_track", SCOPE, iterator=float("nan"), device="cpu")
 
 

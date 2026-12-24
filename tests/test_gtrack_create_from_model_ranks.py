@@ -6,9 +6,11 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
 from _fake_models import GcModel
@@ -21,15 +23,18 @@ _TESTS = Path(__file__).resolve().parent
 
 # One rank in a process of its own, as a launcher starts it. The model fails once it has
 # made fail_after score calls (the first is the geometry probe): by raising, or by ending
-# the process at once, as a kill does.
+# the process at once, as a kill does. With pause_after, it creates the file ready after
+# that many calls and waits until the file go exists. gdir is a directory to gdir_cd to.
 _RANK = textwrap.dedent("""
-    import json, os, sys
+    import json, os, sys, time
     sys.path.insert(0, {tests!r})
     import pymisha as pm
     from _fake_models import GcModel
 
     args = json.loads(sys.argv[1])
     pm.gdb_init(args["root"])
+    if args.get("gdir"):
+        pm.gdir_cd(args["gdir"])
 
     class Model(GcModel):
         def score(self, codes):
@@ -38,6 +43,13 @@ _RANK = textwrap.dedent("""
                 if args["fail"] == "kill":
                     os._exit(9)
                 raise RuntimeError("this device broke")
+            if self.calls == args.get("pause_after"):
+                open(args["ready"], "w").close()
+                deadline = time.monotonic() + 240
+                while not os.path.exists(args["go"]):
+                    if time.monotonic() > deadline:
+                        os._exit(3)
+                    time.sleep(0.05)
             return out
 
     models = [Model(*args["model"]) for _ in range(args.get("models", 1))]
@@ -55,17 +67,22 @@ def _db(tmp_path_factory):
     pm.gdb_init(str(TESTDB_ROOT))
 
 
-def _ranks(root, staging, ranks, world, per_rank=None, **kw):
-    """Run the ranks at once, each in a process of its own; returns {rank: (exit code, stderr)}."""
+def _start(root, staging, rank, world, extra=None, **kw):
+    """Start one rank in a process of its own."""
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(_TESTS.parent), env.get("PYTHONPATH")) if p)
+    args = {"root": str(root), "staging": str(staging), "rank": rank, "world": world,
+            "model": [_SEQ_LEN, 32, _BIN], "kw": kw, **(extra or {})}
+    return subprocess.Popen([sys.executable, "-c", _RANK, json.dumps(args)], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+
+def _ranks(root, staging, ranks, world, per_rank=None, **kw):
+    """Run the ranks at once, each in a process of its own; returns {rank: (exit code, stderr)}."""
     procs = {}
     try:
         for r in ranks:
-            args = {"root": str(root), "staging": str(staging), "rank": r, "world": world,
-                    "model": [_SEQ_LEN, 32, _BIN], "kw": kw, **(per_rank or {}).get(r, {})}
-            procs[r] = subprocess.Popen([sys.executable, "-c", _RANK, json.dumps(args)], env=env,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            procs[r] = _start(root, staging, r, world, (per_rank or {}).get(r), **kw)
         out = {}
         for r, p in procs.items():
             _, err = p.communicate(timeout=300)
@@ -98,9 +115,11 @@ def _rm(tracks):
     _pymisha.pm_dbreload()
 
 
-def _same_as_one_call(tracks, model=None, **kw):
-    """The tracks equal, byte for byte, those of one call of the single-process form."""
-    want = pm.gtrack_create_from_model(model or GcModel(_SEQ_LEN, 32, _BIN, **kw), prefix="one_", overwrite=True)
+def _same_as_one_call(tracks, model=None, call=None, **kw):
+    """The tracks equal, byte for byte, those of one call of the single-process form, given the
+    arguments *call*."""
+    want = pm.gtrack_create_from_model(model or GcModel(_SEQ_LEN, 32, _BIN, **kw), prefix="one_", overwrite=True,
+                                       **(call or {}))
     _pymisha.pm_dbreload()
     try:
         assert [t.split("_", 1)[1] for t in tracks] == [t.split("_", 1)[1] for t in want]
@@ -182,6 +201,84 @@ def test_a_killed_rank_is_unfinished_and_starts_over(_db, tmp_path):
         _rm(tracks)
 
 
+def test_an_older_process_of_a_rank_does_not_undo_the_run_that_replaced_it(_db, tmp_path):
+    """Rank 0 is started again while its first process still runs. The new run removes the first
+    one's files; the first one fails at its next write and raises without recording, so the new
+    run's record stands and its tracks are published."""
+    staging, ready, go = tmp_path / "staging", tmp_path / "ready", tmp_path / "go"
+    first = _start(_db, staging, 0, 1, {"pause_after": 3, "ready": str(ready), "go": str(go)}, prefix="s_")
+    try:
+        deadline = time.monotonic() + 120
+        while not ready.exists():
+            assert first.poll() is None, first.communicate()[1]
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        _ok(_ranks(_db, staging, [0], 1, prefix="s_"))
+        record = json.loads((staging / "rank-0.json").read_text())
+        assert record["state"] == "done"
+        go.touch()
+        _, err = first.communicate(timeout=300)
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait()
+    assert first.returncode not in (0, 3), err
+    assert (f"rank 0 was started again in {staging} (on {record['host']} as process {record['pid']}) "
+            "while this process ran") in err
+    assert json.loads((staging / "rank-0.json").read_text()) == record
+    assert sorted(os.listdir(staging)) == sorted(["rank-0.json", record["data"]])
+    tracks = pm.gtrack_create_from_model_finish(staging)
+    try:
+        _same_as_one_call(tracks)
+    finally:
+        _rm(tracks)
+
+
+def test_a_process_records_its_end_only_over_its_own_run(tmp_path, monkeypatch):
+    """When a process is about to record its end, a record that names other files that exist is
+    that of a run started after it, which it leaves; one that names files that are gone is that
+    of an earlier process whose files this run removed, which it replaces."""
+    from pymisha import tracks as tracks_mod
+
+    real = tracks_mod._fsync_tree
+
+    def before_the_end(change):
+        def fsync(path):
+            real(path)
+            if path.name.startswith("rank-0."):     # the rank's files, synced before its end
+                change(path.parent)
+        return fsync
+
+    def started_again(staging):
+        (staging / "rank-0.0123456789ab").mkdir()
+        rec = json.loads((staging / "rank-0.json").read_text())
+        (staging / "rank-0.json").write_text(json.dumps({**rec, "data": "rank-0.0123456789ab", "pid": 1}))
+
+    def an_earlier_end(staging):
+        rec = json.loads((staging / "rank-0.json").read_text())
+        (staging / "rank-0.json").write_text(json.dumps({**rec, "data": "rank-0.ba9876543210", "state": "done"}))
+
+    staging = tmp_path / "later"
+    monkeypatch.setattr(tracks_mod, "_fsync_tree", before_the_end(started_again))
+    with pytest.raises(ValueError, match=r"rank 0 was started again in .* \(on .* as process 1\) while this "
+                                         r"process ran; that run replaces this one, whose files are removed"):
+        _rank_in_process(staging, 0, 1, prefix="q_")
+    assert json.loads((staging / "rank-0.json").read_text())["data"] == "rank-0.0123456789ab"
+    assert sorted(os.listdir(staging)) == ["rank-0.0123456789ab", "rank-0.json"]
+
+    staging = tmp_path / "earlier"
+    monkeypatch.setattr(tracks_mod, "_fsync_tree", before_the_end(an_earlier_end))
+    _rank_in_process(staging, 0, 1, prefix="q_")
+    monkeypatch.undo()
+    record = json.loads((staging / "rank-0.json").read_text())
+    assert record["state"] == "done" and (staging / record["data"]).is_dir()
+    tracks = pm.gtrack_create_from_model_finish(staging)
+    try:
+        _same_as_one_call(tracks)
+    finally:
+        _rm(tracks)
+
+
 def test_finish_refuses_a_missing_rank(_db, tmp_path):
     staging = tmp_path / "staging"
     _ok(_ranks(_db, staging, [0, 2], 3, prefix="m_"))
@@ -250,6 +347,48 @@ def test_a_rank_on_another_path_of_the_database_is_accepted(_db, tmp_path):
         _same_as_one_call(tracks)
     finally:
         _rm(tracks)
+
+
+def _linked_roots(_db, tmp_path):
+    """The database at two paths, as two nodes may mount it, its tracks/ a link by absolute path
+    to storage outside both."""
+    storage = tmp_path / "storage" / "tracks"
+    shutil.copytree(TESTDB_ROOT / "tracks", storage)
+    roots = [tmp_path / "a" / "test", tmp_path / "b" / "mnt" / "test"]
+    for root in roots:
+        root.mkdir(parents=True)
+        for entry in os.listdir(_db):
+            if entry == "tracks":
+                (root / entry).symlink_to(storage)
+            elif not entry.startswith(".db.cache"):
+                (root / entry).symlink_to(_db / entry)
+    return roots
+
+
+@pytest.mark.parametrize("gdir", [None, "subdir"])
+def test_a_linked_tracks_directory_seen_at_two_paths(_db, tmp_path, gdir):
+    """The directories of the tracks are named from the database's root as the session gives it, so
+    a tracks/ that links elsewhere is tracks/ on every node; after gdir_cd, from the tracks/ it
+    links to."""
+    a, b = _linked_roots(_db, tmp_path)
+    staging = tmp_path / "staging"
+    _ok(_ranks(a, staging, [0, 1], 2, per_rank={0: {"gdir": gdir}, 1: {"root": str(b), "gdir": gdir}},
+               prefix="y_"))
+    where = "tracks" if gdir is None else f"tracks/{gdir}"
+    plan = json.loads((staging / "rank-0.json").read_text())["plan"]
+    assert plan["track_dirs"] == [f"{where}/y_gc.track", f"{where}/y_idx.track"]
+    pm.gdb_init(str(b))
+    try:
+        if gdir is not None:
+            pm.gdir_cd(gdir)
+        tracks = pm.gtrack_create_from_model_finish(staging)
+        try:
+            assert (tmp_path / "storage" / where / "y_gc.track").is_dir()
+            _same_as_one_call(tracks)
+        finally:
+            _rm(tracks)
+    finally:
+        pm.gdb_init(str(_db))
 
 
 def test_other_chromosome_sizes_are_refused(_db, tmp_path):
@@ -341,6 +480,108 @@ def test_ranks_honour_the_offset(tmp_path):
         _same_as_one_call(tracks, model)
     finally:
         _rm(tracks)
+
+
+def test_ranks_with_binsize(tmp_path):
+    """binsize is recorded with the run, a rank with another binsize is refused, and the tracks are
+    those of one call with that binsize, from ranks of one model or several."""
+    staging = tmp_path / "staging"
+    kw = {"heads": ["idx"], "stride": 512, "offset": 96}
+    _rank_in_process(staging, 0, 2, prefix="bin_", binsize=20, **kw)
+    plan = json.loads((staging / "rank-0.json").read_text())["plan"]
+    assert (plan["bin_size"], plan["binsize"]) == (32, 20)
+    with pytest.raises(ValueError, match="its rank 0 has binsize 20, this call 32"):
+        _rank_in_process(staging, 1, 2, prefix="bin_", **kw)
+    with pytest.raises(ValueError, match="its rank 0 has binsize 20, this call 40"):
+        _rank_in_process(staging, 1, 2, prefix="bin_", binsize=40, **kw)
+    _rank_in_process(staging, 1, 2, [GcModel(_SEQ_LEN, 32, _BIN) for _ in range(2)], prefix="bin_", binsize=20,
+                     **kw)
+    tracks = pm.gtrack_create_from_model_finish(staging)
+    try:
+        assert tracks == ["bin_idx"]
+        assert pm.gtrack_info("bin_idx")["bin_size"] == 20
+        assert pm.gtrack_attr_get("bin_idx", "created.by") == 'gtrack_writer("bin_idx", binsize=20)'
+        _same_as_one_call(tracks, call={"binsize": 20, **kw})
+    finally:
+        _rm(tracks)
+
+
+# the record of rank 0 of 2 that pymisha 0.37.0 wrote for GcModel(2048, 32, 32), prefix="old_"
+_RECORD_0_37_0 = """
+{"chroms": ["chr1"], "data": "rank-0.c90d054176f2", "format": 1, "host": "node1", "pid": 3415371,
+ "plan": {"attrs": [{}, {}], "batch_size": 64, "bin_size": 32, "bins": 32, "chroms": ["chr1", "chr2", "chrX"],
+          "description": "", "heads": ["gc", "idx"], "offset": 0, "overwrite": false, "seq_len": 2048,
+          "sizes": [500000, 300000, 200000], "span": 1024, "split": [0, 1, 1], "stride": 1024,
+          "track_dirs": ["tracks/old_gc.track", "tracks/old_idx.track"], "track_names": ["gc", "idx"],
+          "tracks": ["old_gc", "old_idx"], "world_size": 2},
+ "rank": 0, "state": "done", "written": ["chr1"]}
+"""
+
+
+def test_ranks_of_0_37_0_and_of_this_version_make_one_run(tmp_path):
+    """pymisha 0.37.0 recorded no binsize: its ranks have the model's bin size. A rank here whose
+    tracks have that bin size records the same arguments (0.37.0 refuses a run whose arguments are
+    not its own), joins the run, and the finish call publishes it."""
+    staging = tmp_path / "staging"
+    _rank_in_process(staging, 0, 2, prefix="old_")
+    here = json.loads((staging / "rank-0.json").read_text())
+    old = json.loads(_RECORD_0_37_0)
+    assert here["plan"] == old["plan"]
+    (staging / here["data"]).rename(staging / old["data"])
+    (staging / "rank-0.json").write_text(json.dumps(old))
+    with pytest.raises(ValueError, match="its rank 0 has binsize 32, this call 20"):
+        _rank_in_process(staging, 1, 2, prefix="old_", binsize=20)
+    _rank_in_process(staging, 1, 2, prefix="old_", binsize=32)
+    assert json.loads((staging / "rank-1.json").read_text())["plan"] == old["plan"]
+    tracks = pm.gtrack_create_from_model_finish(staging)
+    try:
+        _same_as_one_call(tracks)
+    finally:
+        _rm(tracks)
+
+
+def test_ranks_with_intervals_and_named_tracks(tmp_path):
+    """A checksum of the intervals is recorded: a rank given others, or none, is refused, and the same
+    ones in another order are not; the tracks are those of one call. The chromosomes are split by the
+    windows to score."""
+    staging = tmp_path / "staging"
+    iv = pd.DataFrame({"chrom": ["chrX", "chrX", "chr2", "chr1"], "start": [0, 90_000, 5000, 70],
+                       "end": [80_000, 95_000, 9000, 75]})
+    heads = {"idx": "named_idx", "gc": "named_gc"}
+    kw = {"heads": heads, "stride": 512, "binsize": 20}
+    _rank_in_process(staging, 0, 2, intervals=iv, **kw)
+    record = json.loads((staging / "rank-0.json").read_text())
+    assert record["chroms"] == ["chrX"] and record["plan"]["split"] == [1, 1, 0]
+    assert len(record["plan"]["intervals"]) == 64
+    for other in (None, iv.iloc[1:], iv.assign(end=iv["end"] + 1)):
+        with pytest.raises(ValueError, match="its rank 0 (and this call differ in|has) intervals"):
+            _rank_in_process(staging, 1, 2, intervals=other, **kw)
+    models = [GcModel(_SEQ_LEN, 32, _BIN) for _ in range(2)]
+    _rank_in_process(staging, 1, 2, models, intervals=iv.iloc[::-1], **kw)
+    tracks = pm.gtrack_create_from_model_finish(staging)
+    want = pm.gtrack_create_from_model(GcModel(_SEQ_LEN, 32, _BIN), intervals=iv,
+                                       **{**kw, "heads": {"idx": "one_idx", "gc": "one_gc"}})
+    _pymisha.pm_dbreload()
+    try:
+        assert tracks == ["named_idx", "named_gc"]
+        assert [_files(t) for t in tracks] == [_files(t) for t in want]
+        assert (~np.isnan(pm.gextract("named_idx", pm.gintervals_all(), iterator=20)["named_idx"])).sum() == 4451
+    finally:
+        _rm(tracks + want)
+
+
+def test_finish_refuses_ranks_given_different_intervals(tmp_path):
+    staging = tmp_path / "staging"
+    iv = pm.gintervals(["1", "2"], [1000, 1000], [2000, 2000])
+    for rank in range(2):
+        _rank_in_process(staging, rank, 2, prefix="di_", intervals=iv)
+    path = staging / "rank-1.json"
+    record = json.loads(path.read_text())
+    del record["plan"]["intervals"]     # a rank over the whole genome, as 0.37.0 records it
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="given different arguments: rank 1 has intervals None, rank 0 '"):
+        pm.gtrack_create_from_model_finish(staging)
+    assert not pm.gtrack_ls("di_")
 
 
 def test_a_chromosome_shorter_than_a_bin_is_nan(tmp_path):
@@ -475,6 +716,20 @@ def test_a_rank_refuses_an_existing_track_before_it_scores(tmp_path):
         assert not (tmp_path / "s").exists()
     finally:
         _rm(["e_gc"])
+
+
+def test_a_rank_refuses_an_interval_set_of_a_track_name_before_it_scores(tmp_path):
+    """As the publication refuses it, with overwrite=True too: it replaces tracks only."""
+    pm.gintervals_save(pm.gintervals("chr1", 0, 100), "v_gc")
+    model = GcModel(_SEQ_LEN, 32, _BIN)
+    try:
+        for overwrite in (False, True):
+            with pytest.raises(ValueError, match="Interval v_gc already exists"):
+                _rank_in_process(tmp_path / "s", 0, 1, model, prefix="v_", overwrite=overwrite)
+        assert model.windows <= 1      # the geometry probe only
+        assert not (tmp_path / "s").exists()
+    finally:
+        pm.gintervals_rm("v_gc", force=True)
 
 
 def test_a_directory_of_other_files_is_refused(tmp_path):

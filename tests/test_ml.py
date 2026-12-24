@@ -96,8 +96,9 @@ def test_split_errors():
         ml.gsplit_chroms(folds=3, val=0, test=0)
     with pytest.raises(ValueError, match="fold number"):
         ml.gsplit_chroms(val=1)
-    with pytest.raises(ValueError, match="left to train"):
-        ml.gsplit_chroms(folds=2)
+    for folds in (1, 2):  # test, validation and nothing to train on
+        with pytest.raises(ValueError, match="folds must be a whole number of at least 3"):
+            ml.gsplit_chroms(folds=folds)
 
 
 # ----------------------------------------------------------------------------- samplers
@@ -175,6 +176,18 @@ def test_matched_gc_distribution():
         assert not overlap.any()
     pd.testing.assert_frame_equal(neg, ml.gsample_matched(peaks, n_per=2, bins=10))
     assert not neg.equals(ml.gsample_matched(peaks, n_per=2, bins=10, seed=1))
+
+
+def test_matched_leaves_out_windows_rich_in_n():
+    peaks = ml.gsample_tiles(2000, max_n_frac=0).iloc[::20]
+    free = ml.gsample_matched(peaks, n_per=3, bins=4, max_n_frac=None)
+    assert (gc_ref(free)[1] > 0.1).any()  # the test genome has N runs, and nothing else keeps them out
+    for kw, limit in (({}, 0.1), ({"max_n_frac": 0}, 0)):
+        neg = ml.gsample_matched(peaks, n_per=3, bins=4, **kw)
+        assert len(neg) == 3 * len(peaks)
+        assert (gc_ref(neg)[1] <= limit).all()
+    with pytest.raises(ValueError, match="max_n_frac"):
+        ml.gsample_matched(peaks, max_n_frac=1.5)
 
 
 def test_matched_chroms_exclude_and_errors():
@@ -813,6 +826,24 @@ def test_spec_of_a_model_virtual_track_names_it_without_a_definition():
         assert ds[0][1].shape[1] == 2
 
 
+def test_from_spec_rebuilds_a_potts_virtual_track_without_couplings():
+    """JSON writes the empty couplings of a model of independent positions as [], which has no
+    columns; from_spec gives them their shapes back."""
+    e = np.random.default_rng(SEED).normal(size=(4, 4))
+    windows = loci(8)
+    with pm.gwith_vtracks():
+        pm.gvtrack_create("v_sites", None, func="potts.max", e=e)
+        ds = make_ds(tracks={"s": "v_sites"}, intervals=windows)
+        spec = json.loads(ds.spec.to_json())
+        wanted = ds[0][1]
+    assert spec["vtracks"]["v_sites"]["J"] == [] and spec["vtracks"]["v_sites"]["pairs"] == []
+    with pm.gwith_vtracks():
+        back = ml.WindowDataset.from_spec(spec, windows)
+        info = pm.gvtrack_info("v_sites")
+        assert info["J"].shape == (0, 16) and info["pairs"].shape == (0, 2)
+        np.testing.assert_array_equal(back[0][1], wanted)
+
+
 # ----------------------------------------------------------------------------- torch
 
 
@@ -1010,6 +1041,26 @@ def test_dataset_ignores_the_signal_columns_of_its_input():
         np.testing.assert_array_equal(x2, x1)
         np.testing.assert_array_equal(y2, y1)
         assert m2[["signal_start", "signal_end"]].equals(m1[["signal_start", "signal_end"]])
+
+
+def test_dataset_drops_the_signal_columns_of_its_input_in_crop_mode_and_without_tracks():
+    """Crop regions and a dataset without tracks have no signal window of their own to write in
+    those columns: the input's, which describe other windows, are not kept either."""
+    stale = ml.WindowDataset(pm.gintervals("chr1", [1000, 5000], [3000, 7000]), "dense_track", width=400,
+                             signal_width=150, binsize=50).intervals.drop(columns="index")
+    stale = stale.assign(score=[1.5, 2.5])
+    signal = {"signal_start", "signal_end"}
+    crop = ml.WindowDataset(stale, "dense_track", width=400, signal_width=200, binsize=50,
+                            samples_per_region=2, batch_size=4, seed=SEED)
+    assert not signal & set(crop.intervals.columns) and "score" in crop.intervals.columns
+    x, y, meta = crop[0]
+    regions = stale.iloc[meta["index"].to_numpy()]
+    assert (meta["signal_end"] - meta["signal_start"] == 200).all() and (meta["signal_start"] % 50 == 0).all()
+    assert (meta["signal_start"].to_numpy() >= regions["start"].to_numpy()).all()
+    assert (meta["signal_end"].to_numpy() <= regions["end"].to_numpy()).all()
+    sequence_only = ml.WindowDataset(stale, None, width=400, batch_size=4)
+    assert not signal & set(sequence_only.intervals.columns) and "score" in sequence_only.intervals.columns
+    assert not signal & set(sequence_only[0][2].columns)
 
 
 # ----------------------------------------------------------------------------- strand pairs
@@ -1237,6 +1288,32 @@ def test_dataset_rank_batches_and_errors():
         make_ds(intervals=loci(4), world_size=5)
     with pytest.raises(ValueError, match="world_size"):
         make_ds(intervals=iv, world_size=0)
+
+
+@pytest.mark.parametrize(("n", "world_size", "batch_size"),
+                         [(7, 2, 1), (7, 2, 2), (7, 2, 4), (255, 2, 64), (255, 4, 64), (50, 3, 4)])
+def test_dataset_ranks_with_drop_last_have_equal_batch_counts(n, world_size, batch_size):
+    """With drop_last every rank reads n // world_size windows of the epoch's order, as
+    DistributedSampler(drop_last=True) does, so a step that synchronizes the ranks is taken
+    equally often by each. A share of one more window could make one more batch (7 windows,
+    2 ranks, batches of 2: 2 batches and 1)."""
+    tiles = ml.gsample_tiles(400, chroms=["chr1"]).iloc[:n]
+    full = make_ds(intervals=tiles, batch_size=1, shuffle=True, seed=SEED)
+    assert len(full) == n
+    for epoch in (0, 1):
+        full.set_epoch(epoch)
+        order = [int(full[i][2]["index"].iloc[0]) for i in range(n)]
+        kept = order[:n - n % world_size]
+        seen = []
+        for r in range(world_size):
+            ds = make_ds(intervals=tiles, batch_size=batch_size, shuffle=True, seed=SEED, drop_last=True,
+                         rank=r, world_size=world_size)
+            ds.set_epoch(epoch)
+            assert len(ds) == n // world_size // batch_size
+            got = [int(k) for i in range(len(ds)) for k in ds[i][2]["index"]]
+            assert got == kept[r::world_size][:len(ds) * batch_size]
+            seen += got
+        assert len(set(seen)) == len(seen)
 
 
 # ------------------------------------------- targets, bin sizes, strand pairs, shifted tracks and ranks

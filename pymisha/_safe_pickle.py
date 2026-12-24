@@ -23,24 +23,28 @@ _ALLOWED_GLOBALS = {
     ("builtins", "slice"),
     ("builtins", "range"),
     ("numpy", "dtype"),
+    ("numpy", "ndarray"),
 }
 
-# An array pickles as a call of numpy's _frombuffer, named by the module that holds it:
-# numpy._core.numeric under numpy 2, numpy.core.numeric under numpy 1.x. Either name loads as
+# An array pickles as a call of numpy's _frombuffer, or of _reconstruct when it is not contiguous
+# or holds objects, and a numpy number as a call of scalar. Each is named by the module that holds
+# it: numpy._core.numeric under numpy 2, numpy.core.numeric under numpy 1.x. Either name loads as
 # the installed numpy's function, so that a pickle written under one is read under the other
 # (numpy 2 reaches the old name only through a deprecated module, numpy 1.x not the new one).
-_NUMPY_FROMBUFFER = {
-    ("numpy._core.numeric", "_frombuffer"),
-    ("numpy.core.numeric", "_frombuffer"),
+_NUMPY_FUNCTIONS = {
+    (f"{core}.{module}", name): (module, name)
+    for core in ("numpy._core", "numpy.core")
+    for module, name in (("numeric", "_frombuffer"), ("multiarray", "_reconstruct"), ("multiarray", "scalar"))
 }
 
 
 @functools.cache
-def _numpy_frombuffer():
+def _numpy_function(module, name):
     try:
-        return importlib.import_module("numpy._core.numeric")._frombuffer
+        core = importlib.import_module(f"numpy._core.{module}")
     except ImportError:  # numpy 1.x
-        return importlib.import_module("numpy.core.numeric")._frombuffer
+        core = importlib.import_module(f"numpy.core.{module}")
+    return getattr(core, name)
 
 
 class _RestrictedUnpickler(pickle.Unpickler):
@@ -49,8 +53,8 @@ class _RestrictedUnpickler(pickle.Unpickler):
         self._allowed_globals = allowed_globals
 
     def find_class(self, module, name):
-        if (module, name) in _NUMPY_FROMBUFFER:
-            return _numpy_frombuffer()
+        if (module, name) in _NUMPY_FUNCTIONS:
+            return _numpy_function(*_NUMPY_FUNCTIONS[module, name])
         if (module, name) in self._allowed_globals:
             return super().find_class(module, name)
         raise pickle.UnpicklingError(

@@ -13,7 +13,7 @@
 # pyproject.toml of that commit are exported to a temporary directory, unless the
 # commit is HEAD and pymisha/ and pyproject.toml have no local changes, in which case
 # they run in place. A missing tool is reported and skipped. SKIP_PREPUSH_CHECKS=1
-# skips both checks. CI installs the latest ruff and runs mypy on Python 3.10–3.12,
+# skips both checks. CI installs the latest ruff and runs mypy on Python 3.10-3.14,
 # so keep local tools current (pip install -U ruff mypy) for the checks to match.
 #
 set -euo pipefail

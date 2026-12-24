@@ -14,22 +14,44 @@ class IteratorPolicy:
     """Base class. C++ binding does isinstance dispatch."""
 
 
-@dataclass(frozen=True)
-class FixedRectPolicy(IteratorPolicy):
-    width: int
-    height: int
-    kind: str = "fixed_rect"
+class FixedRectPolicy(tuple[int, int], IteratorPolicy):
+    """A 2D iterator of width x height rectangles: the pair ``(width, height)``, which every
+    function takes as ``iterator=``."""
+    kind = "fixed_rect"
+
+    def __new__(cls, width: int, height: int) -> FixedRectPolicy:
+        return super().__new__(cls, (width, height))
+
+    def __getnewargs__(self) -> tuple:
+        return tuple(self)
+
+    @property
+    def width(self) -> int:
+        return self[0]
+
+    @property
+    def height(self) -> int:
+        return self[1]
 
 
-@dataclass(frozen=True)
-class TrackRectsPolicy(IteratorPolicy):
-    track_name: str
-    kind: str = "track_rects"
+class TrackRectsPolicy(str, IteratorPolicy):
+    """A 2D iterator of the rectangles of a 2D track: the track's name, which every function
+    takes as ``iterator=``."""
+    kind = "track_rects"
+
+    def __new__(cls, track_name: str) -> TrackRectsPolicy:
+        return super().__new__(cls, track_name)
+
+    @property
+    def track_name(self) -> str:
+        return str(self)
 
 
 @dataclass(frozen=True)
 class IntervalsPolicy(IteratorPolicy):
-    """The intervals scope drives iteration (no separate iterator)."""
+    """The intervals scope drives iteration (no separate iterator): what 2D intervals given
+    as ``iterator=`` become inside a 2D scan. Functions refuse an instance as ``iterator=``:
+    pass the intervals themselves."""
     kind: str = "intervals"
 
 

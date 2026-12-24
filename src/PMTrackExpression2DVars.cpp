@@ -32,9 +32,10 @@ PMTrackExpression2DVars::parse_func(const std::string &name)
     if (name == "first")         return AGG_FIRST;
     if (name == "last")          return AGG_LAST;
     if (name == "sample")        return AGG_SAMPLE;
+    if (name == "quantile")      return AGG_QUANTILE;
     TGLError("2D scanner: unknown aggregation function '%s' "
              "(supported: area, weighted.sum, min, max, avg, "
-             "exists, size, first, last, sample)",
+             "exists, size, first, last, sample, quantile)",
              name.c_str());
     return AGG_AVG;  // unreachable
 }
@@ -52,6 +53,7 @@ const char *PMTrackExpression2DVars::func_name(AggFunc f)
         case AGG_FIRST:         return "first";
         case AGG_LAST:          return "last";
         case AGG_SAMPLE:        return "sample";
+        case AGG_QUANTILE:      return "quantile";
     }
     return "?";
 }
@@ -59,7 +61,8 @@ const char *PMTrackExpression2DVars::func_name(AggFunc f)
 void PMTrackExpression2DVars::add_var(const std::string &track_name,
                                       const std::string &func_name_str,
                                       int64_t sshift1, int64_t eshift1,
-                                      int64_t sshift2, int64_t eshift2)
+                                      int64_t sshift2, int64_t eshift2,
+                                      double param)
 {
     AggFunc func = parse_func(func_name_str);
 
@@ -73,6 +76,20 @@ void PMTrackExpression2DVars::add_var(const std::string &track_name,
     v.eshift1 = eshift1;
     v.sshift2 = sshift2;
     v.eshift2 = eshift2;
+    if (func == AGG_QUANTILE) {
+        v.percentile = param;
+        v.sp = std::make_unique<StreamPercentiler<float>>(
+            g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE, PyMisha::QUANTILE_EDGE_DATA_SIZE);
+    }
+    if (!is_object_func(func)) {
+        auto same = [&](const TrackVar2D &u) {
+            return !is_object_func(u.func) && u.name == track_name && u.sshift1 == sshift1 &&
+                u.eshift1 == eshift1 && u.sshift2 == sshift2 && u.eshift2 == eshift2;
+        };
+        v.stats_var = (int)(std::find_if(m_vars.begin(), m_vars.end(), same) - m_vars.begin());
+        if (v.stats_var != (int)m_vars.size() - 1)
+            return;     // read through that variable
+    }
     v.track = std::make_unique<PMGenomeTrack2D>();
     v.track->init(track_name);  // throws on bad track
 }
@@ -105,7 +122,8 @@ void PMTrackExpression2DVars::define_py_vars(unsigned size, PMPY &ldict,
 void PMTrackExpression2DVars::set_vars_batch(
     const std::vector<GInterval2D> &intervals,
     unsigned start_idx, unsigned count,
-    const quadtree::DiagonalBand *band)
+    const quadtree::DiagonalBand *band,
+    const std::string *value_track, const float *vals, const uint8_t *single)
 {
     if (count == 0) return;
 
@@ -115,6 +133,23 @@ void PMTrackExpression2DVars::set_vars_batch(
     for (auto &v : m_vars) {
         std::fill_n(v.values + start_idx, count, std::nan(""));
     }
+
+    // The statistics that the objects of the iterator give
+    bool all_done = value_track != nullptr;
+    for (auto &v : m_vars) {
+        if (!value_track || !is_stat_of(v, *value_track)) {
+            all_done = false;
+            continue;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            if (single[i])
+                v.values[start_idx + i] = object_stat(v.func, vals[i], intervals[start_idx + i], band);
+            else
+                all_done = false;
+        }
+    }
+    if (all_done)
+        return;
 
     // Group buffer indices by (chromid1, chromid2). Using a vector of
     // (key -> indices) keeps allocation amortised across batches of
@@ -148,24 +183,47 @@ void PMTrackExpression2DVars::set_vars_batch(
 
     // For each pair: build (optionally shifted) rects per var, run batch
     // stats, scatter results. Each var may carry independent 2D shifts.
+    // Several statistics of one track over the same rects are taken from one query, as in R
+    // (TrackExpressionVars keeps one GenomeTrack2D for them).
+    struct Stats {
+        std::vector<unsigned>      in_range;    // the intervals queried
+        bool                       have_data;
+        quadtree::BatchQueryStats  batch;
+    };
     std::vector<int64_t> rects;
-    std::vector<unsigned> in_range;
+    std::vector<Stats> stats(m_vars.size());
     for (auto &kv : by_pair) {
         const PairKey &key = kv.first;
         const std::vector<unsigned> &idxs = kv.second;
 
-        for (auto &v : m_vars) {
-            // A stats func reads the rect shifted and clamped to the chromosomes, as R's
-            // Iterator_modifier2D::transform does; a rect the clamp collapses is out of
-            // range and every func of it is NaN, area included (TrackVarProcessor).
-            in_range.clear();
-            rects.clear();
-            if (!is_object_func(v.func)) {
+        for (size_t ivar = 0; ivar < m_vars.size(); ++ivar) {
+            TrackVar2D &v = m_vars[ivar];
+            if (is_object_func(v.func)) {
+                // Object-level funcs: one query per cell (shifts applied inside).
+                // For exists/size: no data means 0, not NaN (R parity).
+                if (v.track->set_chrom_pair(key.c1, key.c2))
+                    apply_agg_objects(v, v.func, intervals, idxs, band);
+                else if (v.func == AGG_EXISTS || v.func == AGG_SIZE) {
+                    for (unsigned global_idx : idxs)
+                        v.values[global_idx] = 0.0;
+                }
+                continue;
+            }
+            Stats &st = stats[v.stats_var];
+            const bool has_values = value_track && is_stat_of(v, *value_track);
+            if (v.stats_var == (int)ivar) {
+                // A stats func reads the rect shifted and clamped to the chromosomes, as R's
+                // Iterator_modifier2D::transform does; a rect the clamp collapses is out of
+                // range and every func of it is NaN, area included (TrackVarProcessor).
+                st.in_range.clear();
+                rects.clear();
                 bool shifted = v.sshift1 || v.eshift1 || v.sshift2 || v.eshift2;
                 int64_t size1 = shifted && g_pmdb ? (int64_t)g_pmdb->chromkey().get_chrom_size(key.c1) : 0;
                 int64_t size2 = shifted && g_pmdb ? (int64_t)g_pmdb->chromkey().get_chrom_size(key.c2) : 0;
                 rects.reserve(idxs.size() * 4);
                 for (unsigned global_idx : idxs) {
+                    if (has_values && single[global_idx - start_idx])
+                        continue;       // set above
                     const GInterval2D &iv = intervals[global_idx];
                     int64_t x1 = iv.start1 + v.sshift1, y1 = iv.start2 + v.sshift2;
                     int64_t x2 = iv.end1 + v.eshift1, y2 = iv.end2 + v.eshift2;
@@ -177,41 +235,49 @@ void PMTrackExpression2DVars::set_vars_batch(
                         if (x1 >= x2 || y1 >= y2)
                             continue;
                     }
-                    in_range.push_back(global_idx);
+                    st.in_range.push_back(global_idx);
                     rects.push_back(x1);
                     rects.push_back(y1);
                     rects.push_back(x2);
                     rects.push_back(y2);
                 }
+                st.have_data = v.track->set_chrom_pair(key.c1, key.c2);
+                if (st.have_data && !st.in_range.empty())
+                    st.batch = v.track->query_stats_batch(rects.data(), st.in_range.size(), band);
             }
 
-            bool have_data = v.track->set_chrom_pair(key.c1, key.c2);
-            if (!have_data) {
-                // For exists/size: no data means 0, not NaN (R parity).
-                // area is 0 too, as R's read_interval gives for a pair with no file;
+            if (st.have_data)
+                apply_agg(v.func, st.batch, st.in_range, v.values);
+            else if (v.func == AGG_AREA) {
+                // area is 0 with no data, as R's read_interval gives for a pair with no file;
                 // the other funcs stay NaN.
-                if (v.func == AGG_EXISTS || v.func == AGG_SIZE) {
-                    for (unsigned global_idx : idxs) {
-                        v.values[global_idx] = 0.0;
-                    }
-                } else if (v.func == AGG_AREA) {
-                    for (unsigned global_idx : in_range)
-                        v.values[global_idx] = 0.0;
-                }
-                continue;
-            }
-
-            if (is_object_func(v.func)) {
-                // Object-level funcs: query_objects per cell (shifts applied inside).
-                apply_agg_objects(v, v.func, intervals, idxs, band);
-            } else if (!in_range.empty()) {
-                // Stats-level funcs: one batch query per (var, chrom-pair).
-                quadtree::BatchQueryStats batch =
-                    v.track->query_stats_batch(rects.data(), in_range.size(), band);
-                apply_agg(v.func, batch, in_range, v.values);
+                for (unsigned global_idx : st.in_range)
+                    v.values[global_idx] = 0.0;
             }
         }
     }
+}
+
+double PMTrackExpression2DVars::object_stat(AggFunc func, float val, const GInterval2D &interval,
+                                            const quadtree::DiagonalBand *band)
+{
+    // the arithmetic of quadtree::query_stats and apply_agg for one object
+    const quadtree::Rectangle r = {interval.start1, interval.start2, interval.end1, interval.end2};
+    const int64_t area = band && band->active && !band->do_contain(r) ? band->intersected_area(r) : r.area();
+    if (func == AGG_AREA)
+        return static_cast<double>(area);
+    if (std::isnan(val) || !area)
+        return std::nan("");
+    if (func == AGG_MIN || func == AGG_MAX)
+        return val;
+    const double sum = 0. + static_cast<double>(val) * area;
+    return func == AGG_AVG ? sum / static_cast<double>(area) : sum;
+}
+
+bool PMTrackExpression2DVars::uses_values(const std::string &value_track) const
+{
+    return std::any_of(m_vars.begin(), m_vars.end(),
+                       [&](const TrackVar2D &v) { return is_stat_of(v, value_track); });
 }
 
 void PMTrackExpression2DVars::pad_tail_with_nan(unsigned start_idx,
@@ -263,6 +329,12 @@ void PMTrackExpression2DVars::apply_agg_objects(
 {
     for (unsigned global_idx : indices) {
         const GInterval2D &iv = intervals[global_idx];
+        if (func == AGG_QUANTILE) {
+            var.values[global_idx] = var.track->quantile(iv.start1 + var.sshift1, iv.start2 + var.sshift2,
+                                                         iv.end1 + var.eshift1, iv.end2 + var.eshift2,
+                                                         band, var.percentile, *var.sp);
+            continue;
+        }
         quadtree::QueryObjects qobj =
             var.track->query_objects(iv.start1 + var.sshift1,
                                      iv.start2 + var.sshift2,

@@ -429,3 +429,75 @@ class TestGtrackCreatePwmEnergyMotifs:
                 with contextlib.suppress(Exception):
                     pm.gtrack_rm(name, force=True)
             pm._pymisha.pm_dbreload()
+
+
+class TestUnnormalizedPssmRows:
+    """A PSSM whose rows do not sum to 1 is normalized before the prior is added.
+
+    The energy track must agree with the ``pwm`` virtual track and with a brute-force
+    log-sum-exp over the windows: the row is turned into probabilities first, then the
+    Dirichlet prior is added and the row normalized again. R misha's energy track adds
+    the prior to the raw numbers instead, so it disagrees with its own virtual track.
+    """
+
+    PRIOR = 0.01
+
+    @pytest.fixture
+    def db_with_pssm(self, tmp_path):
+        """A copy of the test database holding a PSSM set whose rows sum to 2."""
+        db_path = tmp_path / "testdb_unnorm"
+        shutil.copytree(str(TEST_DB), str(db_path))
+        pssm_dir = db_path / "pssms"
+        pssm_dir.mkdir(exist_ok=True)
+        rng = np.random.default_rng(60427)
+        rows = rng.dirichlet([0.4] * 4, size=6) * 2.0      # each row sums to 2, not 1
+        (pssm_dir / "unnorm.key").write_text("7\tmotif\t1\n")
+        (pssm_dir / "unnorm.data").write_text(
+            "".join(f"7\t{i}\t{a:.10f}\t{c:.10f}\t{g:.10f}\t{t:.10f}\n"
+                    for i, (a, c, g, t) in enumerate(rows))
+        )
+        pm.gdb_init(str(db_path))
+        yield rows
+        with contextlib.suppress(Exception):
+            pm.gdb_init(str(TEST_DB))
+
+    def test_energy_track_matches_the_vtrack_and_brute_force(self, db_with_pssm):
+        rows = db_with_pssm
+        iterator = 100
+        with contextlib.suppress(Exception):
+            pm.gtrack_rm("unnorm_energy", force=True)
+        pm.gtrack_create_pwm_energy("unnorm_energy", "x", "unnorm", 7, self.PRIOR, iterator)
+        try:
+            intervals = pm.gintervals(["chr1"], [0], [1000])
+            track = pm.gextract("unnorm_energy", intervals, iterator=iterator).sort_values("start")
+
+            pssm, bidirect = _load_pssm_from_db("unnorm", 7)
+            np.testing.assert_allclose(pssm, rows, rtol=1e-5)
+            pm.gvtrack_create("unnorm_vt", None, func="pwm", pssm=pssm, prior=self.PRIOR,
+                              bidirect=bidirect)
+            vtrack = pm.gextract("unnorm_vt", intervals, iterator=iterator).sort_values("start")
+            np.testing.assert_allclose(track["unnorm_energy"].to_numpy(),
+                                       vtrack["unnorm_vt"].to_numpy(), rtol=1e-6)
+
+            # brute force on the first bin: rows to probabilities, then the prior
+            probs = rows / rows.sum(axis=1, keepdims=True)
+            probs = (probs + self.PRIOR) / (probs + self.PRIOR).sum(axis=1, keepdims=True)
+            logp = np.log(probs.astype(np.float32)).astype(np.float64)
+            width = len(rows)
+            seq = pm.gseq_extract(pm.gintervals(["chr1"], [0], [iterator + width - 1]))[0].upper()
+            code = {"A": 0, "C": 1, "G": 2, "T": 3}
+            energies = []
+            for start in range(iterator):
+                window = seq[start:start + width]
+                if not set(window) <= set("ACGT"):
+                    continue
+                fwd = sum(logp[j, code[b]] for j, b in enumerate(window))
+                rev = sum(logp[width - 1 - j, 3 - code[b]] for j, b in enumerate(window))
+                energies.append(np.logaddexp(fwd, rev) if bidirect else fwd)
+            m = max(energies)
+            expected = m + np.log(np.exp(np.array(energies) - m).sum())
+            assert track["unnorm_energy"].iloc[0] == pytest.approx(expected, rel=1e-5)
+        finally:
+            with contextlib.suppress(Exception):
+                pm.gtrack_rm("unnorm_energy", force=True)
+            pm.gvtrack_clear()

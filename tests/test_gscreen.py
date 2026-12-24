@@ -29,7 +29,7 @@ def test_gscreen_python_path_evaluates_nan_vtrack_values():
     not read as False."""
     pm.gvtrack_create("gscreen_nan_vt", "sparse_track", func="avg")
     scope = pm.gintervals("chr1", 0, 20000)
-    for cond in ("np.isnan(gscreen_nan_vt) & (dense_track > {})", "(gscreen_nan_vt > {}) ^ (dense_track > 0.1)"):
+    for cond in ("np.isnan(gscreen_nan_vt) & (dense_track > {})", "(gscreen_nan_vt > {}) | (dense_track > 0.1)"):
         expected = pm.gscreen(cond.format(0.1), scope, iterator=50)
         got = pm.gscreen(cond.format("k"), scope, iterator=50, vars={"k": 0.1})
         assert expected is not None

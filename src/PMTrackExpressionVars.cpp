@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -374,7 +375,7 @@ PMTrackExpressionVars::TrackVar &PMTrackExpressionVars::add_track_var(const std:
                     m_bin_size = 0;
                     m_mixed_bin_sizes = true;
                 }
-                vdebug("Track '%s' bin size: %ld (from chrom %d)\n",
+                vdebug("Track '%s' bin size: %" PRId64 " (from chrom %d)\n",
                        track_name.c_str(), var.bin_size, i);
                 break;
             }
@@ -550,6 +551,35 @@ void PMTrackExpressionVars::define_py_vars(unsigned size, PMPY &ldict, bool use_
             vvar.values[i] = std::nan("");
         }
     }
+}
+
+uint64_t PMTrackExpressionVars::track_memory(int chromid, bool iterates) const
+{
+    uint64_t bytes = 0;
+    auto add = [&](const std::string &path, GenomeTrack::Type type) {
+        if (type != GenomeTrack::SPARSE && type != GenomeTrack::ARRAYS)
+            return;
+        uint64_t length = 0;
+        if (auto index = GenomeTrack::get_track_index(path)) {
+            if (auto entry = index->get_entry(chromid))
+                length = entry->length;
+        } else {
+            struct stat st;
+            if (!stat((path + "/" + g_pmdb->chrom_files(path).filename(chromid)).c_str(), &st))
+                length = st.st_size;
+        }
+        // 20 bytes of a sparse track's file are an interval and its value, 36 in memory; an array
+        // track has 24 bytes and 40, and its values
+        const uint64_t held = length * 9 / 5;
+        bytes += iterates ? 2 * held : held;
+        iterates = false;
+    };
+    for (const TrackVar &var : m_track_vars)
+        add(var.track_path, var.track_type);
+    for (const VTrackVar &vvar : m_vtrack_vars)
+        if (vvar.src_track)
+            add(vvar.src_track_path, vvar.src_track_type);
+    return bytes;
 }
 
 void PMTrackExpressionVars::set_vars(const GInterval &interval, unsigned idx)
@@ -1357,8 +1387,8 @@ void PMTrackExpressionVars::setup_value_based_vtrack(VTrackVar &vvar, PyObject *
     }
 
     if (!g_pmdb->track_exists(vvar.src_track_name)) {
-        TGLError("Source track '%s' for vtrack '%s' does not exist",
-                 vvar.src_track_name.c_str(), vvar.name.c_str());
+        TGLError("%s", with_unlisted_hint("Source track '" + vvar.src_track_name + "' for vtrack '" + vvar.name +
+                                          "' does not exist", {vvar.src_track_name}).c_str());
     }
 
     vvar.src_track_path = g_pmdb->track_path(vvar.src_track_name);
@@ -1396,7 +1426,8 @@ void PMTrackExpressionVars::register_value_funcs(GenomeTrack1D *t, const std::st
                                                  GenomeTrack::Type type)
 {
     if (func == "stddev" || func == "std") t->register_function(GenomeTrack1D::STDDEV);
-    if (func == "quantile") t->register_quantile(10000, 1000, 1000);
+    if (func == "quantile")
+        t->register_quantile(g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE, PyMisha::QUANTILE_EDGE_DATA_SIZE);
     if (func == "exists") t->register_function(GenomeTrack1D::EXISTS);
     if (func == "size") t->register_function(GenomeTrack1D::SIZE);
     if (func == "sample") t->register_function(GenomeTrack1D::SAMPLE);
@@ -1498,7 +1529,8 @@ void PMTrackExpressionVars::configure_array_slice(GenomeTrackArray &track, PyObj
 
     if (func == GenomeTrackArray::S_QUANTILE) {
         double pct = vt_obj_to_double(vt_dict_get(spec, "slice_percentile"), 0.5);
-        track.set_slice_quantile(pct, 10000, 1000, 1000, slice);
+        track.set_slice_quantile(pct, g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE,
+                                 PyMisha::QUANTILE_EDGE_DATA_SIZE, slice);
     } else {
         track.set_slice_function(func, slice);
     }
@@ -1698,9 +1730,6 @@ void PMTrackExpressionVars::register_filtered_funcs(GenomeTrack1D *t, const std:
     // the parts are merged through their value counts
     if (func != "weighted.sum")
         t->register_function(GenomeTrack1D::SIZE);
-    // all the unmasked values, while they fit max_data_size
-    if (func == "quantile")
-        t->register_quantile(g_pymisha->max_data_size(), 1000, 1000);
     // Each part is read afresh, its bins summed in order, not slid from the part before; lse is
     // slid, as R misha computes it
     if (type == GenomeTrack::FIXED_BIN && func != "lse")

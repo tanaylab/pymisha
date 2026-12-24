@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
+import numbers
 import os
 import shutil
+import signal
+import threading
 import uuid
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -112,19 +116,19 @@ def _export_bedgraph(
 
     # Check for 2D tracks
     try:
-        from .tracks import gtrack_info
+        from .tracks import _track_core_info
 
-        info = gtrack_info(track)
+        info = _track_core_info(track, brief=True)
         if info.get("dimensions") == 2:
             raise ValueError("2D tracks are not supported by bedGraph export")
+    except _pymisha.error:      # a ValueError too: first
+        # gtrack_info may fail for track expressions or virtual tracks
+        _logger.debug("no track info for %r; treating it as an expression or virtual track",
+                      track, exc_info=True)
     except ValueError as e:
         if "2D tracks are not supported" in str(e):
             raise
         # Track expression or virtual track -- that's fine
-    except _pymisha.error:
-        # gtrack_info may fail for track expressions or virtual tracks
-        _logger.debug("no track info for %r; treating it as an expression or virtual track",
-                      track, exc_info=True)
 
     # Check output directory exists
     output_dir = os.path.dirname(file) or "."
@@ -207,12 +211,14 @@ def _write_bedgraph_lines(f: Any, data: pd.DataFrame, value_col: str) -> None:
 
 
 def gtrack_export_bigwig(
-    track: str,
-    file: str,
+    track: str | Sequence[str],
+    file: str | Sequence[str],
     intervals: pd.DataFrame | str | None = None,
     iterator: int | None = None,
+    *,
+    workers: int = 1,
 ) -> None:
-    """Export a track or track expression to BigWig format.
+    """Export a track or track expression to BigWig format, or several, one file each.
 
     The track expression is evaluated over the intervals as by :func:`gextract`, one batch of
     chromosomes at a time, and the values are written to the file as they are extracted, so the
@@ -231,18 +237,36 @@ def gtrack_export_bigwig(
     it is complete, so an export that fails or is interrupted leaves a file already at *file*
     unchanged.
 
+    A list of tracks is exported to one file per track: *file* is then a list of paths, one per
+    track, or a directory, in which the file of each track is ``<track>.bw``. Each file is the
+    one an export of its track alone writes, byte for byte, whatever *workers* is. With
+    *workers* above 1, that many tracks at most are exported at a time, each in a process of its
+    own, forked from this one (so the virtual tracks of the session can be exported). Such a
+    process does not multitask, compresses on ``CONFIG['max_processes'] // workers`` threads (at
+    least one), and reports no progress: the call reports the tracks done instead. A track that
+    fails does not stop the others: once they are done, a ``RuntimeError`` names each track that
+    failed, with its error. A track that fails leaves no file, and a file already at its path
+    stays as it was. The warnings of the exports are given once they are done, in the order of
+    the tracks, each preceded by its track. Ctrl-C stops every export, and leaves no file of the
+    tracks not finished.
+
     Parameters
     ----------
-    track : str
-        Track name or track expression.
-    file : str
-        Output file path (typically ending in ``.bw`` or ``.bigwig``).
+    track : str or list of str
+        Track name or track expression, or a list of them.
+    file : str or list of str
+        Output file path (typically ending in ``.bw`` or ``.bigwig``). With a list of tracks, a
+        list of paths, one per track, or a directory that exists; a directory takes tracks given
+        by name (of a track or a virtual track), not expressions.
     intervals : DataFrame, str or None, optional
         Genomic intervals to export, or the name of an interval set. If ``None`` (default), the
         entire genome is used.
     iterator : int or None, optional
         Iterator bin size. If ``None`` (default), the iterator is
         determined automatically from the track expression.
+    workers : int, default 1
+        With a list of tracks, how many are exported at a time, each in a forked process; 1
+        exports them one after another in this process.
 
     Returns
     -------
@@ -252,11 +276,16 @@ def gtrack_export_bigwig(
     Raises
     ------
     ValueError
-        If the track is a 2D track.
+        If the track is a 2D track. With a list of tracks: if it is empty, if two tracks would be
+        written to the same file, or if *file* is a directory and a track is not a name.
     FileNotFoundError
         If the output directory does not exist.
+    NotADirectoryError
+        With a list of tracks, if *file* is a path but not of a directory.
     PermissionError
         If the output directory, or a file already at *file*, is not writable.
+    RuntimeError
+        With a list of tracks, if any of them failed; the others are written.
 
     Examples
     --------
@@ -269,35 +298,57 @@ def gtrack_export_bigwig(
       chrom  start  end     value
     0  chr1      0   50  0.177778
     1  chr1     50  100  0.160000
+
+    Several tracks, two at a time, into a directory:
+
+    >>> d = tempfile.mkdtemp()
+    >>> pm.gtrack_export_bigwig(["dense_track", "sparse_track"], d, workers=2)
+    >>> sorted(os.listdir(d))
+    ['dense_track.bw', 'sparse_track.bw']
     """
     _checkroot()
 
-    if not isinstance(track, str):
-        raise TypeError("'track' must be a string (track name or expression)")
+    if isinstance(workers, bool) or not isinstance(workers, numbers.Integral) or workers < 1:
+        raise ValueError("workers must be a positive integer")
 
+    if isinstance(track, (list, tuple)):
+        _export_bigwig_many(list(track), file, intervals, iterator, int(workers))
+        return
+
+    if not isinstance(track, str):
+        raise TypeError("'track' must be a string (track name or expression) or a list of them")
+
+    _export_bigwig(track, file, intervals, iterator)
+
+
+def _export_bigwig(
+    track: str,
+    file: str,
+    intervals: pd.DataFrame | str | None,
+    iterator: int | None,
+    tmp: str | None = None,
+) -> None:
+    """gtrack_export_bigwig of one track (R misha's gtrack.export_bigwig), written under the
+    temporary name *tmp* (one of _bigwig_tmp if None)."""
     if not isinstance(file, str):
         raise TypeError("'file' must be a string (output file path)")
 
     # Check output directory exists
-    output_dir = os.path.dirname(file) or "."
-    if not os.path.isdir(output_dir):
-        raise FileNotFoundError(
-            f"Cannot write to '{file}': directory does not exist"
-        )
+    _check_output_dir(file)
 
     # Check for 2D tracks
     try:
-        from .tracks import gtrack_info
+        from .tracks import _track_core_info
 
-        info = gtrack_info(track)
+        info = _track_core_info(track, brief=True)
         if info.get("dimensions") == 2:
             raise ValueError("2D tracks are not supported by BigWig export")
+    except _pymisha.error:      # a ValueError too: first
+        _logger.debug("no track info for %r; treating it as an expression or virtual track",
+                      track, exc_info=True)
     except ValueError as e:
         if "2D tracks are not supported" in str(e):
             raise
-    except _pymisha.error:
-        _logger.debug("no track info for %r; treating it as an expression or virtual track",
-                      track, exc_info=True)
 
     # The chromosomes in the order of the file: by name, byte by byte, as the bigWig format's
     # chromosome tree is keyed ("1", "10", "2"), which is not the genome order of a database whose
@@ -320,13 +371,9 @@ def gtrack_export_bigwig(
     # only once it is complete, so an export that fails (or is interrupted) at any point leaves a
     # file already at the path as it was, and no partial file behind. A symbolic link is written
     # through, to the file it points to, as when the file was written in place.
-    dest = os.path.realpath(file) if os.path.islink(file) else file
-    if os.path.isdir(dest):
-        raise IsADirectoryError(f"Cannot write to '{file}': it is a directory")
-    dest_dir, dest_name = os.path.split(dest)
-    if not os.access(dest_dir or ".", os.W_OK) or (os.path.exists(dest) and not os.access(dest, os.W_OK)):
-        raise PermissionError(f"Cannot write to '{file}': permission denied")
-    tmp = os.path.join(dest_dir, f".{dest_name}.{uuid.uuid4().hex[:12]}.tmp")
+    dest = _bigwig_dest(file)
+    if tmp is None:
+        tmp = _bigwig_tmp(dest)
     success = False
     try:
         state = _pymisha.pm_bigwig_create(tmp, file_chroms, file_sizes)
@@ -358,6 +405,187 @@ def gtrack_export_bigwig(
             "The track has no values in the intervals; the bigWig file holds no data",
             stacklevel=user_stacklevel(),
         )
+
+
+def _check_output_dir(file: str) -> None:
+    """Raises FileNotFoundError if the directory of *file* does not exist."""
+    output_dir = os.path.dirname(file) or "."
+    if not os.path.isdir(output_dir):
+        raise FileNotFoundError(
+            f"Cannot write to '{file}': directory does not exist"
+        )
+
+
+def _bigwig_dest(file: str) -> str:
+    """The file a bigWig export to *file* writes: the file a symbolic link points to, else
+    *file*. Raises if it is a directory or is not writable."""
+    dest = os.path.realpath(file) if os.path.islink(file) else file
+    if os.path.isdir(dest):
+        raise IsADirectoryError(f"Cannot write to '{file}': it is a directory")
+    dest_dir = os.path.dirname(dest)
+    if not os.access(dest_dir or ".", os.W_OK) or (os.path.exists(dest) and not os.access(dest, os.W_OK)):
+        raise PermissionError(f"Cannot write to '{file}': permission denied")
+    return dest
+
+
+def _bigwig_tmp(dest: str) -> str:
+    """A temporary name for the bigWig file *dest* while it is written, in its directory."""
+    dest_dir, dest_name = os.path.split(dest)
+    return os.path.join(dest_dir, f".{dest_name}.{uuid.uuid4().hex[:12]}.tmp")
+
+
+def _export_bigwig_one(track: str, file: str, intervals: Any, iterator: Any,
+                       tmp: str) -> tuple[list[tuple[str, type[Warning]]], Exception | None]:
+    """A track of _export_bigwig_many: the warnings of its export and the exception it raised
+    (None if it did not)."""
+    error = None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            _export_bigwig(track, file, intervals, iterator, tmp=tmp)
+        except Exception as exc:
+            _logger.debug("bigWig export of %r failed", track, exc_info=True)
+            error = exc
+    return [(str(w.message), w.category) for w in caught], error
+
+
+def _export_bigwig_worker(job: tuple[Any, ...]) -> tuple[list[tuple[str, type[Warning]]], Exception | None]:
+    """A process of _export_bigwig_many: _export_bigwig_one on *threads* threads, without
+    progress reports."""
+    track, file, tmp, intervals, iterator, threads = job
+    from . import _shared
+
+    _shared.CONFIG["max_processes"] = threads
+    _shared.CONFIG["progress"] = False
+    return _export_bigwig_one(track, file, intervals, iterator, tmp)
+
+
+@contextlib.contextmanager
+def _ctrl_c_noted() -> Iterator[list[bool]]:
+    """Yields a list that holds True once a Ctrl-C in the block raised: a call to C++ that Ctrl-C
+    stops raises pymisha.error ("Command interrupted!"), not KeyboardInterrupt. Only in the main
+    thread, where Python runs its signal handlers, and when the handler of SIGINT is Python's."""
+    seen: list[bool] = []
+    prev = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is not threading.main_thread() or not callable(prev):
+        yield seen
+        return
+
+    def handler(signum: int, frame: Any) -> None:
+        try:
+            prev(signum, frame)
+        except BaseException:
+            seen.append(True)
+            raise
+
+    signal.signal(signal.SIGINT, handler)
+    try:
+        yield seen
+    finally:
+        signal.signal(signal.SIGINT, prev)
+
+
+def _export_bigwig_many(
+    tracks: list[Any],
+    file: Any,
+    intervals: pd.DataFrame | str | None,
+    iterator: int | None,
+    workers: int,
+) -> None:
+    """gtrack_export_bigwig of a list of tracks (see there)."""
+    from . import _shared
+    from .expr import _IDENTIFIER_RE
+    from .extract import _effective_max_procs
+
+    if not all(isinstance(t, str) for t in tracks):
+        raise TypeError("'track' must be a list of strings (track names or expressions)")
+    if not tracks:
+        raise ValueError("'track' is an empty list: no track to export")
+
+    if isinstance(file, str):
+        if not os.path.isdir(file):
+            if os.path.exists(file):
+                raise NotADirectoryError(f"Cannot write to '{file}': with a list of tracks, 'file' is a directory "
+                                         "or a list of paths")
+            raise FileNotFoundError(f"Cannot write to '{file}': directory does not exist")
+        for t in tracks:
+            if not _IDENTIFIER_RE.fullmatch(t):
+                raise ValueError(f"'{t}' is not a track name, so it has no file in the directory '{file}': "
+                                 "give a list of paths, one per track")
+        files = [os.path.join(file, f"{t}.bw") for t in tracks]
+    elif isinstance(file, (list, tuple)):
+        files = list(file)
+        if not all(isinstance(f, str) for f in files):
+            raise TypeError("'file' must be a list of strings (output file paths)")
+        if len(files) != len(tracks):
+            raise ValueError(f"'file' holds {len(files)} paths for {len(tracks)} tracks")
+    else:
+        raise TypeError("With a list of tracks, 'file' must be a directory or a list of paths")
+
+    # Checked before any track is exported, so that a mistake in the paths does not show only
+    # once the others are done
+    tmps = []
+    written: dict[str, int] = {}
+    for i, f in enumerate(files):
+        _check_output_dir(f)
+        dest = _bigwig_dest(f)
+        key = os.path.realpath(dest)
+        if key in written:
+            j = written[key]
+            raise ValueError(f"Tracks '{tracks[j]}' and '{tracks[i]}' would both be written to '{f}'")
+        written[key] = i
+        tmps.append(_bigwig_tmp(dest))
+
+    failed: dict[int, BaseException] = {}
+    caught: dict[int, list[tuple[str, type[Warning]]]] = {}
+
+    def done(i: int, ok: bool | None, res: Any) -> None:
+        if ok:
+            caught[i], error = res
+            if error is not None:
+                failed[i] = error
+        elif ok is None:
+            failed[i] = RuntimeError(_shared._dead_worker_message([res]))
+        else:
+            failed[i] = res
+
+    n_procs = min(workers, len(tracks))
+    try:
+        if n_procs == 1:
+            with _ctrl_c_noted() as ctrl_c:
+                for i, (t, f) in enumerate(zip(tracks, files, strict=True)):
+                    done(i, True, _export_bigwig_one(t, f, intervals, iterator, tmps[i]))
+                    if ctrl_c:
+                        raise KeyboardInterrupt
+        else:
+            threads = max(1, _effective_max_procs(_shared.CONFIG) // n_procs)
+            jobs = [(t, f, tmp, intervals, iterator, threads) for t, f, tmp in zip(tracks, files, tmps, strict=True)]
+            with _shared._progress_context(None, total=len(jobs), desc="gtrack_export_bigwig") as cb:
+                ended = 0
+
+                def done_reported(i: int, ok: bool | None, res: Any) -> None:
+                    nonlocal ended
+                    done(i, ok, res)
+                    ended += 1
+                    if cb:
+                        cb(ended, len(jobs), 100 * ended // len(jobs))
+
+                _shared._each_forked(_export_bigwig_worker, jobs, n_procs, done_reported)
+    finally:
+        # the file of a process that was killed, or stopped by Ctrl-C
+        for tmp in tmps:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+
+    for i in sorted(caught):
+        for message, category in caught[i]:
+            warnings.warn(f"'{tracks[i]}': {message}", category, stacklevel=user_stacklevel())
+
+    if failed:
+        lines = "\n".join(f"  '{tracks[i]}' ({files[i]}): {str(failed[i]) or type(failed[i]).__name__}"
+                          for i in sorted(failed))
+        raise RuntimeError(f"The bigWig export of {len(failed)} of {len(tracks)} tracks failed; "
+                           f"the others were written:\n{lines}") from failed[min(failed)]
 
 
 def _bigwig_batches(

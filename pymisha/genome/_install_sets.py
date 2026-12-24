@@ -10,6 +10,8 @@ canonical (groot-side) chrom name, or None if the chrom can't be mapped.
 """
 from __future__ import annotations
 
+import csv
+import math
 import re
 from collections.abc import Callable
 from io import BytesIO
@@ -236,18 +238,23 @@ def _install_cgi(
     *,
     prefix: str = "",
 ) -> dict[str, int]:
-    """Parse UCSC cpgIslandExt.txt.gz, translate, write `<prefix>cgi`."""
+    """Parse UCSC cpgIslandExt.txt.gz, translate, write `<prefix>cgi`, with the columns R's
+    .parse_ucsc_cpg_island keeps after the coordinates: name, length, cpgNum, perCpg, perGc
+    and obsExp."""
     import pymisha as pm
 
     data = _gunzip_bytes(cgi_bytes)
-    # 11 cols: bin, chrom, chromStart, chromEnd, name, ...
+    cols = ["bin", "chrom", "start", "end", "name", "length", "cpgNum", "gcNum", "perCpg", "perGc", "obsExp"]
     df = pd.read_csv(
         BytesIO(data),
         sep="\t",
         header=None,
-        usecols=[1, 2, 3],
-        names=["chrom", "start", "end"],
-        dtype={"chrom": str, "start": int, "end": int},
+        names=cols,
+        usecols=[c for c in cols if c not in ("bin", "gcNum")],
+        dtype={"chrom": str, "start": int, "end": int, "name": str},
+        quoting=csv.QUOTE_NONE,
+        na_values={c: [""] for c in cols[5:]},
+        keep_default_na=False,
     )
     df["chrom"] = df["chrom"].map(translator)
     df = df[df["chrom"].notna()].reset_index(drop=True)
@@ -264,12 +271,8 @@ def _install_cytoband(
     *,
     prefix: str = "",
 ) -> dict[str, int]:
-    """Parse UCSC cytoBandIdeo.txt.gz, translate, write `<prefix>cytoband`.
-
-    TODO: band_name and gieStain are dropped here; preserving them would
-    require writing an iattr file alongside the intervals set. Deferred
-    beyond v0.1.44.
-    """
+    """Parse UCSC cytoBandIdeo.txt.gz, translate, write `<prefix>cytoband` with R's columns
+    name (the band) and stain (gieStain) after the coordinates."""
     import pymisha as pm
 
     data = _gunzip_bytes(cytoband_bytes)
@@ -278,17 +281,18 @@ def _install_cytoband(
         BytesIO(data),
         sep="\t",
         header=None,
-        names=["chrom", "start", "end", "band_name", "stain"],
-        dtype={"chrom": str, "start": int, "end": int, "band_name": str, "stain": str},
+        names=["chrom", "start", "end", "name", "stain"],
+        dtype={"chrom": str, "start": int, "end": int, "name": str, "stain": str},
+        quoting=csv.QUOTE_NONE,
+        keep_default_na=False,
     )
     df["chrom"] = df["chrom"].map(translator)
     df = df[df["chrom"].notna()].reset_index(drop=True)
     if df.empty:
         return {}
     name = f"{prefix}cytoband"
-    out = df[["chrom", "start", "end"]].copy()
-    pm.gintervals_save(out, name)
-    return {name: len(out)}
+    pm.gintervals_save(df, name)
+    return {name: len(df)}
 
 
 _BLACKLIST_URL = (
@@ -297,38 +301,94 @@ _BLACKLIST_URL = (
 _BLACKLIST_ASSEMBLIES = frozenset({"hg19", "hg38", "mm10", "dm3", "dm6", "ce10", "ce11"})
 
 
-def _fetch_blacklist(recipe: dict, blacklist: str | None) -> bytes | None:
-    """The bytes of the blacklist BED: the file or URL `blacklist`, else the
-    Boyle-Lab list of a `ucsc` recipe's assembly, else None."""
+def _fetch_blacklist(recipe: dict, blacklist: str | None) -> tuple[bytes, str] | None:
+    """The bytes of the blacklist BED and the file or URL they were read from: the file
+    or URL `blacklist`, else the Boyle-Lab list of a `ucsc` recipe's assembly, else None."""
     from pathlib import Path
 
     from ._http import _open_url
 
     if blacklist is not None:
         if "://" in blacklist:
-            return _open_url(blacklist)
-        return Path(blacklist).expanduser().read_bytes()
+            return _open_url(blacklist), blacklist
+        path = Path(blacklist).expanduser()
+        return path.read_bytes(), str(path)
     assembly = recipe.get("assembly")
     if recipe["source"] == "ucsc" and assembly in _BLACKLIST_ASSEMBLIES:
-        return _open_url(_BLACKLIST_URL.format(assembly=assembly))
+        url = _BLACKLIST_URL.format(assembly=assembly)
+        return _open_url(url), url
     return None
 
 
-def _install_blacklist(
-    bed_bytes: bytes,
+def _bed_coord(field: str | None) -> float:
+    """A BED coordinate as R's as.numeric reads it, NaN when it is not a number."""
+    if field is None or "_" in field:   # float() reads "1_000", R does not
+        return math.nan
+    try:
+        return float(field)
+    except ValueError:
+        return math.nan
+
+
+def _parse_blacklist_bed(bed_bytes: bytes, file: str) -> pd.DataFrame:
+    """A BED file (gzip allowed) as chrom, start, end and, with a fourth column, type (R's
+    .parse_blacklist_bed). Empty lines, "#" comments, track and browser lines and a header
+    line (a first line whose start and end are not numbers, followed by a line whose are) are
+    skipped; any other line whose start or end is not a finite number, whose start is
+    negative, or whose end is before its start, is an error. *file* names the file in the
+    errors."""
+    text = _gunzip_bytes(bed_bytes).decode("utf-8", errors="backslashreplace")
+    lines = [
+        (no, line) for no, line in enumerate(re.split(r"\r\n|\r|\n", text), 1)
+        if line.strip() and not line.startswith("#") and not re.match(r"(track|browser)([ \t]|$)", line)
+    ]
+    fields = [line.split("\t") for _, line in lines]
+    start = [_bed_coord(f[1] if len(f) > 1 else None) for f in fields]
+    end = [_bed_coord(f[2] if len(f) > 2 else None) for f in fields]
+    if (len(fields) > 1 and math.isnan(start[0]) and math.isnan(end[0])
+            and not math.isnan(start[1]) and not math.isnan(end[1])):
+        del lines[0], fields[0], start[0], end[0]
+    for (no, line), s, e in zip(lines, start, end, strict=True):
+        if not (math.isfinite(s) and math.isfinite(e)) or s < 0 or e < s:
+            raise ValueError(f"Line {no} of the blacklist {file} is not a BED line (chrom, start, end separated "
+                             f"by tabs): {line}")
+    if not fields:
+        raise ValueError(f"The blacklist {file} has no intervals")
+    df = pd.DataFrame({"chrom": [f[0] for f in fields], "start": start, "end": end})
+    for col in ("start", "end"):
+        if ((df[col] % 1 == 0) & (df[col] < 2**63)).all():
+            df[col] = df[col].astype("int64")
+    if any(len(f) >= 4 for f in fields):
+        df["type"] = [f[3] if len(f) >= 4 else "" for f in fields]
+    return df
+
+
+def _blacklist_rows(
+    df: pd.DataFrame,
     translator: Callable[[str], str | None],
+    file: str,
     name: str,
-) -> dict[str, int]:
-    """Parse a BED file (.gz allowed), translate, write the set `name`; a
-    fourth column is kept as `type`."""
+    db_chroms: list[str],
+) -> pd.DataFrame:
+    """The rows of the blacklist BED *df* (read from *file*) with their chromosomes named
+    as in the database; rows on a contig the genome does not have are dropped. No row left
+    is an error, before any set is installed (R's .blacklist_rows)."""
+    named = df["chrom"].map(translator)
+    keep = named.notna()
+    if not keep.any():
+        raise ValueError(
+            f"No row of the blacklist {file} is on a chromosome of the database (the file names "
+            f"{', '.join(df['chrom'].drop_duplicates().head(5))}; the database has "
+            f"{', '.join(db_chroms[:5])}); {name} was not installed"
+        )
+    out = df[keep].reset_index(drop=True)
+    out["chrom"] = named[keep].reset_index(drop=True)
+    return out
+
+
+def _install_blacklist(rows: pd.DataFrame, name: str) -> dict[str, int]:
+    """Write the set `name` from the rows of _blacklist_rows."""
     import pymisha as pm
 
-    df = pd.read_csv(BytesIO(_gunzip_bytes(bed_bytes)), sep="\t", header=None, comment="#", dtype={0: str})
-    df = df.iloc[:, :4]
-    df.columns = ["chrom", "start", "end", "type"][: df.shape[1]]
-    df["chrom"] = df["chrom"].map(translator)
-    df = df[df["chrom"].notna()].reset_index(drop=True)
-    if df.empty:
-        return {}
-    pm.gintervals_save(df, name)
-    return {name: len(df)}
+    pm.gintervals_save(rows, name)
+    return {name: len(rows)}

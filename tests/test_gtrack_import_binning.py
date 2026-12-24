@@ -315,3 +315,27 @@ def test_a_file_that_is_neither_wig_nor_tab_delimited_gives_both_reasons(tmp_pat
     two.write_text("chrom\tstart\tend\ta\tb\nchr1\t0\t10\t1\t2\n")
     with pytest.raises(ValueError, match="exactly one value column"):
         pm.gtrack_import("t", "", str(two), 0)
+
+
+@pytest.mark.parametrize("value", ["nan", "NaN", "-nan", "NAN", ""])
+def test_a_nan_value_of_a_tab_delimited_file_is_a_record(tmp_path, value):
+    """As in a bedGraph, and in R misha's gtrack.import."""
+    path = tmp_path / "v.txt"
+    path.write_text(f"chrom\tstart\tend\tv\nchr1\t0\t10\t1\nchr1\t20\t30\t{value}\nchr1\t30\t40\t3\nchr1\t40\t50\tNA\n")
+    query = pm.gintervals("chr1", 0, 60)
+    try:
+        pm.gtrack_import("nan_tab", "", str(path))
+        got = pm.gextract("nan_tab", query, colnames=["v"])
+        assert got[["start", "end"]].to_numpy().tolist() == [[0, 10], [20, 30], [30, 40]]
+        np.testing.assert_array_equal(got["v"], [1, np.nan, 3])
+        # no value for the bins of a dense track
+        pm.gtrack_import("nan_tab_dense", "", str(path), binsize=20, defval=0.5)
+        np.testing.assert_array_equal(pm.gextract("nan_tab_dense", query, colnames=["v"])["v"], [0.75, 1.75, 0.5])
+        # nothing but NaN
+        path.write_text(f"chrom\tstart\tend\tv\nchr1\t20\t30\t{value or 'nan'}\n")
+        pm.gtrack_import("nan_tab_all", "", str(path))
+        assert len(pm.gextract("nan_tab_all", query)) == 1
+    finally:
+        for name in ("nan_tab", "nan_tab_dense", "nan_tab_all"):
+            if pm.gtrack_exists(name):
+                pm.gtrack_rm(name, force=True)

@@ -201,6 +201,13 @@ def pm_track_info(track: str, /) -> dict[str, Any]:
     C++ signature: ``PyArg_ParseTuple(args, "s", &track_name)``
     """
 
+def pm_unlisted_hint(names: list[str], /) -> str:
+    """The sentence an error about *names* (not tracks of this session) ends with when some of
+    them are tracks on disk that the session does not list; ``""`` otherwise.
+
+    C++ signature: ``PyArg_ParseTuple(args, "O", &py_names)``
+    """
+
 def pm_track_path(track: str, /) -> str | None:
     """Get track directory path on disk.  Returns None if track does not exist.
 
@@ -271,15 +278,21 @@ def pm_track_create_sparse(track: str, data: Any, /) -> None:
     C++ signature: ``PyArg_ParseTuple(args, "sO", &track, &py_data)``
     """
 
-def pm_track_create_dense(
-    track: str, data: Any, binsize: int, defval: float, func: str, float_products: bool = False, /
-) -> None:
+def pm_track_create_dense(track: str, data: Any, binsize: int, defval: float, func: str, /) -> None:
     """Create dense track from intervals+values.
 
-    ``float_products``: gtrack.import's weighted mean, which multiplies each
-    float value by its overlap in float (gtrack.create_dense uses double).
+    C++ signature: ``PyArg_ParseTuple(args, "sOIds", &track, &py_data, &binsize, &defval, &func)``
+    """
 
-    C++ signature: ``PyArg_ParseTuple(args, "sOIds|p", &track, &py_data, &binsize, &defval, &func, &float_products)``
+def pm_import_track(
+    track: str, format: str, source: Any, name: str, binsize: int, defval: float, func: str, tmpdir: str, /
+) -> dict[str, Any] | None:
+    """Create a track from the records of a file as they are read (dense, or sparse with ``binsize`` 0).
+
+    ``source`` is a binary file object of WIG / bedGraph text (``format`` "wig"), the path of a bigWig
+    ("bigwig") or an iterator of batches of records in any order ("records"). See PMTrackCreate.cpp.
+
+    C++ signature: ``PyArg_ParseTuple(args, "ssOsIdss", ...)``
     """
 
 def pm_track_create_expr(
@@ -421,11 +434,26 @@ def pm_seq_extract(
     """
 
 def pm_seq_onehot(
-    chrom_names: list[str], chrom_codes: Any, starts: Any, revcomp: Any, out: Any, pad: bool, /
+    chrom_names: list[str], chrom_codes: Any, starts: Any, revcomp: Any, out: Any, pad: bool,
+    seq_root: str = ..., /
 ) -> None:
     """One-hot encode genomic windows into ``out`` (C-contiguous, shape (N, 4, L)).
 
-    C++ signature: ``PyArg_ParseTuple(args, "OOOOOp", ...)``
+    ``seq_root``, when it is not empty, is the root of another genome whose ``seq/`` the bases
+    are read from, and whose chromosomes ``chrom_names`` are looked up in (the ``seq=``
+    argument of ``gseq_onehot``).
+
+    C++ signature: ``PyArg_ParseTuple(args, "OOOOOp|s", ...)``
+    """
+
+def pm_seq_codes(
+    chrom_names: list[str], chrom_codes: Any, starts: Any, out: Any, seq_root: str = ..., /
+) -> None:
+    """Base codes of genomic windows into ``out`` (C-contiguous int8, shape (N, L)): A 0, C 1,
+    G 2, T 3 in either case, 4 for any other base and outside the chromosome. ``seq_root`` is
+    that of ``pm_seq_onehot``.
+
+    C++ signature: ``PyArg_ParseTuple(args, "OOOO|s", ...)``
     """
 
 def pm_seq_edited(
@@ -722,7 +750,52 @@ def __read_df(df: Any, name: str = ..., /) -> None:
     C++ signature: ``PyArg_ParseTuple(args, "O|s", &py_df, &df_name)``
     """
 
+def pm_gen_insu_track(
+    tracks: list[str], track_dir: str, scale: int, res: int, min_diag_d: int,
+    ignore_below: int, k_reg: float, /
+) -> None: ...
+
 def pm_pileup(
     tracks: list[list[str]], chroms: np.ndarray, centers: np.ndarray,
     binsize: int, radius: int, upper: bool, pooled: bool, /
 ) -> np.ndarray: ...
+
+def pm_cgroup_memory_limit(proc_dir: str = ..., sys_root: str = ..., /) -> int:
+    """The memory limit in bytes of the cgroup of this process and of its ancestors (v1 or v2), the
+    lowest of them; 0 for none. Tests give proc_dir and sys_root as for pm_process_cpu_count."""
+
+def pm_memory_budget() -> int:
+    """The bytes a call that starts now may add to what the session holds, under the memory limit of
+    the process's cgroup (PyMisha::memory_budget): CONFIG['max_mem_usage'] less the private memory
+    of the process; 0 for no check."""
+
+def pm_verify_memory(func: str, num_records: int, record_bytes: int, unit: str, has_chroms: bool, /) -> None:
+    """The error of a result of num_records records of record_bytes bytes over pm_memory_budget()."""
+
+def pm_process_cpu_count(proc_dir: str = ..., sys_root: str = ..., /) -> int:
+    """The CPUs this process may run on: those of the calling thread's affinity mask (the CPUs
+    online where there is no such call), at most the CPU bandwidth limit of its cgroup (v1 or v2)
+    rounded up; at least 1. Tests give proc_dir (instead of /proc/self) and sys_root (prepended
+    to the mount points) to read the cgroup files of their own.
+
+    C++ signature: ``PyArg_ParseTuple(args, "|ss", &proc_dir, &sys_root)``
+    """
+
+def pm_track_2d_cool_open(
+    tracks: list[str], chromid1: int, chromids2: list[int], col_offsets: list[int],
+    binsize: int, row_offset: int, prefetch: bool, /
+) -> tuple[Any, int]: ...
+
+def pm_track_2d_cool_read(
+    reader: Any, x0: int, x1: int, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]: ...
+
+def pm_track_2d_cool_coarsen(
+    bin1: np.ndarray, bin2: np.ndarray, count: np.ndarray, parent_offsets: np.ndarray,
+    child_offsets: np.ndarray, chromid1: int, mult: int, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
+def pm_track_2d_import_cool_pixels(
+    track_dir: str, bin_starts: np.ndarray, bin_ends: np.ndarray, symmetric: bool,
+    max_data_size: int, max_mem_usage_kb: int, /
+) -> int: ...

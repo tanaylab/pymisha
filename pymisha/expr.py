@@ -34,9 +34,105 @@ _TOKEN_RE = re.compile(
 )
 
 
+# The memos below keep what is a pure function of an expression's text, or of the text and
+# whether each name it could hold is a track or a virtual track: a call repeats none of the work
+# for expressions it was done for, and a name that becomes or stops being a track or a virtual
+# track (or another database) gives another key. Each holds at most _MEMO_MAX entries and is
+# emptied when full.
+_MEMO_MAX = 4096
+
+
+def _memo_put(memo: dict, key: Any, value: Any) -> None:
+    if len(memo) >= _MEMO_MAX:
+        memo.clear()
+    memo[key] = value
+
+
+# By expression: its tokens (_TOKEN_RE), and the names each identifier among them can stand for,
+# the identifier then its dotted prefixes, longest first (_replace_identifier_token)
+_EXPR_TOKENS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+# By expression and whether each name of _EXPR_TOKENS is a track and a virtual track:
+# _parse_expr_vars's result, the sets frozen and the map as its items
+_PARSED: dict[tuple, tuple[str, frozenset[str], frozenset[str], tuple[tuple[str, str], ...]]] = {}
+# By expression: for each distinct identifier (_IDENTIFIER_TOKEN_RE), itself then its dotted
+# prefixes, longest first (_find_vtracks_in_expr)
+_VTRACK_TOKENS: dict[str, tuple[tuple[str, ...], ...]] = {}
+# By expression (with safe names): the names _resolve_user_vars looks up, in their order
+_USER_NAMES: dict[str, tuple[str, ...]] = {}
+
+
+def _expr_tokens(expr: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    got = _EXPR_TOKENS.get(expr)
+    if got is None:
+        tokens = tuple(_TOKEN_RE.findall(expr))
+        names: list[str] = []
+        for token in tokens:
+            if _IDENTIFIER_RE.fullmatch(token):
+                parts = token.split(".")
+                names.extend(".".join(parts[:i]) for i in range(len(parts), 0, -1))
+        got = (tokens, tuple(dict.fromkeys(names)))
+        _memo_put(_EXPR_TOKENS, expr, got)
+    return got
+
+
 def _expr_safe_name(name: str) -> str:
     """Return a collision-proof identifier used in expression eval namespaces."""
     return "__pmv_" + name.encode("utf-8").hex()
+
+
+_SAFE_NAME_RE = re.compile(r"__pmv_([0-9a-f]+)")
+
+
+def _source_names(expr_eval: str) -> str:
+    """*expr_eval* with the names of _expr_safe_name as the user wrote them."""
+    return _SAFE_NAME_RE.sub(lambda m: bytes.fromhex(m[1]).decode("utf-8", "replace"), expr_eval)
+
+
+# R's functions and constants whose Python name in an expression is not np.<the same name>
+_R_FUNCTIONS = {
+    "is.na": "np.isnan(x)", "is.nan": "np.isnan(x)", "is.finite": "np.isfinite(x)", "is.infinite": "np.isinf(x)",
+    "ifelse": "np.where(test, yes, no), which takes no where test is NaN,", "pmin": "np.minimum(x, y)",
+    "pmax": "np.maximum(x, y)", "ceiling": "np.ceil(x)", "plogis": "1 / (1 + np.exp(-x))", "xor": "a != b",
+    "c": "[x, y]"}
+_R_CONSTANTS = {"TRUE": "True", "FALSE": "False", "NA": "np.nan", "NaN": "np.nan", "Inf": "np.inf", "NULL": "None"}
+# R's operators that Python does not have, in the order they are looked for
+_R_OPERATORS = (("&&", "&"), ("||", "|"), ("%in%", "(x == a) | (x == b)"), ("%/%", "//"), ("%%", "%"),
+                ("!", "~(x > 1)"))
+_STRING_RE = re.compile(r"""("[^"]*"|'[^']*')""")
+
+
+def _r_function_hint(name: str) -> str | None:
+    """How an expression names R's function *name*; None if it is not one known here."""
+    import numpy as np
+
+    python = _R_FUNCTIONS.get(name)
+    if python is None and "." not in name and isinstance(getattr(np, name, None), np.ufunc):
+        python = f"np.{name}(x)"
+    return f"in a track expression write {python} for R's {name}()" if python else None
+
+
+def _r_constant_hint(name: str) -> str | None:
+    return f"in a track expression write {_R_CONSTANTS[name]} for R's {name}" if name in _R_CONSTANTS else None
+
+
+def _r_syntax_hint(expr: str) -> str | None:
+    """How an expression writes the R operators and functions of *expr* that are not Python's syntax;
+    None if it has none."""
+    text = _STRING_RE.sub("''", expr)
+    found = []
+    for op, python in _R_OPERATORS:
+        if re.search(r"!(?!=)", text) if op == "!" else op in text:
+            found.append(f"{python} for R's {'!(x > 1)' if op == '!' else op}")
+            text = text.replace(op, " ") if op != "!" else text
+    found += [f"{_R_FUNCTIONS[name]} for R's {name}()" for name in ("is.na", "is.nan", "is.finite", "is.infinite")
+              if re.search(rf"(?<![\w.]){re.escape(name)}\s*\(", text)]
+    return f"in a track expression write {', '.join(found)}" if found else None
+
+
+def _with_r_syntax_hint(ex: SyntaxError, expr: str) -> SyntaxError:
+    """The syntax error of *expr*, naming the Python spelling of what is R's in it."""
+    hint = _r_syntax_hint(_source_names(expr))
+    return SyntaxError(f"{ex.msg} in expression '{_source_names(expr)}': {hint}") if hint else ex
 
 
 def _register_expr_name(
@@ -86,24 +182,24 @@ def _replace_identifier_token(
 
 def _find_vtracks_in_expr(expr: str) -> list[str]:
     """Find virtual track names used in an expression."""
-    if not _shared._VTRACKS:
+    registry = _shared._VTRACKS
+    if not registry:
         return []
-    known_vtracks = set(_shared._VTRACKS)
-    matched = set()
-
-    for token in set(_IDENTIFIER_TOKEN_RE.findall(expr)):
-        if token in known_vtracks:
-            matched.add(token)
-            continue
-        if "." in token:
-            parts = token.split(".")
-            for i in range(len(parts) - 1, 0, -1):
-                prefix = ".".join(parts[:i])
-                if prefix in known_vtracks:
-                    matched.add(prefix)
-                    break
-
-    return [name for name in _shared._VTRACKS if name in matched]
+    chains = _VTRACK_TOKENS.get(expr)
+    if chains is None:
+        chains = tuple(tuple(".".join(token.split(".")[:i]) for i in range(token.count(".") + 1, 0, -1))
+                       for token in set(_IDENTIFIER_TOKEN_RE.findall(expr)))
+        _memo_put(_VTRACK_TOKENS, expr, chains)
+    matched: set[str] = set()
+    for chain in chains:
+        for name in chain:
+            # a registered name (not an in-memory source of a thread, _VtrackRegistry)
+            if dict.__contains__(registry, name):
+                matched.add(name)
+                break
+    if len(matched) < 2:
+        return list(matched)
+    return [name for name in registry if name in matched]
 
 
 def _expr_is_2d(exprs: str | list[str], iterator: Any = None) -> bool:
@@ -185,24 +281,28 @@ def _parse_expr_vars(
     Returns:
         new_expr, used_tracks, used_vtracks, var_map
     """
-    tokens = _TOKEN_RE.findall(expr)
+    tokens, names = _expr_tokens(expr)
+    key = (expr, tuple(n in track_names for n in names), tuple(n in vtrack_names for n in names))
+    got = _PARSED.get(key)
+    if got is None:
+        used_tracks: set[str] = set()
+        used_vtracks: set[str] = set()
+        var_map: dict[str, str] = {}
+        out: list[str] = []
 
-    used_tracks: set[str] = set()
-    used_vtracks: set[str] = set()
-    var_map: dict[str, str] = {}
-    out: list[str] = []
+        for token in tokens:
+            if _IDENTIFIER_RE.fullmatch(token):
+                replaced = _replace_identifier_token(
+                    token, track_names, vtrack_names, used_tracks, used_vtracks, var_map
+                )
+                if replaced is not None:
+                    out.append(replaced)
+                    continue
+            out.append(token)
+        got = (''.join(out), frozenset(used_tracks), frozenset(used_vtracks), tuple(var_map.items()))
+        _memo_put(_PARSED, key, got)
 
-    for token in tokens:
-        if _IDENTIFIER_RE.fullmatch(token):
-            replaced = _replace_identifier_token(
-                token, track_names, vtrack_names, used_tracks, used_vtracks, var_map
-            )
-            if replaced is not None:
-                out.append(replaced)
-                continue
-        out.append(token)
-
-    return ''.join(out), used_tracks, used_vtracks, var_map
+    return got[0], set(got[1]), set(got[2]), dict(got[3])
 
 
 def _caller_namespace(depth: int = 1) -> dict[str, Any]:
@@ -389,17 +489,26 @@ def _scan_namespace() -> tuple[dict[str, Any], dict[str, Any] | None]:
         del frame
 
 
+def _is_dunder(name: str) -> bool:
+    """Whether *name* has the form __x__ (as __builtins__, __name__ and __loader__ of a module's
+    globals): such a name is not a variable of the caller in an expression, unless
+    CONFIG['validate_expressions'] is False."""
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
+
+
 def _resolve_user_vars(expr_eval: str, caller_ns: dict[str, Any]) -> dict[str, Any]:
-    """Find non-track identifiers in the parsed expression and resolve from caller namespace."""
-    tree = ast.parse(expr_eval, mode="eval")
-    user_vars = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name.startswith("__pmv_"):
-                continue
-            if name in _ALWAYS_ALLOWED_NAMES:
-                continue
-            if name in caller_ns:
-                user_vars[name] = caller_ns[name]
-    return user_vars
+    """Find non-track identifiers in the parsed expression and resolve from caller namespace (not
+    a name of the form __x__, _is_dunder, while expressions are validated)."""
+    names = _USER_NAMES.get(expr_eval)
+    if names is None:
+        try:
+            tree = ast.parse(expr_eval, mode="eval")
+        except SyntaxError as ex:
+            raise _with_r_syntax_hint(ex, expr_eval) from None
+        names = tuple(dict.fromkeys(
+            node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and not node.id.startswith("__pmv_")
+            and node.id not in _ALWAYS_ALLOWED_NAMES))
+        _memo_put(_USER_NAMES, expr_eval, names)
+    dunders = not _shared._config_validate_expressions()
+    return {name: caller_ns[name] for name in names if name in caller_ns and (dunders or not _is_dunder(name))}

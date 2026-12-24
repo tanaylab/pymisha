@@ -23,6 +23,7 @@ asymmetry with the bigZips-rooted assets above.
 """
 from __future__ import annotations
 
+import csv
 import http.client
 from collections.abc import Iterable
 from io import StringIO
@@ -119,6 +120,7 @@ def _parse_chrom_alias_tsv(text: str) -> pd.DataFrame:
             names=names,
             dtype=str,
             comment=None,
+            quoting=csv.QUOTE_NONE,
         )
 
     # Long format: alias <TAB> chrom <TAB> source, no header.
@@ -129,6 +131,7 @@ def _parse_chrom_alias_tsv(text: str) -> pd.DataFrame:
         names=["alias", "chrom", "source"],
         dtype=str,
         comment=None,
+        quoting=csv.QUOTE_NONE,
     )
     # Pivot to wide. Some rows have multiple aliases per (chrom, source) -
     # keep the first.

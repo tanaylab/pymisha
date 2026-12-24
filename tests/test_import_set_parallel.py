@@ -18,7 +18,7 @@ from pymisha import tracks as tracks_mod
 @pytest.fixture(autouse=True)
 def _four_cores(monkeypatch):
     """The worker counts below assume 4 processes; CI runners may have fewer cores."""
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(_shared, "_process_cpu_count", lambda: 8)
 
 
 @pytest.fixture

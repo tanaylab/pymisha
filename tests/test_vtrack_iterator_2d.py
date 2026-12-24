@@ -330,3 +330,54 @@ class TestDimProjectionOver2DIterator:
         a = r1.sort_values(["start1", "start2"])["vp1"].to_numpy(dtype=float)
         b = r2.sort_values(["start1", "start2"])["vp2"].to_numpy(dtype=float)
         assert not np.allclose(a, b, equal_nan=True)
+
+
+class TestFilterOf2dVtrack:
+    """A filter on a virtual track of a 2D track is refused, as in R misha, by the C++ scanner
+    (a virtual track alone) and in Python (an expression with a variable) alike."""
+
+    CALLS = {
+        "gextract": lambda e, iv, **kw: pm.gextract(e, iv, iterator=(10000, 10000), **kw),
+        "gextract natural iterator": lambda e, iv, **kw: pm.gextract(e, iv, **kw),
+        "gextract band": lambda e, iv, **kw: pm.gextract(e, iv, iterator=(10000, 10000), band=(-50000, 50000), **kw),
+        "gscreen": lambda e, iv, **kw: pm.gscreen(f"{e} > 0", iv, iterator=iv, **kw),
+        "gsummary": lambda e, iv, **kw: pm.gsummary(e, iv, iterator=iv, **kw),
+        "gquantiles": lambda e, iv, **kw: pm.gquantiles(e, 0.5, iv, iterator=iv, **kw),
+    }
+
+    @pytest.mark.parametrize("func", ["avg", "area", "size", "quantile"])
+    @pytest.mark.parametrize("call", list(CALLS))
+    def test_refused(self, call, func):
+        iv = pm.gintervals_2d("chr1", [0, 100000], [50000, 200000], "chr1", [0, 0], [50000, 100000])
+        pm.gvtrack_create("vf", "rects_track", func, params=0.5 if func == "quantile" else None)
+        self.CALLS[call]("vf", iv)
+        self.CALLS[call]("vf + x", iv, vars={"x": 1})
+        pm.gvtrack_filter("vf", pm.gintervals("chr1", 0, 40000))
+        for expr, kw in (("vf", {}), ("vf + x", {"vars": {"x": 1}})):
+            with pytest.raises(ValueError, match="^Virtual track vf: Filters are not yet supported for 2D tracks$"):
+                self.CALLS[call](expr, iv, **kw)
+        pm.gvtrack_filter("vf", None)
+        self.CALLS[call]("vf", iv)
+
+    def test_a_filter_on_a_projected_1d_track_stays(self):
+        iv = pm.gintervals_2d("chr1", [0, 100000], [50000, 200000], "chr1", [0, 0], [50000, 100000])
+        pm.gvtrack_create("vd", "dense_track", "avg")
+        pm.gvtrack_iterator("vd", dim=1)
+        pm.gvtrack_filter("vd", pm.gintervals("chr1", 0, 50000))
+        assert np.isnan(pm.gextract("vd", iv, iterator=iv)["vd"]).tolist() == [True, False]
+
+
+@pytest.mark.parametrize("func", ["exists", "size", "area", "first", "avg", "max", "quantile"])
+def test_a_rectangle_shifted_off_the_chromosome_has_one_value_on_both_paths(func):
+    """No object is there: 0 for exists and size, NaN for the others, as in R misha, from the C++
+    scanner (the virtual track alone) and in Python (an expression with a variable)."""
+    # the last row stays on the chromosome (500 kb), the others are shifted off it
+    iv = pm.gintervals_2d("chr1", [450000, 460000, 0], [460000, 470000, 100000], "chr1", 0, 100000)
+    pm.gvtrack_create("vs", "rects_track", func, params=0.5 if func == "quantile" else None)
+    pm.gvtrack_iterator_2d("vs", sshift1=60000, eshift1=60000)
+    scanner = pm.gextract("vs", iv, iterator=iv, colnames=["v"]).sort_values("intervalID")["v"].to_numpy()
+    python = pm.gextract("vs + x", iv, iterator=iv, colnames=["v"],
+                         vars={"x": 0}).sort_values("intervalID")["v"].to_numpy()
+    np.testing.assert_array_equal(python, scanner)
+    off = 0.0 if func in ("exists", "size") else np.nan
+    np.testing.assert_array_equal(python[:2], [off, off])

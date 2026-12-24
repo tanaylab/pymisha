@@ -3,8 +3,9 @@
 The rules are those of the C++ sampler (src/PMGsynth.cpp, pm_gsynth_sample): a base is drawn
 from the CDF of the bin of the position k bases to its left and of the k bases before it; the
 first k bases of an interval, a base after an N within k bases, and a base without a bin are
-drawn uniformly; mask_copy positions take the reference base and, with preserve_n, N (or n)
-stays N while the other non-ACGT codes are sampled.
+drawn from the model's marginal base distribution (uniformly when it has none); mask_copy
+positions take the reference base and, with preserve_n, N (or n) stays N while the other
+non-ACGT codes are sampled.
 All rows advance together, one position per step. The draws come from torch's generator, so
 they differ from those of the C++ sampler.
 """
@@ -60,7 +61,8 @@ def _walk(cdf, bins, copy, ref, u, k: int):
 
 
 def sample(cdf_list: list[np.ndarray], k: int, bin_data: tuple, intervals: pd.DataFrame, mask_copy,
-           preserve_n: bool, n_samples: int, seed: int | None, device: Any):
+           preserve_n: bool, n_samples: int, seed: int | None, device: Any,
+           fallback_cdf: np.ndarray | None = None):
     """(len(intervals) * n_samples, L) uint8 codes: each interval's samples one after the other.
     *intervals* are of one length L, inside their chromosomes; *bin_data* is _extract_bin_data's
     (bin_indices, iter_starts, iter_ends, iter_ivids) over them."""
@@ -100,8 +102,10 @@ def sample(cdf_list: list[np.ndarray], k: int, bin_data: tuple, intervals: pd.Da
     if seed is None:
         seed = int(np.random.randint(0, 2**31 - 1))
     gen = torch.Generator(device=dev).manual_seed(int(seed))
-    # the last row: the uniform draw of a base without a context or a bin
-    cdf = np.concatenate([np.stack(cdf_list).reshape(-1, 4), [[0.25, 0.5, 0.75, 1.0]]])
+    # the last row: the draw of a base without a context or a bin, from the model's marginal
+    # distribution where it has one, else uniform
+    last = [0.25, 0.5, 0.75, 1.0] if fallback_cdf is None else list(np.asarray(fallback_cdf, dtype=float))
+    cdf = np.concatenate([np.stack(cdf_list).reshape(-1, 4), [last]])
     cdf = torch.as_tensor(cdf.astype(np.float32), device=dev)
     # positions along the first axis: a step reads one contiguous row
     bins_t = torch.as_tensor(np.ascontiguousarray(bins.T), device=dev)

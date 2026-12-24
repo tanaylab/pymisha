@@ -72,4 +72,5 @@ def test_giterator_intervals(n, request):
     fn, reason = _CASES[n]
     if reason is not None:
         request.node.add_marker(pytest.mark.xfail(reason=reason, strict=True))
-    assert_matches_baseline(fn(), f"giterator.intervals.{n}")
+    band = {"12": (-187435, 234560), "13": (-18743, 23456)}.get(n)
+    assert_matches_baseline(fn(), f"giterator.intervals.{n}", band=band)

@@ -17,6 +17,8 @@
 #include "TGLException.h"
 
 // An interval of a kid's share of the scope, and its row in the scope (0-based)
+class PMTrackExpressionVars;
+
 struct SplitInterval {
     GInterval interval;
     uint64_t original_idx;
@@ -27,7 +29,8 @@ void extract_sub_intervals(const std::vector<SplitInterval> &split, std::vector<
                            std::vector<uint64_t> *id_remap = nullptr);
 
 // The scope of each kid of a multitasking call, as R misha's IntervUtils::prepare4multitasking
-// plans it, for at most min(2 x the cores, max_processes) kids (2 is R's gmax.processes2core).
+// plans it, for at most min(2 x the cores, max_processes) kids (2 is R's gmax.processes2core; the
+// cores are those this process may run on, process_cpu_count()).
 // range_split_bin > 0 (a fixed-bin iterator's bin size, where R splits ranges): ranges of about the
 // same size cut at bin boundaries, at most one kid per max(min_scope4process, 500 kb) and per 50000
 // bins. Otherwise whole chromosomes: a kid starts a new one at a chromosome once it holds more
@@ -44,10 +47,19 @@ void extract_sub_intervals(const std::vector<SplitInterval> &split, std::vector<
 std::vector<std::vector<SplitInterval>> plan_kids(const std::vector<GInterval> &intervals, int64_t range_split_bin,
                                                   int64_t iterator_policy, bool split_by_bp = false);
 
+// Whether the kids of plan, one after another in a fixed order of the scope, can all hold their parts
+// of the sparse and the array tracks of vars at once (PMTrackExpressionVars::track_memory()) under the
+// memory limit of the job, beside a result as large as fits in it: in 15% of
+// PyMisha::memory_budget(), as the kids' rows take about 85% of what the peak of a call takes.
+// True without a limit.
+bool kids_can_hold_tracks(const std::vector<std::vector<SplitInterval>> &plan,
+                          const std::vector<const PMTrackExpressionVars *> &vars, int64_t iterator_policy);
+
 // plan_kids() for the scan of scanner (after its prepare()) in the pymisha function func. A scan
 // that evaluates an expression in Python runs in this process, since a kid's scan does not call
 // into Python: no plan, and where plan_kids() gives one, an INFO record of the
-// "pymisha.multitasking" logger says that func ran in one process and why.
+// "pymisha.multitasking" logger says that func ran in one process and why. So does a scan whose kids
+// cannot hold their parts of the tracks at once (kids_can_hold_tracks()).
 class PMTrackExprScanner;
 std::vector<std::vector<SplitInterval>> plan_scan_kids(const char *func, const PMTrackExprScanner &scanner,
                                                        const std::vector<GInterval> &intervals, int64_t range_split_bin,

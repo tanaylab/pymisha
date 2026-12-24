@@ -31,7 +31,7 @@ Load on demand:
 When pymisha is missing (`python -c "import pymisha"` fails) or the user asks to set it up, install it into the environment the project uses (its venv or conda env, not the system Python):
 
 ```bash
-pip install pymisha              # wheels: Linux x86_64, macOS x86_64/arm64, Python 3.10-3.12
+pip install pymisha              # wheels: Linux x86_64, macOS x86_64/arm64, Python 3.10-3.14
 pip install "pymisha[figwig]"    # only for gtrack_import_figwig / gtrack_export_figwig
 pip install torch                # only for the GPU functions (gextract_torch, GpuWindows, gseq_extract_edited)
 ```

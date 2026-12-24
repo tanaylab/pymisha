@@ -132,7 +132,9 @@ This will:
 
 1. Convert sequence files (`chr*.seq` -> `genome.seq` + `genome.idx`)
 2. Validate conversions
-3. Optionally remove old files after successful conversion
+3. Remove the old sequence files, only if you pass `remove_old_files=True`
+
+Tracks and interval sets are left as they are unless you ask for them.
 
 To also convert tracks and intervals in one call:
 
@@ -156,8 +158,12 @@ pm.gtrack_convert_to_indexed("mytrack")
 pm.gtrack_convert_to_indexed("mytrack", remove_old=True)
 ```
 
-!!! warning
-    2D tracks cannot be converted to indexed format yet.
+2D tracks have a function of their own. It removes the per-pair files unless told otherwise:
+
+```python
+pm.gtrack_2d_convert_to_indexed("my2dtrack")                     # removes the old files
+pm.gtrack_2d_convert_to_indexed("my2dtrack2", remove_old=False)   # keeps them
+```
 
 ### Convert Intervals
 
@@ -244,40 +250,36 @@ shutil.rmtree("/path/to/mydb.backup")
 
 You can freely copy tracks between databases with different formats.
 
-### Method 1: Export and Import
+### Method 1: `gtrack_copy`
+
+`gtrack_copy` copies one track, or a list of them, with their attributes and variables, and stores the copies in the target database's format:
+
+```python
+pm.gdb_init("/path/to/source_db")
+pm.gtrack_copy("mytrack", db="/path/to/target_db")
+pm.gtrack_copy(["track1", "track2", "track3"], db="/path/to/target_db")
+```
+
+A chromosome the target database lacks is left out, with a warning. A 2D track can only be copied between databases that list their chromosomes in the same order.
+
+### Method 2: Export and Import
+
+Through a text file, for a 1D track that also has to go elsewhere. `gextract` appends an `intervalID` column, which `gtrack_import` would take for a second value column, so drop it:
 
 ```python
 # Export from source database
 pm.gdb_init("/path/to/source_db")
 data = pm.gextract("mytrack", pm.gintervals_all(), iterator="mytrack")
-data.to_csv("/tmp/mytrack.tsv", sep="\t", index=False)
+data.drop(columns="intervalID").to_csv("/tmp/mytrack.tsv", sep="\t", index=False)
+binsize = pm.gtrack_info("mytrack").get("bin_size", 0)
 
 # Import to target database (format auto-detected)
 pm.gdb_init("/path/to/target_db")
-pm.gtrack_import("mytrack", "Copied track", "/tmp/mytrack.tsv", binsize=0)
+pm.gtrack_import("mytrack", "Copied track", "/tmp/mytrack.tsv", binsize=binsize)
 # Automatically stored in the target database's format
 ```
 
-### Method 2: Batch Copy
-
-```python
-tracks = ["track1", "track2", "track3"]
-
-for track in tracks:
-    # Export
-    pm.gdb_init("/path/to/source_db")
-    file_path = f"/tmp/{track}.tsv"
-    data = pm.gextract(track, pm.gintervals_all(), iterator=track)
-    data.to_csv(file_path, sep="\t", index=False)
-
-    # Import
-    pm.gdb_init("/path/to/target_db")
-    info = pm.gtrack_info(track)
-    pm.gtrack_import(track, info.get("description", ""), file_path, binsize=0)
-
-    import os
-    os.remove(file_path)
-```
+`binsize=0` makes a Sparse track; for a Dense track give its bin size, as above.
 
 ## Performance Comparison
 

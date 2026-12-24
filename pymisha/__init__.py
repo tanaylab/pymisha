@@ -4,13 +4,7 @@ PyMisha - Python wrapper for the misha Genomic Data Analysis Toolkit
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any
-
-try:
-    __version__ = version("pymisha")
-except PackageNotFoundError:
-    __version__ = "0.0.0"
 
 # Make numpy available for expressions
 import numpy as np  # noqa: F401
@@ -45,7 +39,9 @@ from ._shared import (  # noqa: F401 — imported for _PMLOCALS C++ bridge
     gmax_processes,
     gwith_config,
 )
+from ._version import __version__ as __version__
 from .analysis import gcis_decay, gcompute_strands_autocorr, gsegment, gwilcox
+from .cool import gtrack_2d_export_cool, gtrack_2d_import_cool
 from .dataset import (
     gdataset_example_path,
     gdataset_info,
@@ -70,7 +66,14 @@ from .db import (
 from .db_attrs import gdb_get_readonly_attrs, gdb_set_readonly_attrs
 from .db_create import gdb_convert_to_indexed, gdb_create, gdb_create_genome, gdb_create_linked, gdb_subset
 from .expr import _scan_namespace  # noqa: F401 - the C++ scan's namespace, through _PMLOCALS
-from .extract import gextract, gextract_matrix, gextract_to_npy, giterator_intervals_2d, gscreen
+from .extract import (
+    gextract,
+    gextract_2d_to_npy,
+    gextract_matrix,
+    gextract_to_npy,
+    giterator_intervals_2d,
+    gscreen,
+)
 from .figwig import gtrack_export_figwig, gtrack_import_figwig
 from .gdir import (
     gdir_cd,
@@ -79,7 +82,7 @@ from .gdir import (
     gdir_rm,
     gtrack_create_dirs,
 )
-from .genome import gdb_build_genome, gdb_install_gc_track, gdb_install_intervals
+from .genome import gdb_build_genome, gdb_install_gc_track, gdb_install_intervals, gdb_install_redb
 from .genome.registry import gdb_genome_info, gdb_init_genome, gdb_list_genomes
 from .genome_edit import (
     ggenome_implant,
@@ -204,6 +207,7 @@ from .track_fragments import gtrack_import_fragments
 from .tracks import (
     gtrack_2d_convert_to_indexed,
     gtrack_2d_create,
+    gtrack_2d_gen_insu_track,
     gtrack_2d_get_insu_borders,
     gtrack_2d_get_insu_doms,
     gtrack_2d_import,
@@ -245,6 +249,7 @@ from .tracks import (
     gtrack_var_rm,
     gtrack_var_set,
     gtrack_writer,
+    gtrack_writer_finish,
 )
 from .variants import gextract_variants
 from .vtracks import (
@@ -332,6 +337,7 @@ __all__ = [
     'gdb_init_genome',
     'gdb_install_gc_track',
     'gdb_install_intervals',
+    'gdb_install_redb',
     'gdb_list_genomes',
     'gdb_convert_to_indexed',
     'gdb_subset',
@@ -348,6 +354,7 @@ __all__ = [
     'gextract',
     'gextract_matrix',
     'gextract_to_npy',
+    'gextract_2d_to_npy',
     'gpileup',
     'gextract_windows',
     'gextract_torch',
@@ -388,6 +395,7 @@ __all__ = [
     'gtrack_create_dense',
     'gtrack_create_dense_direct',
     'gtrack_writer',
+    'gtrack_writer_finish',
     'gtrack_create_sparse',
     'gtrack_import',
     'gtrack_import_mappedseq',
@@ -412,10 +420,13 @@ __all__ = [
     'gtrack_smooth',
     'gtrack_2d_convert_to_indexed',
     'gtrack_2d_create',
+    'gtrack_2d_export_cool',
+    'gtrack_2d_gen_insu_track',
     'gtrack_2d_get_insu_borders',
     'gtrack_2d_get_insu_doms',
     'gtrack_2d_import',
     'gtrack_2d_import_contacts',
+    'gtrack_2d_import_cool',
     'gtrack_array_create',
     'gtrack_array_extract',
     'gtrack_array_get_colnames',

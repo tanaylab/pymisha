@@ -119,6 +119,22 @@ def test_numpy_calls_without_out(ev, expr):
 
 # --------------------------------------------------------------------------- powers as sqrt, square, reciprocal
 
+# Before numpy 2.3 np.power(x, 0.5) and np.power(x, -1) are the C library's pow, not sqrt and 1 / x
+_POWER_IS_POW = not np.isnan(np.power(np.array([-np.inf]), 0.5))[0]
+
+
+def _same_power(got, want):
+    """Bit for bit; where numpy's power is the C library's, within 2 units in the last place, with
+    NaN, the infinities and zeros, their signs included, as numpy's."""
+    if not _POWER_IS_POW or want.dtype.kind != "f":
+        np.testing.assert_array_equal(got, want)
+        return
+    np.testing.assert_allclose(got, want, rtol=2 * np.finfo(want.dtype).eps, atol=0)
+    exact = (want == 0) | np.isinf(want)
+    np.testing.assert_array_equal(got[exact], want[exact])
+    np.testing.assert_array_equal(np.signbit(got[exact]), np.signbit(want[exact]))
+
+
 @pytest.mark.parametrize("expr", ["np.power(dense_track*0 - np.inf, 0.5)",
                                   "(dense_track*0 - np.inf) ** np.float64(0.5)",
                                   "np.float32(dense_track*0 - np.inf) ** np.float32(0.5)",
@@ -129,7 +145,9 @@ def test_numpy_calls_without_out(ev, expr):
                                   "np.power(-sparse_track, 0.5)", "np.power(START * 0.0 - 0.0, 0.5)",
                                   "np.power(START * 0.0 - 0.0, -1)"])
 def test_scalar_powers_as_numpy(ev, expr):
-    _check(ev, expr)
+    want, got = ev(expr)
+    assert got.numpy().dtype == want.dtype
+    _same_power(got.numpy(), want)
 
 
 @needs_torch
@@ -140,7 +158,7 @@ def test_scalar_powers_as_numpy(ev, expr):
 def test_scalar_powers_as_sqrt_square_and_reciprocal(device, dt, e):
     """numpy's power to a number exponent of 0.5, 2 or -1 is its sqrt, square or reciprocal; the
     device's is the device's np.sqrt (torch's sqrt on the CPU is not always correctly rounded),
-    np.square or 1 / x, exactly numpy's for the others."""
+    np.square or 1 / x, exactly numpy's for the others. Before numpy 2.3: _same_power."""
     import torch
 
     from pymisha import _gpu
@@ -160,8 +178,12 @@ def test_scalar_powers_as_sqrt_square_and_reciprocal(device, dt, e):
         if float(e) == 0.5:
             want = _gpu._np_call("sqrt", (_gpu._np_call(want.dtype.name, (tx,), {}),), {}).cpu().numpy()
             np.testing.assert_allclose(got[:6], np.power(x[:6], e), rtol=3e-16, atol=0)
+            if _POWER_IS_POW:       # sqrt but for -inf (inf) and -0.0 (0.0)
+                want = np.where(x == -np.inf, np.inf, want + 0.0).astype(want.dtype)
+                zero = want == 0
+                np.testing.assert_array_equal(np.signbit(got[zero]), np.signbit(want[zero]))
     assert got.dtype == want.dtype
-    np.testing.assert_array_equal(got, want)
+    _same_power(got, want)
 
 
 # --------------------------------------------------------------------------- builtins on the device

@@ -1,7 +1,8 @@
 """Scans ask the kernel to read ahead the pages of a buffer before they read it (src/ReadAhead.h).
 
 The values are those read without it (PYMISHA_DISABLE_READAHEAD=1); the pages asked for are those of
-the intervals the buffer reads; a scan along a chromosome asks only for its first buffer.
+the intervals the buffer reads, short of the first 128 KB of a track's file; a scan along a chromosome
+asks for its first two buffers, and for nothing from the start of the file.
 """
 
 import shutil
@@ -17,7 +18,22 @@ import pymisha as pm
 from pymisha import ml
 
 SEED = 60427
-TRACKS = ["dense_track", "subdir.dense_track2"]
+# test.ra_big has a bin per base: 0.8 to 2 MB a chromosome (the others have at most 40 KB, which are
+# left to the kernel)
+TRACKS = ["test.ra_big", "dense_track", "subdir.dense_track2"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _big_track():
+    pm.gdb_init(str(TESTDB_ROOT))
+    iv = pm.giterator_intervals(None, pm.gintervals_all(), iterator=37)[["chrom", "start", "end"]]
+    rng = np.random.default_rng(SEED)
+    vals = np.round(rng.normal(size=len(iv)), 3)
+    vals[rng.choice(len(iv), 500, replace=False)] = np.nan
+    pm.gtrack_create_dense("test.ra_big", "", iv, vals, 1, np.nan)
+    yield
+    pm.gdb_init(str(TESTDB_ROOT))
+    pm.gtrack_rm("test.ra_big", force=True)
 
 
 @pytest.fixture(autouse=True)
@@ -72,9 +88,9 @@ def _scattered(n, width, sort=False):
 
 
 def _vtracks():
-    pm.gvtrack_create("v_sum", "dense_track", func="sum")
+    pm.gvtrack_create("v_sum", "test.ra_big", func="sum")
     pm.gvtrack_create("v_avg", "subdir.dense_track2", func="avg", sshift=-3000, eshift=2000)
-    return TRACKS + ["v_sum", "v_avg", "dense_track * 2 + v_sum"]
+    return TRACKS + ["v_sum", "v_avg", "test.ra_big * 2 + v_sum"]
 
 
 # The values are checked everywhere. What is asked for is checked on Linux: the page size and the
@@ -160,9 +176,9 @@ def test_indexed_formats(monkeypatch, indexed_db):
 
 
 def _span(start, end, page=4096):
-    """The bytes asked for the bins of [start, end) of dense_track (bin size 50, a 4-byte header and
-    then 4 bytes a bin): from the start of the page of its first bin to the end of its last bin."""
-    first, last = 4 + 4 * (start // 50), 4 + 4 * (-(-end // 50))
+    """The bytes asked for the bins of [start, end) of test.ra_big (a 4-byte header and then 4 bytes a
+    base): from the start of the page of its first bin to the end of its last bin."""
+    first, last = 4 + 4 * start, 4 + 4 * end
     return first - first % page, last
 
 
@@ -170,13 +186,18 @@ def _span(start, end, page=4096):
 def test_asks_for_the_pages_of_the_intervals():
     _stats()
     iv = pm.gintervals(["chr1", "chr1"], [100_000, 400_000], [100_100, 400_100])
-    pm.gextract("dense_track", iv, iterator=iv)
+    pm.gextract("test.ra_big", iv, iterator=iv)
     spans = [_span(100_000, 100_100), _span(400_000, 400_100)]
     assert _stats() == (2, sum(b - a for a, b in spans))     # far apart: a call each
-    near = pm.gintervals(["chr1", "chr1"], [100_000, 110_000], [100_100, 110_100])
-    pm.gextract("dense_track", near, iterator=near)
-    (a, _), (_, b) = _span(100_000, 100_100), _span(110_000, 110_100)
+    near = pm.gintervals(["chr1", "chr1"], [100_000, 101_000], [100_100, 101_100])
+    pm.gextract("test.ra_big", near, iterator=near)
+    (a, _), (_, b) = _span(100_000, 100_100), _span(101_000, 101_100)
     assert _stats() == (1, b - a)      # on neighbouring pages: one call over both
+    # the first 128 KB of a file are the kernel's
+    start = pm.gintervals(["chr1", "chr1"], [1000, 100_000], [1100, 100_100])
+    pm.gextract("test.ra_big", start, iterator=start)
+    a, b = spans[0]
+    assert _stats() == (1, b - a)
 
 
 @_counts
@@ -206,22 +227,32 @@ def test_a_buffer_asks_for_at_most_its_budget(monkeypatch):
 
 
 @_counts
-def test_a_scan_along_the_chromosomes_asks_for_its_first_two_buffers_only():
-    for it in (50, pm.giterator_intervals(None, pm.gintervals_all(), iterator=1000)):
-        _stats()
+@pytest.mark.parametrize("indexed", [False, True])
+def test_a_scan_asks_for_its_first_two_buffers_and_for_nothing_from_the_start_of_a_file(request, indexed):
+    if indexed:
+        request.getfixturevalue("indexed_db")
+    _vtracks()
+    part = pm.gintervals(["chr1", "chr2"], [200_000, 100_000], [400_000, 250_000])
+    for expr in ("test.ra_big", "v_sum"):
         with pm.gwith_config(eval_buf_size=100):
-            pm.gextract("dense_track", pm.gintervals_all(), iterator=it)
-        # the first buffer of each chromosome and the one continuing it, of 10 to 100 buffers
-        assert _stats()[0] == 6
+            # 100 bins of 50 bp a buffer, 40 buffers on chr1 and 30 on chr2: the first two of each
+            _stats()
+            pm.gextract(expr, part, iterator=50)
+            assert _stats()[0] == 4
+            # whole chromosomes, each read from the start of its file, or from where the one
+            # before it ends
+            for it in (50, pm.giterator_intervals(None, pm.gintervals_all(), iterator=1000)):
+                pm.gextract(expr, pm.gintervals_all(), iterator=it)
+                assert _stats()[0] == 0
 
 
 @_counts
 def test_an_interval_cut_between_buffers_is_asked_for_in_both():
     # 600 bins of 50 bp a window, 400 bins a buffer: w1 | w1 w2 | w2 | w3 | w3
-    iv = pm.gintervals(["chr1"] * 3, [0, 200_000, 400_000], [30_000, 230_000, 430_000])
+    iv = pm.gintervals(["chr1"] * 3, [100_000, 200_000, 400_000], [130_000, 230_000, 430_000])
     _stats()
     with pm.gwith_config(eval_buf_size=400):
-        pm.gextract("dense_track", iv, iterator=50)
+        pm.gextract("test.ra_big", iv, iterator=50)
     assert _stats()[0] == 6
 
 

@@ -22,6 +22,8 @@ int close_written(FILE *fp);
 // per entry in chromid order. Mirrors the per-chrom + pm_track_convert_to_indexed
 // pipeline byte-for-byte. See PMTrackIndexedFormat.cpp.
 //
+// The chromosomes can also be written in another order: see finish().
+//
 // Usage:
 //   IndexedTrackWriter w(track_dir, MishaTrackType::DENSE, num_chroms);
 //   for each chrom in chromid order:
@@ -60,9 +62,17 @@ struct IndexedTrackWriter {
     void write_initial_header();
     void append_chrom(int chromid, const void *payload, std::uint64_t length);
     void begin_chrom(int chromid);
+    // As begin_chrom(), with the bytes of the chromosome placed at offset in track.dat: for the chromosomes
+    // of a track whose sizes are known in advance, written in any order
+    void begin_chrom_at(int chromid, std::uint64_t offset);
     void stream_bytes(const void *data, std::size_t n);
     void end_chrom();
+    // The chromosomes may have been written in any order: if they are not at the offsets that the order of
+    // their ids gives, track.dat is copied in that order
     void finish();
+
+private:
+    void reorder_dat();
 };
 
 #endif

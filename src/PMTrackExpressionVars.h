@@ -156,6 +156,18 @@ public:
     // Get number of vtrack variables
     unsigned get_num_vtrack_vars() const { return m_vtrack_vars.size(); }
 
+    // The Python variable names of the tracks and virtual tracks (after parse_exprs())
+    std::vector<std::string> var_names() const
+    {
+        std::vector<std::string> names;
+        names.reserve(m_track_vars.size() + m_vtrack_vars.size());
+        for (const auto &v : m_track_vars)
+            names.push_back(v.var_name);
+        for (const auto &v : m_vtrack_vars)
+            names.push_back(v.var_name);
+        return names;
+    }
+
     // Get track name for a variable
     const std::string &get_track_name(unsigned ivar) const {
         return m_track_vars[ivar].name;
@@ -211,6 +223,11 @@ public:
 
     // Track path for the first track variable (for iterator selection)
     const std::string &first_track_path() const { return m_track_vars.front().track_path; }
+
+    // The bytes the scan of a chromosome holds of the sparse and the array tracks of the expressions,
+    // whose intervals are read into memory a chromosome at a time; about, from the size of the files.
+    // iterates: an intervals iterator of the first of them is used, which reads its own copy.
+    uint64_t track_memory(int chromid, bool iterates) const;
 
     // Pad tail slots with NaN to prevent stale data in partial batches
     void pad_tail_with_nan(unsigned start_idx, unsigned end_idx);

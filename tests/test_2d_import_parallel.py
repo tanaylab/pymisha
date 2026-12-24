@@ -124,7 +124,8 @@ def import_both_ways(do_import, max_data_size=None, max_mem_usage=None):
             t0 = os.times()
             do_import(track)
             t1 = os.times()
-            hidden = [f for f in os.listdir(_track_dir(track)) if f.startswith(".") and f != ".attributes"]
+            hidden = [f for f in os.listdir(_track_dir(track))
+                      if f.startswith(".") and f not in (".attributes", ".attributes.lock")]
             res["parallel" if mt else "serial"] = {
                 "md5": track_files_md5(track),
                 # read back with no limit: a 2D result over max_data_size is refused, as in R

@@ -14,6 +14,7 @@ import codecs as _codecs
 import collections.abc as _collections_abc
 import contextlib as _contextlib
 import datetime as _datetime
+import operator as _operator
 import os as _os
 import re as _re
 import secrets as _secrets
@@ -42,13 +43,32 @@ except ImportError as e:
         f"Original error: {e}"
     ) from e
 
-def _default_max_mem_usage_kb() -> int:
-    """R misha's gmax.mem.usage default: 80% of the system RAM in KB, at least 10 GB."""
+def _physical_memory() -> int:
+    """The RAM in bytes; 0 when it cannot be read."""
     try:
-        sys_mem = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
+        return max(_os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES"), 0)
     except (ValueError, OSError, AttributeError):
-        sys_mem = 0
-    return max(10_000_000, int(sys_mem * 0.8 / 1024))
+        return 0
+
+
+def _memory_limit() -> int:
+    """The memory limit in bytes of the process's cgroup (v1 ``memory.limit_in_bytes``, v2
+    ``memory.max``, the lowest of its cgroup and the ancestors in the mount; read once per
+    process) when it is below the RAM, as a batch job or a container sets it; 0 otherwise. The
+    defaults and the shared memory that are sized by the RAM are sized by it instead. The C++
+    side reads it through this too (PyMisha::load_options)."""
+    limit = int(_pymisha.pm_cgroup_memory_limit())
+    ram = _physical_memory()
+    return limit if limit > 0 and (not ram or limit < ram) else 0
+
+
+def _default_max_mem_usage_kb(limit: int = 0) -> int:
+    """The default CONFIG['max_mem_usage']: R misha's gmax.mem.usage, 80% of the system RAM in KB,
+    at least 10 GB; under a memory *limit* in bytes (_memory_limit; 0: none), 80% of that, which
+    10 GB may exceed."""
+    if limit:
+        return max(1, int(limit * 0.8 / 1024))
+    return max(10_000_000, int(_physical_memory() * 0.8 / 1024))
 
 
 def _sysctl(name: str) -> str:
@@ -93,19 +113,57 @@ def _detect_cores() -> int | None:
     return n if n >= 1 else None
 
 
-def _optimal_max_data_size(sys_mem: float, num_cores: int | None) -> float:
+def _optimal_max_data_size(sys_mem: float, num_cores: int | None, processes: int = 1) -> float:
     """R misha's calculate_optimal_gmax_data_size, the default gmax.data.size: 70% of the RAM
-    (bytes) over the processes, at most 1e10, where the processes are 70% of the cores. Not
-    CONFIG['max_processes'], which is capped at 32: R keeps the uncapped count here so that the
-    limit, and which calls start sampling, stayed what they were when it capped the processes."""
+    (bytes) over the processes, at most 1e10, where the processes are 70% of the cores, or
+    *processes*, the default CONFIG['max_processes'], where that is more: a process given more than
+    70% of the node's cores but not all of them uses all it has. 70% is not capped at 32, as
+    CONFIG['max_processes'] is: R keeps the uncapped count here so that the limit, and which calls
+    start sampling, stayed what they were when it capped the processes."""
     if num_cores is None or num_cores < 1:
         num_cores = 1
-    estimated_processes = max(int(num_cores * 0.7), 1)
+    estimated_processes = max(int(num_cores * 0.7), processes, 1)
     return min(sys_mem * 0.7 / estimated_processes, 10e9)
 
 
-# R misha's default gmax.data.size on this host, the same double
-_DEFAULT_MAX_DATA_SIZE = _optimal_max_data_size(_system_memory(), _detect_cores())
+def _process_cpu_count() -> int:
+    """The CPUs this process may run on, which the default numbers of processes and threads are
+    sized by: those of the calling thread's affinity mask (``os.sched_getaffinity``; the CPUs
+    online where the platform has no such call, as macOS), at most the CPU bandwidth limit of the
+    process's cgroup (cgroup v1 ``cpu.cfs_quota_us`` over ``cpu.cfs_period_us``, v2 ``cpu.max``, of
+    its cgroup and the ancestors in the mount), rounded up. At least 1. The mask is read at each
+    call, the cgroup limit once per process. It is the C++ layer's count (process_cpu_count in
+    CpuCount.cpp), so both sides agree."""
+    return int(_pymisha.pm_process_cpu_count())
+
+
+def _uncapped_processes(cpus: int, node_cpus: int | None) -> int:
+    """_default_max_processes before its cap of 32."""
+    return max(1, cpus if node_cpus is not None and cpus < node_cpus else int(cpus * 0.7))
+
+
+def _default_max_processes(cpus: int, node_cpus: int | None) -> int:
+    """The default CONFIG['max_processes'] of a process that may run on *cpus* CPUs of a node of
+    *node_cpus* (None: not known): all of them when they are fewer than the node's (a batch job's
+    or a container's share, which nobody else uses), else R misha's gmax.processes, 70% of them.
+    At least 1 and at most 32."""
+    return min(32, _uncapped_processes(cpus, node_cpus))
+
+
+def _default_max_data_size(sys_mem: float, node_cpus: int | None, limit: int, cpus: int) -> float:
+    """The default CONFIG['max_data_size'] on a node of *sys_mem* bytes of RAM and *node_cpus* CPUs:
+    R misha's gmax.data.size (_optimal_max_data_size). Under a memory *limit* in bytes
+    (_memory_limit; 0: none), at most 70% of the limit over the processes, which are those of
+    _default_max_processes for the process's *cpus* CPUs before the cap of 32."""
+    # (R counts one core on a node whose cores cannot be read)
+    processes = 1 if node_cpus is None else _default_max_processes(min(cpus, node_cpus), node_cpus)
+    size = _optimal_max_data_size(sys_mem, node_cpus, processes)
+    return min(size, limit * 0.7 / _uncapped_processes(cpus, node_cpus)) if limit else size
+
+
+# R misha's default gmax.data.size on this host, the same double, unless a cgroup limits the memory
+_DEFAULT_MAX_DATA_SIZE = _default_max_data_size(_system_memory(), _detect_cores(), _memory_limit(),
+                                                _process_cpu_count())
 
 
 # Configuration dictionary (following pynaryn pattern)
@@ -120,18 +178,23 @@ CONFIG = {
     # result merge - outweighs the extra parallelism: misha measured 89 workers
     # on a 128-core host as slower than 32 on every workload tried, and
     # cold-NFS whole-genome scans saturate at ~32 too. The cap only binds above
-    # 46 cores. The C++ layer forks at most 2 processes per core (R's
-    # gmax.processes2core), the Python fork paths at most one, and setting
+    # 46 cores of a whole node. A process that may run on part of the node's CPUs at
+    # import (_process_cpu_count: its affinity mask and cgroup CPU limit, as a
+    # batch job or a container gives them) uses all of these, at most 32, where
+    # R counts all the CPUs of the node (_default_max_processes).
+    # The C++ layer forks at most 2 processes per core (R's gmax.processes2core),
+    # the Python fork paths at most one, both counted at each call, and setting
     # CONFIG['max_processes'] by hand still overrides it.
-    'max_processes': max(1, min(32, int((_os.cpu_count() or 1) * 0.7))),
+    'max_processes': _default_max_processes(_process_cpu_count(), _detect_cores()),
     # Max records (rows of a result, values) a call holds in memory: above it gextract and the
     # like fail and gquantiles samples. R misha's gmax.data.size default, from the RAM and the
-    # cores (_optimal_max_data_size), so the same calls fail or sample on the same host.
+    # cores (_optimal_max_data_size), so the same calls fail or sample on the same host; lower
+    # under a memory limit of the process's cgroup (_default_max_data_size).
     'max_data_size': _DEFAULT_MAX_DATA_SIZE,
     # Memory budget in KB, R misha's gmax.mem.usage: 80% of the RAM, at least
-    # 10 GB. The parallel 2D imports start a chromosome pair only when its
+    # 10 GB, or 80% of the cgroup's memory limit. The parallel 2D imports start a chromosome pair only when its
     # estimated memory fits into it with the pairs being written.
-    'max_mem_usage': _default_max_mem_usage_kb(),
+    'max_mem_usage': _default_max_mem_usage_kb(_memory_limit()),
     # gintervals_2d_all() returns every chromosome pair on a genome with up to
     # this many chromosomes and only the intra-chromosomal pairs above it, as
     # R misha's gmulticontig.2d.threshold does.
@@ -150,7 +213,8 @@ CONFIG = {
     # a namespace directory written from Python at 0755, and a .interv or a
     # .db.cache.dirty saved from Python was 0644 - which a colleague could not
     # then overwrite from either package. Set to None to leave the process umask
-    # alone. Mirrors R misha's gpermissions.umask (5.11.21).
+    # alone. Mirrors R misha's gpermissions.umask (5.11.21), whose octal digits
+    # in a string ("0007") are taken too.
     'permissions_umask': 0o007,
     # The scope (bp) a process of a multitasking call gets at least, as R misha's
     # gmin.scope4process: a kid takes whole chromosomes until it holds more than
@@ -164,6 +228,11 @@ CONFIG = {
     # gvtrack_cache_clear() empties it.
     'model_cache_size': 1 << 30,
     'eval_buf_size': 1000,          # Batch size for expression eval
+    # Whether every function checks a track expression before it evaluates it (pymisha._safe_eval):
+    # numpy functions, abs, min, max, round, float, int and bool, and the caller's variables, but no
+    # other function, attribute, lambda or comprehension. False evaluates whatever Python accepts, as
+    # R misha does; leave it True for expressions from untrusted input.
+    'validate_expressions': True,
     'debug': False,                 # Debug prints
     # False, True, 'tqdm', 'rich', 'text', or callable(done, total, percent); False shows no progress,
     # also no "N%..." on stderr (see _config_progress_text)
@@ -212,6 +281,55 @@ def _config_limit(name: str, config: dict | None = None) -> int:
     return max(int(value), 1) if name == "max_data_size" else int(value)
 
 
+# The least value, and the value of an absent key, of the settings _config_count reads
+_COUNTS = {"max_processes": (1, 1), "eval_buf_size": (1, 1000)}
+
+
+def _config_count(name: str, config: dict | None = None) -> int:
+    """CONFIG[name] for "max_processes" and "eval_buf_size": a number of at least 1, truncated to a
+    whole one as R misha reads it (8.7 is 8). Any other value is an error. The C++ side reads them
+    through this too (PyMisha::load_options)."""
+    least, absent = _COUNTS[name]
+    value: Any = (CONFIG if config is None else config).get(name, absent)
+    if isinstance(value, (bool, _numpy.bool_)) or not isinstance(
+            value, (int, float, _numpy.integer, _numpy.floating)):
+        raise ValueError(f"CONFIG['{name}'] must be a number, not {value!r}")
+    if not _numpy.isfinite(float(value)):
+        raise ValueError(f"CONFIG['{name}'] must be a finite number, not {value!r}")
+    if value < least:
+        raise ValueError(f"CONFIG['{name}'] must be at least {least} (got {value!r})")
+    if value >= 2**31:
+        raise ValueError(f"CONFIG['{name}'] is out of range ({value!r})")
+    return int(value)
+
+
+def _config_progress(absent: str | None = None) -> Any:
+    """CONFIG['progress']: True, False (or None, or 1 or 0), the name of a bar or a function;
+    *absent* for an absent key. Any other value is an error, where it would show nothing."""
+    value: Any = CONFIG.get("progress", absent)
+    if value is None or callable(value) or isinstance(value, _numpy.bool_) or (
+            isinstance(value, int) and value in (0, 1)) or (
+            isinstance(value, str) and value in ("auto", "tqdm", "rich", "text")):
+        return value
+    raise ValueError(f"CONFIG['progress'] must be True, False, 'tqdm', 'rich', 'text' or a function, not {value!r}")
+
+
+def _config_umask() -> int | None:
+    """CONFIG['permissions_umask']: None, an integer, or octal digits as R misha's gpermissions.umask
+    ("0007"). Any other value is an error."""
+    value: Any = CONFIG.get("permissions_umask")
+    if value is None:
+        return None
+    try:
+        bits = int(value, 8) if isinstance(value, str) else _operator.index(value)
+    except (TypeError, ValueError):
+        bits = -1
+    if isinstance(value, (bool, _numpy.bool_)) or not 0 <= bits <= 0o777:
+        raise ValueError("CONFIG['permissions_umask'] must be None, an integer (0o007) or a string of octal digits "
+                         f"('0007'), not {value!r}")
+    return bits
+
+
 # What ran in one process though multitasking is on, and why: INFO records, silent until asked for
 # (logging.getLogger("pymisha.multitasking").setLevel(logging.INFO), with a handler)
 _multitasking_logger = get_logger("pymisha.multitasking")
@@ -222,8 +340,7 @@ def _log_one_process(func: str, reason: str, n_processes: int | None = None) -> 
     call would have used (the C++ scans know, see plan_scan_kids in PMStubs.cpp). Without it
     (the Python paths) the record is left out when the call could not multitask anyway."""
     if n_processes is None:
-        max_processes: Any = CONFIG.get("max_processes")
-        if not _config_multitasking() or int(max_processes or 1) < 2:
+        if not _config_multitasking() or _config_count("max_processes") < 2:
             return
         _multitasking_logger.info("%s ran its expressions in one process: %s", func, reason)
     else:
@@ -244,6 +361,17 @@ def _config_multitasking(config: dict | None = None) -> bool:
     if isinstance(value, (int, _numpy.integer)) and value in (0, 1):
         return bool(value)
     raise ValueError(f"CONFIG['multitasking'] must be True or False, not {value!r}")
+
+
+def _config_validate_expressions() -> bool:
+    """CONFIG['validate_expressions'], read when a call checks an expression: True or False (or 1
+    or 0); an absent key is True. Any other value is an error."""
+    value = CONFIG.get("validate_expressions", True)
+    if isinstance(value, (bool, _numpy.bool_)):
+        return bool(value)
+    if isinstance(value, (int, _numpy.integer)) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"CONFIG['validate_expressions'] must be True or False, not {value!r}")
 
 
 def _seed_kid_rng(kid_idx: int) -> None:
@@ -277,9 +405,43 @@ def _one_random_stream() -> Any:
             _pymisha.pm_rng_stream(False)
 
 
-def _forked_worker_main(conn: Any, fn: Any, args: Any, kid_idx: int, parent_pid: int) -> None:
-    """Body of a worker of _run_forked: sends ("ok", fn(args)) or ("error", exception)."""
+# The seconds a call waits for its workers before it lets Python run the handler of a signal that
+# came meanwhile. A signal that another thread of the process takes, or that comes just before the
+# wait starts, does not end the wait: a Ctrl-C would otherwise stop the call only when the next
+# worker ends.
+_FORKED_WAIT = 0.2
+
+
+@contextmanager
+def _sigint_deferred() -> Any:
+    """Ctrl-C in the block is handled at its end. A KeyboardInterrupt raised while a process is
+    started is lost in the functions Python runs around a fork (their exceptions are only printed),
+    or leaves the process running, unknown to the caller. Yields the handler of SIGINT, which a
+    process forked in the block has to put back (None: nothing was changed; signals are handled in
+    the main thread only, and only a handler of Python's can be deferred)."""
+    import signal
+
+    prev = signal.getsignal(signal.SIGINT)
+    if _threading.current_thread() is not _threading.main_thread() or not callable(prev):
+        yield None
+        return
+    came: list[Any] = []
+    signal.signal(signal.SIGINT, lambda signum, frame: came.append((signum, frame)))
+    try:
+        yield prev
+    finally:
+        signal.signal(signal.SIGINT, prev)
+        if came:
+            prev(*came[0])
+
+
+def _forked_worker_main(conn: Any, fn: Any, args: Any, kid_idx: int, parent_pid: int, on_sigint: Any) -> None:
+    """Body of a worker of _run_forked: sends ("ok", fn(args)) or ("error", exception).
+    *on_sigint*: the handler of SIGINT, deferred as the worker was forked (_sigint_deferred)."""
     global _RNG_STREAM_DEPTH
+    if on_sigint is not None:
+        import signal
+        signal.signal(signal.SIGINT, on_sigint)
     # The worker dies with its parent, as the kids of the C++ layer (PyMisha::launch_process). A
     # worker whose parent was killed would otherwise run on, and block forever sending a result
     # larger than the pipe holds: it holds the read end of its pipe too.
@@ -327,17 +489,19 @@ def _run_forked(fn: Any, worker_args: list[Any]) -> tuple[list[Any], list[Any]]:
     got = [False] * len(worker_args)
     try:
         for i, args in enumerate(worker_args):
-            recv, send = ctx.Pipe(duplex=False)
-            proc = ctx.Process(target=_forked_worker_main, args=(send, fn, args, i, _os.getpid()), daemon=True)
-            proc.start()
-            send.close()  # the worker holds the only write end: its death ends the pipe
-            procs.append(proc)
-            pending[recv] = i
+            with _sigint_deferred() as on_sigint:
+                recv, send = ctx.Pipe(duplex=False)
+                proc = ctx.Process(target=_forked_worker_main, args=(send, fn, args, i, _os.getpid(), on_sigint),
+                                   daemon=True)
+                proc.start()
+                send.close()  # the worker holds the only write end: its death ends the pipe
+                procs.append(proc)
+                pending[recv] = i
         if _RNG_STREAM_DEPTH:
             # within one random stream, the workers of the next call draw other numbers
             _numpy.random.randint(0, 2**32, dtype=_numpy.uint64)
         while pending:
-            for ready in wait(list(pending)):
+            for ready in wait(list(pending), _FORKED_WAIT):
                 conn = cast(Any, ready)  # one of the pipes waited on
                 i = pending.pop(conn)
                 try:
@@ -376,6 +540,53 @@ def _map_forked(fn: Any, items: list[Any], n_workers: int) -> list[Any]:
     for i, res in enumerate(results):
         out[i::n_workers] = res
     return out
+
+
+def _each_forked(fn: Any, items: list[Any], n_workers: int, done: Callable[[int, bool | None, Any], None]) -> None:
+    """fn(item) for each of *items*, each in a forked process of its own, at most *n_workers* at
+    a time: the next item starts when a process ends. done(i, ok, result) is called here as each
+    ends: ok True with what fn returned, False with the exception it raised, None with the
+    process that ended without returning (killed or crashed). The processes still running when
+    this returns or raises (an exception of done, Ctrl-C) are terminated and waited for. A
+    process is a worker of _run_forked: it dies with this one, does not multitask, and draws
+    random numbers seeded for the index of its item (_seed_kid_rng)."""
+    import multiprocessing
+    from multiprocessing.connection import wait
+    from typing import cast
+
+    ctx = multiprocessing.get_context("fork")
+    running: dict[Any, tuple[int, Any]] = {}
+    started = 0
+    try:
+        while started < len(items) or running:
+            while started < len(items) and len(running) < n_workers:
+                with _sigint_deferred() as on_sigint:
+                    recv, send = ctx.Pipe(duplex=False)
+                    proc = ctx.Process(target=_forked_worker_main,
+                                       args=(send, fn, items[started], started, _os.getpid(), on_sigint),
+                                       daemon=True)
+                    proc.start()
+                    send.close()  # the process holds the only write end: its death ends the pipe
+                    running[recv] = (started, proc)
+                    started += 1
+            for ready in wait(list(running), _FORKED_WAIT):
+                conn = cast(Any, ready)  # one of the pipes waited on
+                i, proc = running.pop(conn)
+                try:
+                    status, res = conn.recv()
+                except EOFError:
+                    status, res = None, proc
+                except Exception as exc:  # a result that cannot be unpickled here
+                    status, res = "error", RuntimeError(f"the result of process {proc.pid} could not be read: {exc}")
+                conn.close()
+                proc.join()
+                done(i, None if status is None else status == "ok", res)
+    finally:
+        for conn, (_, proc) in running.items():
+            conn.close()
+            if proc.is_alive():
+                proc.terminate()
+            proc.join()
 
 
 def _dead_worker_message(dead: list[Any]) -> str:
@@ -445,7 +656,10 @@ def gmax_processes(n=None):
     """Get or set the maximum number of worker processes for parallel operations.
 
     The value is ``CONFIG['max_processes']``, R misha's ``gmax.processes``
-    option. It defaults to 70% of the cores, at least 1 and at most 32.
+    option. It defaults to 70% of the machine's cores, or to all the cores
+    the process may run on when these are fewer than the machine's (a batch
+    job's or a container's share), at least 1 and at most 32, counted when
+    pymisha is imported.
     When called without arguments, returns the current value.
     When called with a positive integer, sets it for the session and returns
     it; :func:`gwith_config` sets it for a ``with`` block instead.
@@ -479,7 +693,7 @@ def gmax_processes(n=None):
     >>> _ = pm.gmax_processes(n)      # restore
     """
     if n is None:
-        return int(CONFIG.get("max_processes", 1))
+        return _config_count("max_processes")
     n = int(n)
     if n < 1:
         raise ValueError("gmax_processes must be >= 1")
@@ -531,7 +745,7 @@ def gwith_config(**values):
 
 def _make_progress_callback(progress, total=None, desc=None):
     if progress is None:
-        progress = CONFIG.get('progress', "rich")
+        progress = _config_progress("rich")
     if not progress:
         return None, None
 
@@ -639,7 +853,7 @@ def _config_progress_text() -> bool:
     st = vars(_progress_state)
     if "cb" in st:
         return st["cb"] is not None
-    return bool(CONFIG.get("progress"))
+    return bool(_config_progress())
 
 
 @contextmanager
@@ -657,6 +871,88 @@ def _checkroot():
     """Verify database is initialized."""
     if _GROOT is None:
         raise RuntimeError('Database not set. Call gdb_init() first.')
+
+
+def _unlisted_hint(names: Any) -> str:
+    """The sentence an error about *names* (a name or names that are not tracks of this session)
+    ends with when some of them are tracks on disk that the session does not list: created by
+    another session or process after the database was opened or last reloaded, they are listed by
+    :func:`gdb_reload` (PMDb::unlisted_hint). ``""`` when there is none, and on any failure: the
+    hint never replaces the error it ends. Looks only (a stat per root and name): called where an
+    error is raised, never on a path that succeeds."""
+    if _GROOT is None:
+        return ""
+    if isinstance(names, str):
+        names = [names]
+    try:
+        return str(_pymisha.pm_unlisted_hint([n for n in names if isinstance(n, str)]))
+    except Exception:
+        _logger.debug("could not look for unlisted tracks", exc_info=True)
+        return ""
+
+
+def _with_unlisted_hint(msg: str, names: Any) -> str:
+    """*msg* ended with _unlisted_hint(names), when there is one."""
+    hint = _unlisted_hint(names)
+    if not hint:
+        return msg
+    return msg + (" " if msg.endswith(".") else ". ") + hint
+
+
+# An identifier of an expression, not one inside a number ("e5" of "1e5"): C++ expr_identifiers
+_EXPR_NAME_RE = _re.compile(r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*")
+
+
+def _expr_identifiers(exprs: Any) -> list[str]:
+    """The names expressions may use as tracks, as C++ expr_identifiers gives them: every identifier
+    and the parts of a dotted one up to each dot ("a.b.c": "a.b.c", "a.b", "a")."""
+    if isinstance(exprs, str):
+        exprs = [exprs]
+    names: list[str] = []
+    for e in exprs:
+        if not isinstance(e, str):
+            continue
+        for token in _EXPR_NAME_RE.findall(e):
+            names.append(token)
+            parts = token.split(".")
+            names.extend(".".join(parts[:i]) for i in range(len(parts) - 1, 0, -1))
+    return names
+
+
+def _with_no_tracks_hint(msg: str, exprs: str | list[str]) -> str:
+    """*msg*, that expressions hold no track, ended with the names in them that are neither a track nor a
+    virtual track, or with _unlisted_hint when one of those is a track on disk."""
+    from .expr import _ALWAYS_ALLOWED_NAMES, _STRING_RE
+
+    hint = _unlisted_hint(_expr_identifiers(exprs))
+    if hint:
+        return f"{msg} {hint}"
+    # the names that are not called
+    names = [n for e in ([exprs] if isinstance(exprs, str) else exprs)
+             for n in _re.findall(_EXPR_NAME_RE.pattern + r"(?![A-Za-z0-9_.]|\s*\()", _STRING_RE.sub("''", e))]
+    names = [n for n in dict.fromkeys(names) if n not in _ALWAYS_ALLOWED_NAMES and n not in _VTRACKS
+             and n.split(".")[0] not in ("np", "numpy", "and", "or", "not", "if", "else", "in", "is")]
+    if not names:
+        return msg
+    if len(names) == 1:
+        return f"{msg} Track {names[0]} does not exist, nor a virtual track of that name."
+    return f"{msg} Tracks {', '.join(names)} do not exist, nor virtual tracks of those names."
+
+
+def _unsafe_expression_error(expr: str, exc: Exception) -> ValueError:
+    """The error of an expression the validator refused (UnsafeExpressionError): that of a name the
+    session does not know says that there is no such track, and ends with _unlisted_hint."""
+    from .expr import _r_constant_hint
+
+    name = getattr(exc, "unknown_name", None)
+    if name is None:
+        return ValueError(f"Unsafe expression '{expr}': {exc}")
+    msg = _r_constant_hint(name)
+    if msg is not None:
+        return ValueError(f"Unknown name {name} in expression '{expr}': {msg}")
+    return ValueError(_with_unlisted_hint(
+        f"Track {name} does not exist, nor a virtual track or a variable of that name, in expression '{expr}'",
+        _expr_identifiers(expr)))
 
 
 def _check_writable(what: str = "create tracks", fasta: str | None = None) -> None:
@@ -729,9 +1025,8 @@ def _clear_track_content_caches() -> None:
     _TRACK_GEN += 1
     from ._quadtree import clear_indexed_2d_cache
     from .tracks import _clear_computed_track_cache
-    from .vtracks import _GLOBAL_PERCENTILE_CACHE, _PV_TABLE_CACHE
+    from .vtracks import _PV_TABLE_CACHE
     _clear_computed_track_cache()
-    _GLOBAL_PERCENTILE_CACHE.clear()
     _PV_TABLE_CACHE.clear()
     clear_indexed_2d_cache()
 
@@ -792,7 +1087,7 @@ def _with_umask():
 
     ``None`` means "leave my umask alone". Mirrors R misha's ``.gwith_umask``.
     """
-    um = CONFIG.get("permissions_umask")
+    um = _config_umask()
     if um is None:
         yield
         return
@@ -837,6 +1132,25 @@ def _write_file(path):
         if isinstance(exc, OSError) and exc.filename is None:
             exc.filename = _os.fspath(path)
         raise
+
+
+def _quantile_interpolate(v1: Any, v2: Any, weight: Any) -> Any:
+    """Interpolate order statistics as the C++ quantile_interpolate (StreamPercentiler.h) does:
+    ``v1 * (1 - weight) + v2 * weight``, with the infinite ones, of which that makes NaN, taken as
+    limits: equal values and a weight of 0 give v1, and an interpolation that touches an infinity
+    gives it."""
+    with _numpy.errstate(invalid="ignore"):
+        q = v1 * (1.0 - weight) + v2 * weight
+    q = _numpy.where(_numpy.isinf(v2), v2, q)
+    return _numpy.where((v1 == v2) | (weight <= 0) | _numpy.isinf(v1), v1, q)
+
+
+def _check_attribute_text(*texts: str) -> None:
+    """Refuse an attribute name or value that the file cannot hold: its strings end at a NUL."""
+    for text in texts:
+        if "\0" in text:
+            raise ValueError(f"Attribute names and values must not contain NUL characters: {text!r}")
+        text.encode("utf-8")   # raises UnicodeEncodeError on a lone surrogate
 
 
 def _invalidate_dir_cache(*paths: object) -> None:
@@ -1326,11 +1640,7 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
     sc_chrom_starts = _numpy.flatnonzero(sc_chrom_boundary)
     sc_chrom_ends = _numpy.r_[sc_chrom_starts[1:], len(sc_chroms_sorted)]
 
-    out_chroms_parts = []
-    out_starts_parts = []
-    out_ends_parts = []
-    out_ids_parts = []
-
+    overlaps = []   # of each chromosome: its name, its rows of the scope and the iterator's rows each overlaps
     for sc_s, sc_e in zip(sc_chrom_starts, sc_chrom_ends, strict=False):
         chrom = sc_chroms_sorted[sc_s]
         rng = iter_chrom_map.get(chrom)
@@ -1339,20 +1649,29 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
         it_lo, it_hi = rng
         it_s = merged_starts[it_lo:it_hi]
         it_e = merged_ends[it_lo:it_hi]
-        sc_s_arr = sc_starts_sorted[sc_s:sc_e]
-        sc_e_arr = sc_ends_sorted[sc_s:sc_e]
-        sc_ids_arr = sc_orig_ids[sc_s:sc_e]
-
         # For each scope[i], iter range [lo[i], hi[i]) of merged iter that overlap.
-        # lo[i] = first j with it_e[j] > sc_s_arr[i]
-        # hi[i] = first j with it_s[j] >= sc_e_arr[i]
-        lo = _numpy.searchsorted(it_e, sc_s_arr, side='right')
-        hi = _numpy.searchsorted(it_s, sc_e_arr, side='left')
+        # lo[i] = first j with it_e[j] > the scope's start
+        # hi[i] = first j with it_s[j] >= the scope's end
+        lo = _numpy.searchsorted(it_e, sc_starts_sorted[sc_s:sc_e], side='right')
+        hi = _numpy.searchsorted(it_s, sc_ends_sorted[sc_s:sc_e], side='left')
         sizes = _numpy.maximum(hi - lo, 0)
         total = int(sizes.sum())
-        if total == 0:
-            continue
+        if total:
+            overlaps.append((chrom, slice(sc_s, sc_e), it_s, it_e, lo, sizes, total))
 
+    # The rows, which overlapping scope intervals make more than those of the scope and the iterator:
+    # measured 213 to 220 bytes each at 2M and 6M rows of gextract, in one process
+    _check_memory("an iterator of intervals", sum(o[-1] for o in overlaps), 220, "intervals")
+
+    out_chroms_parts = []
+    out_starts_parts = []
+    out_ends_parts = []
+    out_ids_parts = []
+
+    for chrom, sc_rows, it_s, it_e, lo, sizes, total in overlaps:
+        sc_s_arr = sc_starts_sorted[sc_rows]
+        sc_e_arr = sc_ends_sorted[sc_rows]
+        sc_ids_arr = sc_orig_ids[sc_rows]
         sc_rep_idx = _numpy.repeat(_numpy.arange(len(sc_s_arr)), sizes)
         offsets = _numpy.repeat(lo, sizes)
         cum_sizes = _numpy.r_[0, _numpy.cumsum(sizes[:-1])]
@@ -1548,12 +1867,25 @@ def _refuse_unsupported_2d_iterator(exprs, intervals, iterator):
         raise ValueError("The type of iterator is currently not supported by the function")
 
 
+class _ScopeIterator(int):
+    """The type of _SCOPE_ITERATOR."""
+
+
+# The iterator of a scope that already is the iterator intervals, such as the intersection of a
+# DataFrame iterator with the scope: each of its intervals as it is. The C++ side takes it as -1.
+# pymisha passes it to its own functions; a -1 of a user is a bin size, refused by _check_bin_size.
+_SCOPE_ITERATOR = _ScopeIterator(-1)
+
+
 def _check_bin_size(iterator) -> None:
-    """R's error for a bin size iterator below 1 (as an integer). -1 is let through: it is the
-    iterator passed on once a DataFrame iterator is intersected with the scope (the scope
-    intervals as they are), and callers pass it for that."""
-    if _numpy.isfinite(iterator) and int(iterator) <= 0 and int(iterator) != -1:
-        raise _pymisha.error(f"Bin size of a fixed bin iterator ({int(iterator)}) must be positive")
+    """R's error for a bin size iterator below 1 (as an integer) or not finite; an iterator of
+    another type is let through."""
+    if isinstance(iterator, (bool, _numpy.bool_, _ScopeIterator)) or not isinstance(
+            iterator, (int, float, _numpy.integer, _numpy.floating)):
+        return
+    if not _numpy.isfinite(iterator) or int(iterator) <= 0:
+        size = int(iterator) if _numpy.isfinite(iterator) else iterator
+        raise _pymisha.error(f"Bin size of a fixed bin iterator ({size}) must be positive")
 
 
 def _check_iterator_intervals(iterator: _pandas.DataFrame) -> None:
@@ -1608,8 +1940,8 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
     tuple of (DataFrame, iterator, id_map_or_None)
         - new_intervals : DataFrame to pass to C++ (intersected intervals
           when iterator was a DataFrame, otherwise original intervals)
-        - new_iterator : iterator to pass to C++ (-1 when iterator was a
-          DataFrame, otherwise the original iterator)
+        - new_iterator : iterator to pass to C++ (_SCOPE_ITERATOR when iterator
+          was a DataFrame, otherwise the original iterator)
         - id_map : numpy int array mapping sequential 1-based index back to
           original scope intervalID (1-based), or None if iterator was not
           a DataFrame
@@ -1631,10 +1963,10 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
             # track iterates over its fixed bins, a 1D sparse/array track over
             # its own intervals. 2D tracks are left as a string for the 2D
             # iterator path downstream.
-            from .tracks import gtrack_exists, gtrack_info
+            from .tracks import _track_core_info, gtrack_exists
 
             if gtrack_exists(iterator):
-                info = gtrack_info(iterator)
+                info = _track_core_info(iterator, brief=True)
                 track_is_2d = int(info.get("dimensions", 1) or 1) == 2
                 _verify_iterator_dim(intervals, track_is_2d)
                 if track_is_2d:
@@ -1656,7 +1988,7 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
                         {"chrom": _pandas.Series([], dtype=str),
                          "start": _pandas.Series([], dtype=int),
                          "end": _pandas.Series([], dtype=int)})
-                    return empty, -1, _numpy.array([], dtype=int)
+                    return empty, _SCOPE_ITERATOR, _numpy.array([], dtype=int)
                 iterator = track_iv[["chrom", "start", "end"]]
             else:
                 # Not an interval set or track — let downstream handle it.
@@ -1687,7 +2019,7 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
         empty = _pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
                                     "start": _pandas.Series([], dtype=int),
                                     "end": _pandas.Series([], dtype=int)})
-        return empty, -1, _numpy.array([], dtype=int)
+        return empty, _SCOPE_ITERATOR, _numpy.array([], dtype=int)
 
     required = {"chrom", "start", "end"}
     if not required.issubset(iterator.columns):
@@ -1697,6 +2029,9 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
 
     # The intersection matches the chromosomes by name: name both by the
     # database's names, as misha does (an alias such as "1" for chr1 is accepted).
+    # measured, the call that takes the iterator included: 257 to 290 bytes an interval at 2M to 9M,
+    # and 125 for an interval of the scope
+    _check_memory("an iterator of intervals", len(iterator) + len(intervals) * 125 // 290, 290, "intervals")
     iterator = _with_canonical_chroms(iterator)
     _check_iterator_intervals(iterator)
     if isinstance(intervals, _pandas.DataFrame) and "chrom" in intervals.columns:
@@ -1727,8 +2062,8 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
         empty = _pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
                                     "start": _pandas.Series([], dtype=int),
                                     "end": _pandas.Series([], dtype=int)})
-        return empty, -1, _numpy.array([], dtype=int)
-    return new_intervals, -1, id_map
+        return empty, _SCOPE_ITERATOR, _numpy.array([], dtype=int)
+    return new_intervals, _SCOPE_ITERATOR, id_map
 
 
 @_contextlib.contextmanager
@@ -1847,6 +2182,47 @@ def _check_result_size(n, name="Result", unit="records", reached=True):
         _pymisha.pm_verify_max_data_size(limit + 1 if reached else n, name, unit)
 
 
+def _check_memory(func, n, record_bytes, unit="rows", chroms=True):
+    """Under a memory limit of the job, the error of a result of *func* of n records that does not fit
+    in CONFIG['max_mem_usage'] with what the session already holds (PyMisha::set_record_bytes).
+    record_bytes: what a record adds to that at the peak of the rest of the call, as measured
+    in a job; chroms: a record has chromosome names. Not lifted by _no_max_data_size: a working
+    set takes memory too."""
+    if _memory_limit():
+        _pymisha.pm_verify_memory(func, max(int(n), 0), max(int(record_bytes), 1), unit, chroms)
+
+
+def _check_concat(func, dfs):
+    """_check_memory for the concatenation of data frames, which holds them all twice."""
+    if _memory_limit():
+        n = sum(len(df) for df in dfs)
+        size = sum(int(df.memory_usage(index=False).sum()) for df in dfs)
+        _check_memory(func, n, size // max(n, 1), chroms=False)
+
+
+def _memory_rows(rows, record_bytes, share=1.0):
+    """*rows*, the records a step of a call that works in steps takes at a time, or as many records of
+    record_bytes bytes as *share* of the memory left under the job's memory limit holds, if that
+    is fewer; at least 1."""
+    budget = _pymisha.pm_memory_budget() if _memory_limit() else 0
+    return max(1, min(rows, int(budget * share // record_bytes))) if budget else rows
+
+
+def _release_freed_memory():
+    """Under a memory limit of the job, between the steps of a call: gives back to the system the freed
+    memory that the C library's heap and pyarrow keep. pymisha counts it as held by the session, and
+    the next step would have less for its records."""
+    if not _memory_limit():
+        return
+    import ctypes
+
+    with _contextlib.suppress(AttributeError, OSError):     # glibc's
+        ctypes.CDLL(None).malloc_trim(0)
+    pyarrow = _sys.modules.get("pyarrow")
+    if pyarrow is not None:
+        pyarrow.default_memory_pool().release_unused()
+
+
 def _iterated_intervals(intervals, iterator, *, unlimited=False):
     """Return intervals after applying iterator policy (includes intervalID).
 
@@ -1957,12 +2333,50 @@ def _names_dir(db: str | None = None) -> str:
     return _os.path.join(db, "tracks")
 
 
+# The POSIX character classes of a regular expression (R reads them in both its dialects), as the
+# ASCII characters a Python set holds between its brackets
+_POSIX_CLASSES = {
+    "alnum": "0-9A-Za-z", "alpha": "A-Za-z", "blank": r" \t", "cntrl": r"\x00-\x1f\x7f", "digit": "0-9",
+    "graph": r"\x21-\x7e", "lower": "a-z", "print": r"\x20-\x7e", "punct": r"\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e",
+    "space": r" \t\n\r\f\v", "upper": "A-Z", "word": "0-9A-Za-z_", "xdigit": "0-9A-Fa-f",
+}
+
+
+def _expand_posix_classes(pattern: str) -> str:
+    """*pattern* with the POSIX classes of its bracket expressions ([[:digit:]], [^_[:alpha:]])
+    written as the characters they stand for. An unknown class is a re.error, as in R."""
+    if "[:" not in pattern:
+        return pattern
+    out, i, in_set = [], 0, False
+    while i < len(pattern):
+        if pattern[i] == "\\":
+            step = pattern[i:i + 2]
+        elif not in_set:
+            m = _re.match(r"\[\^?\]?", pattern[i:])  # a ] that comes first is a member
+            in_set = m is not None
+            step = m.group() if m else pattern[i]
+        elif pattern.startswith("[:", i) and (end := pattern.find(":]", i + 2)) > 0:
+            name = pattern[i + 2:end]
+            if name not in _POSIX_CLASSES:
+                raise _re.error(f"unknown POSIX class name [:{name}:]", pattern, i)
+            out.append(_POSIX_CLASSES[name])
+            i = end + 2
+            continue
+        else:
+            step = pattern[i]
+            in_set = step != "]"
+        out.append(step)
+        i += len(step)
+    return "".join(out)
+
+
 def _name_matcher(pattern: str, *, ignore_case: bool = False, perl: bool = False, fixed: bool = False,
                   use_bytes: bool = False) -> Callable[[str], bool]:
     """Whether a name matches *pattern*, as R's ``grepl(pattern, name, ignore.case, perl, fixed,
     useBytes)``: the pattern is a Python regular expression searched in the name, a dialect close
-    to R's perl = TRUE (so *perl* changes nothing), or with *fixed* a string searched for as it is;
-    with *use_bytes* both are matched as their UTF-8 bytes. With *fixed*, *ignore_case* and *perl*
+    to R's perl = TRUE, its POSIX classes such as [[:digit:]] included (so *perl* changes nothing),
+    or with *fixed* a string searched for as it is; with *use_bytes* both are matched as their
+    UTF-8 bytes. With *fixed*, *ignore_case* and *perl*
     are ignored with a warning, as in R. *perl*, *fixed* and *use_bytes* must be True or False (as
     keyword arguments of gtrack_ls they once were attribute filters). An invalid regular expression
     raises re.error."""
@@ -1983,6 +2397,7 @@ def _name_matcher(pattern: str, *, ignore_case: bool = False, perl: bool = False
             return lambda name: needle in as_bytes(name)
         return lambda name: pattern in name
     flags = _re.IGNORECASE if ignore_case else 0
+    pattern = _expand_posix_classes(pattern)
     if use_bytes:
         regex_b = _re.compile(as_bytes(pattern), flags)
         return lambda name: regex_b.search(as_bytes(name)) is not None

@@ -1,7 +1,8 @@
 """Name resolution in track expressions: lexical from the user's calling frame (its locals, then its
 module's globals, never the locals of the functions that called it), the expression builtins abs,
-min, max, round, float, int and bool on every path, names inside a lambda of an expression, and
-gcor's rule of no caller variable under threads. R misha is the reference."""
+min, max, round, float, int and bool on every path, names inside a lambda of an expression (with
+CONFIG['validate_expressions'] False; refused otherwise), and gcor's rule of no caller variable
+under threads. R misha is the reference."""
 import threading
 import time
 
@@ -121,7 +122,7 @@ def test_function_defined_in_the_caller_sees_the_locals_it_uses():
         for call in (lambda: pm.gsummary("dense_track * k", I1),
                      lambda: list(pm.gsummary("dense_track * k", I1) for _ in range(1)),
                      lambda: _apply(lambda: pm.gsummary("dense_track * k", I1))):
-            with pytest.raises(Exception, match="'k'"):
+            with pytest.raises(Exception, match="Track k does not exist|'k' is not defined"):
                 call()
             out.append(True)
         return out
@@ -173,7 +174,16 @@ def test_caller_names_do_not_replace_expression_builtins(e):
     assert ref[3] == pytest.approx(ref[0])
 
 
-def test_lambda_in_an_expression_resolves_as_the_expression():
+def _refused_as_by_gextract(e, call):
+    with pytest.raises(ValueError, match="^Unsafe expression") as want:
+        pm.gextract(e, I1, iterator=100)
+    with pytest.raises(ValueError) as got:
+        call()
+    assert str(got.value) == str(want.value)
+
+
+def test_lambda_in_an_expression_resolves_as_the_expression(monkeypatch):
+    monkeypatch.setitem(pm.CONFIG, "validate_expressions", False)
     w = 3.0
     assert w
     # the caller's local in a lambda body, as at the top level of the expression
@@ -186,7 +196,8 @@ def test_lambda_in_an_expression_resolves_as_the_expression():
     pd.testing.assert_frame_equal(a, b)
 
 
-def test_gcor_lambda_sees_no_caller_variable():
+def test_gcor_lambda_sees_no_caller_variable(monkeypatch):
+    monkeypatch.setitem(pm.CONFIG, "validate_expressions", False)
     w = 3.0
     assert w
     import __main__
@@ -198,6 +209,20 @@ def test_gcor_lambda_sees_no_caller_variable():
                 pm.gcor(e, "sparse_track", intervals=I1, iterator=100)
     finally:
         del __main__.r8_main_w
+
+
+def test_lambda_in_an_expression_is_refused():
+    w = 3.0
+    assert w
+    for e in ("dense_track + (lambda: w)()", "(lambda: dense_track)() * 2"):
+        _refused_as_by_gextract(e, lambda e=e: pm.gintervals_quantiles(e, 0.5, I1))
+
+
+def test_gcor_refuses_a_lambda():
+    w = 3.0
+    assert w
+    for e in ("dense_track + (lambda: w)()", "dense_track + (lambda: R8_ZERO)()"):
+        _refused_as_by_gextract(e, lambda e=e: pm.gcor(e, "sparse_track", intervals=I1, iterator=100))
 
 
 def _run_threads(target, other, seconds=1.5):
@@ -242,11 +267,14 @@ def test_gcor_in_another_thread_does_not_hide_caller_names():
                                            intervals=every, iterator=1))
 
 
-def test_gcor_sees_no_caller_names_while_another_gcor_ends():
+@pytest.mark.parametrize("validate", [True, False])
+def test_gcor_sees_no_caller_names_while_another_gcor_ends(validate, monkeypatch):
+    monkeypatch.setitem(pm.CONFIG, "validate_expressions", validate)
+
     def refused():
         k = 3.0
         assert k
-        with pytest.raises(Exception, match="'k' is not defined"):
+        with pytest.raises(Exception, match="Track k does not exist" if validate else "'k' is not defined"):
             pm.gcor("dense_track * k", "sparse_track", intervals=I2, iterator=100)
 
     with _no_multitasking():
@@ -262,16 +290,32 @@ class _no_multitasking:
         pm.CONFIG["multitasking"] = self.prev
 
 
+class _CallsPymisha:
+    """x + CALLS_PYMISHA is x, and calls pymisha: numpy leaves the addition to __radd__ (NEP 13).
+    An expression cannot call a function, but the operators of a variable run its code."""
+    __array_ufunc__ = None
+
+    def __radd__(self, x):
+        pm.gsummary("sparse_track", I1)
+        return x
+
+
+CALLS_PYMISHA = _CallsPymisha()
+
+
 def _calls_pymisha(x):
     pm.gsummary("sparse_track", I1)
     return x
 
 
-def test_threads_with_a_pymisha_call_nested_in_an_expression():
+@pytest.mark.parametrize("expr", ["(dense_track + CALLS_PYMISHA) * 2", "_calls_pymisha(dense_track) * 2"])
+def test_threads_with_a_pymisha_call_nested_in_an_expression(expr, monkeypatch):
+    # a function of the caller is called with CONFIG['validate_expressions'] False only
+    monkeypatch.setitem(pm.CONFIG, "validate_expressions", "_calls" not in expr)
     ref = pm.gintervals_quantiles("dense_track * 2", 0.5, I1)
 
     def user():
-        pd.testing.assert_frame_equal(pm.gintervals_quantiles("_calls_pymisha(dense_track) * 2", 0.5, I1), ref)
+        pd.testing.assert_frame_equal(pm.gintervals_quantiles(expr, 0.5, I1), ref)
 
     with _no_multitasking():
         _run_threads(user, lambda: pm.gintervals_quantiles("dense_track * 2 + np.sin(dense_track)", 0.5, I1,

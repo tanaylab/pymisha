@@ -51,11 +51,15 @@ const int WRITER_R_VERSION = 0x00040301, READER_R_VERSION = 0x00020300;
 
 std::string path_of(const std::string &root, const std::string &name) { return root + "/" + name; }
 
+// (for tests: a shift of this host's clock against the file system's, as between a client and a
+// file server whose clocks disagree)
+std::atomic<int64_t> g_clock_shift_ns{0};
+
 int64_t now_ns()
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + g_clock_shift_ns.load();
 }
 
 int64_t mtime_ns(const struct stat &st)
@@ -258,9 +262,32 @@ bool break_lock(const std::string &path, int64_t mtime)
     return true;
 }
 
+// How far the clock of the file system that holds root is ahead of this host's: the modification
+// time of a file made there for the purpose (and removed at once) less this host's time. False if
+// no file can be made there.
+bool fs_clock_offset(const std::string &root, int64_t &offset)
+{
+    const std::string path =
+        path_of(root, std::string(LOCK_FILE) + ".clock." + host_tag() + "-" + std::to_string(getpid()) + "-" + random_hex());
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0)
+        return false;
+    close(fd);
+    struct stat st;
+    const bool made = stat(path.c_str(), &st) == 0;
+    const int64_t now = now_ns();
+    unlink(path.c_str());
+    if (made)
+        offset = mtime_ns(st) - now;
+    return made;
+}
+
 // R misha's .gdb.cache_lock(): the lock of the cache, <root>/.db.cache.lock, created exclusively
 // and holding its holder's token; one older than LOCK_STALE_NS is broken. Returns the token, empty
 // if the lock was not taken within LOCK_WAIT_NS or cannot be made (a root that cannot be written).
+// The age of a lock is its modification time against the time of its own file system, by the
+// clock of the file server (R misha takes this host's clock, which may disagree with it by more
+// than LOCK_STALE_NS: a lock left by a killed holder would be kept, or a live one broken).
 std::string take_lock(const std::string &root)
 {
     const std::string path = path_of(root, LOCK_FILE);
@@ -268,6 +295,10 @@ std::string take_lock(const std::string &root)
     const int64_t deadline = now_ns() + LOCK_WAIT_NS;
     std::mt19937 rng((unsigned)now_ns());
     std::uniform_int_distribution<int> pause_us(5000, 30000);
+    // the file system's clock less this host's, read when a lock is first found held (this
+    // host's clock when it cannot be read)
+    bool clock_read = false;
+    int64_t clock_offset = 0;
     for (;;) {
         int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
         if (fd >= 0) {
@@ -283,7 +314,12 @@ std::string take_lock(const std::string &root)
         const bool held = stat(path.c_str(), &st) == 0;
         if (!held && !writable(root))
             return "";
-        const bool broken = held && now_ns() - mtime_ns(st) > LOCK_STALE_NS && break_lock(path, mtime_ns(st));
+        if (held && !clock_read) {
+            clock_read = true;
+            if (!fs_clock_offset(root, clock_offset))
+                clock_offset = 0;
+        }
+        const bool broken = held && now_ns() + clock_offset - mtime_ns(st) > LOCK_STALE_NS && break_lock(path, mtime_ns(st));
         if (now_ns() > deadline)
             return "";
         if (!broken)
@@ -361,7 +397,8 @@ bool get_strings(Cursor &c, std::vector<std::string> &out)
     if (!c.get(flags) || !c.get(n) || (flags & 0xff) != STRSXP || (flags & HAS_ATTR_BIT) || n < 0)
         return false;
     out.clear();
-    out.reserve(n);
+    // (each string takes at least 8 bytes: a count read from a corrupt file reserves no more)
+    out.reserve(std::min<int64_t>(n, (c.end - c.p) / 8));
     for (int32_t i = 0; i < n; ++i) {
         int32_t f, len;
         if (!c.get(f) || !c.get(len) || (f & 0xff) != CHARSXP || len < 0 || c.end - c.p < len)
@@ -409,13 +446,16 @@ uint64_t digest(const std::vector<std::string> &names)
 // directory's stamp tells nothing about later changes when it changed within the tick of that
 // clock it was read in: a change made later in the same tick leaves its times as they are. So
 // every directory has to have last changed FileStamp::SETTLE_NS (above the coarsest tick in use)
-// before `before`, a time of that clock before the scan began.
-std::string stamps_text(const Names &names, const ScanStamps &stamps, int64_t before)
+// before `before`, a time of that clock before the scan began, read on the file system before_dev
+// (the database root's). A directory on another file system (tracks/ or a directory of tracks
+// linked from elsewhere) has another clock, which may disagree with that one by more than that:
+// its stamps cannot be vouched for, and the database is scanned at each open.
+std::string stamps_text(const Names &names, const ScanStamps &stamps, int64_t before, int64_t before_dev)
 {
     if (!stamps.usable)
         return "";
     for (const auto &d : stamps.dirs) {
-        if (d.ctime + FileStamp::SETTLE_NS >= before)
+        if (d.dev != before_dev || d.ctime + FileStamp::SETTLE_NS >= before)
             return "";
     }
     std::string text = std::string(STAMPS_HEADER) + "\n";
@@ -636,10 +676,11 @@ bool write_names(const std::string &root, const Names &names)
 
 // Puts the stamps of the scan that found names in <root>/.db.cache.stamps (stamps_text); removes
 // the file when they tell nothing
-void write_stamps(const std::string &root, const Names &names, const ScanStamps &stamps, int64_t before)
+void write_stamps(const std::string &root, const Names &names, const ScanStamps &stamps, int64_t before,
+                  int64_t before_dev)
 {
     const std::string path = path_of(root, STAMPS_FILE);
-    const std::string text = stamps_text(names, stamps, before);
+    const std::string text = stamps_text(names, stamps, before, before_dev);
     if (text.empty()) {
         unlink(path.c_str());
         return;
@@ -701,6 +742,8 @@ bool parse_names(const std::string &data, Names &names)
     return get_strings(c, names.tracks) && get_strings(c, names.intervs);
 }
 
+void set_test_clock_shift(int64_t ns) { g_clock_shift_ns = ns; }
+
 bool is_dirty(const std::string &root) { return !dirty_files(root).empty(); }
 
 bool read(const std::string &root, Names &names)
@@ -745,11 +788,14 @@ void rescan(const std::string &root, const std::function<void(Names &, Names &, 
         if (lock.held() && !lock.release())
             mark_dirty(root, true);
     }
-    // the time the flag was written by the file system's clock, before the scan (stamps_text)
-    int64_t before = INT64_MIN;
+    // the time the flag was written by the file system's clock, before the scan, and that file
+    // system (stamps_text)
+    int64_t before = INT64_MIN, before_dev = -1;
     struct stat st;
-    if (!token.empty() && stat(path_of(root, std::string(DIRTY_FILE) + "." + token).c_str(), &st) == 0)
+    if (!token.empty() && stat(path_of(root, std::string(DIRTY_FILE) + "." + token).c_str(), &st) == 0) {
         before = mtime_ns(st);
+        before_dev = (int64_t)st.st_dev;
+    }
 
     ScanStamps stamps;
     Names r_names;
@@ -777,7 +823,7 @@ void rescan(const std::string &root, const std::function<void(Names &, Names &, 
     // the scan is written only if no rescan that started after it removed its flag (and wrote a
     // newer scan)
     if (exists(path_of(root, std::string(DIRTY_FILE) + "." + token)) && write_names(root, r_names)) {
-        write_stamps(root, r_names, stamps, before);
+        write_stamps(root, r_names, stamps, before, before_dev);
         for (const auto &f : seen) {
             if (f != legacy)
                 unlink(f.c_str());

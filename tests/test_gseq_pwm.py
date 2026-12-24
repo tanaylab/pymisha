@@ -697,7 +697,7 @@ class TestPwmCountVtrack:
             prior=0, score_thresh=0, strand=1,
         )
 
-        result = pm.gextract("count_hits", test_intervals, iterator=-1)
+        result = pm.gextract("count_hits", test_intervals, iterator=test_intervals)
         assert result["count_hits"].iloc[0] == ac_count
 
     def test_count_respects_score_threshold(self):
@@ -717,7 +717,7 @@ class TestPwmCountVtrack:
         )
 
         result = pm.gextract(
-            ["count_all", "count_strict"], test_intervals, iterator=-1
+            ["count_all", "count_strict"], test_intervals, iterator=test_intervals
         )
         assert result["count_all"].iloc[0] >= result["count_strict"].iloc[0]
         assert result["count_all"].iloc[0] >= 0
@@ -740,7 +740,7 @@ class TestPwmCountVtrack:
         )
 
         result = pm.gextract(
-            ["count_fwd", "count_bidi"], test_interval, iterator=-1
+            ["count_fwd", "count_bidi"], test_interval, iterator=test_interval
         )
         assert result["count_bidi"].iloc[0] >= result["count_fwd"].iloc[0]
 
@@ -761,7 +761,7 @@ class TestPwmCountVtrack:
         )
 
         result = pm.gextract(
-            ["count_noext", "count_ext"], test_intervals, iterator=-1
+            ["count_noext", "count_ext"], test_intervals, iterator=test_intervals
         )
         assert result["count_ext"].iloc[0] >= result["count_noext"].iloc[0]
 
@@ -777,7 +777,7 @@ class TestPwmCountVtrack:
         )
         pm.gvtrack_iterator("count_shift", sshift=-10, eshift=10)
 
-        result = pm.gextract("count_shift", base, iterator=-1)
+        result = pm.gextract("count_shift", base, iterator=base)
         assert result["count_shift"].iloc[0] >= 0
 
     def test_count_returns_0_for_very_high_threshold(self):
@@ -791,7 +791,7 @@ class TestPwmCountVtrack:
             prior=0.01, score_thresh=100, strand=1,
         )
 
-        result = pm.gextract("count_impossible", test_intervals, iterator=-1)
+        result = pm.gextract("count_impossible", test_intervals, iterator=test_intervals)
         assert result["count_impossible"].iloc[0] == 0
 
     def test_count_with_strand_parameter(self):
@@ -811,7 +811,7 @@ class TestPwmCountVtrack:
         )
 
         result = pm.gextract(
-            ["count_plus", "count_minus"], test_interval, iterator=-1
+            ["count_plus", "count_minus"], test_interval, iterator=test_interval
         )
         assert result["count_plus"].iloc[0] >= 0
         assert result["count_minus"].iloc[0] >= 0
@@ -829,7 +829,7 @@ class TestPwmCountVtrack:
             prior=0, score_thresh=0, strand=1,
         )
 
-        result = pm.gextract("count_exact", test_intervals, iterator=-1)
+        result = pm.gextract("count_exact", test_intervals, iterator=test_intervals)
         assert result["count_exact"].iloc[0] == ac_count
 
     def test_count_bidirect_equals_lse_union(self):
@@ -880,7 +880,7 @@ class TestPwmCountVtrack:
 
         result = pm.gextract(
             ["count_plus", "count_minus", "count_bidi"],
-            test_interval, iterator=-1,
+            test_interval, iterator=test_interval,
         )
 
         assert result["count_plus"].iloc[0] == n_pwm_plus
@@ -933,7 +933,7 @@ class TestPwmCountVtrack:
 
         result = pm.gextract(
             ["count_plus", "count_minus", "count_bidi"],
-            test_interval, iterator=-1,
+            test_interval, iterator=test_interval,
         )
 
         assert result["count_plus"].iloc[0] == n_pwm_plus
@@ -959,7 +959,7 @@ class TestPwmCountVtrack:
         )
 
         res = pm.gextract(
-            ["count_nospatial", "count_spatial"], test_interval, iterator=-1
+            ["count_nospatial", "count_spatial"], test_interval, iterator=test_interval
         )
         assert res["count_spatial"].iloc[0] >= res["count_nospatial"].iloc[0]
 
@@ -991,7 +991,7 @@ class TestPwmCountVtrack:
         )
 
         out = pm.gextract(
-            ["count_prior0", "count_prior01"], test_interval, iterator=-1
+            ["count_prior0", "count_prior01"], test_interval, iterator=test_interval
         )
         assert out["count_prior0"].iloc[0] >= out["count_prior01"].iloc[0]
 
@@ -1010,7 +1010,7 @@ class TestPwmCountVtrack:
             )
             vnames.append(name)
 
-        res = pm.gextract(vnames, test_interval, iterator=-1)
+        res = pm.gextract(vnames, test_interval, iterator=test_interval)
 
         base = res[vnames[0]].iloc[0]
         assert base >= 0
@@ -1031,14 +1031,14 @@ class TestPwmCountVtrack:
         )
         pm.gvtrack_iterator("pwmcount_shifted", sshift=-10, eshift=10)
 
-        s_shift = pm.gextract("pwmcount_shifted", base60, iterator=-1)
+        s_shift = pm.gextract("pwmcount_shifted", base60, iterator=base60)
 
         pm.gvtrack_create(
             "pwmcount_unshifted", None, func="pwm.count",
             pssm=pssm, bidirect=False, extend=True,
             prior=0.01, score_thresh=-5, strand=1,
         )
-        s_unshift = pm.gextract("pwmcount_unshifted", base80, iterator=-1)
+        s_unshift = pm.gextract("pwmcount_unshifted", base80, iterator=base80)
 
         assert s_shift["pwmcount_shifted"].iloc[0] == s_unshift["pwmcount_unshifted"].iloc[0]
 
@@ -1057,7 +1057,7 @@ class TestPwmCountVtrack:
             spat_bin=20,
         )
         pm.gvtrack_iterator("pwmcount_spat_shifted", sshift=-10, eshift=10)
-        a_shift = pm.gextract("pwmcount_spat_shifted", base60, iterator=-1)
+        a_shift = pm.gextract("pwmcount_spat_shifted", base60, iterator=base60)
 
         pm.gvtrack_create(
             "pwmcount_spat_unshifted", None, func="pwm.count",
@@ -1066,7 +1066,7 @@ class TestPwmCountVtrack:
             spat_factor=[0.5, 1.0, 2.0, 1.0, 0.5],
             spat_bin=20,
         )
-        a_unshift = pm.gextract("pwmcount_spat_unshifted", base80, iterator=-1)
+        a_unshift = pm.gextract("pwmcount_spat_unshifted", base80, iterator=base80)
 
         assert (
             a_shift["pwmcount_spat_shifted"].iloc[0]
@@ -1091,7 +1091,7 @@ class TestPwmCountVtrack:
             pssm=pssm, bidirect=False, extend=True,
             prior=0.01, score_thresh=-10, strand=-1,
         )
-        res = pm.gextract("count_minus", test_interval, iterator=-1)
+        res = pm.gextract("count_minus", test_interval, iterator=test_interval)
         assert res["count_minus"].iloc[0] == n_minus
 
     def test_count_strand_minus_matches_pwm_minus_spatial_unity(self):
@@ -1113,7 +1113,7 @@ class TestPwmCountVtrack:
             prior=0.01, score_thresh=-10, strand=-1,
             spat_factor=[1.0] * 5, spat_bin=20,
         )
-        res = pm.gextract("count_minus_spat", test_interval, iterator=-1)
+        res = pm.gextract("count_minus_spat", test_interval, iterator=test_interval)
         assert res["count_minus_spat"].iloc[0] == n_minus
 
     def test_count_bidirect_ignores_strand(self):
@@ -1134,7 +1134,7 @@ class TestPwmCountVtrack:
 
         out = pm.gextract(
             ["count_bidi_s1", "count_bidi_sneg1"],
-            test_interval, iterator=-1,
+            test_interval, iterator=test_interval,
         )
         assert out["count_bidi_s1"].iloc[0] == out["count_bidi_sneg1"].iloc[0]
 

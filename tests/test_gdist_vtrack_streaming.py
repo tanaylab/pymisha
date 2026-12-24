@@ -233,18 +233,43 @@ class TestGquantilesWithVtracks:
     def test_gquantiles_vtrack_warns_when_sampling_is_capped(self):
         """gquantiles should warn when vtrack data exceeds max_data_size."""
         pm.gvtrack_create("vt_avg", "dense_track", func="avg")
-        starts = np.arange(0, 50000, 100, dtype=int)
-        ends = starts + 100
-        intervals = pm.gintervals(["1"] * len(starts), starts, ends)
 
         old_max_data_size = pm.CONFIG.get("max_data_size")
         pm.CONFIG["max_data_size"] = 100
         try:
             with pytest.warns(RuntimeWarning, match="Data size exceeds the limit; quantiles are approximate"):
-                result = pm.gquantiles("vt_avg", [0.25, 0.5, 0.75], intervals=intervals)
+                result = pm.gquantiles("vt_avg", [0.25, 0.5, 0.75], intervals=pm.gintervals_all(), iterator=1)
             assert len(result) == 3
         finally:
             pm.CONFIG["max_data_size"] = old_max_data_size
+
+
+    def test_sample_of_the_python_path_keeps_the_edges(self):
+        """The quantiles among the 100,000 lowest and highest values are exact, the others estimates."""
+        import pymisha.summary as summary_mod
+
+        rng = np.random.default_rng(60427)
+        values = rng.standard_normal(1_000_000)
+        pct = np.array([1, 0.5, 0.05, 0, 0.9999, 0.93, 0.3])
+        np.random.seed(60427)
+        sample = summary_mod._ValueSample(2000)
+        for part in np.array_split(values, 37):
+            sample.add(part)
+        res, estimated = sample.quantiles(pct)
+        exact = summary_mod._quantiles_of_values(values, pct)
+        assert estimated
+        edge = [0, 2, 3, 4, 5]
+        np.testing.assert_array_equal(res[edge], exact[edge])
+        assert (res[[1, 6]] != exact[[1, 6]]).all()
+        np.testing.assert_allclose(res, exact, atol=0.15)
+
+        # no more values than the lowest and the highest together: every quantile is exact
+        sample = summary_mod._ValueSample(2000)
+        for part in np.array_split(values[:150_000], 5):
+            sample.add(part)
+        res, estimated = sample.quantiles(pct)
+        assert not estimated
+        np.testing.assert_array_equal(res, summary_mod._quantiles_of_values(values[:150_000], pct))
 
 
 # ---------------------------------------------------------------------------

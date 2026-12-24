@@ -29,6 +29,7 @@
 
 #include <sys/mman.h>
 
+#include "CpuCount.h"
 #include "pymisha.h"
 #include "PMDb.h"
 
@@ -578,14 +579,14 @@ const char *parquet_type_name(const ParquetColumn &col, const parquet::FileMetaD
 	return "other";
 }
 
-// R misha's import_num_kids: at most 2 processes per core (R's gmax.processes2core) and
-// max_processes
+// R misha's import_num_kids: at most 2 processes per CPU this process may run on (R's
+// gmax.processes2core) and max_processes
 int import_num_kids(uint64_t num_tasks)
 {
 	if (!g_pymisha->multitasking_avail())
 		return 1;
 
-	int max_kids = (int)min<int64_t>(2 * max(1L, sysconf(_SC_NPROCESSORS_ONLN)), g_pymisha->max_processes());
+	int max_kids = (int)min<int64_t>(2 * (int64_t)process_cpu_count(), g_pymisha->max_processes());
 	max_kids = min(max_kids, MAX_KIDS);
 	return (int)max(min((uint64_t)max_kids, num_tasks), (uint64_t)1);
 }
@@ -896,19 +897,57 @@ static vector<vector<pair<string, string>>> py_value_metadata(PyObject *py_metad
 	return value_metadata;
 }
 
-// Adds the rows to the writer: chroms is a sequence of strings, starts and ends integer arrays and
-// values a 2D array of one column per value name
+// The threads that encode the column chunks of a Parquet output (see ParquetWriter): py_threads,
+// a count, if it is given and not None; else the CPUs this process may use
+// (process_cpu_count), at most CONFIG['max_processes'] and MAX_PARQUET_WRITER_THREADS
+static const int64_t MAX_PARQUET_WRITER_THREADS = 8;
+
+static unsigned parquet_writer_threads(const PyMisha &pymisha, PyObject *py_threads)
+{
+	if (py_threads && py_threads != Py_None) {
+		long n = PyLong_AsLong(py_threads);
+		if (n == -1 && PyErr_Occurred()) {
+			PyErr_Clear();
+			verror("num_threads must be an integer");
+		}
+		if (n < 1 || n > 1024)
+			verror("num_threads must be between 1 and 1024");
+		return (unsigned)n;
+	}
+
+	return (unsigned)min<int64_t>({ process_cpu_count(), max<int64_t>(pymisha.max_processes(), 1), MAX_PARQUET_WRITER_THREADS });
+}
+
+// Adds the rows to the writer: chroms is a pair (names, counts), the chromosomes of the rows in
+// runs (counts[0] rows of names[0], then counts[1] rows of names[1], ...), starts and ends integer
+// arrays and values a 2D array of one column per value name
 static void add_parquet_rows(ParquetWriter &writer, PyObject *py_chroms, PyObject *py_starts, PyObject *py_ends, PyObject *py_values, size_t num_values)
 {
-	PMPY chroms(PySequence_Fast(py_chroms, "chroms must be a sequence"), true);
+	const char *chroms_what = "chroms must be a pair (names, counts): the chromosomes of the rows, counts[i] rows of names[i] in turn";
+	PMPY chroms(PySequence_Fast(py_chroms, chroms_what), true);
+	if (!chroms || PySequence_Fast_GET_SIZE(*chroms) != 2)
+		verror("%s", chroms_what);
+	PMPY names(PySequence_Fast(PySequence_Fast_GET_ITEM(*chroms, 0), chroms_what), true);
+	PMPY counts(PyArray_FROM_OTF(PySequence_Fast_GET_ITEM(*chroms, 1), NPY_INT64, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST), true);
 	PMPY starts(PyArray_FROM_OTF(py_starts, NPY_INT64, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST), true);
 	PMPY ends(PyArray_FROM_OTF(py_ends, NPY_INT64, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST), true);
 	PMPY values(PyArray_FROM_OTF(py_values, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST), true);
 
-	if (!chroms || !starts || !ends || !values)
+	if (!names || !counts || PyArray_NDIM((PyArrayObject *)*counts) != 1 ||
+	    PyArray_DIM((PyArrayObject *)*counts, 0) != PySequence_Fast_GET_SIZE(*names))
+		verror("%s", chroms_what);
+	if (!starts || !ends || !values)
 		verror("Invalid rows for a Parquet file");
 
-	size_t num_rows = PySequence_Fast_GET_SIZE(*chroms);
+	size_t num_runs = PySequence_Fast_GET_SIZE(*names);
+	const int64_t *count = (const int64_t *)PyArray_DATA((PyArrayObject *)*counts);
+	size_t num_rows = 0;
+	for (size_t k = 0; k < num_runs; ++k) {
+		if (count[k] < 0)
+			verror("%s", chroms_what);
+		num_rows += count[k];
+	}
+
 	if (PyArray_NDIM((PyArrayObject *)*starts) != 1 || PyArray_NDIM((PyArrayObject *)*ends) != 1 || PyArray_NDIM((PyArrayObject *)*values) != 2 ||
 	    (size_t)PyArray_DIM((PyArrayObject *)*starts, 0) != num_rows || (size_t)PyArray_DIM((PyArrayObject *)*ends, 0) != num_rows ||
 	    (size_t)PyArray_DIM((PyArrayObject *)*values, 0) != num_rows || (size_t)PyArray_DIM((PyArrayObject *)*values, 1) != num_values)
@@ -917,26 +956,29 @@ static void add_parquet_rows(ParquetWriter &writer, PyObject *py_chroms, PyObjec
 	const int64_t *start = (const int64_t *)PyArray_DATA((PyArrayObject *)*starts);
 	const int64_t *end = (const int64_t *)PyArray_DATA((PyArrayObject *)*ends);
 	const double *vals = (const double *)PyArray_DATA((PyArrayObject *)*values);
-	PyObject **items = PySequence_Fast_ITEMS(*chroms);
+	PyObject **items = PySequence_Fast_ITEMS(*names);
 	string chrom;
+	size_t i = 0;
 
-	for (size_t i = 0; i < num_rows; ++i) {
+	for (size_t k = 0; k < num_runs; ++k) {
 		Py_ssize_t len;
-		const char *s = PyUnicode_AsUTF8AndSize(items[i], &len);
+		const char *s = PyUnicode_AsUTF8AndSize(items[k], &len);
 		if (!s)
 			verror("Parquet output: chroms must be strings");
 		chrom.assign(s, len);
-		writer.add_row(chrom, start[i], end[i], vals + i * num_values);
-		check_interrupt();
+		writer.add_rows(chrom, count[k], start + i, end + i, vals + i * num_values);
+		i += count[k];
 	}
 }
 
-// pm_parquet_write(path, name, chroms, starts, ends, values, value_names, int64_coords, created_by[, value_metadata])
+// pm_parquet_write(path, name, chroms, starts, ends, values, value_names, int64_coords, created_by[, value_metadata[, num_threads]])
 //
 // Writes the rows to a new Parquet file, path, as R misha's gextract writes them (see
 // add_parquet_rows). name is what messages call the file (the target that path, a temporary file,
 // stands for). value_metadata, if given and not None, holds a list of (key, value) string pairs
 // for each value column: the Arrow field metadata of the column (the attributes of a track).
+// num_threads, if given and not None, is the number of threads that encode the column chunks
+// (see parquet_writer_threads); the file is the same for any number.
 PyObject *pm_parquet_write(PyObject *self, PyObject *args)
 {
 	try {
@@ -946,17 +988,18 @@ PyObject *pm_parquet_write(PyObject *self, PyObject *args)
 		const char *created_by = NULL;
 		PyObject *py_chroms, *py_starts, *py_ends, *py_values, *py_value_names;
 		PyObject *py_metadata = Py_None;
+		PyObject *py_threads = Py_None;
 		int int64_coords = 0;
 
-		if (!PyArg_ParseTuple(args, "ssOOOOOps|O", &path, &name, &py_chroms, &py_starts, &py_ends, &py_values, &py_value_names, &int64_coords,
-		                      &created_by, &py_metadata))
+		if (!PyArg_ParseTuple(args, "ssOOOOOps|OO", &path, &name, &py_chroms, &py_starts, &py_ends, &py_values, &py_value_names, &int64_coords,
+		                      &created_by, &py_metadata, &py_threads))
 			verror("Invalid arguments to pm_parquet_write");
 
 		vector<string> value_names = py_strings(py_value_names, "value_names must be a list of strings");
 		vector<vector<pair<string, string>>> value_metadata = py_value_metadata(py_metadata, value_names.size());
 		ParquetWriter writer;
 
-		writer.open(path, value_names, int64_coords, created_by, name, value_metadata);
+		writer.open(path, value_names, int64_coords, created_by, name, value_metadata, parquet_writer_threads(pymisha, py_threads));
 		add_parquet_rows(writer, py_chroms, py_starts, py_ends, py_values, value_names.size());
 		writer.close();
 		return_none();
@@ -995,7 +1038,7 @@ static OpenParquetWriter *parquet_writer_of(PyObject *capsule)
 	return w;
 }
 
-// pm_parquet_writer_open(path, name, value_names, int64_coords, created_by[, value_metadata]) -> writer
+// pm_parquet_writer_open(path, name, value_names, int64_coords, created_by[, value_metadata[, num_threads]]) -> writer
 // (the arguments of pm_parquet_write without the rows)
 PyObject *pm_parquet_writer_open(PyObject *self, PyObject *args)
 {
@@ -1006,9 +1049,10 @@ PyObject *pm_parquet_writer_open(PyObject *self, PyObject *args)
 		const char *created_by = NULL;
 		PyObject *py_value_names;
 		PyObject *py_metadata = Py_None;
+		PyObject *py_threads = Py_None;
 		int int64_coords = 0;
 
-		if (!PyArg_ParseTuple(args, "ssOps|O", &path, &name, &py_value_names, &int64_coords, &created_by, &py_metadata))
+		if (!PyArg_ParseTuple(args, "ssOps|OO", &path, &name, &py_value_names, &int64_coords, &created_by, &py_metadata, &py_threads))
 			verror("Invalid arguments to pm_parquet_writer_open");
 
 		vector<string> value_names = py_strings(py_value_names, "value_names must be a list of strings");
@@ -1016,7 +1060,7 @@ PyObject *pm_parquet_writer_open(PyObject *self, PyObject *args)
 		unique_ptr<OpenParquetWriter> w(new OpenParquetWriter());
 
 		w->num_values = value_names.size();
-		w->writer.open(path, value_names, int64_coords, created_by, name, value_metadata);
+		w->writer.open(path, value_names, int64_coords, created_by, name, value_metadata, parquet_writer_threads(pymisha, py_threads));
 		PMPY capsule(PyCapsule_New(w.get(), PARQUET_WRITER_CAPSULE, free_parquet_writer), true);
 		if (!capsule)
 			verror("Out of memory");

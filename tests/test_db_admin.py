@@ -77,11 +77,39 @@ class TestReadonlyAttrsApis:
         with pytest.raises(ValueError, match="read-only"):
             pm.gtrack_attr_set("dense_track", "blocked.attr", "value")
 
+    def test_gtrack_attr_set_accepts_an_unchanged_readonly_attr(self):
+        pm.gtrack_attr_set("dense_track", "blocked.attr", "5")
+        pm.gdb_set_readonly_attrs(["blocked.attr"])
+        pm.gtrack_attr_set("dense_track", "blocked.attr", "5")
+        pm.gtrack_attr_set("sparse_track", "blocked.attr", "")   # it has none
+        for value in ("6", ""):
+            with pytest.raises(ValueError, match="'blocked.attr' is read-only"):
+                pm.gtrack_attr_set("dense_track", "blocked.attr", value)
+        assert pm.gtrack_attr_get("dense_track", "blocked.attr") == "5"
+
     def test_gtrack_attr_import_rejects_readonly_attr(self):
         pm.gdb_set_readonly_attrs(["blocked.attr"])
         table = pd.DataFrame({"blocked.attr": ["x"]}, index=["dense_track"])
         with pytest.raises(ValueError, match="read-only"):
             pm.gtrack_attr_import(table)
+
+    def test_gtrack_attr_import_accepts_an_unchanged_readonly_attr(self):
+        pm.gtrack_attr_set("dense_track", "blocked.attr", "x")
+        pm.gdb_set_readonly_attrs(["blocked.attr"])
+        # sparse_track does not have it: "" in the table is no change
+        table = pm.gtrack_attr_export(["dense_track", "sparse_track"])
+        assert table["blocked.attr"].tolist() == ["x", ""]
+        for remove_others in (False, True):
+            pm.gtrack_attr_import(table, remove_others=remove_others)
+            pd.testing.assert_frame_equal(pm.gtrack_attr_export(["dense_track", "sparse_track"]), table)
+        pm.gtrack_attr_import(table.assign(note="n"))
+        assert pm.gtrack_attr_get("dense_track", "note") == "n"
+
+        # a changed one, or its removal, is refused before any row is written
+        for changed in (["x", "y"], ["", ""]):
+            with pytest.raises(ValueError, match="'blocked.attr' is read-only"):
+                pm.gtrack_attr_import(table.assign(note="m", **{"blocked.attr": changed}))
+        assert pm.gtrack_attr_get("dense_track", "note") == "n"
 
     def test_remove_others_preserves_readonly_attrs(self):
         pm.gdb_set_readonly_attrs(["created.by"])

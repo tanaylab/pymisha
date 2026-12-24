@@ -22,12 +22,12 @@
 #include <vector>
 #include <cstdio>
 #include <sys/stat.h>
-#include <thread>
 
 #include <zlib.h>
 
 #include <Python.h>
 
+#include "CpuCount.h"
 #include "pymisha.h"
 #include "PMDb.h"
 #include "PMImportMappedseq.h"
@@ -384,8 +384,9 @@ PyObject *pm_import_mappedseq(PyObject *self, PyObject *args)
         // lines starting with this char are headers / comments
         const int comment_char = is_sam_format ? '@' : is_frag_format ? '#' : 0;
 
-        const unsigned hw = std::thread::hardware_concurrency();
-        auto src = open_source(file_path, std::min<unsigned>({ hw ? hw : 1, (unsigned)std::max(g_pymisha->max_processes(), 1), 8 }));
+        // the threads that inflate a BAM file: the CPUs this process may run on, at most
+        // CONFIG['max_processes'] and 8
+        auto src = open_source(file_path, std::min<unsigned>({ (unsigned)process_cpu_count(), (unsigned)std::max(g_pymisha->max_processes(), 1), 8 }));
         int64_t total_unmapped = 0;
         int64_t total_filtered = 0;
 

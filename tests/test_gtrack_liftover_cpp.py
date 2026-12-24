@@ -385,9 +385,9 @@ class TestPmLiftoverTrackXval:
         _create_dense_track_dir(src_dir, 100, {"srcA": [10.0, 20.0]})
         chain_path = _write_chain(self._tmp, [
             ({"score": 1000, "src_chrom": "srcA", "src_size": 10000,
-              "src_strand": "+", "src_start": 0, "src_end": 200,
+              "src_strand": "+", "src_start": 0, "src_end": 250,
               "tgt_chrom": "1", "tgt_size": 500000,
-              "tgt_strand": "+", "tgt_start": 1000, "tgt_end": 1300,
+              "tgt_strand": "+", "tgt_start": 1000, "tgt_end": 1250,
               "chain_id": 1}, [(100, 50, 50), (100,)]),
         ])
         cpp_df, py_df = self._run_xval(src_dir, chain_path, "mean")

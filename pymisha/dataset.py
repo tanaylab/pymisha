@@ -15,6 +15,7 @@ from typing import Any
 import pandas as pd
 
 from . import _shared
+from ._db_trash import _is_writer_file
 from ._log import get_logger
 from ._shared import _checkroot, _pymisha, _with_umask
 
@@ -208,7 +209,7 @@ def _copy_or_link(src: Path, dst: Path, symlinks: bool) -> None:
         os.symlink(src, dst, target_is_directory=src.is_dir())
         return
     if src.is_dir():
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst, ignore=lambda _, names: list(filter(_is_writer_file, names)))
     else:
         shutil.copy2(src, dst)
 
@@ -365,8 +366,9 @@ def gdataset_load(path: str, force: bool = False, verbose: bool = False):
     dict
         Dictionary with keys ``"tracks"``, ``"intervals"``,
         ``"shadowed_tracks"``, and ``"shadowed_intervals"`` indicating
-        how many objects were loaded and how many were shadowed by
-        collisions.
+        how many objects were loaded and how many the working database
+        shadows. A name that an earlier dataset has too counts as loaded:
+        this dataset overrides it.
 
     Raises
     ------
@@ -470,6 +472,7 @@ def gdataset_load(path: str, force: bool = False, verbose: bool = False):
     for db in [groot] + ([_shared._UROOT] if _shared._UROOT else []):
         existing_tracks |= _scan_tracks(db)
         existing_intervals |= _scan_intervals(db)
+    home_tracks, home_intervals = set(existing_tracks), set(existing_intervals)
     for db in other_datasets:
         cached = _DATASET_SCAN_CACHE.get(db)
         if cached is None:
@@ -513,9 +516,9 @@ def gdataset_load(path: str, force: bool = False, verbose: bool = False):
     _set_datasets()
     _DATASET_SCAN_CACHE[path_norm] = (dataset_tracks, dataset_intervals)
 
-    # Visible/shadowed counts (working db always wins)
-    shadowed_tracks = len(dataset_tracks & existing_tracks)
-    shadowed_intervals = len(dataset_intervals & existing_intervals)
+    # Visible/shadowed counts, as R's: the working db wins, over another dataset this one does
+    shadowed_tracks = len(dataset_tracks & home_tracks)
+    shadowed_intervals = len(dataset_intervals & home_intervals)
     visible_tracks = len(dataset_tracks) - shadowed_tracks
     visible_intervals = len(dataset_intervals) - shadowed_intervals
 
@@ -660,7 +663,7 @@ def gdataset_save(
         # where the session finds it (under the working directory after gdir_cd)
         track_path = _pymisha.pm_track_path(track)
         if not track_path:
-            raise ValueError(f"Track '{track}' does not exist")
+            raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
         src = Path(track_path)
         if not src.exists():
             raise ValueError(f"Track '{track}' path does not exist: {src}")

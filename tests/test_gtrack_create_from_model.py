@@ -6,6 +6,7 @@ import threading
 import time
 
 import numpy as np
+import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
 from _fake_models import GcModel
@@ -296,7 +297,8 @@ def test_a_write_failing_after_the_last_chromosome_is_raised(monkeypatch):
 
 
 class _Interrupting(GcModel):
-    """Once armed, interrupts the calling thread, as Ctrl-C would, and goes on scoring."""
+    """Once armed, interrupts the calling thread, as Ctrl-C would, and goes on scoring until
+    ``release`` is set."""
 
     armed = False
 
@@ -305,8 +307,53 @@ class _Interrupting(GcModel):
             self.armed = False
             time.sleep(0.3)     # the calling thread is waiting on the workers by now
             signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-            time.sleep(1)       # still scoring when the call returns
+            self.release.wait(timeout=60)
         return super().score(codes)
+
+
+def _wait_until_free():
+    deadline = time.monotonic() + 60
+    while _model_score._BUSY and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _model_score._BUSY
+
+
+def test_an_interrupt_while_a_model_starts_keeps_it_refused(monkeypatch):
+    """The interrupt comes inside Thread.start(), after the thread has started."""
+    held, release = threading.Event(), threading.Event()
+
+    class Held(GcModel):
+        armed = False
+
+        def score(self, codes):
+            if self.armed:
+                self.armed = False
+                held.set()
+                release.wait(timeout=60)
+            return super().score(codes)
+
+    models = _probed([GcModel(_SEQ_LEN, 32, _BIN), Held(_SEQ_LEN, 32, _BIN)])
+    models[1].armed = True
+    _sharing(models)            # else the first may score every chromosome
+    start = threading.Thread.start
+
+    def interrupted(self):
+        start(self)
+        if self.name == "gtrack_create_from_model 1":
+            assert held.wait(timeout=60)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "start", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            pm.gtrack_create_from_model(models, prefix="intr_")
+        with pytest.raises(ValueError, match="still scoring a chromosome for an interrupted call"):
+            pm.gtrack_create_from_model(models[1], prefix="intr_")
+    finally:
+        release.set()
+    _wait_until_free()
+    _pymisha.pm_dbreload()
+    assert not [t for t in pm.gtrack_ls() if t.startswith("intr_")]
 
 
 def test_an_interrupt_stops_the_writer_and_refuses_the_models_until_they_end():
@@ -314,18 +361,19 @@ def test_an_interrupt_stops_the_writer_and_refuses_the_models_until_they_end():
             signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
         pytest.skip("needs the main thread and Python's own SIGINT handler")
     models = _probed([GcModel(_SEQ_LEN, 32, _BIN), _Interrupting(_SEQ_LEN, 32, _BIN)])
+    models[1].release = threading.Event()
     models[1].armed = True      # after the probe, which runs in this thread
     _sharing(models)
-    with pytest.raises(KeyboardInterrupt):
-        pm.gtrack_create_from_model(models, prefix="intr_")
-    assert not [t for t in threading.enumerate()
-                if t.name == "gtrack_create_from_model write" and t.is_alive()]
-    with pytest.raises(ValueError, match="still scoring a chromosome for an interrupted call"):
-        pm.gtrack_create_from_model(models[1], prefix="intr_")
-    deadline = time.monotonic() + 60       # the models stop after the chromosome they are on
-    while _model_score._BUSY and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _model_score._BUSY
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            pm.gtrack_create_from_model(models, prefix="intr_")
+        assert not [t for t in threading.enumerate()
+                    if t.name == "gtrack_create_from_model write" and t.is_alive()]
+        with pytest.raises(ValueError, match="still scoring a chromosome for an interrupted call"):
+            pm.gtrack_create_from_model(models[1], prefix="intr_")
+    finally:
+        models[1].release.set()
+    _wait_until_free()          # the models stop after the chromosome they are on
     _pymisha.pm_dbreload()
     assert not [t for t in pm.gtrack_ls() if t.startswith("intr_")]
 
@@ -464,3 +512,248 @@ def test_the_writer_refuses_writes_after_a_rollback():
         raise RuntimeError("boom")
     with pytest.raises(RuntimeError, match="rolled back"):
         writer._write_dense("chr1", [np.zeros(1, dtype=np.float32)])
+
+
+def _files(track):
+    """The chromosome files of a track, as bytes."""
+    path = _pymisha.pm_track_path(track)
+    return {f: open(os.path.join(path, f), "rb").read() for f in sorted(os.listdir(path)) if f != ".attributes"}
+
+
+def _reduced(name, model, head, binsize, **kw):
+    """The model virtual track of a head extracted at the model's bin size, written at binsize
+    by gtrack_writer."""
+    pm.gvtrack_create("v", model, head=head, **kw)
+    try:
+        values = pm.gextract("v", pm.gintervals_all(), iterator=model.bin_size)
+    finally:
+        pm.gvtrack_rm("v")
+    with pm.gtrack_writer(name, binsize) as writer:
+        for chrom in pm.gintervals_all()["chrom"]:
+            rows = values[values["chrom"] == chrom]
+            writer.write(chrom, rows["start"].to_numpy(), rows["end"].to_numpy(), rows["v"].to_numpy())
+
+
+@pytest.mark.parametrize("bin_size,bins,stride,offset,binsize,heads", [
+    (32, 32, None, 0, 20, None),        # 20 bp tracks of a 32 bp model
+    (32, 32, 512, 96, 20, ["idx"]),
+    (32, 3, 64, 32, 7, None),
+    (32, 32, None, 0, 1, ["gc"]),
+    (32, 32, 256, 0, 128, None),
+    (48, 32, None, 96, 100, None),      # a model bin cut by each chromosome end
+    (32, 32, None, 64, 300, ["idx"]),   # a track bin cut by the end of chr1 and chr2
+    (32, 32, 512, 0, 600_000, None),    # one bin per chromosome
+])
+def test_binsize_tracks_are_the_virtual_track_reduced(bin_size, bins, stride, offset, binsize, heads):
+    model = GcModel(_SEQ_LEN, bins, bin_size)
+    tracks = pm.gtrack_create_from_model(model, heads=heads, prefix="bs_", stride=stride, offset=offset,
+                                         binsize=binsize)
+    _pymisha.pm_dbreload()
+    made = list(tracks)
+    try:
+        for head, track in zip(heads or model.track_names, tracks, strict=True):
+            _reduced(f"ref_{head}", model, head, binsize, stride=stride, offset=offset)
+            made.append(f"ref_{head}")
+            _pymisha.pm_dbreload()
+            assert pm.gtrack_info(track)["bin_size"] == binsize
+            assert pm.gtrack_attr_get(track, "created.by") == f'gtrack_writer("{track}", binsize={binsize})'
+            assert _files(track) == _files(f"ref_{head}")
+    finally:
+        for t in made:
+            pm.gtrack_rm(t, force=True)
+        _pymisha.pm_dbreload()
+
+
+def test_binsize_values_across_the_offset_and_at_chromosome_ends():
+    """A track bin holds the mean of its part that the model predicts, NaN where it has none."""
+    model = GcModel(_SEQ_LEN, 32, 48)       # chr1 (500 kb) ends 32 bp into a model bin
+    pm.gtrack_create_from_model(model, heads=["idx"], prefix="e20_", offset=96, binsize=20)
+    pm.gtrack_create_from_model(model, heads=["idx"], prefix="e48_", offset=96)
+    _pymisha.pm_dbreload()
+    try:
+        got = pm.gextract("e20_idx", pm.gintervals_all(), iterator=20)
+        got = got[got["chrom"] == "chr1"]["e20_idx"].to_numpy()
+        model_bins = pm.gextract("e48_idx", pm.gintervals_all(), iterator=48)
+        bins = model_bins[model_bins["chrom"] == "chr1"]["e48_idx"].to_numpy()
+        assert np.isnan(got[:4]).all()       # 0-80: before the offset
+        assert got[4] == bins[2]             # 80-100: its 4 bp from 96 on
+        assert got[7] == np.float32((4 * bins[2] + 16 * bins[3]) / 20)     # 140-160
+        assert got[-2] == bins[-2]           # 499960-499980: its 8 bp before 499968
+        assert np.isnan(got[-1])             # 499980-500000: past the last whole model bin
+        assert np.isnan(bins[-1])
+    finally:
+        pm.gtrack_rm("e20_idx", force=True)
+        pm.gtrack_rm("e48_idx", force=True)
+        _pymisha.pm_dbreload()
+
+
+def test_binsize_of_the_model_writes_what_the_default_writes():
+    made = []
+    try:
+        made += pm.gtrack_create_from_model(_models(1)[0], prefix="d_", stride=512, offset=96)
+        made += pm.gtrack_create_from_model(_models(1)[0], prefix="n_", stride=512, offset=96, binsize=_BIN)
+        made += pm.gtrack_create_from_model(_models(1)[0], prefix="i_", stride=512, offset=96,
+                                            binsize=np.int64(_BIN))
+        _pymisha.pm_dbreload()
+        for head in ("gc", "idx"):
+            assert _files(f"d_{head}") == _files(f"n_{head}") == _files(f"i_{head}")
+    finally:
+        for t in made:
+            pm.gtrack_rm(t, force=True)
+        _pymisha.pm_dbreload()
+
+
+def test_binsize_with_several_models():
+    one = _models(1)[0]
+    many = _sharing(_models(3))
+    made = []
+    try:
+        made += pm.gtrack_create_from_model(one, prefix="one_", stride=512, offset=96, binsize=20)
+        made += pm.gtrack_create_from_model(many, prefix="many_", stride=512, offset=96, binsize=20)
+        _pymisha.pm_dbreload()
+        for head in ("gc", "idx"):
+            assert _files(f"one_{head}") == _files(f"many_{head}")
+        assert sum(m.windows > 0 for m in many) > 1
+    finally:
+        for t in made:
+            pm.gtrack_rm(t, force=True)
+        _pymisha.pm_dbreload()
+
+
+@pytest.mark.parametrize("bad", [0, -20, True, np.bool_(True), 20.0, "20", np.float64(20)])
+def test_binsize_errors(bad):
+    model = GcModel(_SEQ_LEN, 32, _BIN)
+    with pytest.raises(ValueError, match=r"gtrack_create_from_model: binsize must be a positive integer, got "):
+        pm.gtrack_create_from_model(model, prefix="x_", binsize=bad)
+    assert model.calls == 0     # refused before the model is run
+    assert not [t for t in pm.gtrack_ls() if t.startswith("x_")]
+
+
+def _intervals(n=40):
+    """Unsorted intervals of 1 to 4000 bp on chr1 and chr2, some overlapping, with one at each end of a
+    chromosome and none on chrX."""
+    rng = np.random.default_rng(60427)
+    chrom = rng.choice(["chr1", "2"], n)        # "2": an alias of chr2
+    size = np.where(chrom == "chr1", 500_000, 300_000)
+    start = (rng.random(n) * (size - 4000)).astype(int)
+    end = start + rng.integers(1, 4000, n)
+    ends = pd.DataFrame({"chrom": ["chr1", "chr1", "chr2"], "start": [0, 499_999, 299_990],
+                         "end": [1, 500_000, 300_000]})
+    return pd.concat([pd.DataFrame({"chrom": chrom, "start": start, "end": end}), ends], ignore_index=True)
+
+
+def _column(track, binsize):
+    return pm.gextract(track, pm.gintervals_all(), iterator=binsize).rename(columns={track: "v"})
+
+
+def _overlapping(bins, iv):
+    chrom = iv["chrom"].astype(str).str.removeprefix("chr")
+    keep = np.zeros(len(bins), dtype=bool)
+    for c, s, e in zip(chrom, iv["start"], iv["end"], strict=True):
+        keep |= ((bins["chrom"].astype(str) == "chr" + c) & (bins["start"] < e) & (bins["end"] > s)).to_numpy()
+    return keep
+
+
+@pytest.mark.parametrize("bin_size,bins,stride,offset,binsize,n", [
+    (32, 32, None, 0, None, 1), (32, 32, 512, 480, None, 3), (32, 3, 64, 32, None, 1), (32, 32, 512, 96, 20, 1),
+    (32, 3, None, 0, 100, 2), (32, 32, 512, 0, 1000, 1),
+    (96, 8, 192, 96, None, 1), (96, 8, None, 0, 70, 1)])    # bins of 96 bp: the last of chr1 is cut
+def test_intervals_give_the_values_of_the_whole_genome_on_their_bins(bin_size, bins, stride, offset, binsize, n):
+    """A track bin that overlaps an interval has the value of a run without intervals, any other is NaN;
+    only the windows that give those bins are scored, with one model or several."""
+    kw = {"stride": stride, "offset": offset, "binsize": binsize}
+    iv = _intervals()
+    out = binsize or bin_size
+    whole = _probed([GcModel(_SEQ_LEN, bins, bin_size)])[0]
+    some = _probed([GcModel(_SEQ_LEN, bins, bin_size) for _ in range(n)])
+    made = pm.gtrack_create_from_model(whole, prefix="all_", **kw)
+    made += pm.gtrack_create_from_model(some if n > 1 else some[0], prefix="iv_", intervals=iv, **kw)
+    _pymisha.pm_dbreload()
+    try:
+        for head in ("gc", "idx"):
+            want, got = _column(f"all_{head}", out), _column(f"iv_{head}", out)
+            keep = _overlapping(want, iv)
+            assert 0 < keep.sum() < len(keep)
+            np.testing.assert_array_equal(got["v"].to_numpy(), np.where(keep, want["v"], np.nan))
+        # the windows that meet a bin kept, of the grid of the whole genome
+        span, scored = bins * bin_size, 0
+        for c, size in (("chr1", 500_000), ("chr2", 300_000), ("chrX", 200_000)):
+            last = size // bin_size * bin_size
+            starts = np.arange(offset, last, stride or span)
+            kept = want[keep & (want["chrom"] == c)]
+            meets = np.zeros(len(starts), dtype=bool)
+            for s in kept["start"]:
+                meets |= (starts < s + out) & (np.minimum(starts + span, last) > s)
+            scored += meets.sum()
+        assert sum(m.windows for m in some) == scored < whole.windows
+    finally:
+        for t in made:
+            pm.gtrack_rm(t, force=True)
+        _pymisha.pm_dbreload()
+
+
+def test_intervals_by_name_and_errors():
+    model = GcModel(_SEQ_LEN, 32, _BIN)
+    iv = pm.gintervals("2", [1000], [1200])
+    pm.gintervals_save(iv, "gcfm_iv")
+    try:
+        for i, x in enumerate((iv, "gcfm_iv")):
+            pm.gtrack_create_from_model(model, heads={"idx": f"by_{i}"}, intervals=x)
+        _pymisha.pm_dbreload()
+        a, b = _column("by_0", _BIN), _column("by_1", _BIN)
+        assert a.equals(b)
+        assert a.loc[~a["v"].isna(), "start"].tolist() == list(range(992, 1200, 32))
+        with pytest.raises(ValueError, match="gtrack_create_from_model: intervals must be 1D"):
+            pm.gtrack_create_from_model(model, prefix="x_", intervals=pm.gintervals_2d_all())
+        with pytest.raises(ValueError, match="gtrack_create_from_model: intervals is empty"):
+            pm.gtrack_create_from_model(model, prefix="x_", intervals=iv.iloc[:0])
+        with pytest.raises(ValueError, match="'no_such_set' does not exist"):
+            pm.gtrack_create_from_model(model, prefix="x_", intervals="no_such_set")
+        with pytest.raises(Exception, match="exceeds chromosome boundaries"):
+            pm.gtrack_create_from_model(model, prefix="x_", intervals=pd.DataFrame(
+                {"chrom": ["chr1"], "start": [0], "end": [10**9]}))
+        assert not pm.gtrack_ls("^x_")
+    finally:
+        pm.gintervals_rm("gcfm_iv", force=True)
+        for t in ("by_0", "by_1"):
+            pm.gtrack_rm(t, force=True)
+        _pymisha.pm_dbreload()
+
+
+def test_intervals_without_a_whole_model_bin_are_nan():
+    """The last bin of a chromosome, cut by its end, and the bins before the offset have no value."""
+    model = GcModel(_SEQ_LEN, 8, 96)
+    iv = pd.DataFrame({"chrom": ["chr2", "chr1"], "start": [0, 499_999], "end": [96, 500_000]})
+    pm.gtrack_create_from_model(model, heads={"idx": "none"}, intervals=iv, offset=192)
+    _pymisha.pm_dbreload()
+    try:
+        assert _column("none", 96)["v"].isna().all()
+    finally:
+        pm.gtrack_rm("none", force=True)
+        _pymisha.pm_dbreload()
+
+
+def test_heads_as_a_dict_name_the_tracks():
+    model = GcModel(_SEQ_LEN, 32, _BIN)
+    made = pm.gtrack_create_from_model(model, heads={"idx": "of_index", "gc": "of_gc"},
+                                       attrs={"note": {"of_index": "i", "of_gc": "g"}})
+    want = pm.gtrack_create_from_model(model, prefix="plain_")
+    _pymisha.pm_dbreload()
+    try:
+        assert made == ["of_index", "of_gc"]
+        assert [pm.gtrack_attr_get(t, "note") for t in made] == ["i", "g"]
+        assert _column("of_index", _BIN).equals(_column("plain_idx", _BIN))
+        assert _column("of_gc", _BIN).equals(_column("plain_gc", _BIN))
+    finally:
+        for t in made + want:
+            pm.gtrack_rm(t, force=True)
+        _pymisha.pm_dbreload()
+    for bad, msg in (({}, "non-empty list of distinct head names"), ({"nope": "t"}, "'nope' is not a head"),
+                     ({"gc": ""}, "must map each head to the name of its track"),
+                     ({"gc": None}, "must map each head to the name of its track"),
+                     ({"gc": "t", "idx": "t"}, "two heads were given the track t")):
+        with pytest.raises(ValueError, match=f"gtrack_create_from_model: .*{msg}"):
+            pm.gtrack_create_from_model(model, heads=bad)
+    for kw in ({"prefix": "p_"}, {"suffix": "_s"}):
+        with pytest.raises(ValueError, match="prefix and suffix do not go with it"):
+            pm.gtrack_create_from_model(model, heads={"gc": "t"}, **kw)

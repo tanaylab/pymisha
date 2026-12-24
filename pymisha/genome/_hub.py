@@ -11,6 +11,7 @@ GTFs). Users wanting those can fall back to manual.
 """
 from __future__ import annotations
 
+import csv
 import re
 import urllib.error
 from io import StringIO
@@ -128,6 +129,7 @@ def _parse_hub_chrom_alias(text: str) -> pd.DataFrame:
         names=header_cols,
         dtype=str,
         comment=None,
+        quoting=csv.QUOTE_NONE,
     )
 
 
@@ -139,6 +141,7 @@ def _parse_chrom_sizes(text: str) -> pd.DataFrame:
         header=None,
         names=["name", "length"],
         dtype={"name": str, "length": int},
+        quoting=csv.QUOTE_NONE,
     )
 
 

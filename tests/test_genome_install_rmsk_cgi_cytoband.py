@@ -170,7 +170,10 @@ def test_install_cgi_writes_set(monkeypatch):
     names = [n for _, n in calls]
     assert names == ["cgi"]
     df = calls[0][0]
-    assert list(df.columns) == ["chrom", "start", "end"]
+    # R's columns: the table's without bin and gcNum
+    assert df.iloc[0].to_dict() == {
+        "chrom": "1", "start": 1000, "end": 1500, "name": "CpG: 50", "length": 500, "cpgNum": 150,
+        "perCpg": 60, "perGc": 0.9, "obsExp": 0.85}
     assert len(df) == 6
     assert installed == {"cgi": 6}
     # First row in fixture: chrom 1, start 1000, end 1500.
@@ -211,7 +214,8 @@ def test_install_cytoband_writes_set(monkeypatch):
     names = [n for _, n in calls]
     assert names == ["cytoband"]
     df = calls[0][0]
-    assert list(df.columns) == ["chrom", "start", "end"]
+    assert df.iloc[0].to_dict() == {
+        "chrom": "1", "start": 0, "end": 2300000, "name": "p36.33", "stain": "gneg"}
     assert len(df) == 6
     assert installed == {"cytoband": 6}
     # First row in fixture: chrom 1, start 0, end 2300000.
@@ -240,3 +244,23 @@ def test_install_cytoband_handles_gzipped_input(monkeypatch):
     _install_cytoband(raw, _identity)
     df_plain = calls[0][0]
     pd.testing.assert_frame_equal(df_plain, df_gz)
+
+
+def test_cgi_and_cytoband_columns_survive_save_and_load(_init_db):
+    """A name "NA" stays a name, as R reads the tables."""
+    cgi = b"585\tchr1\t1000\t1500\tNA\t500\t50\t300\t20\t60\t0.85\n"
+    band = b"chr1\t0\t300000\t\tgneg\nchr1\t300000\t500000\tNA\tgpos25\n"
+    prefix = "colsrt_"
+    try:
+        _install_cgi(cgi, _identity, prefix=prefix)
+        _install_cytoband(band, _identity, prefix=prefix)
+        got = pm.gintervals_load(f"{prefix}cgi")
+        assert got.columns.tolist() == [
+            "chrom", "start", "end", "name", "length", "cpgNum", "perCpg", "perGc", "obsExp"]
+        assert got.iloc[0].tolist() == ["chr1", 1000, 1500, "NA", 500, 50, 20, 60, 0.85]
+        got = pm.gintervals_load(f"{prefix}cytoband")
+        assert got.columns.tolist() == ["chrom", "start", "end", "name", "stain"]
+        assert got[["name", "stain"]].values.tolist() == [["", "gneg"], ["NA", "gpos25"]]
+    finally:
+        for name in ("cgi", "cytoband"):
+            pm.gintervals_rm(prefix + name, force=True)

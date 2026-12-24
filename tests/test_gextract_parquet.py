@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import _pymisha
@@ -656,3 +657,178 @@ def test_leftovers_of_killed_writers_on_this_host_are_removed_and_nothing_else(t
     finally:
         sleeper.kill()
         sleeper.wait()
+
+
+# ---- the column chunks are encoded on several threads: the same file for any number --------------
+
+
+def _writer_rows():
+    """Rows that meet every case of the writer: a row group of 300,000 rows, whose start, end and
+    "many" columns have too many distinct values for a dictionary (PLAIN), next to columns that
+    keep one ("few" with NaN, all NaN, and 0.0, -0.0, infinities by bit pattern), then 40 small
+    row groups of 1 row and up and one of 5,000 rows."""
+    rng = np.random.default_rng(60427)
+    sizes = [("chr1", 300000), *((f"chrUn_{i}", 1 + 7 * i) for i in range(40)), ("chr2", 5000)]
+    chroms = np.concatenate([np.full(n, c, dtype=object) for c, n in sizes])
+    starts = np.concatenate([np.arange(n, dtype=np.int64) * 32 for _, n in sizes])
+    n = len(chroms)
+    few = rng.integers(0, 5, n) / 4
+    few[rng.random(n) < 0.3] = np.nan
+    signs = rng.choice(np.array([0.0, -0.0, np.inf, -np.inf, 1e-300]), n)
+    values = np.ascontiguousarray(np.column_stack([rng.random(n), few, np.full(n, np.nan), signs]))
+    return (chroms, starts, starts + 32, values), ["many", "few", "nan", "signs"], [n for _, n in sizes]
+
+
+def _chrom_runs(chroms):
+    """The chromosomes of rows, one per row, as the writer takes them: (names, counts) of their runs."""
+    first = np.flatnonzero(np.r_[True, chroms[1:] != chroms[:-1]]) if len(chroms) else np.empty(0, dtype=np.int64)
+    return [str(chroms[i]) for i in first], np.diff(np.r_[first, len(chroms)])
+
+
+def _write_with_threads(path, rows, names, num_threads, parts=None, int64_coords=False, metadata=None):
+    """The bytes of the Parquet file of *rows* written on *num_threads* threads (None: as many as
+    gextract uses): in one call, or with parts=[cuts] through the writer gextract(file=) uses, an
+    add for the rows between each two cuts."""
+    chroms, starts, ends, values = rows
+    if parts is None:
+        _pymisha.pm_parquet_write(str(path), str(path), _chrom_runs(chroms), starts, ends, values, names, int64_coords,
+                                  "test", metadata, num_threads)
+    else:
+        w = _pymisha.pm_parquet_writer_open(str(path), str(path), names, int64_coords, "test", metadata, num_threads)
+        bounds = [0, *parts, len(chroms)]
+        for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+            _pymisha.pm_parquet_writer_add(w, _chrom_runs(chroms[a:b]), starts[a:b], ends[a:b], values[a:b])
+        _pymisha.pm_parquet_writer_close(w)
+    return path.read_bytes()
+
+
+def test_the_file_is_the_same_for_any_number_of_threads(tmp_path):
+    rows, names, _ = _writer_rows()
+    # adds that cut the large row group, end at a chromosome change, hold one row or none
+    parts = [1, 150000, 300000, 300000, 300001, 300003, len(rows[0]) - 1]
+
+    want = _write_with_threads(tmp_path / "x.parquet", rows, names, 1)
+    assert _write_with_threads(tmp_path / "x.parquet", rows, names, 1, parts) == want
+    for k in (2, 3, 5, 8, 64, None):
+        assert _write_with_threads(tmp_path / "x.parquet", rows, names, k) == want, k
+        assert _write_with_threads(tmp_path / "x.parquet", rows, names, k, parts) == want, k
+
+
+def test_a_file_written_on_threads_holds_the_rows_and_encodings(tmp_path):
+    _pyarrow()
+    rows, names, sizes = _writer_rows()
+    chroms, starts, ends, values = rows
+    f = tmp_path / "x.parquet"
+    _write_with_threads(f, rows, names, 8)
+
+    pf = pq.ParquetFile(f)
+    md = pf.metadata
+    assert [md.row_group(i).num_rows for i in range(md.num_row_groups)] == sizes
+    for i in range(md.num_row_groups):
+        rg = md.row_group(i)
+        enc = {rg.column(j).path_in_schema: rg.column(j).encodings for j in range(rg.num_columns)}
+        plain = {"start", "end", "many"} if i == 0 else set()
+        for col, e in enc.items():
+            assert ("RLE_DICTIONARY" not in e) == (col in plain), (i, col, e)
+    t = pf.read()
+    assert t.column("chrom").to_pylist() == chroms.tolist()
+    np.testing.assert_array_equal(t.column("start").to_numpy(), starts)
+    np.testing.assert_array_equal(t.column("end").to_numpy(), ends)
+    for j, name in enumerate(names):
+        # the same bit patterns: NaN, -0.0
+        got = t.column(name).to_numpy(zero_copy_only=False)
+        np.testing.assert_array_equal(got.view(np.uint64), values[:, j].copy().view(np.uint64), err_msg=name)
+
+
+def test_empty_and_int64_files_are_the_same_for_any_number_of_threads(tmp_path):
+    metadata = [[("description", "x")], []]
+    empty = (np.array([], dtype=object), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty((0, 2)))
+    want = _write_with_threads(tmp_path / "x.parquet", empty, ["a", "b"], 1, metadata=metadata)
+    # an open and a close, with no add between them
+    assert _write_with_threads(tmp_path / "x.parquet", empty, ["a", "b"], 4, parts=[], metadata=metadata) == want
+    for k in (2, 8, None):
+        assert _write_with_threads(tmp_path / "x.parquet", empty, ["a", "b"], k, metadata=metadata) == want, k
+
+    starts = np.array([0, 2**31, 2**33, 5, 6], dtype=np.int64)
+    big = (np.array(["chr1"] * 3 + ["chr2"] * 2, dtype=object), starts, starts + 10, np.arange(10.0).reshape(5, 2))
+    want = _write_with_threads(tmp_path / "x.parquet", big, ["a", "b"], 1, int64_coords=True, metadata=metadata)
+    for k in (2, 3, 8, None):
+        assert _write_with_threads(tmp_path / "x.parquet", big, ["a", "b"], k, parts=[2], int64_coords=True,
+                                   metadata=metadata) == want, k
+
+
+def test_a_row_past_32_bit_coordinates_is_an_error_that_names_it(tmp_path):
+    # end 2^31 - 1 fits; the first row that does not is named, in one call or in an add of a part
+    starts = np.array([0, 2**31 - 2, 2**31, 2**32, 5], dtype=np.int64)
+    rows = (np.array(["chr1"] * 4 + ["chr2"], dtype=object), starts, starts + 1, np.zeros((5, 1)))
+    msg = r"Interval \(chr1, 2147483648, 2147483649\) does not fit 32-bit Parquet coordinates"
+    for parts in (None, [1]):
+        with pytest.raises(_pymisha.error, match=msg):
+            _write_with_threads(tmp_path / "x.parquet", rows, ["a"], 2, parts)
+    starts = np.array([3, -(2**31) - 1], dtype=np.int64)
+    rows = (np.array(["chr1", "chr2"], dtype=object), starts, starts + 10, np.zeros((2, 1)))
+    with pytest.raises(_pymisha.error, match=r"Interval \(chr2, -2147483649, -2147483639\) does not fit"):
+        _write_with_threads(tmp_path / "x.parquet", rows, ["a"], 2)
+
+
+_WRITE_PAST_FSIZE = """
+import resource, signal, sys
+import numpy as np
+import _pymisha
+# the writes past the limit fail with EFBIG instead of killing the process
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
+path, num_threads = sys.argv[1], int(sys.argv[2])
+n = 1 << 18
+w = _pymisha.pm_parquet_writer_open(path, path, ["a"], False, "test", None, num_threads)
+try:
+    # rows of 30 chromosomes; their values compress badly, so that the file passes 1 MB
+    for i in range(30):
+        _pymisha.pm_parquet_writer_add(w, ([f"chr{i}"], np.array([n])), np.arange(n) * 32, np.arange(n) * 32 + 32,
+                                       np.random.default_rng(60427 + i).random((n, 1)))
+    _pymisha.pm_parquet_writer_close(w)
+except _pymisha.error as e:
+    print("error:", e)
+"""
+
+
+def test_a_write_error_of_the_writing_thread_is_raised(tmp_path):
+    for num_threads in (1, 4):
+        f = tmp_path / f"x{num_threads}.parquet"
+        res = subprocess.run([sys.executable, "-c", _WRITE_PAST_FSIZE, str(f), str(num_threads)],
+                             capture_output=True, text=True, timeout=300)
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.startswith(f"error: Failed to write to file {f}: File too large"), res.stdout
+
+
+def test_a_writer_dropped_while_a_batch_is_written_waits_for_it(tmp_path):
+    rows, names, _ = _writer_rows()
+    chroms, starts, ends, values = rows
+    f = tmp_path / "x.parquet"
+    w = _pymisha.pm_parquet_writer_open(str(f), str(f), names, False, "test", None, 2)
+    _pymisha.pm_parquet_writer_add(w, _chrom_runs(chroms), starts, ends, values)
+    del w  # not closed: the file is left unfinished
+    assert f.read_bytes()[:4] == b"PAR1"
+
+
+def test_num_threads_must_be_a_count(tmp_path):
+    rows, names, _ = _writer_rows()
+    small = tuple(x[:10] for x in rows)
+    for bad in (0, -1, 1025, "2", 2.5):
+        with pytest.raises(_pymisha.error, match="num_threads"):
+            _write_with_threads(tmp_path / "x.parquet", small, names, bad)
+
+
+def test_gextract_file_is_the_same_for_any_max_processes(tmp_path):
+    # CONFIG['max_processes'] bounds the threads that encode the columns
+    _six_chrom_db(tmp_path, (1300000,) * 6)
+    f = tmp_path / "x.parquet"
+    exprs = ["six", "six * 2", "six + 0.5", "six * 0"]
+    want = None
+    for max_processes in (1, 2, 3, 4):
+        pm.CONFIG["max_processes"] = max_processes
+        pm.gextract(exprs, pm.gintervals_all(), iterator=50, file=str(f))
+        got = f.read_bytes()
+        want = want or got
+        assert got == want, max_processes
+    assert len(want) > 100000

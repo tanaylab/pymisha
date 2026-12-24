@@ -23,8 +23,10 @@ def test_blacklist_download_hg38():
     orig = pm.gintervals_save
     pm.gintervals_save = lambda df, name: saved.append((df, name))
     try:
-        raw = _install_sets._fetch_blacklist({"source": "ucsc", "assembly": "hg38"}, None)
-        out = _install_sets._install_blacklist(raw, lambda c: c, "blacklist")
+        raw, url = _install_sets._fetch_blacklist({"source": "ucsc", "assembly": "hg38"}, None)
+        bed = _install_sets._parse_blacklist_bed(raw, url)
+        rows = _install_sets._blacklist_rows(bed, lambda c: c, url, "blacklist", [])
+        out = _install_sets._install_blacklist(rows, "blacklist")
     finally:
         pm.gintervals_save = orig
     assert out["blacklist"] > 100

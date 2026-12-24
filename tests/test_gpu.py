@@ -417,6 +417,81 @@ def test_rewritten_track_is_read_again(dbs):
         pm.gtrack_rm("gpu_rw", force=True)
 
 
+def _rewrite_in_place(f: Path, add: float, offset: int = 4) -> None:
+    """Add ``add`` to the float32 values of file ``f`` from byte ``offset`` on, writing into the
+    file (its inode kept), and move its mtime a second on."""
+    v = np.fromfile(f, np.float32, offset=offset) + np.float32(add)
+    with open(f, "r+b") as fh:
+        fh.seek(offset)
+        fh.write(v.tobytes())
+    st = f.stat()
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+
+
+def test_call_stats_only_the_chromosomes_it_reads(dbs, monkeypatch):
+    """A call stats track.idx and the files of the chromosomes it reads, not the directory: a
+    rewrite of another chromosome's file is noticed by the first call that reads it."""
+    pm.gdb_init(str(dbs["per-chromosome"]))
+    pm.gtrack_create("gpu_files", "", "gpu_dense20", iterator=20)
+    try:
+        r = _gpu.Resident(device="cpu")
+        d = _gpu._track_dir("gpu_files")
+        iv1, iv2 = pm.gintervals("chr1", 0, 3000), pm.gintervals("chr2", 1000, 4000)
+        a1 = _frame(r, "gpu_files", iv1, 20)
+        held = r.tracks[str(d)]
+        stats, scans = [], []
+        real_stat, real_scandir = os.stat, os.scandir
+        monkeypatch.setattr(os, "stat", lambda p, *a, **k: (stats.append(str(p)), real_stat(p, *a, **k))[1])
+        monkeypatch.setattr(os, "scandir", lambda p=".": (scans.append(str(p)), real_scandir(p))[1])
+        pd.testing.assert_frame_equal(_frame(r, "gpu_files", iv1, 20), a1)
+        assert sorted(p for p in stats if p.startswith(str(d))) == [str(d / "chr1"), str(d / "track.idx")]
+        assert str(d) not in scans
+        monkeypatch.undo()
+
+        _rewrite_in_place(d / "chr2", 1000)
+        pd.testing.assert_frame_equal(_frame(r, "gpu_files", iv1, 20), a1)
+        assert r.tracks[str(d)] is held                     # chr2 not read: not noticed
+        got = _frame(r, "gpu_files", iv2, 20)
+        assert r.tracks[str(d)] is not held                 # read again whole
+        ref = _cpu_extract("gpu_files", iv2, 20)
+        np.testing.assert_array_equal(got["v"].to_numpy(), ref["v"].to_numpy())
+        assert np.nanmin(got["v"].to_numpy()) > 900
+
+        # a file removed, then put back: each noticed by the next call that reads its chromosome
+        held = r.tracks[str(d)]
+        saved = (d / "chrX").read_bytes()
+        (d / "chrX").unlink()
+        ivx = pm.gintervals("chrX", 0, 2000)
+        _frame(r, "gpu_files", iv1, 20)
+        assert r.tracks[str(d)] is held
+        assert np.isnan(_frame(r, "gpu_files", ivx, 20)["v"].to_numpy()).all()
+        assert r.tracks[str(d)] is not held
+        (d / "chrX").write_bytes(saved)
+        got = _frame(r, "gpu_files", ivx, 20)
+        np.testing.assert_array_equal(got["v"].to_numpy(), _cpu_extract("gpu_files", ivx, 20)["v"].to_numpy())
+    finally:
+        pm.gtrack_rm("gpu_files", force=True)
+
+
+def test_indexed_track_rewrite_noticed_by_any_call(dbs):
+    """An indexed track's track.idx and track.dat are checked once a call, whatever it reads."""
+    pm.gdb_init(str(dbs["indexed"]))
+    pm.gtrack_create("gpu_files", "", "gpu_dense20", iterator=20)
+    try:
+        r = _gpu.Resident(device="cpu")
+        d = _gpu._track_dir("gpu_files")
+        assert (d / "track.idx").exists()
+        iv1 = pm.gintervals("chr1", 0, 3000)
+        a1 = _frame(r, "gpu_files", iv1, 20)
+        held = r.tracks[str(d)]
+        _rewrite_in_place(d / "track.dat", 1000, offset=(d / "track.dat").stat().st_size - 400)
+        got = _frame(r, "gpu_files", iv1, 20)
+        assert r.tracks[str(d)] is not held
+        pd.testing.assert_frame_equal(got, a1)
+    finally:
+        pm.gtrack_rm("gpu_files", force=True)
+
+
 def test_numpy_functions_with_numbers(dbs):
     pm.gdb_init(str(dbs["per-chromosome"]))
     iv = pm.gintervals("chr1", 0, 5000)
@@ -477,13 +552,14 @@ def test_gextract_device_matches_gextract(dbs):
     pssm = pd.DataFrame(np.full((4, 4), 0.25), columns=list("ACGT"))
     pm.gvtrack_create("vp", None, func="pwm", pssm=pssm)
     for expr, it in ((["vg", "dense_track"], 64), (["vg", "dense_track"], "sparse_track"),
-                     (["vg", "dense_track"], None), (["vsp", "dense_track"], None), ("vsp", None),
+                     (["vg", "sparse_track"], None), (["vsp", "dense_track"], 50), ("vsp", None),
                      ("sparse_track", None), ("vp + dense_track", None), ("np.round(dense_track, 2)", None)):
         ref = pm.gextract(expr, iv, iterator=it, progress=False)
         got = pm.gextract(expr, iv, iterator=it, device=DEVICES[-1])
         pd.testing.assert_frame_equal(ref.reset_index(drop=True), got)
     # where gextract cannot pick an iterator, neither does the device path
-    for expr in (["dense_track", "gpu_dense20"], "dense_track + gpu_dense20", ["sparse_track", "dense_track"], "vp"):
+    for expr in (["dense_track", "gpu_dense20"], "dense_track + gpu_dense20", ["sparse_track", "dense_track"],
+                 ["vsp", "dense_track"], "vp"):
         with pytest.raises(Exception, match="Cannot implicitly determine iterator policy"):
             pm.gextract(expr, iv, progress=False)
         with pytest.raises(Exception, match="Cannot implicitly determine iterator policy"):
@@ -777,7 +853,8 @@ def test_numpy_functions_numbers_and_promotion(dbs):
         ref = _cpu_extract(expr, iv, 20)["v"].to_numpy()
         got = pm.gextract(expr, iv, iterator=20, device="cpu", colnames=["v"])["v"].to_numpy()
         np.testing.assert_array_equal(ref, got, err_msg=expr)
-        np.testing.assert_array_equal(np.signbit(ref), np.signbit(got), err_msg=expr)
+        nan = np.isnan(ref)     # a NaN has no sign to keep
+        np.testing.assert_array_equal(np.signbit(ref[~nan]), np.signbit(got[~nan]), err_msg=expr)
     assert torch.get_default_dtype() == torch.float32
 
 

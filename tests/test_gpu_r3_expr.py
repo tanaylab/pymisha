@@ -110,8 +110,8 @@ def test_numpy_bool_scalars_and_bitwise_operators(ev, expr):
     _check(ev, expr)
 
 
-@pytest.mark.parametrize("expr", ["(dense_track > 0.1) & 0.5", "dense_track & (START > 0)", "-(dense_track > 0)",
-                                  "+(dense_track > 0)", "~dense_track"])
+@pytest.mark.parametrize("expr", ["(dense_track > 0.1) & 0.5", "dense_track & (START > 0)",
+                                  "-np.isnan(dense_track)", "~dense_track"])
 def test_bitwise_and_unary_errors_as_numpy(ev, expr):
     with pytest.raises(TypeError):
         ev(expr)            # numpy refuses these
@@ -208,7 +208,7 @@ def test_integer_scalars_as_numpy(ev, expr):
 
 
 @pytest.mark.parametrize("expr,typ", [("np.where(dense_track > 0.17, -1, u)", "uint64"),
-                                      ("(dense_track>0) % u", "uint64"),
+                                      ("np.isnan(dense_track) % u", "uint64"),
                                       ("np.clip(np.signbit(sparse_track), 2, u)", "uint64"),
                                       ("dense_track + x", "longdouble|float128")])
 def test_unsupported_scalar_types_raise(ev, expr, typ):

@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from ._gpu import _iterator_arg, _rows, resident
+from ._shared import _quantile_interpolate
 
 _SUMMARY_INDEX = ["Total intervals", "NaN intervals", "Min", "Max", "Sum", "Mean", "Std dev"]
 
@@ -121,10 +122,11 @@ def _scanner_iterator(exprs: list[str], iterator: Any) -> Any:
 
 
 def pieces(r, exprs: list[str], intervals: Any, iterator: Any, *, canonic: bool,
-           raw: bool = False, uvars: dict[str, Any] | None = None, scanner: bool = False):
+           logical: bool = False, uvars: dict[str, Any] | None = None, scanner: bool = False):
     """Yield (chrom, start, end, intervalID, [values per expression]) tensors over the iterator
     intervals, in gextract's order, about _gpu._MAX_BINS intervals at a time. scanner: the
-    implicit iterator of the C++ scan (see _scanner_iterator), else gextract's."""
+    implicit iterator of the C++ scan (see _scanner_iterator), else gextract's. logical: see
+    Resident.eval."""
     scope = _scope(intervals)
     iterator = _iterator_arg(iterator)
     if scanner:
@@ -138,7 +140,7 @@ def pieces(r, exprs: list[str], intervals: Any, iterator: Any, *, canonic: bool,
     for c, s, e, iid in _rows(r, exprs, scope, iterator, canonic=canonic):
         if len(c) == 0:
             continue
-        yield c, s, e, iid, [r.eval(x, c, s, e, raw=raw, user_vars=uvars) for x in exprs]
+        yield c, s, e, iid, [r.eval(x, c, s, e, logical=logical, user_vars=uvars) for x in exprs]
 
 
 def _names(r) -> np.ndarray:
@@ -208,7 +210,8 @@ def screen(expr: str, intervals: Any, iterator: Any, device: Any, uvars: dict[st
     es: list[np.ndarray] = []
     last_kept = False      # whether the last iterator interval of the previous piece was True
     n = 0
-    for c, s, e, _, (v,) in pieces(r, [expr], intervals, iterator, canonic=True, scanner=True, raw=True, uvars=uvars):
+    for c, s, e, _, (v,) in pieces(r, [expr], intervals, iterator, canonic=True, scanner=True, logical=True,
+                                   uvars=uvars):
         if v.dtype != torch.bool:
             raise _not_logical(expr)
         k = v.nonzero()[:, 0]
@@ -296,8 +299,7 @@ def quantiles(expr: str, pct: np.ndarray, intervals: Any, iterator: Any, device:
     w = idx - i1
     v1: np.ndarray = x[torch.as_tensor(i1, device=r.device)].cpu().numpy()
     v2: np.ndarray = x[torch.as_tensor(i2, device=r.device)].cpu().numpy()
-    with np.errstate(invalid="ignore"):   # inf * 0 is NaN, as in C++
-        q: np.ndarray = v1 * (1.0 - w) + v2 * w
+    q: np.ndarray = _quantile_interpolate(v1, v2, w)
     return q
 
 

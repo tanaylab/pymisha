@@ -580,8 +580,15 @@ def read(path: str | Path) -> Any:
 
     Supports the XDR (binary) mode that R uses by default, uncompressed or
     compressed as ``saveRDS()`` compresses it: gzip (its default), bzip2 or
-    xz. Returned types are documented at the module level.
+    xz. Returned types are documented at the module level. A file that another
+    host replaces while it is read is read again.
     """
+    from ._db_trash import _retry_stale
+
+    return _retry_stale(_read, path)
+
+
+def _read(path: str | Path) -> Any:
     import importlib
     import io
 
@@ -722,6 +729,8 @@ def _write_intsxp(fh: BinaryIO, arr: _numpy.ndarray, *, attrs: dict | None = Non
     head = _INTSXP
     if attrs:
         head |= _HAS_ATTR_BIT
+        if "class" in attrs:
+            head |= _OBJECT_BIT
     _write_int(fh, head)
     _write_int(fh, arr.size)
     fh.write(arr.astype(">i4", copy=False).tobytes())
@@ -840,19 +849,24 @@ def _write_value(
     raise TypeError(f"_r_serialize writer does not handle {type(value).__name__}")
 
 
-def _series_to_r_column(series: Any) -> tuple[str, Any]:
+def _series_to_r_column(series: Any, factors: bool = False) -> tuple[str, Any]:
     """Convert a pandas Series to (kind, payload) where kind is one of
-    integer, double, logical, character.
+    integer, double, logical, character, and with *factors* factor (a
+    Categorical's 1-based codes and levels).
 
-    Categorical columns are converted to character so the on-disk layout
-    matches what pyreadr.write_rds() produced (and what pymisha's
-    gintervals_load reader expects).  This keeps round-trip output
+    Without *factors*, Categorical columns are converted to character so the
+    on-disk layout matches what pyreadr.write_rds() produced (and what
+    pymisha's gintervals_load reader expects).  This keeps round-trip output
     byte-compatible with the previous behavior even though R misha's
     legacy `.interv` files store chrom as a factor.
     """
     import pandas as _pd
 
     dt = series.dtype
+    if factors and isinstance(dt, _pd.CategoricalDtype):
+        codes = series.cat.codes.to_numpy().astype(_numpy.int32) + 1
+        codes[codes == 0] = _NA_INT
+        return ("factor", (codes, [str(v) for v in dt.categories]))
     if isinstance(dt, _pd.CategoricalDtype):
         # Flatten factor -> character to match pyreadr semantics.
         return ("character", [str(v) for v in series.astype(str).to_numpy()])
@@ -873,14 +887,60 @@ def _series_to_r_column(series: Any) -> tuple[str, Any]:
     return ("character", [None if (v is None or (isinstance(v, float) and _numpy.isnan(v))) else str(v) for v in raw])
 
 
+def _write_dataframe_sexp(fh: BinaryIO, columns: list[tuple[Any, str, Any]], nrows: int) -> None:
+    """Write a data.frame of *columns*, (name, kind, payload) of _series_to_r_column."""
+    # Shared ref table for CHARSXPs across the whole file - R uses one
+    # table per stream and counts entries starting at 1.  We populate it
+    # opportunistically: every distinct CHARSXP written via a STRSXP
+    # gets an index; attribute tags (SYMSXP) are kept separate to mirror
+    # R's behavior, which uses SYMSXP-typed entries.
+    ref_table: dict[str, int] = {}
+
+    # data.frame is VECSXP of columns + attrs (names, class, row.names).
+    # We always set has_attr on the head, and object since a `class`
+    # attribute is always emitted below - without it R unserializes an
+    # object whose `class` attribute says "data.frame" but whose OBJECT
+    # flag is unset, so S3 dispatch (dim.data.frame, hence nrow()) never
+    # fires.
+    _write_int(fh, _VECSXP | _HAS_ATTR_BIT | _OBJECT_BIT)
+    _write_int(fh, len(columns))
+
+    for _, kind, payload in columns:
+        if kind == "logical":
+            _write_lglsxp(fh, payload)
+        elif kind == "integer":
+            _write_intsxp(fh, payload)
+        elif kind == "double":
+            _write_realsxp(fh, payload)
+        elif kind == "character":
+            _write_strsxp(fh, payload, ref_table=ref_table)
+        elif kind == "factor":
+            codes, levels = payload
+            _write_intsxp(fh, codes, attrs={"levels": levels, "class": ["factor"]})
+        else:
+            raise AssertionError(kind)
+
+    # Attributes: names, row.names, class.
+    # row.names = c(NA_integer_, -nrow) is R's "compact" form for 1:nrow.
+    row_names = _numpy.array([_NA_INT, -nrows], dtype=_numpy.int32)
+    attrs = {
+        "names": [str(c) for c, *_ in columns],
+        "row.names": row_names,
+        "class": ["data.frame"],
+    }
+    # Attribute values get the same CHARSXP dedupe.
+    _write_pairlist_attrs(fh, attrs, ref_table=ref_table)
+
+
 @_with_umask()   # database writes carry misha's permissions
-def write_dataframe(path: str | Path, df: Any) -> None:
+def write_dataframe(path: str | Path, df: Any, factors: bool = False) -> None:
     """Write a pandas DataFrame to an R-serialize RDS file at *path*.
 
     Supports columns of dtype: pandas Categorical (flattened to
-    character), bool (-> logical), integer (-> integer or double if it
-    overflows int32), float (-> numeric), object/string (-> character).
-    Row names are written as the compact-integer sequence
+    character, or written as a factor with *factors*, as the files of a
+    big intervals set hold them), bool (-> logical), integer (-> integer
+    or double if it overflows int32), float (-> numeric), object/string
+    (-> character). Row names are written as the compact-integer sequence
     ``c(NA_integer_, -nrow)`` which is how R stores trivial 1..nrow row
     indices.
 
@@ -889,7 +949,7 @@ def write_dataframe(path: str | Path, df: Any) -> None:
     cheap to write.
 
     Output round-trips through :func:`read` and is layout-compatible
-    with what ``pyreadr.write_rds`` produced — the previous implementation.
+    with what ``pyreadr.write_rds`` produced, the previous implementation.
     """
     import pandas as _pd
     if not isinstance(df, _pd.DataFrame):
@@ -897,53 +957,25 @@ def write_dataframe(path: str | Path, df: Any) -> None:
 
     # Compute column descriptors up front so any unsupported dtype errors
     # out before we touch the file.
-    col_kinds = []
-    for name in df.columns:
-        kind, payload = _series_to_r_column(df[name])
-        col_kinds.append((name, kind, payload))
-
-    nrows = len(df)
-    # Shared ref table for CHARSXPs across the whole file — R uses one
-    # table per stream and counts entries starting at 1.  We populate it
-    # opportunistically: every distinct CHARSXP written via a STRSXP
-    # gets an index; attribute tags (SYMSXP) are kept separate to mirror
-    # R's behavior, which uses SYMSXP-typed entries.
-    ref_table: dict[str, int] = {}
-
+    columns = [(name, *_series_to_r_column(df[name], factors)) for name in df.columns]
     with _write_file(path) as fh:
         _write_header(fh)
+        _write_dataframe_sexp(fh, columns, len(df))
 
-        # data.frame is VECSXP of columns + attrs (names, class, row.names).
-        # We always set has_attr on the head, and object since a `class`
-        # attribute is always emitted below - without it R unserializes an
-        # object whose `class` attribute says "data.frame" but whose OBJECT
-        # flag is unset, so S3 dispatch (dim.data.frame, hence nrow()) never
-        # fires.
-        _write_int(fh, _VECSXP | _HAS_ATTR_BIT | _OBJECT_BIT)
-        _write_int(fh, len(col_kinds))
 
-        for _, kind, payload in col_kinds:
-            if kind == "logical":
-                _write_lglsxp(fh, payload)
-            elif kind == "integer":
-                _write_intsxp(fh, payload)
-            elif kind == "double":
-                _write_realsxp(fh, payload)
-            elif kind == "character":
-                _write_strsxp(fh, payload, ref_table=ref_table)
-            else:
-                raise AssertionError(kind)
-
-        # Attributes: names, row.names, class.
-        # row.names = c(NA_integer_, -nrow) is R's "compact" form for 1:nrow.
-        row_names = _numpy.array([_NA_INT, -nrows], dtype=_numpy.int32)
-        attrs = {
-            "names": [str(c) for c, *_ in col_kinds],
-            "row.names": row_names,
-            "class": ["data.frame"],
-        }
-        # Attribute values get the same CHARSXP dedupe.
-        _write_pairlist_attrs(fh, attrs, ref_table=ref_table)
+@_with_umask()   # database writes carry misha's permissions
+def write_dataframe_list(path: str | Path, dfs: dict[str, Any]) -> None:
+    """Write named DataFrames as the R list they are in a big intervals set's ``.meta``
+    (``list(stats = , zeroline = )``), Categorical columns as factors."""
+    columns = [([(name, *_series_to_r_column(df[name], True)) for name in df.columns], len(df))
+               for df in dfs.values()]
+    with _write_file(path) as fh:
+        _write_header(fh)
+        _write_int(fh, _VECSXP | _HAS_ATTR_BIT)
+        _write_int(fh, len(columns))
+        for cols, nrows in columns:
+            _write_dataframe_sexp(fh, cols, nrows)
+        _write_pairlist_attrs(fh, {"names": list(dfs)})
 
 
 @_with_umask()   # database writes carry misha's permissions

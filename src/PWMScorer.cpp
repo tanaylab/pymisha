@@ -1,5 +1,6 @@
 #include "PWMScorer.h"
 #include "GenomeUtils.h"
+#include "pymisha.h"
 #include <algorithm>
 #include <limits>
 #include <stdlib.h>
@@ -488,6 +489,9 @@ bool PWMScorer::collect_hits(const GInterval& interval, const GenomeChromKey& ch
         h.strand = dir[j];
         h.score = score[j];
         hits.push_back(h);
+        // under a memory limit, the error of a result that does not fit (gintervals_pwm_hits)
+        if (!(hits.size() & 0xFFFF) && g_pymisha)
+            g_pymisha->verify_memory(hits.size());
     }
     return true;
 }

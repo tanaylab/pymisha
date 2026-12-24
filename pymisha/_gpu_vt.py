@@ -161,26 +161,12 @@ def _cov_upto(r, ms, me, cum, gx):
 # --------------------------------------------------------------------------- global percentiles
 
 def global_percentile(r, src: str, stats):
-    """The percentile of each statistic among the track's values: R's pv.percentiles table of the
-    track when it has one, otherwise the fraction of the track's bins at or below it (vtracks.py)."""
+    """The percentile of each statistic among the track's values, by R's percentiles table of the
+    track (vtracks._load_pv_table)."""
     from . import vtracks
 
-    torch = r.torch
-    table = vtracks._load_pv_table(src)
-    if table is not None:
-        out = vtracks._percentile_from_pv_table(stats.cpu().numpy(), table[0], table[1])
-        return torch.as_tensor(out, device=r.device)
-    t = r.track(src)
-    ref = t.get("_gp_ref")
-    if ref is None:
-        vv = t["v"].double()
-        ref = t["_gp_ref"] = vv[~torch.isnan(vv)].sort().values
-    if len(ref) == 0:
-        return torch.full_like(stats, float("nan"))
-    # divided by a tensor, as numpy divides: CUDA multiplies by the reciprocal of a number
-    n = torch.tensor(float(len(ref)), dtype=torch.float64, device=r.device)
-    out = torch.searchsorted(ref, stats.contiguous(), right=True).double() / n
-    return torch.where(torch.isnan(stats), float("nan"), out)
+    out = vtracks._percentile_from_pv_table(stats.cpu().numpy(), *vtracks._load_pv_table(src))
+    return r.torch.as_tensor(out, device=r.device)
 
 
 # --------------------------------------------------------------------------- Array tracks
@@ -267,6 +253,8 @@ def array_view(r, t: dict, cfg: dict | None, name: str | None = None) -> dict:
 
 
 def _sliced(r, t, cols, sfunc, pct):
+    from ._gpu import _quantile_interpolate
+
     torch = r.torch
     nan = float("nan")
     nrec, roff, rv, rcol = t["nrec"], t["roff"], t["rv"], t["rcol"]
@@ -305,14 +293,12 @@ def _sliced(r, t, cols, sfunc, pct):
             Nd = N.double()
             dev = ssq - ssum * ssum / Nd
             res = torch.where(N > 1, torch.sqrt(dev.clamp(min=0) / (Nd - 1).clamp(min=1)), nan)
-        else:  # quantile, StreamPercentiler: exact while the values fit its 10000-value sample
-            if int(N.max().item()) > 10000:
-                raise NotImplementedError("array slice quantile of more than 10000 columns is not supported on torch")
+        else:  # quantile
             srt = torch.where(ok, x.float(), float("inf")).sort(1).values.double()
             idx = (N - 1).clamp(min=0).double() * pct
             i1, i2 = idx.floor().long(), idx.ceil().long()
             w = idx - i1
-            res = srt.gather(1, i1[:, None])[:, 0] * (1 - w) + srt.gather(1, i2[:, None])[:, 0] * w
+            res = _quantile_interpolate(srt.gather(1, i1[:, None])[:, 0], srt.gather(1, i2[:, None])[:, 0], w)
             res = torch.where(N > 0, res, nan)
         out[sl] = res.float()
     if all_cols and sfunc in ("min", "max"):
@@ -325,7 +311,7 @@ def _sliced(r, t, cols, sfunc, pct):
 
 def track_vtrack(r, name: str, cfg: dict, func: str, src: str, c, s, e, s2, e2, mask):
     """A vtrack on a track source (s, e: the iterator intervals; s2, e2: shifted and cut)."""
-    t = r.track(src)
+    t = r.track(src, c)
     if t["kind"] == "array":
         t = array_view(r, t, cfg, src)
     elif cfg.get("kind") == "array_slice":
@@ -654,13 +640,18 @@ def _coverage(r, src: _Source, c, s2, e2, mask):
 
 
 def _neighbor_count(r, src: _Source, dist: float, c, s2, e2, mask):
-    """The source intervals, each grown by dist on both sides (cut to the chromosome), that
-    overlap the interval (with a filter: that overlap one of its unmasked parts)."""
+    """The source intervals, each grown by dist on both sides (cut to the chromosome), that meet
+    the interval (with a filter: that meet one of its unmasked parts). A source at distance
+    exactly dist counts, as distance.edge and gintervals_neighbors report it, so a grown interval
+    that touches the query counts too."""
     torch = r.torch
     if dist < 0:
         raise ValueError("neighbor.count distance cannot be negative")
+    dist = np.floor(dist)    # distances are whole numbers: a fraction reaches no further source
     sizes = r.sizes.cpu().numpy()
-    base = r.base.cpu().numpy()
+    # One base of room between chromosomes: a grown interval touching the end of its own
+    # chromosome must not touch an interval at the start of the next one
+    base = r.base.cpu().numpy() + np.arange(len(r.base))
     ls = src.ls.cpu().numpy().astype(float)
     le = src.le.cpu().numpy().astype(float)
     lc = src.lc.cpu().numpy()
@@ -672,15 +663,15 @@ def _neighbor_count(r, src: _Source, dist: float, c, s2, e2, mask):
     S = torch.as_tensor(gns[o], device=r.device)
     E_s = torch.as_tensor(gne[o], device=r.device)
     E = torch.as_tensor(np.sort(gne), device=r.device)
-    gb = r.base[c]
+    gb = r.base[c] + c
     qs, qe = (s2 + gb).contiguous(), (e2 + gb).contiguous()
     if mask is None:
-        cnt = torch.searchsorted(S, qe, right=False) - torch.searchsorted(E, qs, right=True)
+        cnt = torch.searchsorted(S, qe, right=True) - torch.searchsorted(E, qs, right=False)
         return cnt.double()
     out = torch.zeros(len(c), dtype=torch.float64, device=r.device)
     for idx, pmax in _length_classes(r, gns[o], gne[o]):
-        lo = torch.searchsorted(pmax, qs, right=True)
-        hi = torch.searchsorted(S[idx], qe, right=False)
+        lo = torch.searchsorted(pmax, qs, right=False)
+        hi = torch.searchsorted(S[idx], qe, right=True)
         cnt = torch.where(s2 < e2, (hi - lo).clamp(min=0), 0)
         for sl, K in r._count_chunks(cnt):
             k = torch.arange(K, device=r.device)
@@ -688,8 +679,15 @@ def _neighbor_count(r, src: _Source, dist: float, c, s2, e2, mask):
             bsl = gb[sl][:, None]
             a = torch.maximum(S[j], qs[sl][:, None]) - bsl
             b = torch.minimum(E_s[j], qe[sl][:, None]) - bsl
-            use = (k < cnt[sl][:, None]) & (b > a)
-            use &= ~r._masked(c[sl], a, b, mask)
+            # The grown interval meets an unmasked part when a base of one lies in [a - 1, b]:
+            # a part reaching a - 1 ends at a or later and so touches the interval, and one
+            # holding b starts at b or earlier. The mask is read over that range.
+            qa = qs[sl][:, None] - bsl
+            qb = qe[sl][:, None] - bsl
+            ma = torch.maximum(a - 1, qa)
+            mb = torch.minimum(b + 1, qb)
+            use = (k < cnt[sl][:, None]) & (b >= a)
+            use &= ~r._masked(c[sl], ma, mb, mask)
             out[sl] += use.sum(1).double()
     return out
 

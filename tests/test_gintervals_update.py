@@ -1,5 +1,6 @@
 """Tests for gintervals_update."""
 
+import shutil
 from pathlib import Path
 
 import pandas as pd
@@ -72,15 +73,38 @@ class TestGintervalsUpdate:
         assert len(chromx) == 1
 
     def test_preserves_extra_columns(self, _test_iset):
-        """Extra columns beyond chrom/start/end are preserved."""
-        new_intervals = pymisha.gintervals("1", 100, 200)
-        new_intervals["score"] = 42.0
-        pymisha.gintervals_update(_test_iset, new_intervals, chrom="1")
+        """Columns beyond chrom/start/end are kept in their order."""
+        df = pymisha.gintervals(["1", "2"], [0, 0], [500, 800]).assign(score=[1.5, 2.5], name=["a", "b"])
+        pymisha.gintervals_rm(_test_iset)
+        pymisha.gintervals_save(df, _test_iset)
+        pymisha.gintervals_update(
+            _test_iset, pymisha.gintervals("1", 100, 200).assign(score=42, name="c"), chrom="1")
         result = pymisha.gintervals_load(_test_iset)
-        chrom1 = result[result["chrom"] == "chr1"]
-        # The new intervals should have the score column (though other chroms may have NaN)
-        assert "score" in result.columns
-        assert chrom1.iloc[0]["score"] == 42.0
+        assert result.values.tolist() == [["chr1", 100, 200, 42.0, "c"], ["chr2", 0, 800, 2.5, "b"]]
+
+    @pytest.mark.parametrize("change", [
+        lambda df: df.assign(score=1.0),                  # a column the set has not
+        lambda df: df[["chrom", "end", "start", "name"]],  # another order
+        lambda df: df.drop(columns="name"),
+        lambda df: df.assign(name=1.0),                   # another type
+    ])
+    def test_other_columns_than_the_sets_are_refused(self, _test_iset, change):
+        """R: 'Cannot update intervals set ...: columns differ'."""
+        pymisha.gintervals_rm(_test_iset)
+        pymisha.gintervals_save(pymisha.gintervals(["1", "2"], 0, 500).assign(name="a"), _test_iset)
+        before = pymisha.gintervals_load(_test_iset)
+        new = change(pymisha.gintervals("1", 100, 200).assign(name="b"))
+        with pytest.raises(ValueError, match=f"Cannot update intervals set {_test_iset}: columns differ"):
+            pymisha.gintervals_update(_test_iset, new, chrom="1")
+        pd.testing.assert_frame_equal(pymisha.gintervals_load(_test_iset), before)
+
+    def test_rows_on_other_chromosomes_are_ignored(self, _test_iset):
+        """As in R, only the rows on chrom are taken; none of them removes the chromosome."""
+        new = pymisha.gintervals(["2", "1", "X"], [10, 20, 30], [15, 25, 35])
+        pymisha.gintervals_update(_test_iset, new, chrom="1")
+        assert pymisha.gintervals_load(_test_iset).values.tolist() == [["chr1", 20, 25], ["chr2", 0, 800]]
+        pymisha.gintervals_update(_test_iset, pymisha.gintervals("X", 0, 10), chrom="1")
+        assert pymisha.gintervals_load(_test_iset).values.tolist() == [["chr2", 0, 800]]
 
     def test_chrom_normalization(self, _test_iset):
         """chr prefix is normalized."""
@@ -244,3 +268,147 @@ class TestGintervalsUpdate2d:
                 chrom1="1", chrom2="2",
             )
         assert set(pymisha.gintervals_ls()) == before
+
+
+# ──────────────────────────────────────────────────────────────────
+# Big sets: only the chromosome's file and .meta are written
+# ──────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def big_db(tmp_path, monkeypatch):
+    """A database R wrote with the big sets big1d, big2d and the same ones indexed
+    (big1d_idx, big2d_idx); a set of any size stays big. Gives its tracks directory."""
+    from _chromdb_helpers import _CHROMDB
+
+    monkeypatch.setattr(pymisha.intervals, "_BIG_INTERVALS_SIZE", 0)
+    root = pymisha.gdb_info()["path"]
+    shutil.copytree(_CHROMDB, tmp_path / "db")
+    pymisha.gdb_init(str(tmp_path / "db"))
+    yield tmp_path / "db" / "tracks"
+    pymisha.gdb_init(root)
+
+
+def _meta(path):
+    from pymisha.intervals import _decode_intervals_meta
+    return _decode_intervals_meta(path / ".meta")
+
+
+def _files(path):
+    return {p.name: p.read_bytes() for p in path.iterdir()}
+
+
+@pytest.mark.parametrize("name", ["big1d", "big1d_idx"])
+def test_big_set_update_writes_only_the_chromosome(big_db, name):
+    path = big_db / f"{name}.interv"
+    before, files = pymisha.gintervals_load(name), _files(path)
+    row = before[before["chrom"] == "chr2"].iloc[:1]
+    new = pd.concat([row.assign(start=700, end=800), row.assign(start=100, end=250),
+                     row.assign(start=200, end=300), row.assign(start=300, end=310)], ignore_index=True)
+    pymisha.gintervals_update(name, new, chrom="chr2")
+
+    assert pymisha.gintervals_is_bigset(name)
+    after = pymisha.gintervals_load(name)
+    pd.testing.assert_frame_equal(after[after["chrom"] != "chr2"].reset_index(drop=True),
+                                  before[before["chrom"] != "chr2"].reset_index(drop=True))
+    assert after.loc[after["chrom"] == "chr2", ["start", "end"]].values.tolist() == [
+        [700, 800], [100, 250], [200, 300], [300, 310]]
+    pd.testing.assert_frame_equal(pymisha.gintervals_load(name, chrom="chr2"),
+                                  after[after["chrom"] == "chr2"].reset_index(drop=True))
+    changed = {k for k, v in _files(path).items() if files.get(k) != v}
+    assert changed == {"chr2", ".meta"}
+
+    stats, _ = _meta(path)
+    stat = stats[stats["chrom"] == "chr2"].iloc[0]
+    # 100-300 is one interval of two overlapping ones, 300-310 touches it
+    assert stat.drop("chrom").tolist() == [True, 4.0, 3.0, 2.0, 360.0, 310.0]
+
+
+@pytest.mark.parametrize("name", ["big1d", "big1d_idx"])
+def test_big_set_delete_and_add_of_a_chromosome(big_db, name):
+    path = big_db / f"{name}.interv"
+    before = pymisha.gintervals_load(name)
+    old_stats, _ = _meta(path)
+    pymisha.gintervals_update(name, None, chrom="chr1")
+    assert pymisha.gintervals_is_bigset(name) and not (path / "chr1").exists()
+    assert "chr1" not in set(pymisha.gintervals_load(name)["chrom"])
+    assert len(pymisha.gintervals_load(name, chrom="chr1")) == 0
+    pymisha.gintervals_update(name, before, chrom="chr1")
+    pd.testing.assert_frame_equal(pymisha.gintervals_load(name), before)
+    pd.testing.assert_frame_equal(_meta(path)[0], old_stats, check_categorical=False)
+
+
+@pytest.mark.parametrize("name", ["big1d", "big2d"])
+def test_big_set_files_are_as_r_writes_them(big_db, name):
+    """Each chromosome updated with its own rows: the files and .meta read back as R's,
+    the chromosome columns as factors of all the genome's chromosomes."""
+    from pymisha._r_serialize import read
+
+    path = big_db / f"{name}.interv"
+    old = {p.name: read(p) for p in path.iterdir()}
+    whole = pymisha.gintervals_load(name)
+    cols = [c for c in ("chrom", "chrom1", "chrom2") if c in whole]
+    for key in whole[cols].drop_duplicates().itertuples(index=False):
+        pymisha.gintervals_update(name, whole, **dict(zip(cols, key, strict=True)))
+    new = {p.name: read(p) for p in path.iterdir()}
+    assert new.keys() == old.keys()
+    for f in old:
+        pairs = [(old[f][k], new[f][k]) for k in ("stats", "zeroline")] if f == ".meta" else [(old[f], new[f])]
+        for a, b in pairs:
+            pd.testing.assert_frame_equal(a, b, check_dtype=True)
+
+
+@pytest.mark.parametrize("name", ["big2d", "big2d_idx"])
+def test_big_2d_set_update(big_db, name):
+    path = big_db / f"{name}.interv"
+    before, files = pymisha.gintervals_load(name), _files(path)
+    pair = (before["chrom1"] == "chr2") & (before["chrom2"] == "chr2")
+    assert pair.any()
+    row = before[pair].iloc[:1]
+    new = pd.concat([row.assign(start1=0, end1=10, start2=0, end2=20),
+                     row.assign(start1=5, end1=15, start2=10, end2=30),
+                     row.assign(chrom1="chr1")], ignore_index=True)
+    pymisha.gintervals_update(name, new, chrom1="chr2", chrom2="chr2")
+    assert {k for k, v in _files(path).items() if files.get(k) != v} == {"chr2-chr2", ".meta"}
+    after = pymisha.gintervals_load(name)
+    assert len(after) == (~pair).sum() + 2
+    stats, _ = _meta(path)
+    stat = stats[(stats["chrom1"] == "chr2") & (stats["chrom2"] == "chr2")].iloc[0]
+    assert stat[["contains_overlaps", "size", "surface"]].tolist() == [True, 2.0, 400.0]
+
+    pymisha.gintervals_update(name, None, chrom1="chr2", chrom2="chr2")
+    pd.testing.assert_frame_equal(pymisha.gintervals_load(name), before[~pair].reset_index(drop=True))
+
+
+def test_big_set_update_removes_files_named_by_an_alias(big_db):
+    path = big_db / "big1d.interv"
+    (path / "chr2").rename(path / "2")
+    pymisha.gdb_reload()
+    before = pymisha.gintervals_load("big1d")
+    pymisha.gintervals_update("big1d", before[before["chrom"] == "chr2"].iloc[:1], chrom="2")
+    assert (path / "chr2").exists() and not (path / "2").exists()
+    (path / "chr2").rename(path / "2")
+    pymisha.gintervals_update("big1d", None, chrom="chr2")
+    assert not (path / "chr2").exists() and not (path / "2").exists()
+
+
+def test_big_set_update_refuses_other_columns_and_bad_coordinates(big_db):
+    path = big_db / "big1d.interv"
+    before = _files(path)
+    good = pymisha.gintervals_load("big1d", chrom="chr2")
+    with pytest.raises(ValueError, match="columns differ"):
+        pymisha.gintervals_update("big1d", good.assign(extra=1), chrom="chr2")
+    for start, end in ((10, 5), (-1, 5), (0, 10**9)):
+        with pytest.raises((ValueError, pymisha.error)):
+            pymisha.gintervals_update("big1d", good.assign(start=start, end=end), chrom="chr2")
+    assert _files(path) == before
+
+
+def test_big_set_becomes_small_at_the_limit(big_db, monkeypatch):
+    """As R's gbig.intervals.size: a set of at most that many intervals is one file."""
+    n = len(pymisha.gintervals_load("big1d_idx"))
+    n1 = len(pymisha.gintervals_load("big1d_idx", chrom="chr1"))
+    monkeypatch.setattr(pymisha.intervals, "_BIG_INTERVALS_SIZE", n - n1)
+    pymisha.gintervals_update("big1d_idx", None, chrom="chr1")
+    assert not pymisha.gintervals_is_bigset("big1d_idx")
+    assert len(pymisha.gintervals_load("big1d_idx")) == n - n1

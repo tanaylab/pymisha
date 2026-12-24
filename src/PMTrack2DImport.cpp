@@ -1,4 +1,4 @@
-// gtrack_2d_import and gtrack_2d_import_contacts.
+// gtrack_2d_import, gtrack_2d_import_contacts and gtrack_2d_import_cool.
 //
 // Port of R misha's GTrack2DImport.cpp and GTrack2DImportContacts.cpp (5.12.1, the parallel
 // import). Both run in three stages:
@@ -19,8 +19,13 @@
 // names of the input that the database does not have and leave the checks and the report of them
 // (R's verify_chroms_matched and report_skipped_chroms) to the caller, which also says why nothing was
 // imported when no chromosome pair got data. gtrack_2d_import_contacts also reads the .pairs files of the 4DN
-// pairs format, which R misha does not, in parts that stage 1 kids read in parallel (see ".pairs files" below).
+// pairs format, which R misha does not, in parts that stage 1 kids read in parallel, and can place their contacts at
+// restriction fragment ends (see ".pairs files" below).
+//
+// gtrack_2d_import_cool, which R misha does not have, reads the pixels of a cooler file in Python (cool.py), which
+// is its stage 1; stages 2 and 3 are run here (see "pixels of a cooler file" below).
 
+#include "CpuCount.h"
 #include "pymisha.h"
 
 #include <dirent.h>
@@ -180,7 +185,7 @@ int import_num_kids(uint64_t num_tasks)
     if (!g_pymisha->multitasking_avail())
         return 1;
 
-    uint64_t num_cores = max(1, (int)sysconf(_SC_NPROCESSORS_ONLN));
+    uint64_t num_cores = process_cpu_count();
     uint64_t max_kids = min(min(MAX_PROCESSES2CORE * num_cores, (uint64_t)g_pymisha->max_processes()), (uint64_t)MAX_KIDS);
 
     return (int)max(min(max_kids, num_tasks), (uint64_t)1);
@@ -983,9 +988,14 @@ void for_each_contact(const vector<string> &files, F f)
 // strand1, strand2 (pairtools calls them chrom1 and chrom2). pos1 and pos2 are 1-based and give the 5' end of
 // each read, so the strands are not needed to place a contact. Each line is a contact of value 1 at
 // (pos1 - 1, pos2 - 1): the midpoints of the 1 bp intervals [pos - 1, pos) of the "intervals-value" format.
+// A line whose pair_type column is "DD" is a duplicate that "pairtools dedup --mark-dups" kept in the file: it is
+// not a contact. With a fends file the strands are read too, and a contact is placed at the fragment ends of its
+// two reads (see Fragments).
 
-enum { PAIRS_CHROM1, PAIRS_POS1, PAIRS_CHROM2, PAIRS_POS2, PAIRS_MAPQ1, PAIRS_MAPQ2, NUM_PAIRS_COLS };
-const char *PAIRS_COL_NAMES[NUM_PAIRS_COLS] = { "chrom1", "pos1", "chrom2", "pos2", "mapq1", "mapq2" };
+enum { PAIRS_CHROM1, PAIRS_POS1, PAIRS_CHROM2, PAIRS_POS2, PAIRS_MAPQ1, PAIRS_MAPQ2, PAIRS_STRAND1, PAIRS_STRAND2, PAIRS_TYPE,
+       NUM_PAIRS_COLS };
+const char *PAIRS_COL_NAMES[NUM_PAIRS_COLS] = { "chrom1", "pos1", "chrom2", "pos2", "mapq1", "mapq2", "strand1", "strand2",
+                                                "pair_type" };
 
 // What the parent learns from the header of a .pairs file for the kids that read it
 struct PairsFile {
@@ -1002,6 +1012,96 @@ struct InputPart {
     int64_t begin;
     int64_t end;
     bool    pairs;
+};
+
+// The number of lines of .pairs files by what became of them. duplicates, unassigned, same_fragment: the lines that
+// were skipped because they are marked as duplicates, because a read has no fragment end, and because both reads
+// are in one fragment; low_mapq: because of their MAPQ.
+struct PairsCounts {
+    uint64_t contacts;
+    uint64_t duplicates;
+    uint64_t low_mapq;
+    uint64_t unassigned;
+    uint64_t same_fragment;
+};
+
+// The restriction fragments of the genome, and the fragment that a read belongs to by the rule of sampair2adj.pl and
+// ReDB.pm of the schic2 pipeline (map3c), so that a track made here goes together with the tracks made from
+// their fend1/fend2/count files. Each fragment of at least MIN_FRAGMENT bp has a marked bin of BIN bp at each of its
+// ends, BIN bp inside it. The read belongs to the fragment of the marked bin that is nearest to the bin of a base
+// READ_OFFSET bp into the read, if there is one less than MAX_BINS bins away; of two bins at the same distance, to
+// the one at the higher coordinate. The old scripts compare 1-based positions with 0-based fragments, and so does this.
+class Fragments {
+public:
+    struct Fragment {
+        uint32_t start;
+        uint32_t end;
+    };
+
+    explicit Fragments(size_t num_chroms) : m_frags(num_chroms) {}
+
+    void add(int chromid, int64_t start, int64_t end)
+    {
+        if (end > (int64_t)UINT32_MAX)
+            verror("Restriction fragments beyond position %lld are not supported", (long long)UINT32_MAX);
+        m_frags[chromid].push_back(Fragment{ (uint32_t)start, (uint32_t)end });
+    }
+
+    // Called once all the fragments are added. fname is their file, for the error messages.
+    void finalize(const GenomeChromKey &chromkey, const char *fname)
+    {
+        for (size_t chromid = 0; chromid < m_frags.size(); ++chromid) {
+            vector<Fragment> &frags = m_frags[chromid];
+            auto before = [](const Fragment &a, const Fragment &b) { return a.start < b.start; };
+
+            if (!is_sorted(frags.begin(), frags.end(), before))
+                sort(frags.begin(), frags.end(), before);
+            for (size_t i = 1; i < frags.size(); ++i) {
+                if (frags[i].start < frags[i - 1].end)
+                    verror("Fragment ends file %s: the fragments [%u, %u) and [%u, %u) of %s overlap", fname, frags[i - 1].start,
+                           frags[i - 1].end, frags[i].start, frags[i].end, chromkey.id2chrom(chromid).c_str());
+            }
+            frags.erase(remove_if(frags.begin(), frags.end(), [](const Fragment &f) { return f.end - f.start < MIN_FRAGMENT; }),
+                        frags.end());
+        }
+    }
+
+    // The fragment of a read whose 5' end is at pos (1-based), nullptr if it has none
+    const Fragment *find(int chromid, int64_t pos, bool forward) const
+    {
+        const vector<Fragment> &frags = m_frags[chromid];
+        // pos + 1 is the end of a reverse read: its start in the SAM file plus its length
+        const int64_t bin = (forward ? pos + READ_OFFSET : pos + 1 - READ_OFFSET) / BIN;
+
+        // the marked bins increase from a fragment to the next one
+        auto ifrag = partition_point(frags.begin(), frags.end(), [&](const Fragment &f) { return last_bin(f) < bin; });
+        int64_t dist = MAX_BINS;
+        const Fragment *res = nullptr;
+
+        if (ifrag != frags.end()) {
+            dist = first_bin(*ifrag) >= bin ? first_bin(*ifrag) - bin : min(bin - first_bin(*ifrag), last_bin(*ifrag) - bin);
+            res = &*ifrag;
+        }
+        if (ifrag != frags.begin() && bin - last_bin(ifrag[-1]) < dist) {
+            dist = bin - last_bin(ifrag[-1]);
+            res = &ifrag[-1];
+        }
+        return dist < MAX_BINS ? res : nullptr;
+    }
+
+private:
+    static constexpr int64_t  BIN = 10;
+    static constexpr int64_t  MAX_BINS = 500;
+    static constexpr int64_t  READ_OFFSET = 20;
+    static constexpr uint32_t MIN_FRAGMENT = 15;
+
+    vector<vector<Fragment>> m_frags;   // by chromid
+
+    static int64_t start_bin(const Fragment &f) { return ((int64_t)f.start + BIN) / BIN; }
+    static int64_t end_bin(const Fragment &f) { return ((int64_t)f.end - BIN) / BIN; }
+    // in a fragment shorter than 2 bins the bin of the end can come first
+    static int64_t first_bin(const Fragment &f) { return min(start_bin(f), end_bin(f)); }
+    static int64_t last_bin(const Fragment &f) { return max(start_bin(f), end_bin(f)); }
 };
 
 bool starts_with(const char *s, size_t len, const char *prefix)
@@ -1053,9 +1153,11 @@ bool is_pairs_file(const string &fname)
     return reader.next(line, len) && starts_with(line, len, "## pairs format");
 }
 
-// Reads the header of a .pairs file. min_mapq > 0 needs the mapq1 and mapq2 columns. mismatches receives a line
-// for each chromosome whose size in a #chromsize line differs from the database's.
-void read_pairs_header(const ImportArgs &args, const string &fname, int64_t min_mapq, PairsFile &pf, vector<string> &mismatches)
+// Reads the header of a .pairs file. min_mapq > 0 needs the mapq1 and mapq2 columns, and strands the strand1 and
+// strand2 columns. mismatches receives a line for each chromosome whose size in a #chromsize line differs from the
+// database's.
+void read_pairs_header(const ImportArgs &args, const string &fname, int64_t min_mapq, bool strands, PairsFile &pf,
+                       vector<string> &mismatches)
 {
     TextChunkReader reader;
     const char *line;
@@ -1112,6 +1214,8 @@ void read_pairs_header(const ImportArgs &args, const string &fname, int64_t min_
                     if (name == PAIRS_COL_NAMES[ic])
                         c = ic;
                 }
+                if (!strands && (c == PAIRS_STRAND1 || c == PAIRS_STRAND2))
+                    c = -1;
             }
 
             if (c >= 0) {
@@ -1126,12 +1230,21 @@ void read_pairs_header(const ImportArgs &args, const string &fname, int64_t min_
                 verror("File %s: its #columns line has no %s column%s", fname.c_str(), PAIRS_COL_NAMES[c],
                        c == PAIRS_CHROM1 ? " (or chr1)" : c == PAIRS_CHROM2 ? " (or chr2)" : "");
         }
+        for (int c = PAIRS_STRAND1; strands && c <= PAIRS_STRAND2; ++c) {
+            if (pf.col[c] < 0)
+                verror("File %s: its #columns line has no %s column: the strands of the reads are needed to assign them "
+                       "to fragment ends (fends)", fname.c_str(), PAIRS_COL_NAMES[c]);
+        }
     } else {
         // the columns that the specification reserves
         pf.col[PAIRS_CHROM1] = 1;
         pf.col[PAIRS_POS1] = 2;
         pf.col[PAIRS_CHROM2] = 3;
         pf.col[PAIRS_POS2] = 4;
+        if (strands) {
+            pf.col[PAIRS_STRAND1] = 5;
+            pf.col[PAIRS_STRAND2] = 6;
+        }
     }
 
     if (min_mapq > 0 && (pf.col[PAIRS_MAPQ1] < 0 || pf.col[PAIRS_MAPQ2] < 0))
@@ -1139,7 +1252,8 @@ void read_pairs_header(const ImportArgs &args, const string &fname, int64_t min_
 
     pf.num_cols = 0;
     for (int c = 0; c < NUM_PAIRS_COLS; ++c) {
-        if (c < PAIRS_MAPQ1 || min_mapq > 0)
+        // pair_type is read when a line has it
+        if (c < PAIRS_MAPQ1 || (min_mapq > 0 && c <= PAIRS_MAPQ2) || (strands && (c == PAIRS_STRAND1 || c == PAIRS_STRAND2)))
             pf.num_cols = max(pf.num_cols, pf.col[c] + 1);
     }
 }
@@ -1175,9 +1289,13 @@ void split_pairs_file(int ifile, const PairsFile &pf, int64_t size, int64_t part
 
 // Reads the contacts of a part of a .pairs file into the kid's intermediate files: a contact of value 1 per line,
 // unless a chromosome is "!" (an unmapped read in pairtools' files), the database does not have a chromosome
-// (noted in chroms), or a MAPQ is below min_mapq.
+// (noted in chroms), or a MAPQ is below min_mapq. With fragments (nullptr if there are none) the contact is placed at
+// the ends of the fragments of its two reads, that of a read being the end its strand points to, and is skipped if a
+// read has no fragment or both have the same one. The lines that are marked as duplicates (pair_type "DD") are skipped
+// before anything else in them is looked at. Adds the lines of the part to counts.
 void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFile &pf, const InputPart &part,
-                     int64_t min_mapq, PairOutFiles &out_files, KidChroms &chroms, int kid)
+                     int64_t min_mapq, const Fragments *fragments, PairOutFiles &out_files, KidChroms &chroms, int kid,
+                     PairsCounts &counts)
 {
     struct ChromCache {
         string name;
@@ -1189,7 +1307,8 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
     size_t len;
     const char *field[NUM_PAIRS_COLS];
     size_t field_len[NUM_PAIRS_COLS];
-    vector<int> col2field(pf.num_cols, -1);
+    const int num_read_cols = max(pf.num_cols, pf.col[PAIRS_TYPE] + 1);
+    vector<int> col2field(num_read_cols, -1);
     unordered_map<string, int> chromids;
     ChromCache cache[2];
     bool in_header = part.begin == 0;   // the part that starts the file starts with the header
@@ -1198,7 +1317,7 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
     char msg[200];
 
     for (int c = 0; c < NUM_PAIRS_COLS; ++c) {
-        if (pf.col[c] >= 0 && pf.col[c] < pf.num_cols)
+        if (pf.col[c] >= 0 && pf.col[c] < num_read_cols)
             col2field[pf.col[c]] = c;
     }
 
@@ -1242,7 +1361,8 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
         const char *end = line + len;
         int icol = 0;
 
-        while (icol < pf.num_cols) {
+        field_len[PAIRS_TYPE] = 0;
+        while (icol < num_read_cols) {
             const char *tab = (const char *)memchr(p, '\t', end - p);
             const char *field_end = tab ? tab : end;
 
@@ -1259,6 +1379,11 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
         if (icol < pf.num_cols) {
             snprintf(msg, sizeof(msg), "%d columns, fewer than the %d the import reads", icol, pf.num_cols);
             pairs_line_error(fname, where, line, len, msg);
+        }
+
+        if (field_len[PAIRS_TYPE] == 2 && !memcmp(field[PAIRS_TYPE], "DD", 2)) {
+            ++counts.duplicates;
+            continue;
         }
 
         // pairtools writes the side of an unmapped read as chromosome "!"
@@ -1279,8 +1404,10 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
                 pairs_line_error(fname, where, line, len, "invalid mapq1");
             if (mapq2 < 0)
                 pairs_line_error(fname, where, line, len, "invalid mapq2");
-            if (mapq1 < min_mapq || mapq2 < min_mapq)
+            if (mapq1 < min_mapq || mapq2 < min_mapq) {
+                ++counts.low_mapq;
                 continue;
+            }
         }
 
         int64_t coord[2];
@@ -1309,6 +1436,31 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
             coord[side] = pos - 1;
         }
 
+        if (fragments) {
+            const Fragments::Fragment *frag[2];
+
+            for (int side = 0; side < 2; ++side) {
+                int c = side ? PAIRS_STRAND2 : PAIRS_STRAND1;
+                char strand = field_len[c] == 1 ? *field[c] : 0;
+
+                if (strand != '+' && strand != '-') {
+                    snprintf(msg, sizeof(msg), "invalid %s: + or - is needed", PAIRS_COL_NAMES[c]);
+                    pairs_line_error(fname, where, line, len, msg);
+                }
+                frag[side] = fragments->find(chromids_of_side[side], coord[side] + 1, strand == '+');
+                if (frag[side])
+                    coord[side] = strand == '+' ? (int64_t)frag[side]->end - 1 : (int64_t)frag[side]->start;
+            }
+            if (!frag[0] || !frag[1]) {
+                ++counts.unassigned;
+                continue;
+            }
+            if (frag[0] == frag[1]) {
+                ++counts.same_fragment;
+                continue;
+            }
+        }
+
         int64_t coord1 = coord[0];
         int64_t coord2 = coord[1];
 
@@ -1318,6 +1470,7 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
         }
 
         write_contact(out_files.get(args.dirname, chromid1, chromid2, kid), coord1, coord2, 1.);
+        ++counts.contacts;
     }
 }
 
@@ -1325,9 +1478,10 @@ void read_pairs_part(const ImportArgs &args, const string &fname, const PairsFil
 // contacts file in "intervals-value" format is one part, a .pairs file is cut into parts of about part_size bytes
 // (see split_pairs_file). unknown receives the chromosome names of the files that the database does not have, and
 // mismatches the chromosomes whose sizes in the #chromsize lines of a .pairs file differ from the database's: the
-// file and the chromosomes. Returns the number of chromosome names of the files that the database has.
-uint64_t process_contacts_as_intervals(const ImportArgs &args, int64_t min_mapq, int64_t part_size, UnknownChroms &unknown,
-                                       vector<pair<string, string>> &mismatches)
+// file and the chromosomes. counts receives the numbers of lines of the .pairs files. With fragments (nullptr if there
+// are none) every file is a .pairs file. Returns the number of chromosome names of the files that the database has.
+uint64_t process_contacts_as_intervals(const ImportArgs &args, int64_t min_mapq, int64_t part_size, const Fragments *fragments,
+                                       UnknownChroms &unknown, vector<pair<string, string>> &mismatches, PairsCounts &counts)
 {
     vector<int64_t> sizes = get_files_sizes(args.files);
     vector<PairsFile> pairs_files(args.files.size());
@@ -1346,7 +1500,7 @@ uint64_t process_contacts_as_intervals(const ImportArgs &args, int64_t min_mapq,
 
         vector<string> file_mismatches;
 
-        read_pairs_header(args, fname, min_mapq, pairs_files[ifile], file_mismatches);
+        read_pairs_header(args, fname, min_mapq, fragments != nullptr, pairs_files[ifile], file_mismatches);
         if (!file_mismatches.empty()) {
             string chroms;
 
@@ -1362,6 +1516,9 @@ uint64_t process_contacts_as_intervals(const ImportArgs &args, int64_t min_mapq,
 
     vector<int> bounds = split_files(part_sizes, import_num_kids(part_sizes.size()));
 
+    SharedMem counts_shm((bounds.size() - 1) * sizeof(PairsCounts));
+    PairsCounts *kids_counts = (PairsCounts *)counts_shm.addr;
+
     run_kids(bounds.size() - 1, [&](int kid) {
         PairOutFiles out_files;
         KidChroms chroms;
@@ -1372,7 +1529,8 @@ uint64_t process_contacts_as_intervals(const ImportArgs &args, int64_t min_mapq,
             const InputPart &part = parts[ipart];
 
             if (part.pairs) {
-                read_pairs_part(args, args.files[part.ifile], pairs_files[part.ifile], part, min_mapq, out_files, chroms, kid);
+                read_pairs_part(args, args.files[part.ifile], pairs_files[part.ifile], part, min_mapq, fragments, out_files,
+                                chroms, kid, kids_counts[kid]);
                 continue;
             }
 
@@ -1403,6 +1561,13 @@ uint64_t process_contacts_as_intervals(const ImportArgs &args, int64_t min_mapq,
         chroms.save(args.dirname, kid);
         return (char)0;
     });
+    for (size_t kid = 0; kid + 1 < bounds.size(); ++kid) {
+        counts.contacts += kids_counts[kid].contacts;
+        counts.duplicates += kids_counts[kid].duplicates;
+        counts.low_mapq += kids_counts[kid].low_mapq;
+        counts.unassigned += kids_counts[kid].unassigned;
+        counts.same_fragment += kids_counts[kid].same_fragment;
+    }
 
     set<int> matched;
     load_kid_chroms(args.dirname, bounds.size() - 1, matched, unknown);
@@ -1463,6 +1628,18 @@ public:
 
     int64_t coord(int64_t id) const { return m_sparse ? m_map.find(id)->second.coord : m_coords[id]; }
 
+    // Calls f(id) on every fend, in no particular order
+    template <typename F>
+    void for_each(F f) const
+    {
+        for (const auto &fend : m_map)
+            f(fend.first);
+        for (size_t id = 0; id < m_chromids.size(); ++id) {
+            if (m_chromids[id] != NOT_LISTED)
+                f((int64_t)id);
+        }
+    }
+
 private:
     struct Fend {
         int     chromid;
@@ -1508,32 +1685,20 @@ private:
     }
 };
 
-// STAGE 1, fends-value format: the fends file is read here, then each kid reads a contiguous block of the
-// contacts files. unknown receives the chromosome names of the fends file that the database does not have; the
-// contacts of their fends are skipped. Returns the number of chromosomes of the fends file that the database has.
-uint64_t process_contacts_as_fends(const ImportArgs &args, const char *fends_fname, UnknownChroms &unknown)
+// Reads a fends file. unknown receives its chromosome names that the database does not have. Returns the number of
+// its chromosomes that the database has.
+uint64_t read_fends_file(const ImportArgs &args, const char *fends_fname, FendIndex &fends, UnknownChroms &unknown)
 {
     enum { COL_FEND, COL_CHR, COL_COORD, NUM_FENDS_COLS };
     const char *FENDS_COLS[] = { "fend", "chr", "coord" };
     vector<int> fends_col_idx;
     unsigned fends_cols_total;
-
-    enum { COL_FEND1, COL_FEND2, COL_COUNT, NUM_CONTACTS_COLS };
-    const char *CONTACTS_COLS[] = { "fend1", "fend2", "count" };
-
     vector<string> fields;
-    vector<int64_t> sizes = get_files_sizes(args.files);
-
-    for (const string &fname : args.files) {
-        if (is_pairs_file(fname))
-            verror("File %s is a .pairs file, which is read with fends=None", fname.c_str());
-    }
-
     BufferedFile fends_file;
+
     fends_cols_total = read_header(fends_file, fends_fname, "fragment ends", FENDS_COLS, NUM_FENDS_COLS, fends_col_idx);
 
     // chromid of a fend: FendIndex::NOT_LISTED, FendIndex::UNKNOWN_CHROM, or the chromosome of the fend
-    FendIndex fends;
     set<int> matched_chromids;
     int64_t lineno;
     char *endptr;
@@ -1587,7 +1752,50 @@ uint64_t process_contacts_as_fends(const ImportArgs &args, const char *fends_fna
         check_interrupt();
     }
     fends_file.close();
+    return matched_chromids.size();
+}
 
+// The fragments of a fends file, on the chromosomes that the database has: fends 2f and 2f + 1 are the first and the
+// last base of fragment f, as gdb_install_redb and the scripts of the schic2 / umi4cPackage pipelines number them.
+void fends_to_fragments(const GenomeChromKey &chromkey, const char *fends_fname, const FendIndex &fends, Fragments &fragments)
+{
+    fends.for_each([&](int64_t id) {
+        const int64_t partner = id ^ 1;
+        const int chromid = fends.chromid(id);
+        const int partner_chromid = fends.chromid(partner);
+
+        if (partner_chromid == FendIndex::NOT_LISTED)
+            verror("Fragment ends file %s: fend %lld is listed without fend %lld, the other end of its fragment", fends_fname,
+                   (long long)id, (long long)partner);
+        if (chromid != partner_chromid)
+            verror("Fragment ends file %s: fends %lld and %lld are the two ends of a fragment but lie on different chromosomes",
+                   fends_fname, (long long)(id & ~1LL), (long long)(id | 1));
+        if (chromid < 0 || (id & 1))
+            return;
+
+        const int64_t start = fends.coord(id);
+        const int64_t end = fends.coord(partner) + 1;
+
+        if (end <= start)
+            verror("Fragment ends file %s: fend %lld, the end of a fragment, lies before fend %lld, its start", fends_fname,
+                   (long long)partner, (long long)id);
+        fragments.add(chromid, start, end);
+        check_interrupt();
+    });
+    fragments.finalize(chromkey, fends_fname);
+}
+
+// STAGE 1, fends-value format: the fends file is read here, then each kid reads a contiguous block of the
+// contacts files. unknown receives the chromosome names of the fends file that the database does not have; the
+// contacts of their fends are skipped. Returns the number of chromosomes of the fends file that the database has.
+uint64_t process_contacts_as_fends(const ImportArgs &args, const char *fends_fname, UnknownChroms &unknown)
+{
+    enum { COL_FEND1, COL_FEND2, COL_COUNT, NUM_CONTACTS_COLS };
+    const char *CONTACTS_COLS[] = { "fend1", "fend2", "count" };
+
+    vector<int64_t> sizes = get_files_sizes(args.files);
+    FendIndex fends;
+    uint64_t num_matched = read_fends_file(args, fends_fname, fends, unknown);
     vector<int> bounds = split_files(sizes, import_num_kids(sizes.size()));
 
     run_kids(bounds.size() - 1, [&](int kid) {
@@ -1652,7 +1860,7 @@ uint64_t process_contacts_as_fends(const ImportArgs &args, const char *fends_fna
         out_files.close();
         return (char)0;
     });
-    return matched_chromids.size();
+    return num_matched;
 }
 
 // The number of subtrees of a pair's quad trees: a cis pair holds every contact twice, mirrored around the diagonal
@@ -1800,7 +2008,177 @@ void write_contacts_pair(const ImportArgs &args, const PairFiles &pair_files, bo
     }
 }
 
-// Stages 2 and 3 of both imports: split the pairs of several subtrees, then build the pairs.
+//------------------------------- gtrack_2d_import_cool: pixels of a cooler file ---------------------
+//
+// cool.py writes the intermediate file of each chromosome pair: a record per pixel, the ids of its two bins in the
+// arrays of the bins' coordinates and its value. Each pixel is a rectangle, its first bin on the pair's first
+// chromosome. With a symmetric matrix the file holds one triangle of it: a pixel off the diagonal is also written
+// mirrored, in the same quad tree in a cis pair and in the quad tree of the opposite pair in a trans pair.
+
+struct PixelRecord {
+    uint32_t bin1;
+    uint32_t bin2;
+    float    val;
+};
+
+// Peak memory of building a chromosome pair, in bytes per pixel (see pair_mem): two rectangles, the pixel and its
+// mirror image, in one quad tree or in two
+const uint64_t PIXEL_MEM = 2 * RECT_MEM;
+static_assert(sizeof(PixelRecord) == 12, "cool.py writes records of 12 bytes");
+
+struct CoolBins {
+    const int64_t *start;
+    const int64_t *end;
+    size_t         num;
+    bool           symmetric;
+};
+
+// Number of rectangles in the (larger) quad tree of a pixel
+int64_t pixel_num_rects(const CoolBins &bins, const PairFiles &pair_files)
+{
+    return bins.symmetric && pair_files.chromid1 == pair_files.chromid2 ? 2 : 1;
+}
+
+int64_t pixels_num_subtrees(const ImportArgs &args, const CoolBins &bins, const PairFiles &pair_files)
+{
+    return pair_num_subtrees(args, pair_files.size / (int64_t)sizeof(PixelRecord) * pixel_num_rects(bins, pair_files));
+}
+
+// Calls f(rectangle, value) on every pixel of the intermediate files, in order, and deletes each file once it is read
+template <typename F>
+void for_each_pixel(const ImportArgs &args, const CoolBins &bins, const PairFiles &pair_files, F f)
+{
+    const int64_t size1 = args.chromkey->get_chrom_size(pair_files.chromid1);
+    const int64_t size2 = args.chromkey->get_chrom_size(pair_files.chromid2);
+
+    auto check_bin = [&](uint32_t bin, int chromid, int64_t size) {
+        if (bin >= bins.num)
+            verror("Invalid bin %u in an intermediate file", bin);
+        if (bins.end[bin] > size)
+            verror("The bin (%s, %ld, %ld) of the cooler file exceeds the chromosome's size in the database, %ld",
+                   args.chromkey->id2chrom(chromid).c_str(), (long)bins.start[bin], (long)bins.end[bin], (long)size);
+    };
+
+    for (const string &fname : pair_files.files) {
+        BufferedFile file;
+        PixelRecord rec;
+
+        if (file.open(fname.c_str(), "r"))
+            verror("Opening an intermediate file %s: %s\n", fname.c_str(), strerror(errno));
+
+        while (file.read(&rec, sizeof(rec)) == sizeof(rec)) {
+            check_bin(rec.bin1, pair_files.chromid1, size1);
+            check_bin(rec.bin2, pair_files.chromid2, size2);
+            f(Rectangle(bins.start[rec.bin1], bins.start[rec.bin2], bins.end[rec.bin1], bins.end[rec.bin2]), rec.val);
+            check_interrupt();
+        }
+        if (file.error())
+            verror("Reading file %s: %s\n", fname.c_str(), strerror(errno));
+        file.close();
+        unlink(fname.c_str());
+    }
+}
+
+// Calls f on the rectangle, and on its mirror image if a cis pair holds it too
+template <typename F>
+void with_mirror(const CoolBins &bins, const PairFiles &pair_files, const Rectangle &rect, F f)
+{
+    f(rect);
+    if (pixel_num_rects(bins, pair_files) == 2 && !(rect.x1 == rect.y1 && rect.x2 == rect.y2))
+        f(Rectangle(rect.y1, rect.x1, rect.y2, rect.x2));
+}
+
+// STAGE 2 for a chromosome pair whose quad tree has several subtrees: as split_pair. The subtree files hold
+// intervals, mirrored in a cis pair. Returns the number of pixels that the memory of the pair is estimated by.
+uint64_t split_pixels_pair(const ImportArgs &args, const CoolBins &bins, const PairFiles &pair_files)
+{
+    int chromid1 = pair_files.chromid1;
+    int chromid2 = pair_files.chromid2;
+    int64_t num_subtrees = pixels_num_subtrees(args, bins, pair_files);
+    Rectangles subarenas = RectsQuadTreeCachedSerializer::split_arena(0, 0, args.chromkey->get_chrom_size(chromid1),
+                                                                       args.chromkey->get_chrom_size(chromid2), num_subtrees);
+    BufferedFiles subtrees_files(num_subtrees);
+    vector<uint64_t> num_records(num_subtrees, 0);
+    uint64_t num_border = 0;
+
+    for (uint64_t i = 0; i < subtrees_files.size(); ++i) {
+        string fname = subtree_file_name(args.dirname, chromid1, chromid2, i);
+
+        subtrees_files[i] = new BufferedFile();
+        if (subtrees_files[i]->open(fname.c_str(), "w"))
+            verror("Opening an intermediate file %s: %s\n", fname.c_str(), strerror(errno));
+    }
+
+    for_each_pixel(args, bins, pair_files, [&](const Rectangle &pixel, float val) {
+        with_mirror(bins, pair_files, pixel, [&](const Rectangle &rect) {
+            for (size_t i = 0; i < subarenas.size(); ++i) {
+                if (rect.do_intersect(subarenas[i])) {
+                    write_interval(*subtrees_files[i], rect.x1, rect.x2, rect.y1, rect.y2, val);
+                    num_records[i]++;
+                    num_border += !rect.is_inside(subarenas[i]);
+                    break;
+                }
+            }
+        });
+    });
+
+    for (uint64_t i = 0; i < subtrees_files.size(); ++i) {
+        if (subtrees_files[i]->close())
+            verror("Writing an intermediate file %s: %s\n", subtrees_files[i]->file_name().c_str(), strerror(errno));
+    }
+
+    uint64_t num_rects = *max_element(num_records.begin(), num_records.end()) + num_border;
+    return num_rects / pixel_num_rects(bins, pair_files) + 1;
+}
+
+// STAGE 3 for one chromosome pair: builds its quad tree, and that of the opposite pair in a trans pair of a
+// symmetric matrix, from its intermediate files, or from its subtree files if split_pixels_pair split it.
+void write_pixels_pair(const ImportArgs &args, const CoolBins &bins, const PairFiles &pair_files)
+{
+    int chromid1 = pair_files.chromid1;
+    int chromid2 = pair_files.chromid2;
+    int64_t size1 = args.chromkey->get_chrom_size(chromid1);
+    int64_t size2 = args.chromkey->get_chrom_size(chromid2);
+    int64_t num_subtrees = pixels_num_subtrees(args, bins, pair_files);
+    bool both_pairs = bins.symmetric && chromid1 != chromid2;
+    BufferedFile file1, file2;
+    RectsQuadTreeCachedSerializer serializer1, serializer2;
+
+    write_signature(file1, pair_track_file(args, chromid1, chromid2), RECTS_SIGNATURE);
+    serializer1.begin(file1, 0, 0, size1, size2, (unsigned)num_subtrees, true, TRACK_CHUNK_SIZE, TRACK_NUM_CHUNKS);
+
+    if (both_pairs) {
+        write_signature(file2, pair_track_file(args, chromid2, chromid1), RECTS_SIGNATURE);
+        serializer2.begin(file2, 0, 0, size2, size1, (unsigned)num_subtrees, true, TRACK_CHUNK_SIZE, TRACK_NUM_CHUNKS);
+    }
+
+    auto insert = [&](const Rectangle &rect, float val) {
+        serializer1.insert(RectsQuadTree::ValueType(rect.x1, rect.y1, rect.x2, rect.y2, val));
+        if (both_pairs)
+            serializer2.insert(RectsQuadTree::ValueType(rect.y1, rect.x1, rect.y2, rect.x2, val));
+    };
+
+    if (num_subtrees > 1) {
+        for (const vector<string> &srcs : subtree_sources(args, pair_files, num_subtrees))
+            for_each_interval(srcs, [&](int64_t start1, int64_t end1, int64_t start2, int64_t end2, float val) {
+                insert(Rectangle(start1, start2, end1, end2), val);
+            });
+    } else {
+        for_each_pixel(args, bins, pair_files, [&](const Rectangle &pixel, float val) {
+            with_mirror(bins, pair_files, pixel, [&](const Rectangle &rect) { insert(rect, val); });
+        });
+    }
+
+    serializer1.end();
+    close_chk(file1);
+
+    if (both_pairs) {
+        serializer2.end();
+        close_chk(file2);
+    }
+}
+
+// Stages 2 and 3 of the imports: split the pairs of several subtrees, then build the pairs.
 // num_subtrees(pair), split(pair) and build(pair) are the import's; bytes_per_record its memory estimate.
 void split_and_build(const ImportArgs &args, const vector<PairFiles> &pairs, int64_t record_size,
                      const function<int64_t(const PairFiles &)> &num_subtrees,
@@ -1857,8 +2235,8 @@ void split_and_build(const ImportArgs &args, const vector<PairFiles> &pairs, int
     }
 }
 
-// Reads the arguments shared by both entry points
-void read_import_args(ImportArgs &args, const char *dir_str, PyObject *files_obj, long long max_data_size, long long max_mem_usage_kb)
+// Sets the arguments that every import has
+void set_import_args(ImportArgs &args, const char *dir_str, long long max_data_size, long long max_mem_usage_kb)
 {
     if (!g_pmdb || !g_pmdb->is_initialized())
         verror("Database not initialized. Call gdb_init() first.");
@@ -1868,6 +2246,12 @@ void read_import_args(ImportArgs &args, const char *dir_str, PyObject *files_obj
     // gmax.mem.usage is in KB
     args.max_mem_usage = max_mem_usage_kb < 0 ? (uint64_t)-1 : (uint64_t)max_mem_usage_kb * 1000;
     args.chromkey = &g_pmdb->chromkey();
+}
+
+// Reads the arguments shared by the imports of text files
+void read_import_args(ImportArgs &args, const char *dir_str, PyObject *files_obj, long long max_data_size, long long max_mem_usage_kb)
+{
+    set_import_args(args, dir_str, max_data_size, max_mem_usage_kb);
 
     PMPY seq(PySequence_Fast(files_obj, "files must be a sequence of strings"), true);
     if (!seq)
@@ -1950,12 +2334,18 @@ PyObject *pm_track_2d_import_files(PyObject *self, PyObject *args)
 //                                   min_mapq=0, pairs_part_size=32 MB) -> dict
 //
 // gtrack_import_contacts: reads the contacts files ("intervals-value" format or .pairs files if fends is None,
-// "fends-value" otherwise) and writes the pair files of a POINTS track into track_dir, which exists. Contacts on a
-// chromosome the database does not have are skipped, and so are the contacts of a .pairs file with a MAPQ below
-// min_mapq; min_mapq > 0 requires every file to be a .pairs file with mapq1 and mapq2 columns. A .pairs file is
-// read in parts of about pairs_part_size bytes. Returns the import_chroms_result, the chromosome names those of
-// the fends file if there is one, and in "chromsize_mismatches" a (file, chromosomes) tuple for each .pairs file
-// whose #chromsize lines give other sizes than the database's; nothing is written when no chromosome pair got data.
+// "fends-value" or .pairs files otherwise) and writes the pair files of a POINTS track into track_dir, which exists.
+// Contacts on a chromosome the database does not have are skipped, and so are the contacts of a .pairs file with a
+// MAPQ below min_mapq, those marked as duplicates (pair_type DD) and, with fends, those that have no two fragment
+// ends to be placed at (see read_pairs_part). min_mapq > 0 requires every file to be a .pairs file with mapq1 and
+// mapq2 columns. A .pairs file is read in parts of about pairs_part_size bytes. Returns the import_chroms_result, the
+// chromosome names those of the fends file if the files are in "fends-value" format, and besides
+//   "chromsize_mismatches"  a (file, chromosomes) tuple for each .pairs file whose #chromsize lines give other sizes
+//                           than the database's
+//   "num_contacts", "num_duplicates", "num_low_mapq", "num_unassigned", "num_same_fragment"
+//                           the PairsCounts of the .pairs files
+//   "fends_chroms"          the import_chroms_result of the fends file, None unless .pairs files are read with fends
+// Nothing is written when no chromosome pair got data.
 PyObject *pm_track_2d_import_contacts_files(PyObject *self, PyObject *args)
 {
     (void)self;
@@ -1969,6 +2359,10 @@ PyObject *pm_track_2d_import_contacts_files(PyObject *self, PyObject *args)
         vector<PairFiles> pairs;
         UnknownChroms unknown;
         uint64_t num_matched;
+        uint64_t num_fends_matched = 0;
+        bool pairs_with_fends = false;
+        UnknownChroms unknown_fends;
+        PairsCounts counts{};
         vector<pair<string, string>> mismatches;
 
         if (!PyArg_ParseTuple(args, "sOOpLL|LL", &dir_str, &files_obj, &fends_obj, &allow_duplicates, &max_data_size, &max_mem_usage_kb,
@@ -1977,8 +2371,6 @@ PyObject *pm_track_2d_import_contacts_files(PyObject *self, PyObject *args)
 
         if (min_mapq < 0)
             verror("min_mapq cannot be negative");
-        if (min_mapq > 0 && fends_obj != Py_None)
-            verror("min_mapq filters the contacts of .pairs files, which are read with fends=None");
         pairs_part_size = max(pairs_part_size, 1LL);
 
         string fends;
@@ -1995,9 +2387,31 @@ PyObject *pm_track_2d_import_contacts_files(PyObject *self, PyObject *args)
             PyMisha pymisha(true);
 
             read_import_args(import_args, dir_str, files_obj, max_data_size, max_mem_usage_kb);
+            if (fends_obj != Py_None) {
+                const string *pairs_file = nullptr, *other_file = nullptr;
+
+                for (const string &fname : import_args.files)
+                    (is_pairs_file(fname) ? pairs_file : other_file) = &fname;
+                if (other_file && min_mapq > 0)
+                    verror("File %s is not a .pairs file: min_mapq filters the contacts of .pairs files only", other_file->c_str());
+                if (pairs_file && other_file)
+                    verror("File %s is a .pairs file and file %s is not: with fends the files must be all .pairs files or all of "
+                           "fend1, fend2 and count", pairs_file->c_str(), other_file->c_str());
+                pairs_with_fends = pairs_file != nullptr;
+            }
+
             if (fends_obj == Py_None)
-                num_matched = process_contacts_as_intervals(import_args, min_mapq, pairs_part_size, unknown, mismatches);
-            else
+                num_matched = process_contacts_as_intervals(import_args, min_mapq, pairs_part_size, nullptr, unknown, mismatches, counts);
+            else if (pairs_with_fends) {
+                Fragments fragments(import_args.chromkey->get_num_chroms());
+                {
+                    FendIndex fend_index;
+                    num_fends_matched = read_fends_file(import_args, fends.c_str(), fend_index, unknown_fends);
+                    fends_to_fragments(*import_args.chromkey, fends.c_str(), fend_index, fragments);
+                }
+                num_matched = process_contacts_as_intervals(import_args, min_mapq, pairs_part_size, &fragments, unknown, mismatches,
+                                                            counts);
+            } else
                 num_matched = process_contacts_as_fends(import_args, fends.c_str(), unknown);
 
             pairs = list_pair_files(import_args.dirname);
@@ -2027,8 +2441,79 @@ PyObject *pm_track_2d_import_contacts_files(PyObject *self, PyObject *args)
             PyList_SET_ITEM(*py_mismatches, i, item);
         }
         PyDict_SetItemString(result, "chromsize_mismatches", py_mismatches);
+
+        const pair<const char *, uint64_t> nums[] = { { "num_contacts", counts.contacts }, { "num_duplicates", counts.duplicates },
+            { "num_low_mapq", counts.low_mapq }, { "num_unassigned", counts.unassigned }, { "num_same_fragment", counts.same_fragment } };
+        for (const auto &num : nums) {
+            PMPY py_num(PyLong_FromUnsignedLongLong(num.second), true);
+
+            if (!py_num)
+                verror("Out of memory");
+            PyDict_SetItemString(result, num.first, py_num);
+        }
+
+        if (pairs_with_fends) {
+            PMPY fends_chroms(import_chroms_result(unknown_fends, num_fends_matched, pairs), true);
+
+            if (!fends_chroms)
+                verror("Out of memory");
+            PyDict_SetItemString(result, "fends_chroms", fends_chroms);
+        } else
+            PyDict_SetItemString(result, "fends_chroms", Py_None);
         result.to_be_stolen();
         return result;
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return nullptr;
+    } catch (const std::bad_alloc &) {
+        PyMisha::handle_error("Out of memory");
+        return nullptr;
+    }
+}
+
+// pm_track_2d_import_cool_pixels(track_dir, bin_starts, bin_ends, symmetric, max_data_size, max_mem_usage_kb) -> int
+//
+// gtrack_2d_import_cool: writes the pair files of a RECTS track into track_dir from the intermediate files that
+// cool.py left there, ".<chromid1>-<chromid2>.0", of PixelRecord. bin_starts and bin_ends (int64) are the
+// coordinates of the bins that the records name. symmetric: each pixel is written mirrored too, and there is no
+// intermediate file with chromid1 > chromid2. Returns the number of intermediate files, which are removed.
+PyObject *pm_track_2d_import_cool_pixels(PyObject *self, PyObject *args)
+{
+    (void)self;
+    try {
+        const char *dir_str;
+        PyObject *py_starts, *py_ends;
+        int symmetric;
+        long long max_data_size, max_mem_usage_kb;
+        ImportArgs import_args;
+        CoolBins bins;
+        PMPY starts, ends;
+        vector<PairFiles> pairs;
+
+        if (!PyArg_ParseTuple(args, "sOOpLL", &dir_str, &py_starts, &py_ends, &symmetric, &max_data_size, &max_mem_usage_kb))
+            return nullptr;
+
+        {
+            PyMisha pymisha(true);
+
+            set_import_args(import_args, dir_str, max_data_size, max_mem_usage_kb);
+            starts.assign(PyArray_FROM_OTF(py_starts, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+            ends.assign(PyArray_FROM_OTF(py_ends, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+            if (!PMIS1D(starts) || !PMIS1D(ends) || PMLEN(starts) != PMLEN(ends))
+                verror("Invalid bins of a cooler file");
+            bins = CoolBins{ (const int64_t *)PyArray_DATA((PyArrayObject *)*starts),
+                             (const int64_t *)PyArray_DATA((PyArrayObject *)*ends), (size_t)PMLEN(starts), (bool)symmetric };
+            pairs = list_pair_files(import_args.dirname);
+        }
+
+        if (!pairs.empty())
+            split_and_build(import_args, pairs, sizeof(PixelRecord),
+                [&](const PairFiles &pair_files) { return pixels_num_subtrees(import_args, bins, pair_files); },
+                [&](const PairFiles &pair_files) { return split_pixels_pair(import_args, bins, pair_files); },
+                PIXEL_MEM,
+                [&](const PairFiles &pair_files) { write_pixels_pair(import_args, bins, pair_files); });
+
+        return PyLong_FromSize_t(pairs.size());
     } catch (TGLException &e) {
         PyMisha::handle_error(e.msg());
         return nullptr;

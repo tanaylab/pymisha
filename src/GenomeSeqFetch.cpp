@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
@@ -692,13 +693,13 @@ void GenomeSeqFetch::read_raw(const GInterval &interval, const GenomeChromKey &c
 		// Validate interval bounds
 		if (interval.start < 0 || interval.end < 0) {
 			TGLError<GenomeSeqFetch>(INVALID_INTERVAL,
-				"Invalid interval coordinates: start=%ld end=%ld",
+				"Invalid interval coordinates: start=%" PRId64 " end=%" PRId64,
 				interval.start, interval.end);
 		}
 
 		if (interval.end > (int64_t)entry->length) {
 			TGLError<GenomeSeqFetch>(INVALID_INTERVAL,
-				"Interval end %ld exceeds contig length %lu for contig %s",
+				"Interval end %" PRId64 " exceeds contig length %" PRIu64 " for contig %s",
 				interval.end, entry->length, entry->name.c_str());
 		}
 
@@ -783,10 +784,10 @@ void GenomeSeqFetch::read_fasta(const GInterval &interval, const GenomeChromKey 
 	if (interval.start < 0 || interval.end > e.size) {
 		const int64_t chrom_size = (int64_t)chromkey.get_chrom_size(interval.chromid);
 		if (interval.start < 0 || interval.end > chrom_size)
-			TGLError<GenomeSeqFetch>(INVALID_INTERVAL, "Interval %s:%ld-%ld is outside the chromosome (size %ld)",
+			TGLError<GenomeSeqFetch>(INVALID_INTERVAL, "Interval %s:%" PRId64 "-%" PRId64 " is outside the chromosome (size %" PRId64 ")",
 				name.c_str(), interval.start, interval.end, e.size);
 		TGLError<GenomeSeqFetch>(FASTA_READ_FAILED, "The FASTA %s is not the one gsetroot opened: its index %s gives "
-			"chromosome %s %ld bases, the genome has %ld; call gsetroot again to read the FASTA as it is now",
+			"chromosome %s %" PRId64 " bases, the genome has %" PRId64 "; call gsetroot again to read the FASTA as it is now",
 			m_fasta_name.c_str(), m_fai_name.c_str(), name.c_str(), e.size, chrom_size);
 	}
 	int64_t start = interval.start, end = interval.end;

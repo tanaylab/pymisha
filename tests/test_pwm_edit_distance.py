@@ -3845,11 +3845,12 @@ class TestGseqPwmEditsDirectionBelowBidirect:
 
     R 5.6.10 (commit 19c51158): a genomic substitution changes both strands
     simultaneously, so disrupting a motif site requires bringing *both* strands
-    below the threshold - the harder strand (max edits) determines the answer.
+    below the threshold. The substitutions are searched for over both readings at
+    once, and the result is reported as the forward reading of the window.
     """
 
-    def test_bidirect_below_takes_max_across_strands_easy_fwd(self):
-        """Forward already below, reverse needs N>0: take N (the harder strand)."""
+    def test_bidirect_below_takes_both_strands_easy_fwd(self):
+        """Forward already below, reverse needs N>0: the window still needs N edits."""
         pssm = np.array([
             [0.97, 0.01, 0.01, 0.01],
             [0.01, 0.97, 0.01, 0.01],
@@ -3861,9 +3862,8 @@ class TestGseqPwmEditsDirectionBelowBidirect:
             score_min=float('-inf'),
         )
         assert len(result) > 0
-        # Reverse strand (the harder one) sets the bound - max across strands.
         assert result["n_edits"].iloc[0] > 0
-        assert result["strand"].iloc[0] == -1
+        assert result["strand"].iloc[0] == 1
 
     def test_bidirect_below_takes_max_across_strands_easy_rev(self):
         """Reverse already below, forward needs N>0: take N (the harder strand)."""
@@ -5836,3 +5836,167 @@ class TestLongMotifNoOOB:
                                    prior=0, bidirect=False)
         assert len(result) >= 1
         assert set(result["n_edits"].unique()) == {1}
+
+
+# ---------------------------------------------------------------------------
+# direction="below" with bidirect=True: both readings of a window must end at or
+# below the threshold, and a substitution changes both, so the fewest edits are
+# searched for over the two readings at once. Checked against a brute force over
+# every sequence of the motif's length.
+# ---------------------------------------------------------------------------
+class TestBelowBidirectIsJoint:
+    """The edit count is the brute-force minimum over both readings together."""
+
+    @staticmethod
+    def _tables(pssm, prior):
+        import itertools
+
+        words = ["".join(v) for v in itertools.product("ACGT", repeat=len(pssm))]
+        fwd = dict(zip(words, pm.gseq_pwm(words, pssm, mode="max", bidirect=False,
+                                          strand=1, prior=prior), strict=True))
+        rev = dict(zip(words, pm.gseq_pwm(words, pssm, mode="max", bidirect=False,
+                                          strand=-1, prior=prior), strict=True))
+        return words, fwd, rev
+
+    @classmethod
+    def _brute(cls, window, words, fwd, rev, thresh):
+        """Fewest substitutions after which both readings are at or below thresh."""
+        feasible = [v for v in words if fwd[v] <= thresh and rev[v] <= thresh]
+        if not feasible:
+            return None
+        return min(sum(a != b for a, b in zip(v, window, strict=True)) for v in feasible)
+
+    @staticmethod
+    def _per_strand_max(window, words, fwd, rev, thresh):
+        """What minimising each reading on its own and taking the larger count gives."""
+        counts = []
+        for score in (fwd, rev):
+            ok = [sum(a != b for a, b in zip(v, window, strict=True))
+                  for v in words if score[v] <= thresh]
+            if not ok:
+                return None
+            counts.append(min(ok))
+        return max(counts)
+
+    # width and the quantile of the window scores the threshold sits at; each pair is one
+    # where the two rules disagree on some windows
+    @pytest.mark.parametrize("width,quantile", [(3, 0.5), (4, 0.3), (5, 0.7)])
+    def test_sequences_match_brute_force(self, width, quantile):
+        rng = np.random.default_rng(60427)
+        pssm = rng.dirichlet([0.3] * 4, size=width)
+        prior = 0.01
+        words, fwd, rev = self._tables(pssm, prior)
+        thresh = float(np.quantile(list(fwd.values()), quantile))
+
+        got = {}
+        res = pm.gseq_pwm_edits(words, pssm, score_thresh=thresh, prior=prior,
+                                direction="below", bidirect=True, extend=False)
+        for seq_idx, grp in res.groupby("seq_idx"):
+            got[words[int(seq_idx) - 1]] = int(grp["n_edits"].iloc[0])
+
+        undercounted = 0
+        for word in words:
+            expected = self._brute(word, words, fwd, rev, thresh)
+            assert got.get(word) == expected, word
+            if self._per_strand_max(word, words, fwd, rev, thresh) != expected:
+                undercounted += 1
+        # the two rules really differ on this PSSM, so the check is not vacuous
+        assert undercounted > 0
+
+    def test_reported_edits_bring_both_strands_below(self):
+        rng = np.random.default_rng(60427)
+        pssm = rng.dirichlet([0.3] * 4, size=4)
+        prior = 0.01
+        words, fwd, rev = self._tables(pssm, prior)
+        thresh = float(np.quantile(list(fwd.values()), 0.5))
+
+        res = pm.gseq_pwm_edits(words, pssm, score_thresh=thresh, prior=prior,
+                                direction="below", bidirect=True, extend=False)
+        for seq_idx, grp in res.groupby("seq_idx"):
+            window = words[int(seq_idx) - 1]
+            mutated = grp["mutated_seq"].iloc[0]
+            assert grp["strand"].iloc[0] == 1            # reported as the forward reading
+            assert grp["window_seq"].iloc[0] == window
+            assert sum(a != b for a, b in zip(window, mutated, strict=True)) == \
+                int(grp["n_edits"].iloc[0])
+            assert fwd[mutated] <= thresh and rev[mutated] <= thresh
+
+    def test_vtrack_matches_brute_force(self):
+        rng = np.random.default_rng(60427)
+        width = 5
+        pssm = rng.dirichlet([0.25] * 4, size=width)
+        prior = 0.01
+        words, fwd, rev = self._tables(pssm, prior)
+        thresh = float(np.quantile(list(fwd.values()), 0.3))
+
+        n = 200
+        start = 2000
+        seq = pm.gseq_extract(pd.DataFrame(
+            {"chrom": ["chr2"], "start": [start], "end": [start + n + width - 1]}))[0].upper()
+        intervals = pd.DataFrame({"chrom": "chr2", "start": start + np.arange(n),
+                                  "end": start + np.arange(n) + 1})
+        pm.gvtrack_create("ed_both", None, func="pwm.edit_distance", pssm=pssm,
+                          score_thresh=thresh, prior=prior, direction="below",
+                          bidirect=True, extend=True)
+        try:
+            got = pm.gextract("ed_both", intervals, iterator=intervals) \
+                .sort_values("intervalID")["ed_both"].to_numpy()
+        finally:
+            pm.gvtrack_rm("ed_both")
+
+        expected, undercounted = [], 0
+        for i in range(n):
+            window = seq[i:i + width]
+            best = self._brute(window, words, fwd, rev, thresh)
+            expected.append(np.nan if best is None else float(best))
+            if self._per_strand_max(window, words, fwd, rev, thresh) != best:
+                undercounted += 1
+        npt.assert_array_equal(got, np.array(expected, dtype=float))
+        assert undercounted > 0
+
+    @pytest.mark.parametrize("func", ["pwm.edit_distance", "pwm.max.edit_distance"])
+    @pytest.mark.parametrize("low,high", [(None, None), (0.6, None), (None, 0.7), (0.4, 0.8), (0.9, None)])
+    def test_a_reading_the_score_filter_leaves_out_does_not_decide(self, func, low, high):
+        """A window of the motif's length, whose two readings are the only candidates: the readings
+        that score_min and score_max keep must end below, the others need not. (Of
+        pwm.max.edit_distance the best reading: NaN when the filter leaves that one out.)"""
+        rng = np.random.default_rng(60427)
+        width, prior = 5, 0.01
+        pssm = rng.dirichlet([0.25] * 4, size=width)
+        words, fwd, rev = self._tables(pssm, prior)
+        scores = list(fwd.values())
+        thresh = float(np.quantile(scores, 0.3))
+        smin = None if low is None else float(np.quantile(scores, low))
+        smax = None if high is None else float(np.quantile(scores, high))
+
+        n, start = 300, 2000
+        seq = pm.gseq_extract(pd.DataFrame(
+            {"chrom": ["chr2"], "start": [start], "end": [start + n + width - 1]}))[0].upper()
+        intervals = pd.DataFrame({"chrom": "chr2", "start": start + np.arange(n), "end": start + np.arange(n) + 1})
+        limits = {k: v for k, v in (("score_min", smin), ("score_max", smax)) if v is not None}
+        pm.gvtrack_create("ed_kept", None, func=func, pssm=pssm, score_thresh=thresh, prior=prior,
+                          direction="below", bidirect=True, extend=True, **limits)
+        try:
+            got = pm.gextract("ed_kept", intervals, iterator=intervals) \
+                .sort_values("intervalID")["ed_kept"].to_numpy()
+        finally:
+            pm.gvtrack_rm("ed_kept")
+
+        def kept(score):
+            return (smin is None or score >= smin) and (smax is None or score <= smax)
+
+        expected, one_left_out = [], 0
+        for i in range(n):
+            window = seq[i:i + width]
+            readings = [t for t in (fwd, rev) if kept(t[window])]
+            if func == "pwm.max.edit_distance" and not kept(max(fwd[window], rev[window])):
+                readings = []
+            feasible = [v for v in words if all(t[v] <= thresh for t in readings)] if readings else []
+            counts = [sum(a != b for a, b in zip(v, window, strict=True)) for v in feasible]
+            expected.append(min(counts, default=np.nan))
+            if len(readings) == 1 and self._brute(window, words, fwd, rev, thresh) != expected[-1]:
+                one_left_out += 1
+        npt.assert_array_equal(got, np.array(expected, dtype=float))
+        # some windows need more edits when the reading left out must end below too (score_max keeps
+        # the weaker reading whenever it keeps the best one)
+        assert one_left_out > 0 or not limits or (func == "pwm.max.edit_distance" and low is None)

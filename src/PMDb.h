@@ -101,6 +101,19 @@ public:
     // Returns whether the name is listed. Tracks other sessions create show at the next reload().
     bool refresh_track(const std::string &name) const;
 
+    // The directory refresh_track() lists a track called name from, empty if there is none: the
+    // first root in its order whose tracks/ holds <name>.track, or the one under the working
+    // directory when that is a subdirectory. With root, the root it is in (empty for the
+    // subdirectory).
+    std::string find_track_dir(const std::string &name, std::string *root = nullptr) const;
+
+    // The sentence an error about names that are not tracks of this session ends with, for those
+    // of them that are not listed but are on disk (find_track_dir): created by another session or
+    // process after the names were listed, they are listed at the next reload(). Empty if none.
+    // Names three directories at most, and the number of the others.
+    // Only looks (a stat() per root and name); lists nothing.
+    std::string unlisted_hint(const std::vector<std::string> &names) const;
+
     // Dataset management. Lists the names again only if the datasets differ from the loaded ones.
     void set_datasets(const std::vector<std::string> &datasets);
 
@@ -115,6 +128,13 @@ public:
 
     // Track attributes
     std::string track_attrs_path(const std::string &track_name) const;
+
+    // The chromosomes of another genome whose sequence files a read is pointed at (the seq=
+    // argument of gseq_onehot and gextract_windows): the key of the database at groot, as
+    // load_chrom_sizes gives it, kept per root so that repeated reads do not read its
+    // chrom_sizes.txt again. The entry is replaced when that file changes. The caller holds the
+    // key it got for as long as it reads with it.
+    static std::shared_ptr<const GenomeChromKey> seq_source_chromkey(const std::string &groot);
 
 private:
     bool m_initialized;
@@ -187,6 +207,14 @@ private:
     // Lists names as those of root
     void add_names(const DbCache::Names &names, const std::string &root) const;
 };
+
+// The names an expression may use as tracks: every identifier (dots included) and the parts of a
+// dotted one up to each dot ("a.b.c": "a.b.c", "a.b", "a"), as the expression parser looks them up
+std::vector<std::string> expr_identifiers(const std::string &expr);
+
+// msg ended with g_pmdb->unlisted_hint(names), if there is a database and a hint; a long msg is
+// shortened, so that verror() does not cut the hint
+std::string with_unlisted_hint(const std::string &msg, const std::vector<std::string> &names);
 
 // The rows of <groot>/chrom_sizes.txt: chromosome names and sizes, in file order.
 void read_chrom_sizes(const std::string &groot, std::vector<std::string> &names,

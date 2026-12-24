@@ -1,6 +1,7 @@
 """Track expressions: an attribute is taken only from a numpy module (np.<module>...<name>), or
 is a method or number of a numpy ufunc; numpy's mutable data, what its modules import from
-elsewhere, and the functions that change a process-wide setting are refused."""
+elsewhere, its private modules, the functions that change a process-wide setting and those that
+call a function they are given are refused."""
 import os
 import sys
 
@@ -64,7 +65,27 @@ REFUSED = [
     "np.lib.add_docstring(np.sum, 'x')",
     # arrays over memory at a given address
     "np.lib.stride_tricks.as_strided(x, shape=(1000000,), strides=(8,))",
+    # functions that call a function they are given, and numpy 1.x's error callback (extobj)
+    "np.apply_along_axis(np.sum, 0, x)",
+    "np.apply_over_axes(np.sum, x, [0])",
+    "np.piecewise(x, [x > 0], [np.sum])",
+    "np.vectorize(np.sum)",
+    "np.frompyfunc(np.sum, 1, 1)",
+    "np.fromfunction(np.sum, (2,))",
+    "np.fromiter([1, 2], float)",
+    "np.mask_indices(2, np.triu)",
+    "np.polynomial.chebyshev.chebinterpolate(np.sin, 2)",
+    "np.array2string(x, formatter={'all': str})",
+    "np.ma.apply_along_axis(np.sum, 0, x)",
+    "np.ma.apply_over_axes(np.sum, x, [0])",
+    "np.divide(x, 0, extobj=[8192, 3, np.sum])",
+    "np.add(x, 0, **{'extobj': [8192, 3, np.sum]})",
+    # printing and the global random generator
+    "np.disp(x)",
+    "np.random.seed(1)",
+    "np.random.set_state(np.random.get_state())",
     # modules
+    "np.lib.mixins.um.add.reduce([1, 2])",     # numpy._core.umath, a private module
     "np.ma.mrecords",
     "np.ma.testutils",
     "np.linalg.lapack_lite",
@@ -83,7 +104,6 @@ ACCEPTED = [
     "np.add.nin + x",
     "np.add.identity * x",
     "np.subtract.nout + np.subtract.nargs + np.subtract.ntypes",
-    "np.lib.mixins.um.add.reduce([1, 2])",
     "np.lib.scimath.sqrt(x)",
     "np.lib.stride_tricks.sliding_window_view(x, 2)",
     "np.lib.stride_tricks.broadcast_to(x, (2, 3))",

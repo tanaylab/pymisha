@@ -102,8 +102,8 @@ class TestLseBasic:
         pm.gvtrack_create("vt_sum", "sparse_track", func="sum")
 
         intervals = pm.gintervals_all()
-        result_lse = pm.gextract("vt_lse", intervals=intervals, iterator=-1, colnames=["lse_value"])
-        result_sum = pm.gextract("vt_sum", intervals=intervals, iterator=-1, colnames=["sum_value"])
+        result_lse = pm.gextract("vt_lse", intervals=intervals, iterator=intervals, colnames=["lse_value"])
+        result_sum = pm.gextract("vt_sum", intervals=intervals, iterator=intervals, colnames=["sum_value"])
 
         assert len(result_lse) == len(result_sum)
         # LSE is NaN iff sum is NaN
@@ -124,7 +124,7 @@ class TestLseBasic:
         pm.gvtrack_create("vt_lse_known", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_known", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_known", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(1.0) + np.exp(2.0) + np.exp(3.0))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -141,7 +141,7 @@ class TestLseBasic:
         pm.gvtrack_create("vt_lse_single", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 200)
-        result = pm.gextract("vt_lse_single", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_single", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         np.testing.assert_allclose(result["value"].values[0], 5.0, atol=1e-6)
 
@@ -157,7 +157,7 @@ class TestLseBasic:
         pm.gvtrack_create("vt_lse_empty", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 500, 600)
-        result = pm.gextract("vt_lse_empty", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_empty", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         assert np.isnan(result["value"].values[0])
 
@@ -173,7 +173,7 @@ class TestLseBasic:
         pm.gvtrack_create("vt_lse_neg", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract("vt_lse_neg", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_neg", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(-1.0) + np.exp(-2.0))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -198,7 +198,7 @@ class TestLseDenseTrack:
         pm.gvtrack_create("vt_lse_dense", src="dense_track", func="lse")
 
         intervals = pm.gintervals("1", 0, 1000)
-        result = pm.gextract("vt_lse_dense", intervals=intervals, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_dense", intervals=intervals, iterator=intervals, colnames=["value"])
 
         raw = pm.gextract("dense_track", intervals=intervals, iterator=50)
         vals = raw["dense_track"].to_numpy(dtype=float)
@@ -217,7 +217,7 @@ class TestLseDenseTrack:
             pm.gintervals("1", 1000, 2000),
         ], ignore_index=True)
 
-        result = pm.gextract("vt_lse_dense_multi", intervals=intervals, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_dense_multi", intervals=intervals, iterator=intervals, colnames=["value"])
         manual = _manual_lse_vec("dense_track", intervals)
 
         np.testing.assert_allclose(result["value"].values, manual, rtol=1e-3)
@@ -263,7 +263,7 @@ class TestLseSparseTrack:
             pm.gintervals("1", 1200, 1500),
         ], ignore_index=True)
 
-        result = pm.gextract("vt_lse_sparse_verify", intervals=intervals, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_sparse_verify", intervals=intervals, iterator=intervals, colnames=["value"])
         manual = _manual_lse_vec("sparse_track", intervals)
 
         result_vals = result["value"].to_numpy(dtype=float)
@@ -296,7 +296,7 @@ class TestLseSparseTrack:
             pm.gintervals("1", 800, 1000),
         ], ignore_index=True)
 
-        result = pm.gextract("vt_lse_full_sparse", intervals, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_full_sparse", intervals, iterator=intervals, colnames=["value"])
         manual = _manual_lse_vec("sparse_track", intervals)
 
         result_vals = result["value"].to_numpy(dtype=float)
@@ -334,7 +334,7 @@ class TestLseIteratorShifts:
 
         # Iterator interval [200, 300] with shifts becomes [100, 400], covering all 3 values
         iter_int = pm.gintervals("1", 200, 300)
-        result = pm.gextract("vt_lse_shift", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_shift", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(1.0) + np.exp(2.0) + np.exp(3.0))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -353,7 +353,7 @@ class TestLseIteratorShifts:
 
         # Iterator [100, 400] with sshift=100 becomes [200, 400], covering values 2.0 and 3.0
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_sshift", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_sshift", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(2.0) + np.exp(3.0))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -372,7 +372,7 @@ class TestLseIteratorShifts:
 
         # Iterator [100, 200] with eshift=200 becomes [100, 400], covering all 3
         iter_int = pm.gintervals("1", 100, 200)
-        result = pm.gextract("vt_lse_eshift", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_eshift", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(1.0) + np.exp(2.0) + np.exp(3.0))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -383,7 +383,7 @@ class TestLseIteratorShifts:
         pm.gvtrack_iterator("vt_lse_dense_shift", sshift=-50, eshift=50)
 
         iter_int = pm.gintervals("1", 200, 300)
-        result = pm.gextract("vt_lse_dense_shift", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_dense_shift", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         # Shifted interval is [150, 350]
         raw = pm.gextract("dense_track", pm.gintervals("1", 150, 350), iterator=50)
@@ -419,7 +419,7 @@ class TestLseValueBased:
         pm.gvtrack_create("vt_lse_val", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 0, 300)
-        result = pm.gextract("vt_lse_val", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_val", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(0.5) + np.exp(1.5) + np.exp(2.5))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -437,12 +437,12 @@ class TestLseValueBased:
 
         # chr1: lse(1, 2)
         iter_chr1 = pm.gintervals("1", 100, 400)
-        res1 = pm.gextract("vt_lse_mc", intervals=iter_chr1, iterator=-1, colnames=["value"])
+        res1 = pm.gextract("vt_lse_mc", intervals=iter_chr1, iterator=iter_chr1, colnames=["value"])
         np.testing.assert_allclose(res1["value"].values[0], np.log(np.exp(1) + np.exp(2)), rtol=1e-5)
 
         # chr2: lse(3, 4)
         iter_chr2 = pm.gintervals("2", 100, 400)
-        res2 = pm.gextract("vt_lse_mc", intervals=iter_chr2, iterator=-1, colnames=["value"])
+        res2 = pm.gextract("vt_lse_mc", intervals=iter_chr2, iterator=iter_chr2, colnames=["value"])
         np.testing.assert_allclose(res2["value"].values[0], np.log(np.exp(3) + np.exp(4)), rtol=1e-5)
 
     def test_lse_value_based_partial_overlap(self):
@@ -458,7 +458,7 @@ class TestLseValueBased:
 
         # Query only overlaps first two data intervals
         iter_int = pm.gintervals("1", 150, 350)
-        result = pm.gextract("vt_lse_partial", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_partial", intervals=iter_int, iterator=iter_int, colnames=["value"])
         np.testing.assert_allclose(result["value"].values[0], np.log(np.exp(1.0) + np.exp(2.0)), rtol=1e-5)
 
     def test_lse_value_based_handles_na(self):
@@ -473,7 +473,7 @@ class TestLseValueBased:
         pm.gvtrack_create("vt_lse_na", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_na", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_na", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         # NaN should be skipped; lse(1, 3)
         expected = np.log(np.exp(1.0) + np.exp(3.0))
@@ -526,7 +526,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_large", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract("vt_lse_large", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_large", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         # 101 + log(1 + exp(-1))
         expected = 101.0 + np.log(1 + np.exp(-1.0))
@@ -544,7 +544,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_vlarge", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_vlarge", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_vlarge", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = _lse([80, 85, 80])
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-3)
@@ -561,7 +561,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_vneg", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_vneg", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_vneg", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = _lse([-80, -85, -80])
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-3)
@@ -578,7 +578,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_identical", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_identical", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_identical", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = 5.0 + np.log(3)
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -595,7 +595,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_zero", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_zero", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_zero", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         np.testing.assert_allclose(result["value"].values[0], np.log(3), rtol=1e-5)
 
@@ -611,7 +611,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_mixed", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_mixed", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_mixed", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(-2) + np.exp(0) + np.exp(2))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -628,7 +628,7 @@ class TestLseNumericalStability:
         pm.gvtrack_create("vt_lse_wide", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract("vt_lse_wide", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_wide", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         # When difference is huge, lse ~ max(values)
         np.testing.assert_allclose(result["value"].values[0], 50.0, atol=1e-4)
@@ -661,8 +661,8 @@ class TestLseProperties:
         pm.gvtrack_create("vt_max_gemax", src=intervals_df, func="max")
 
         iter_int = pm.gintervals("1", 100, 500)
-        lse_result = pm.gextract("vt_lse_gemax", intervals=iter_int, iterator=-1, colnames=["value"])
-        max_result = pm.gextract("vt_max_gemax", intervals=iter_int, iterator=-1, colnames=["value"])
+        lse_result = pm.gextract("vt_lse_gemax", intervals=iter_int, iterator=iter_int, colnames=["value"])
+        max_result = pm.gextract("vt_max_gemax", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         assert lse_result["value"].values[0] >= max_result["value"].values[0]
 
@@ -677,8 +677,8 @@ class TestLseProperties:
             pm.gintervals("1", 1000, 2000),
         ], ignore_index=True)
 
-        lse_res = pm.gextract("vt_lse_prop", intervals=intervals, iterator=-1, colnames=["value"])
-        max_res = pm.gextract("vt_max_prop", intervals=intervals, iterator=-1, colnames=["value"])
+        lse_res = pm.gextract("vt_lse_prop", intervals=intervals, iterator=intervals, colnames=["value"])
+        max_res = pm.gextract("vt_max_prop", intervals=intervals, iterator=intervals, colnames=["value"])
 
         lse_vals = lse_res["value"].to_numpy(dtype=float)
         max_vals = max_res["value"].to_numpy(dtype=float)
@@ -699,7 +699,7 @@ class TestLseProperties:
         pm.gvtrack_create("vt_lse_identity", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract("vt_lse_identity", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_identity", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = max(a, b) + np.log(1 + np.exp(-abs(a - b)))
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -718,7 +718,7 @@ class TestLseProperties:
         pm.gvtrack_create("vt_lse_nequal", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 0, n * 100)
-        result = pm.gextract("vt_lse_nequal", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_nequal", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = val + np.log(n)
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-4)
@@ -736,7 +736,7 @@ class TestLseProperties:
         pm.gvtrack_create("vt_lse_formula", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 400)
-        result = pm.gextract("vt_lse_formula", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_formula", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         m = max(vals)
         expected = m + np.log(sum(np.exp(v - m) for v in vals))
@@ -757,7 +757,7 @@ class TestLseProperties:
         lse_values = []
         for end_100 in range(2, 6):
             iter_int = pm.gintervals("1", 100, end_100 * 100)
-            res = pm.gextract("vt_lse_mono", intervals=iter_int, iterator=-1, colnames=["value"])
+            res = pm.gextract("vt_lse_mono", intervals=iter_int, iterator=iter_int, colnames=["value"])
             lse_values.append(res["value"].values[0])
 
         # Each value should be >= the previous one
@@ -793,7 +793,7 @@ class TestLseTrackExpressions:
         pm.gvtrack_create("vt_lse_expr", src=intervals_df, func="lse")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract("vt_lse_expr * 2", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_expr * 2", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         expected = np.log(np.exp(1) + np.exp(2)) * 2
         np.testing.assert_allclose(result["value"].values[0], expected, rtol=1e-5)
@@ -811,7 +811,7 @@ class TestLseTrackExpressions:
         pm.gvtrack_create("vt_sum_combo", src=intervals_df, func="sum")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract("vt_lse_combo - vt_sum_combo", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_combo - vt_sum_combo", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         lse_val = np.log(np.exp(1) + np.exp(2))
         sum_val = 3.0
@@ -830,7 +830,7 @@ class TestLseTrackExpressions:
 
         iter_int = pm.gintervals("1", 100, 300)
         # Use arithmetic: multiply boolean by 1 to get 1 or 0
-        result = pm.gextract("(vt_lse_cond > 2) * 1", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("(vt_lse_cond > 2) * 1", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         lse_val = np.log(np.exp(1) + np.exp(2))
         expected = 1.0 if lse_val > 2 else 0.0
@@ -867,7 +867,7 @@ class TestLseIntegration:
         assert len(screened) > 0
 
         # Verify: extract over screened intervals
-        gextract_res = pm.gextract("vt_lse_screen", screened, iterator=-1, colnames=["value"])
+        gextract_res = pm.gextract("vt_lse_screen", screened, iterator=screened, colnames=["value"])
         assert np.all(gextract_res["value"].values > 2)
 
     def test_lse_with_gsummary(self):
@@ -929,8 +929,8 @@ class TestLseNaPattern:
             pm.gintervals("1", 10000, 11000),
         ], ignore_index=True)
 
-        lse_res = pm.gextract("vt_lse_na_sparse", intervals, iterator=-1, colnames=["value"])
-        sum_res = pm.gextract("vt_sum_na_sparse", intervals, iterator=-1, colnames=["value"])
+        lse_res = pm.gextract("vt_lse_na_sparse", intervals, iterator=intervals, colnames=["value"])
+        sum_res = pm.gextract("vt_sum_na_sparse", intervals, iterator=intervals, colnames=["value"])
 
         np.testing.assert_array_equal(
             np.isnan(lse_res["value"].to_numpy(dtype=float)),
@@ -962,8 +962,8 @@ class TestLseFilters:
 
         iter_int = pm.gintervals("1", 0, 500)
 
-        filt_res = pm.gextract("vt_lse_filter_s", iter_int, iterator=-1, colnames=["value"])
-        nofilt_res = pm.gextract("vt_lse_nofilt_s", iter_int, iterator=-1, colnames=["value"])
+        filt_res = pm.gextract("vt_lse_filter_s", iter_int, iterator=iter_int, colnames=["value"])
+        nofilt_res = pm.gextract("vt_lse_nofilt_s", iter_int, iterator=iter_int, colnames=["value"])
 
         filt_val = filt_res["value"].values[0]
         nofilt_val = nofilt_res["value"].values[0]
@@ -982,8 +982,8 @@ class TestLseFilters:
 
         iter_int = pm.gintervals("1", 0, 500)
 
-        filt_res = pm.gextract("vt_lse_filter_dense", iter_int, iterator=-1, colnames=["value"])
-        nofilt_res = pm.gextract("vt_lse_nofilt_dense", iter_int, iterator=-1, colnames=["value"])
+        filt_res = pm.gextract("vt_lse_filter_dense", iter_int, iterator=iter_int, colnames=["value"])
+        nofilt_res = pm.gextract("vt_lse_nofilt_dense", iter_int, iterator=iter_int, colnames=["value"])
 
         filt_val = filt_res["value"].values[0]
         nofilt_val = nofilt_res["value"].values[0]
@@ -1035,7 +1035,7 @@ class TestLseEdgeCases:
 
         # Query a different chromosome
         iter_int = pm.gintervals("2", 100, 200)
-        result = pm.gextract("vt_lse_empty_query", intervals=iter_int, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_empty_query", intervals=iter_int, iterator=iter_int, colnames=["value"])
 
         assert np.isnan(result["value"].values[0])
 
@@ -1057,7 +1057,7 @@ class TestLseEdgeCases:
             pm.gintervals("1", 700, 800),
         ], ignore_index=True)
 
-        result = pm.gextract("vt_lse_multi_na", intervals=query_ints, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_multi_na", intervals=query_ints, iterator=query_ints, colnames=["value"])
 
         assert len(result) == 3
         assert np.all(np.isnan(result["value"].to_numpy(dtype=float)))
@@ -1080,7 +1080,7 @@ class TestLseEdgeCases:
             pm.gintervals("1", 700, 800),  # no data
         ], ignore_index=True)
 
-        result = pm.gextract("vt_lse_alt", intervals=query_ints, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_alt", intervals=query_ints, iterator=query_ints, colnames=["value"])
 
         vals = result["value"].to_numpy(dtype=float)
         np.testing.assert_allclose(vals[0], 2.0, atol=1e-6)  # lse(2) = 2
@@ -1122,7 +1122,7 @@ class TestLseMultipleVtracks:
         pm.gvtrack_create("vt_lse_multi2", src=df2, func="lse")
 
         iter_int = pm.gintervals("1", 100, 300)
-        result = pm.gextract(["vt_lse_multi1", "vt_lse_multi2"], intervals=iter_int, iterator=-1)
+        result = pm.gextract(["vt_lse_multi1", "vt_lse_multi2"], intervals=iter_int, iterator=iter_int)
 
         np.testing.assert_allclose(result["vt_lse_multi1"].values[0], np.log(np.exp(1) + np.exp(2)), rtol=1e-5)
         np.testing.assert_allclose(result["vt_lse_multi2"].values[0], np.log(np.exp(3) + np.exp(4)), rtol=1e-5)
@@ -1144,7 +1144,7 @@ class TestLseMultipleVtracks:
         iter_int = pm.gintervals("1", 100, 300)
         result = pm.gextract(
             ["vt_lse_together", "vt_sum_together", "vt_avg_together", "vt_max_together"],
-            intervals=iter_int, iterator=-1,
+            intervals=iter_int, iterator=iter_int,
         )
 
         np.testing.assert_allclose(result["vt_lse_together"].values[0], np.log(np.exp(1) + np.exp(2)), rtol=1e-5)
@@ -1176,7 +1176,7 @@ class TestLseDenseMultiChrom:
             pm.gintervals("2", 0, 500),
         ], ignore_index=True)
 
-        result = pm.gextract("vt_lse_dense_mc", intervals, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_dense_mc", intervals, iterator=intervals, colnames=["value"])
 
         assert len(result) == 2
         # Verify per-chromosome against manual computation
@@ -1247,7 +1247,7 @@ class TestLseSlidingWindow:
             "end": [s + 200 for s in sliding_starts],
         })
 
-        result = pm.gextract("vt_lse_nan_slide", sliding_ints, iterator=-1, colnames=["value"])
+        result = pm.gextract("vt_lse_nan_slide", sliding_ints, iterator=sliding_ints, colnames=["value"])
 
         # Manually compute expected
         expected = []
@@ -1276,7 +1276,7 @@ class TestLseSlidingWindow:
             pm.gintervals("1", 0, 200),
             pm.gintervals("1", 500, 700),
         ], ignore_index=True)
-        pm.gextract("vt_lse_transition", disjoint, iterator=-1, colnames=["value"])
+        pm.gextract("vt_lse_transition", disjoint, iterator=disjoint, colnames=["value"])
 
         # Then use consecutive sliding intervals
         sliding = pd.concat([
@@ -1284,7 +1284,7 @@ class TestLseSlidingWindow:
             pm.gintervals("1", 20, 220),
             pm.gintervals("1", 40, 240),
         ], ignore_index=True)
-        res_sliding = pm.gextract("vt_lse_transition", sliding, iterator=-1, colnames=["value"])
+        res_sliding = pm.gextract("vt_lse_transition", sliding, iterator=sliding, colnames=["value"])
 
         # Verify each individually against manual computation
         for i in range(len(res_sliding)):

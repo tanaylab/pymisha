@@ -17,7 +17,9 @@
  * sessions list. pymisha's scan also lists a few that R misha's does not (a <name>.track
  * directory whose name has a dot, <name>.interv2d) and leaves out a few it does (a <name>.track
  * that is not a directory, a <name>.interv that is neither a file nor a directory); a database
- * where the two differ gets no stamps, and so a rescan at each open.
+ * where the two differ gets no stamps, and so a rescan at each open. So does a database with a
+ * directory under tracks/ on another file system than its root (tracks/ itself, or a directory
+ * of tracks, linked from elsewhere): the stamps are timed by the clock of the root's file system.
  */
 
 #ifndef PMDBCACHE_H_
@@ -46,6 +48,7 @@ struct ScanStamps {
     struct Dir {
         std::string rel;
         int64_t ino, size, mtime, ctime;
+        int64_t dev;   // the file system (not written in the stamps: only one is vouched for)
     };
     struct Link {
         std::string rel;
@@ -64,6 +67,10 @@ std::string serialize_names(const Names &names);
 // The first two elements of an R-serialized list of character vectors (XDR, format version 2 or
 // 3), as .db.cache holds them. False if the data is not one.
 bool parse_names(const std::string &data, Names &names);
+
+// For tests: shifts this host's clock, as the cache's lock reads it, by ns against the file
+// system's clock
+void set_test_clock_shift(int64_t ns);
 
 // Whether the cache of the database at root is marked dirty (R misha's .gdb.cache_is_dirty)
 bool is_dirty(const std::string &root);

@@ -20,6 +20,7 @@
 #define PMGENOMETRACK2D_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "GenomeTrack.h"
 #include "MmapFile.h"
 #include "QuadTreeReader.h"
+#include "StreamPercentiler.h"
 
 class TrackIndex2D;
 struct Track2DPairEntry;
@@ -72,15 +74,46 @@ public:
                                                 const quadtree::DiagonalBand *band) const;
 
     // Read the currently-open pair's bytes once, sequentially, into the page cache that backs
-    // the mapping. The mapping is MADV_RANDOM (one page per fault), so a sweep over most of a
-    // pair is many times faster on NFS after this.
-    void prefetch() const;
+    // the mapping. The queries read ahead a chunk of the tree at a time (quadtree::ChunkPages); a
+    // sweep over most of a pair is faster on NFS after this. With threads > 1 the pair is read as that
+    // many consecutive parts at once, which a network file system serves several times faster.
+    void prefetch(unsigned threads = 1) const;
 
     // Query objects intersecting (qx1, qy1, qx2, qy2) on the currently-open pair.
     // Returns an empty QueryObjects if no pair is open or num_objs == 0.
     quadtree::QueryObjects query_objects(int64_t qx1, int64_t qy1,
                                          int64_t qx2, int64_t qy2,
                                          const quadtree::DiagonalBand *band) const;
+
+    // The quantile of the values of the objects query_objects returns, each object once, NaN
+    // values skipped; NaN if none is left. Computed by sp, which is reset first: exact up to its
+    // sample size, beyond that estimated from a random sample, as the 1D quantile is.
+    float quantile(int64_t qx1, int64_t qy1, int64_t qx2, int64_t qy2,
+                   const quadtree::DiagonalBand *band, double percentile,
+                   StreamPercentiler<float> &sp) const;
+
+    // The currently-open pair's tree, valid until the next pair is opened, and the position of
+    // its root chunk, for a quadtree::ObjectWalk. A pair with objects must be open.
+    quadtree::FileView tree() const { return view(); }
+    int64_t root_chunk_fpos() const { return m_root_chunk_fpos; }
+
+    // The arena of the root node of the currently-open pair's tree: the
+    // rectangle the writer built it over. False if no pair with objects is open.
+    bool root_arena(quadtree::Rectangle &arena) const;
+
+    // Calls f(piece, val) for each object of the currently-open pair that meets band, a rectangle
+    // in the pieces the quadtree's leaves cut it into (quadtree::for_each_band_piece). Nothing if
+    // no pair is open.
+    void for_each_band_piece(const quadtree::DiagonalBand &band,
+                             const std::function<void(const quadtree::Rectangle &, float)> &f) const;
+
+    // Whether the track is COMPUTED (its statistics are not those of its stored objects).
+    bool is_computed() const { return m_is_computed; }
+
+    // Appends the points inside [qx1, qx2) x [qy1, qy2) of the currently-open pair of a POINTS
+    // track to out (quadtree::query_points). Nothing if no pair is open or num_objs == 0.
+    void query_points(int64_t qx1, int64_t qy1, int64_t qx2, int64_t qy2,
+                      std::vector<quadtree::PointHit> &out) const;
 
     // Track name (for diagnostics).
     const std::string &track_name() const { return m_track_name; }
@@ -101,6 +134,13 @@ private:
     MmapFile m_mmap;
     std::string m_cur_path;    // the file behind m_cur_buf
     size_t      m_cur_offset{0};   // m_cur_buf's offset in it
+
+    // The read-ahead of the chunks of the pair's tree, a state of the reads and not of the track
+    mutable quadtree::ChunkPages m_pages;
+
+    quadtree::FileView view() const {
+        return {reinterpret_cast<const char *>(m_cur_buf), m_cur_len, &m_pages};
+    }
 
     // Currently-open pair state.
     const uint8_t *m_cur_buf{nullptr};

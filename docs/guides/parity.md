@@ -12,6 +12,17 @@ Argument names follow R's with dots turned into underscores
 `intervals_set_out`). The exceptions are listed under
 [Arguments](#arguments).
 
+## Coverage
+
+R misha 5.24.0 exports 215 names. Without the re-exported pipe `%>%` and the
+environment `.misha` they are 213 functions, and pymisha has 208 of them under
+the same name with dots turned into underscores. The other five are
+`gtrack.convert` ([below](#partially-covered)), `gcluster.run`, `gwget`,
+`gdb.install_gff3_converter` and `gdb.install_gtf_converter`
+([below](#not-planned-r-specific-or-supplanted)). The count compares the
+`export()` lines of R's `NAMESPACE` with the names of the `pymisha` module; it
+says that a function exists, not that each of its arguments does.
+
 ## Argument shape: `gextract` does not take R's `...` call shape
 
 R misha's `gextract` is defined as `gextract(..., intervals = NULL, iterator =
@@ -43,8 +54,8 @@ The correct pymisha form passes multiple expressions as a **list**, with the
 scope given by keyword:
 
 ```python
-# RIGHT:
-pm.gextract(["dense_track", "sparse_track"], intervals=my_intervals)
+# RIGHT (tracks of different types need an explicit iterator):
+pm.gextract(["dense_track", "sparse_track"], intervals=my_intervals, iterator=100)
 ```
 
 `gextract_matrix` has the same fixed `expr` where R's `gextract.matrix` is
@@ -73,6 +84,11 @@ differences:
   `gdb_init` or `gsetroot`, where R keeps serving the cache until a rescan.
   A database root that cannot be written is scanned at each open, unless a
   session that could write it left valid stamps.
+- An error that names a track the session does not list but that is on disk
+  (created by another session or process, or copied in by hand, after the
+  names were listed) ends with the track's directory and the advice to call
+  `gdb_reload()`; R gives the bare error. Interval sets are looked for on
+  disk by name, where R looks them up in the cached list.
 - `gdb_reload()` always rescans and takes no `rescan` argument: nothing
   corresponds to R's `gdb.reload(rescan = FALSE)`. `gsetroot(rescan=True)`
   rescans whatever the cache shows. `gdb_mark_cache_dirty()` rescans at once
@@ -86,6 +102,16 @@ differences:
 - `gdb_init_examples(copy=True)` copies the example database into a new
   temporary directory; it has no `dir` argument and does not read
   `MISHA_EXAMPLES_DIR`.
+
+## Opening a database: leftovers of interrupted writes
+
+R misha's `gsetroot()` / `gdb.init()` removes from `<groot>/tracks` the
+`.trash.*` entries and the staging directories of track writers that are older
+than 24 hours, or whose process on this machine is gone, in any database it
+can write. PyMisha's `gdb_init` and `gsetroot` remove them only when the
+current user owns `tracks/`: opening another user's database, to read it,
+removes nothing in it. Neither package removes them at `gdir_cd`,
+`gdataset_load` or `gdb_reload`.
 
 ## Chromosome names: aliases of `chrom_aliases.tsv`
 
@@ -149,8 +175,8 @@ takes them by position; an R call that passes them by position raises
 `gsynth_sample` after `output`, `gsynth_random` (all of them),
 `gsynth_replace_kmer` and `gsynth_score` after their first two,
 `gsynth_save` and `gsynth_convert` (`compress`), `gdb_build_genome` after
-`name`, `gdb_install_intervals` after `source`, `gdb_install_gc_track`
-(`overwrite`), `gdb_convert_to_indexed` (`threads`),
+`name`, `gdb_install_intervals` after `source`, `gdb_install_gc_track` and
+`gdb_install_redb` (`overwrite`), `gdb_convert_to_indexed` (`threads`),
 `gintervals_import_bed`, `gintervals_import_gff` and `gintervals_import_vcf`
 after `file`, `gseq_extract` and `gseq_onehot` (`mask`), `gseq_pwm_edits`
 after `score_thresh`, and `gpileup` (`triangle`, `reduce`). So are the
@@ -169,9 +195,10 @@ after `score_thresh`, and `gpileup` (`triangle`, `reduce`). So are the
   5th and 6th arguments, R's 6th and 7th.
 - **Name patterns.** The patterns of `gtrack_ls`, `gintervals_ls`,
   `gvtrack_ls` and `gtrack_var_ls` are Python regular expressions searched in
-  the name, close to R's `perl = TRUE`. R's default dialect (POSIX extended,
-  with classes such as `[[:digit:]]`) is not read, and `perl=` is accepted but
-  changes nothing. `ignore_case`, `fixed` and `use_bytes` work as R's
+  the name, close to R's `perl = TRUE`. POSIX classes such as `[[:digit:]]`
+  stand for their ASCII characters. R's default dialect (POSIX
+  extended) is not read, and `perl=` is accepted but changes nothing.
+  `ignore_case`, `fixed` and `use_bytes` work as R's
   `ignore.case`, `fixed` and `useBytes`.
 - **`gtrack_ls` filters.** In attribute filters every underscore of the
   keyword becomes a dot (`created_by=` filters on `created.by`), so an
@@ -181,6 +208,9 @@ after `score_thresh`, and `gpileup` (`triangle`, `reduce`). So are the
   it. `gtrack_array_extract(intervals_set_out=)` with no interval holding
   values saves an empty set, as `gextract(intervals_set_out=)` does; R fails
   there and leaves no set.
+- **`gextract_matrix` of 2D intervals.** With 2D intervals of one size and
+  `iterator=(w, h)` (and `band=`) it returns one matrix of cells per interval;
+  R's `gextract.matrix` takes 1D intervals only.
 - **`gintervals_2d_union`** of two empty sets returns None, where R returns
   an empty data frame.
 - **`gintervals_to_mat` / `gintervals_from_mat`** use a DataFrame indexed by
@@ -243,12 +273,16 @@ where R reads `database/rmsk.txt.gz`; and chromosome aliases from
   SAM `gtrack.import_mappedseq`, 2D extraction and the array/virtual-track
   paths already run in C++.)
 
-- **R `gtrack.var` ASCII and native-binary serialize formats** (headers `A\n`
-  and `B\n`). PyMisha reads R's XDR binary format, uncompressed or compressed
-  as `saveRDS` compresses it (gzip, bzip2 or xz), via its native reader, and
-  raises on the others. Workaround: re-write with
-  `serialize(value, con, ascii = FALSE)` (or `saveRDS`) in R. The same reader
-  loads a `gsynth.model` saved with `saveRDS` (`gsynth_load`).
+- **Track variables across languages.** `gtrack_var_get` reads the variables
+  R misha writes (`serialize()`'s XDR binary format, uncompressed or
+  compressed as `saveRDS` compresses it: gzip, bzip2 or xz) with pymisha's own
+  reader, and raises on R's ASCII and native-binary formats (headers `A\n` and
+  `B\n`). Workaround: re-write with `gtrack.var.set` (or `saveRDS`) in R. The
+  other way, `gtrack_var_set` writes a DataFrame, a one-dimensional array of
+  float64, int32 or bool, and a list of strings in R's format; any other value
+  is a Python pickle, which R misha cannot read. The same reader loads the
+  interval sets R misha saves and a `gsynth.model` saved with `saveRDS`
+  (`gsynth_load`).
 
 ## Data-shape differences
 
@@ -263,6 +297,68 @@ where R reads `database/rmsk.txt.gz`; and chromosome aliases from
   when the virtual track is first evaluated, with its own message. This applies
   to every `pwm*` function. Unrecognised *parameter names* are rejected at
   creation time in both.
+
+## Track expressions
+
+A track expression is Python, checked before it is evaluated by every function
+that takes one (see
+[Track Expressions](../tutorials/manual.md#track-expressions)): it may call
+numpy's functions and `abs`, `min`, `max`, `round`, `float`, `int` and `bool`,
+and name the caller's variables, but not call a function of the caller's code
+or of another module, nor read an attribute of an object other than numpy. R
+misha evaluates any R code in an expression, user functions and `$` included.
+PyMisha refuses such an expression ("Unsafe expression", a `ValueError`).
+`pm.CONFIG["validate_expressions"] = False` evaluates any Python code instead,
+as R does. Leave it on (the default) for expressions from untrusted input, such
+as the parameters of a web tool.
+
+As in R: `^` is power, of doubles; `&` and `|` bind looser than comparisons; a
+comparison is missing (NaN, for R's `NA`) where a side of it is, `NA & FALSE` is
+false, `NA | TRUE` is true and any other `&`, `|` or `~` of a missing value is
+missing; `gscreen` keeps the iterator intervals where the expression is true, so
+neither `t > 0.1` nor `~(t > 0.1)` selects one where `t` is NaN; and a
+comparison counts as 1 or 0 in arithmetic.
+
+Python's, not R's:
+
+- R's `!x` is `~(x)`, with the parentheses (`~` binds tighter than a
+  comparison), `&&` is `&` and `||` is `|`; `%%` is `%` and `%/%` is `//`.
+- Functions are numpy's: `np.log2(x)`, `np.isnan(x)`. An R spelling (`log2(x)`,
+  `is.na(x)`, `TRUE`, `NA`, ...) is an error that names the Python one.
+  `ifelse`, `plogis`, `pmin` and `pmax` are taken by `gextract`, `gscreen`,
+  `gextract_torch` and `gextract_variants` only, with R's missing values.
+- `np.where(test, yes, no)` gives `no` where `test` is missing (`ifelse` gives
+  `NA`), and `np.any`, `np.all`, `np.select` and an index take a missing value
+  as false.
+- `and`, `or`, `not` and a chained comparison (`0 < k < 1`) are of single
+  numbers, and know no missing value.
+- `a ** b` of two integers (`START ** 3`) is an integer, which can overflow.
+
+## Values that differ from R misha 5.24
+
+- **The `d2` edge of a band.** The band `(d1, d2)` holds the points with
+  `d1 <= x - y < d2`. A 2D iterator interval is cut to the box of its part in
+  the band; R's box reaches one base past it on the `d2` side. The area is
+  counted in the band, so the values differ only where they come from the box
+  itself: of 2D virtual tracks with shifts, of distances, and of a computed
+  track's rectangle that this cuts. `gtrack_2d_gen_insu_track` does not
+  depend on it: its windows are whole squares.
+- **`neighbor.count`** counts a source interval exactly `params` bp away, as
+  `gintervals_neighbors` and `distance.edge` see it; R leaves it out.
+- **`gwilcox`** gives the coordinates of the chromosome for a scope that does
+  not start at 0; R counts them from the start of the scope interval.
+- **Quantiles** at an infinite value are that infinity; R interpolates to NaN.
+  A multitasked `gquantiles` is exact up to `CONFIG['max_data_size']` values;
+  R samples in a process that has more than its share of the limit.
+- **`gsynth_sample`** draws a base without a context (the first `k` of an
+  interval, or after an N) from the model's base composition; R draws it
+  uniformly.
+- **`pwm.edit_distance`** with `direction="below"` and `bidirect=True` searches
+  for substitutions over both readings of a window at once; R takes the larger
+  of the two readings' counts, which can be too few.
+- **`gtrack_create_pwm_energy`** turns the rows of the PSSM into probabilities
+  before it adds the prior, as the `pwm` virtual track does; R's
+  `gtrack.create_pwm_energy` adds it to the numbers of the file.
 
 ## Numerical reproducibility
 

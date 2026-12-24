@@ -79,8 +79,9 @@ def restore_db():
 
 @pytest.fixture
 def no_build(monkeypatch):
-    """_build_seq and the asset fetchers record their calls and raise if reached."""
-    from pymisha.genome import _build_seq, _ucsc
+    """_build_seq and the asset fetchers record their calls and raise if reached; the blacklist, which
+    is read before them, is not downloaded."""
+    from pymisha.genome import _build_seq, _http, _ucsc
 
     calls = []
 
@@ -94,6 +95,7 @@ def no_build(monkeypatch):
 
     monkeypatch.setattr(_build_seq, "_build_seq", build)
     monkeypatch.setattr(_ucsc, "_ucsc_fetch_assets", fetch)
+    monkeypatch.setattr(_http, "_open_url", lambda url, **k: b"chr1\t10\t20\n")
     return calls
 
 

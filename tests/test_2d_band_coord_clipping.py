@@ -95,10 +95,11 @@ class TestRawExtractBandClipsContactCoords:
         """Band ``(-2000, -100)`` (strictly below the diagonal) shrinks every
         on-diagonal square ``(s, e) x (s, e)`` whose corners have ``x-y == 0``.
 
-        ``shrink2intersected`` (``DiagonalBand`` def):
-          x1-y1=0 > d2=-100 -> y1 = x1 - d2 = x1 + 100
-          x2-y2=0 > d2=-100 -> x2 = y2 + d2 = y2 - 100
-        Output: ``(s, s+100, e-100, e)`` (axis1 shrinks at end1, axis2 at start2).
+        ``shrink2intersected`` (``DiagonalBand`` def), with d2 excluded from the band:
+          x1-y1=0 >= d2=-100 -> y1 = x1 - d2 + 1 = x1 + 101
+          x2-y2=0 >= d2=-100 -> x2 = y2 + d2 - 1 = y2 - 101
+        Output: ``(s, s+101, e-101, e)`` (axis1 shrinks at end1, axis2 at start2):
+        the furthest point of the square still in the band has x - y == -101.
         """
         iv = pm.gintervals_2d("1", 0, 500_000, "1", 0, 500_000)
         r = pm.gextract(diag_rects_track, iv, band=(-2000, -100))
@@ -107,8 +108,8 @@ class TestRawExtractBandClipsContactCoords:
         r_sorted = r.sort_values("start1").reset_index(drop=True)
         for i, (s, e) in enumerate([(10_000, 20_000), (30_000, 40_000), (50_000, 60_000)]):
             assert int(r_sorted.loc[i, "start1"]) == s
-            assert int(r_sorted.loc[i, "end1"]) == e - 100
-            assert int(r_sorted.loc[i, "start2"]) == s + 100
+            assert int(r_sorted.loc[i, "end1"]) == e - 101
+            assert int(r_sorted.loc[i, "start2"]) == s + 101
             assert int(r_sorted.loc[i, "end2"]) == e
 
     def test_positive_band_clips_diagonal_rects(self, diag_rects_track):
@@ -168,13 +169,14 @@ class TestScannerIntervalsBandShrinksScopeRect:
     each iterator rect shrunk to the band-intersected area (R parity)."""
 
     def test_scope_axis2_clamped_to_band(self, diag_rects_track):
-        """For a scope rect (s1, e1) x (0, BIG) and band=(-d, +d), R clamps
-        the emitted axis2 to ``[s1 - d, e1 + d]``.
+        """For a scope rect (s1, e1) x (0, BIG) and band=(-d, +d), the emitted axis2 is
+        clamped to the band-intersected area: ``[s1 - d + 1, e1 + d]``, since the band
+        excludes its d2 diagonal.
         """
         pm.gvtrack_clear()
         pm.gvtrack_create("v", diag_rects_track, "weighted.sum")
         # Scope axis1 is small; axis2 spans the full arena. With band=(-1024, 1024)
-        # R reports the emitted rect with axis2 clipped to start1-1024 .. end1+1024.
+        # the emitted rect has axis2 clipped to start1-1023 .. end1+1024.
         scope = pd.DataFrame({
             "chrom1": ["1"], "start1": [30_000], "end1": [40_000],
             "chrom2": ["1"], "start2": [0],      "end2":   [500_000],
@@ -184,7 +186,7 @@ class TestScannerIntervalsBandShrinksScopeRect:
         assert int(r["start1"].iloc[0]) == 30_000
         assert int(r["end1"].iloc[0]) == 40_000
         # axis2 must shrink to the band-intersected area.
-        assert int(r["start2"].iloc[0]) == 30_000 - 1024
+        assert int(r["start2"].iloc[0]) == 30_000 - 1023
         assert int(r["end2"].iloc[0]) == 40_000 + 1024
 
     def test_no_band_axis2_unchanged(self, diag_rects_track):

@@ -1,19 +1,19 @@
-// pm_parse_wig_or_bedgraph: streaming C++ parser for UCSC WIG and BedGraph.
-//
-// Plain-text only: gtrack_import unzips a .gz / .zip file first, as misha does.
+// The WIG / bedGraph and bigWig readers of gtrack_import (TrackImport.h).
 //
 // pm_is_bigwig / pm_parse_bigwig / pm_parse_bigbed: misha's native bigWig and bigBed reader (BigWig.cpp).
 
 #include "pymisha.h"
 #include "BigWig.h"
 #include "PMDb.h"
+#include "TrackImport.h"
 
-#include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // PMStubs.cpp
@@ -25,8 +25,23 @@ namespace {
 
 enum Mode { MODE_NONE, MODE_FIXED, MODE_VAR };
 
+// The text is not that of a WIG / bedGraph file
+struct NotWig {
+    std::string msg;
+};
+
+[[noreturn, gnu::format(printf, 1, 2)]] void not_wig(const char *fmt, ...)
+{
+    char buf[1000];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    throw NotWig{buf};
+}
+
 // Parse "k=v" tokens in a fixedStep/variableStep declaration line into the
-// requested keys. Unknown keys are ignored. Throws via verror on parse error.
+// requested keys. Unknown keys are ignored. Throws NotWig on parse error.
 struct StepDecl {
     std::string chrom;
     int64_t start = -1;
@@ -49,7 +64,7 @@ bool starts_with_ci(const char *s, const char *prefix)
 }
 
 void parse_kv_args(const char *line, size_t header_skip, StepDecl &decl,
-                   const char *kind, long lineno, const char *path)
+                   const char *kind, long long lineno, const char *path)
 {
     const char *p = line + header_skip;
     while (*p) {
@@ -74,7 +89,7 @@ void parse_kv_args(const char *line, size_t header_skip, StepDecl &decl,
         else if (key == "start") {
             char *endp = nullptr;
             long long n = strtoll(val.c_str(), &endp, 10);
-            if (*endp || n < 1) verror("Malformed %s line at %s:%ld - invalid start=%s",
+            if (*endp || n < 1) not_wig("Malformed %s line at %s:%lld - invalid start=%s",
                                          kind, path, lineno, val.c_str());
             decl.start = (int64_t)n;
             decl.has_start = true;
@@ -82,14 +97,14 @@ void parse_kv_args(const char *line, size_t header_skip, StepDecl &decl,
         else if (key == "step") {
             char *endp = nullptr;
             long long n = strtoll(val.c_str(), &endp, 10);
-            if (*endp) verror("Malformed %s line at %s:%ld - invalid step=%s",
+            if (*endp) not_wig("Malformed %s line at %s:%lld - invalid step=%s",
                                kind, path, lineno, val.c_str());
             decl.step = (int64_t)n;
         }
         else if (key == "span") {
             char *endp = nullptr;
             long long n = strtoll(val.c_str(), &endp, 10);
-            if (*endp) verror("Malformed %s line at %s:%ld - invalid span=%s",
+            if (*endp) not_wig("Malformed %s line at %s:%lld - invalid span=%s",
                                kind, path, lineno, val.c_str());
             decl.span = (int64_t)n;
         }
@@ -100,12 +115,12 @@ void parse_kv_args(const char *line, size_t header_skip, StepDecl &decl,
 // Strip leading whitespace and return true if line is blank or a comment / header.
 // A coordinate as R's Wig::str2coord reads it: an integer >= base, made 0-based.
 // (Parsing it as a double let "nan" through as INT64_MIN and "0.9" as 0.)
-int64_t wig_coord(const char *str, int64_t base, const char *what, const char *path, long lineno)
+int64_t wig_coord(const char *str, int64_t base, const char *what, const char *path, long long lineno)
 {
     char *endp = nullptr;
     long long c = strtoll(str, &endp, 10);
     if (endp == str || *endp || c < base)
-        verror("Cannot parse %s at %s:%ld - '%s'", what, path, lineno, str);
+        not_wig("Cannot parse %s at %s:%lld - '%s'", what, path, lineno, str);
     return (int64_t)c - base;
 }
 
@@ -150,225 +165,360 @@ size_t split_ws(char *buf, char *out_tokens[], size_t max_tokens)
     return n;
 }
 
+// The lines of a Python binary file object, read a block at a time
+class LineReader {
+public:
+    explicit LineReader(PyObject *stream) : m_stream(stream) {}
+
+    // The next line, NUL-terminated in place without its line end; nullptr past the last one
+    char *next()
+    {
+        while (1) {
+            char *start = m_buf.data() + m_pos;
+            char *nl = m_scan < m_end ? (char *)memchr(m_buf.data() + m_scan, '\n', m_end - m_scan) : nullptr;
+            char *line_end;
+
+            if (nl) {
+                m_pos = m_scan = nl + 1 - m_buf.data();
+                line_end = nl;
+            } else {
+                m_scan = m_end;
+                if (!m_eof) {
+                    fill();
+                    continue;
+                }
+                if (m_pos == m_end)
+                    return nullptr;
+                line_end = m_buf.data() + m_end;   // the last line of the file has no newline
+                m_pos = m_end;
+            }
+            while (line_end > start && (line_end[-1] == '\n' || line_end[-1] == '\r'))
+                --line_end;
+            *line_end = '\0';
+            return start;
+        }
+    }
+
+private:
+    static constexpr Py_ssize_t BLOCK_SIZE = 1 << 20;
+
+    PyObject         *m_stream;
+    std::vector<char> m_buf;
+    size_t            m_pos{0};    // the first byte not returned yet
+    size_t            m_scan{0};   // where the search for the next newline goes on
+    size_t            m_end{0};
+    bool              m_eof{false};
+
+    void fill()
+    {
+        check_interrupt();
+
+        PMPY block(PyObject_CallMethod(m_stream, "read", "n", BLOCK_SIZE), true);
+        char *data;
+        Py_ssize_t size;
+
+        if (!block || PyBytes_AsStringAndSize(block, &data, &size) < 0)
+            throw_py_error();
+
+        // the partial line goes to the front; one byte stays free for the NUL of the last line
+        size_t left = m_end - m_pos;
+        memmove(m_buf.data(), m_buf.data() + m_pos, left);
+        if (m_buf.size() < left + size + 1)
+            m_buf.resize(left + size + 1);
+        memcpy(m_buf.data() + left, data, size);
+        m_scan -= m_pos;
+        m_pos = 0;
+        m_end = left + size;
+        m_eof = !size;
+    }
+};
+
+// strtod(). A plain decimal number of at most 2^53 without its point, with at most 22 digits after it, is
+// read here: it is the quotient of two integers that a double holds exactly, so it is rounded once, as
+// strtod() rounds it.
+double parse_double(const char *str, char **endp)
+{
+    static const double POW10[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+    const char *p = str;
+    bool neg = *p == '-';
+    uint64_t mantissa = 0;
+    int num_digits = 0, num_decimals = 0;
+
+    if (*p == '-' || *p == '+')
+        ++p;
+    for (; *p >= '0' && *p <= '9'; ++p, ++num_digits)
+        mantissa = mantissa * 10 + (*p - '0');
+    if (*p == '.') {
+        for (++p; *p >= '0' && *p <= '9'; ++p, ++num_digits, ++num_decimals)
+            mantissa = mantissa * 10 + (*p - '0');
+    }
+    if (*p || !num_digits || num_digits > 19 || mantissa > (uint64_t)1 << 53)
+        return strtod(str, endp);
+    *endp = (char *)p;
+    double v = (double)mantissa / POW10[num_decimals];
+    return neg ? -v : v;
+}
+
+// Applies misha's rules to the records of a WIG / bedGraph file as they are read, and passes them on.
+//
+// A chromosome's records must be together: a block of a chromosome that resumes after another one, known
+// to the database or not, makes the file not a WIG file. An empty bedGraph record is an error. A record
+// that runs past the chromosome end is clipped to it, and one that starts at or past the end is dropped.
+// The records of a chromosome must be sorted and must not overlap.
+class WigChecker {
+public:
+    WigChecker(const char *name, const GenomeChromKey &chromkey, RecordSink &sink, ImportReport &report) :
+        m_name(name), m_chromkey(chromkey), m_sink(sink), m_report(report), m_seen(chromkey.get_num_chroms(), false) {}
+
+    // The chromosome of the next records. It counts as named by the file once it has one.
+    void set_chrom(const char *chrom)
+    {
+        if (m_chrom != chrom) {
+            m_chrom = chrom;
+            m_resolved = false;
+        }
+    }
+
+    // step: a record of a fixedStep / variableStep section
+    void add(int64_t start, int64_t end, double value, bool step, long long lineno)
+    {
+        if (!m_resolved)
+            resolve();
+        if (m_chromid < 0)
+            return;
+
+        if (!step && start >= end) {
+            if (m_empty.empty())
+                m_empty = format("WIG file %s: invalid record %s:%lld-%lld (chromosome size %lld)", m_name,
+                                 m_chromkey.id2chrom(m_chromid).c_str(), (long long)start, (long long)end, (long long)m_chromsize);
+            return;
+        }
+        if (end > m_chromsize) {
+            if (m_report.first_clipped.empty())
+                m_report.first_clipped = format("line %lld: (%s, %lld, %lld), chromosome size %lld", lineno,
+                                                m_chromkey.id2chrom(m_chromid).c_str(), (long long)start, (long long)end,
+                                                (long long)m_chromsize);
+            if (start >= m_chromsize) {
+                ++m_report.num_dropped;
+                return;
+            }
+            ++m_report.num_clipped;
+            end = m_chromsize;
+        }
+        if (start < m_last_end && m_report.error.empty())
+            m_report.error = format("WIG file %s: records of %s are overlapping or unsorted at %lld", m_name,
+                                    m_chromkey.id2chrom(m_chromid).c_str(), (long long)start);
+        m_last_end = end;
+        // a span or a step below 1
+        if ((start < 0 || start >= end) && m_report.bad_chromid < 0) {
+            m_report.bad_chromid = m_chromid;
+            m_report.bad_start = start;
+            m_report.bad_end = end;
+        }
+        if (m_empty.empty() && !m_report.failed())
+            m_sink.add(m_chromid, start, end, (float)value);
+    }
+
+    // After the last record
+    void finish()
+    {
+        if (!m_empty.empty())   // reported before records that overlap
+            m_report.error = m_empty;
+    }
+
+private:
+    const char           *m_name;
+    const GenomeChromKey &m_chromkey;
+    RecordSink           &m_sink;
+    ImportReport         &m_report;
+    std::vector<bool>     m_seen;           // database chromosomes the file named
+    std::unordered_map<std::string, int> m_known;   // their names in the file
+    std::string           m_chrom;
+    bool                  m_resolved{false};
+    int                   m_chromid{-1};    // of m_chrom, -1 for one the database does not have
+    int64_t               m_chromsize{0};
+    int64_t               m_last_end{0};    // of the previous record of the chromosome
+    std::string           m_empty;          // the error of the first empty bedGraph record
+
+    [[gnu::format(printf, 1, 2)]] static std::string format(const char *fmt, ...)
+    {
+        char buf[10000];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        return buf;
+    }
+
+    void resolve()
+    {
+        int chromid = -1;
+        std::unordered_map<std::string, int>::const_iterator iknown = m_known.find(m_chrom);
+
+        if (iknown != m_known.end())
+            chromid = iknown->second;
+        else {
+            PMPY py_name(import_chrom_name(m_chrom), true);
+            const char *str = py_name ? PyUnicode_AsUTF8(py_name) : nullptr;
+            if (!str)
+                throw_py_error();
+            chromid = m_chromkey.find_chromid(str);
+            // the names the database has are few; a file with the wrong first column can hold any
+            // number of others
+            if (chromid < 0)
+                m_report.unknown.record(str);
+            else
+                m_known[m_chrom] = chromid;
+        }
+        m_resolved = true;
+        if (chromid == m_chromid)
+            return;
+        m_chromid = chromid;
+        if (chromid < 0)
+            return;
+        if (m_seen[chromid])
+            not_wig("Invalid format of WIG file %s: file is not sorted by chromosomes", m_name);
+        m_seen[chromid] = true;
+        ++m_report.num_matched;
+        m_chromsize = m_chromkey.get_chrom_size(chromid);
+        m_last_end = INT64_MIN;
+    }
+};
+
 } // namespace
 
-/*
- * pm_parse_wig_or_bedgraph(path) -> dict
- *
- * path:  str - filesystem path to a plain-text WIG or BedGraph file.
- *
- * Returns: dict with keys
- *   - "chrom": numpy object array of chrom strings
- *   - "start": numpy int64 array (0-based, inclusive)
- *   - "end":   numpy int64 array (exclusive)
- *   - "value": numpy float64 array
- *   - "step":  numpy bool array, true for a fixedStep / variableStep record, false
- *              for bedGraph
- *   - "line":  numpy int64 array, the line of the record (1-based)
- *
- * A file with no records gives empty arrays. Raises pymisha.error on malformed input.
- */
-extern PyObject *s_pm_err;
-
-PyObject *pm_parse_wig_or_bedgraph(PyObject *self, PyObject *args)
+[[noreturn]] void throw_py_error()
 {
-    const char *path;
-    if (!PyArg_ParseTuple(args, "s", &path)) {
-        return nullptr;
-    }
+    PyMisha::keep_py_error();
+    TGLError("Python error");
+}
 
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
-        PyErr_Format(PyExc_OSError, "Cannot open %s: %s", path, strerror(errno));
-        return nullptr;
-    }
-
-    try {
-
-    std::vector<std::string> chrom;
-    std::vector<int64_t> start;
-    std::vector<int64_t> end;
-    std::vector<double> value;
-    std::vector<char> step;
-    std::vector<int64_t> lines;
-
-    // Reserve modestly; we'll grow as needed. Most real files are 10^5-10^7 rows.
-    chrom.reserve(1u << 12);
-    start.reserve(1u << 12);
-    end.reserve(1u << 12);
-    value.reserve(1u << 12);
-    step.reserve(1u << 12);
-    lines.reserve(1u << 12);
-
+static void parse_wig(PyObject *stream, const char *path, WigChecker &records)
+{
+    LineReader reader(stream);
     Mode mode = MODE_NONE;
-    std::string cur_chrom;
     int64_t cur_step = 1;
     int64_t cur_span = 1;
     int64_t cur_pos0 = 0;
+    long long lineno = 0;
 
-    char *line = nullptr;
-    size_t cap = 0;
-    ssize_t nread = 0;
-    long lineno = 0;
+    while (char *line = reader.next()) {
+        char *endp = nullptr;
+        ++lineno;
 
-    try {
-        while ((nread = getline(&line, &cap, fp)) != -1) {
-            ++lineno;
-            // strip trailing \r\n
-            while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-                line[--nread] = '\0';
-            }
-            if (nread == 0) continue;
-            if (is_skip_line(line)) continue;
-
-            // skip leading whitespace before keyword check
-            char *l = line;
-            while (*l && isspace((unsigned char)*l)) ++l;
-
-            if (starts_with_ci(l, "fixedstep")) {
-                StepDecl decl;
-                parse_kv_args(l, 9, decl, "fixedStep", lineno, path);
-                if (!decl.has_chrom || !decl.has_start) {
-                    verror("Malformed fixedStep line at %s:%ld - missing chrom or start", path, lineno);
-                }
-                mode = MODE_FIXED;
-                cur_chrom = decl.chrom;
-                cur_step = decl.step;
-                cur_span = decl.span;
-                cur_pos0 = decl.start - 1; // WIG uses 1-based starts
-                continue;
-            }
-            if (starts_with_ci(l, "variablestep")) {
-                StepDecl decl;
-                parse_kv_args(l, 12, decl, "variableStep", lineno, path);
-                if (!decl.has_chrom) {
-                    verror("Malformed variableStep line at %s:%ld - missing chrom", path, lineno);
-                }
-                mode = MODE_VAR;
-                cur_chrom = decl.chrom;
-                cur_span = decl.span;
-                continue;
-            }
-
-            // Data line. Split.
-            char *toks[16];
-            size_t ntok = split_ws(l, toks, 16);
-            if (ntok == 0) continue;
-
-            if (ntok >= 4) {
-                // BedGraph: chrom start end value. As in misha, a bedGraph line is one whatever
-                // section it follows, and it ends that section.
-                char *endp = nullptr;
-                int64_t s_i = wig_coord(toks[1], 0, "BedGraph start", path, lineno);
-                int64_t e_i = wig_coord(toks[2], 0, "BedGraph end", path, lineno);
-                double v = strtod(toks[3], &endp);
-                if (*endp) verror("Cannot parse BedGraph value at %s:%ld - '%s'", path, lineno, toks[3]);
-                chrom.push_back(std::string(toks[0]));
-                start.push_back(s_i);
-                end.push_back(e_i);
-                value.push_back(v);
-                step.push_back(0);
-                lines.push_back(lineno);
-                mode = MODE_NONE;
-                continue;
-            }
-            if (ntok == 1 && mode != MODE_FIXED)
-                verror("Invalid format of WIG file %s, line %ld: value is not preceded by fixedStep header", path, lineno);
-            if (ntok == 2 && mode != MODE_VAR)
-                verror("Invalid format of WIG file %s, line %ld: value is not preceded by variableStep header", path, lineno);
-            if (mode == MODE_FIXED && ntok == 1) {
-                char *endp = nullptr;
-                double v = strtod(toks[0], &endp);
-                if (*endp) verror("Cannot parse WIG value at %s:%ld - '%s'", path, lineno, toks[0]);
-                chrom.push_back(cur_chrom);
-                start.push_back(cur_pos0);
-                end.push_back(add_capped(cur_pos0, cur_span));
-                value.push_back(v);
-                step.push_back(1);
-                lines.push_back(lineno);
+        // A number alone on a line of a fixedStep section: all the lines but a few of a per-base file
+        if (mode == MODE_FIXED && ((*line >= '0' && *line <= '9') || *line == '-' || *line == '.')) {
+            double v = parse_double(line, &endp);
+            if (!*endp) {
+                records.add(cur_pos0, add_capped(cur_pos0, cur_span), v, true, lineno);
                 cur_pos0 = add_capped(cur_pos0, cur_step);
                 continue;
             }
-            if (mode == MODE_VAR && ntok >= 2) {
-                char *endp = nullptr;
-                int64_t pos0 = wig_coord(toks[0], 1, "variableStep position", path, lineno); // WIG 1-based
-                double v = strtod(toks[1], &endp);
-                if (*endp) verror("Cannot parse variableStep value at %s:%ld - '%s'", path, lineno, toks[1]);
-                chrom.push_back(cur_chrom);
-                start.push_back(pos0);
-                end.push_back(add_capped(pos0, cur_span));
-                value.push_back(v);
-                step.push_back(1);
-                lines.push_back(lineno);
-                continue;
+        }
+
+        if (is_skip_line(line))
+            continue;
+
+        // skip leading whitespace before keyword check
+        char *l = line;
+        while (*l && isspace((unsigned char)*l)) ++l;
+
+        if (starts_with_ci(l, "fixedstep")) {
+            StepDecl decl;
+            parse_kv_args(l, 9, decl, "fixedStep", lineno, path);
+            if (!decl.has_chrom || !decl.has_start)
+                not_wig("Malformed fixedStep line at %s:%lld - missing chrom or start", path, lineno);
+            mode = MODE_FIXED;
+            records.set_chrom(decl.chrom.c_str());
+            cur_step = decl.step;
+            cur_span = decl.span;
+            cur_pos0 = decl.start - 1; // WIG uses 1-based starts
+            continue;
+        }
+        if (starts_with_ci(l, "variablestep")) {
+            StepDecl decl;
+            parse_kv_args(l, 12, decl, "variableStep", lineno, path);
+            if (!decl.has_chrom)
+                not_wig("Malformed variableStep line at %s:%lld - missing chrom", path, lineno);
+            mode = MODE_VAR;
+            records.set_chrom(decl.chrom.c_str());
+            cur_span = decl.span;
+            continue;
+        }
+
+        // Data line. Split.
+        char *toks[16];
+        size_t ntok = split_ws(l, toks, 16);
+
+        if (ntok >= 4) {
+            // BedGraph: chrom start end value. As in misha, a bedGraph line is one whatever
+            // section it follows, and it ends that section.
+            int64_t s_i = wig_coord(toks[1], 0, "BedGraph start", path, lineno);
+            int64_t e_i = wig_coord(toks[2], 0, "BedGraph end", path, lineno);
+            double v = parse_double(toks[3], &endp);
+            if (*endp) not_wig("Cannot parse BedGraph value at %s:%lld - '%s'", path, lineno, toks[3]);
+            records.set_chrom(toks[0]);
+            records.add(s_i, e_i, v, false, lineno);
+            mode = MODE_NONE;
+            continue;
+        }
+        if (ntok == 1 && mode != MODE_FIXED)
+            not_wig("Invalid format of WIG file %s, line %lld: value is not preceded by fixedStep header", path, lineno);
+        if (ntok == 2 && mode != MODE_VAR)
+            not_wig("Invalid format of WIG file %s, line %lld: value is not preceded by variableStep header", path, lineno);
+        if (mode == MODE_FIXED && ntok == 1) {
+            double v = strtod(toks[0], &endp);
+            if (*endp) not_wig("Cannot parse WIG value at %s:%lld - '%s'", path, lineno, toks[0]);
+            records.add(cur_pos0, add_capped(cur_pos0, cur_span), v, true, lineno);
+            cur_pos0 = add_capped(cur_pos0, cur_step);
+            continue;
+        }
+        if (mode == MODE_VAR && ntok >= 2) {
+            int64_t pos0 = wig_coord(toks[0], 1, "variableStep position", path, lineno); // WIG 1-based
+            double v = parse_double(toks[1], &endp);
+            if (*endp) not_wig("Cannot parse variableStep value at %s:%lld - '%s'", path, lineno, toks[1]);
+            records.add(pos0, add_capped(pos0, cur_span), v, true, lineno);
+            continue;
+        }
+        not_wig("Cannot parse WIG/BedGraph line at %s:%lld - '%s'", path, lineno, l);
+    }
+}
+
+void read_wig(PyObject *stream, const char *name, const GenomeChromKey &chromkey, RecordSink &sink, ImportReport &report)
+{
+    WigChecker records(name, chromkey, sink, report);
+
+    try {
+        parse_wig(stream, name, records);
+        records.finish();
+    } catch (const NotWig &e) {
+        report.not_wig = e.msg;
+    }
+}
+
+void read_bigwig(const char *path, const GenomeChromKey &chromkey, RecordSink &sink, ImportReport &report)
+{
+    BigWig bigwig;
+    GIntervals data;
+
+    bigwig.init(chromkey, path);
+    report.unknown = bigwig.get_unknown_chroms();
+    report.num_matched = bigwig.get_num_matched_chroms();
+    for (int chromid = 0; chromid < (int)chromkey.get_num_chroms(); ++chromid) {
+        // one data block at a time
+        for (uint64_t iblock = 0; bigwig.get_data(chromid, iblock, data); ++iblock) {
+            for (GIntervals::const_iterator irec = data.begin(); irec != data.end(); ++irec) {
+                float v;
+                memcpy(&v, &irec->udata, sizeof(v));
+                sink.add(chromid, irec->start, irec->end, v);
             }
-            verror("Cannot parse WIG/BedGraph line at %s:%ld - '%s'", path, lineno, l);
+            check_interrupt();
         }
-        if (ferror(fp)) {
-            verror("Error reading %s: %s", path, strerror(errno));
-        }
-    } catch (...) {
-        free(line);
-        fclose(fp);
-        throw;
     }
-    free(line);
-    fclose(fp);
-
-    npy_intp n = (npy_intp)chrom.size();
-
-    PMPY py_chrom(PyArray_SimpleNew(1, &n, NPY_OBJECT), true);
-    PMPY py_start(PyArray_SimpleNew(1, &n, NPY_INT64), true);
-    PMPY py_end(PyArray_SimpleNew(1, &n, NPY_INT64), true);
-    PMPY py_value(PyArray_SimpleNew(1, &n, NPY_DOUBLE), true);
-    PMPY py_step(PyArray_SimpleNew(1, &n, NPY_BOOL), true);
-    PMPY py_line(PyArray_SimpleNew(1, &n, NPY_INT64), true);
-
-    if (!py_chrom || !py_start || !py_end || !py_value || !py_step || !py_line) {
-        return nullptr;
-    }
-
-    PyObject **chrom_data = (PyObject **)PyArray_DATA((PyArrayObject *)*py_chrom);
-    int64_t *start_data = (int64_t *)PyArray_DATA((PyArrayObject *)*py_start);
-    int64_t *end_data = (int64_t *)PyArray_DATA((PyArrayObject *)*py_end);
-    double *value_data = (double *)PyArray_DATA((PyArrayObject *)*py_value);
-    npy_bool *step_data = (npy_bool *)PyArray_DATA((PyArrayObject *)*py_step);
-    int64_t *line_data = (int64_t *)PyArray_DATA((PyArrayObject *)*py_line);
-
-    for (npy_intp i = 0; i < n; ++i) {
-        PyObject *s = import_chrom_name(chrom[i]);
-        if (!s) return nullptr;
-        chrom_data[i] = s;
-        start_data[i] = start[i];
-        end_data[i] = end[i];
-        value_data[i] = value[i];
-        step_data[i] = step[i];
-        line_data[i] = lines[i];
-    }
-
-    PMPY result(PyDict_New(), true);
-    if (!result) return nullptr;
-    PyDict_SetItemString(result, "chrom", py_chrom);
-    PyDict_SetItemString(result, "start", py_start);
-    PyDict_SetItemString(result, "end", py_end);
-    PyDict_SetItemString(result, "value", py_value);
-    PyDict_SetItemString(result, "step", py_step);
-    PyDict_SetItemString(result, "line", py_line);
-
-    return_py(result);
-
-    } catch (TGLException &e) {
-        // pymisha.error, as the docstring above promises. This catch was dead until
-        // verror() was made non-returning: a malformed file used to parse past the
-        // bad line and return a dict with a Python error already set.
-        PyMisha::set_error(e.msg());
-        return_err();
-    } catch (const std::bad_alloc &) {
-        PyErr_SetString(PyExc_MemoryError, "Out of memory");
-        return_err();
-    }
-
-    return_none();
+    report.num_clipped = bigwig.get_num_clipped();
+    report.num_dropped = bigwig.get_num_dropped();
+    report.first_clipped = bigwig.get_first_clipped();
 }
 
 // pm_is_bigwig(path) -> bool: misha's test, the bigWig magic number or a .bw / .bigWig name.
@@ -422,6 +572,34 @@ static PyObject *chrom_array(const GIntervals &intervals, const GenomeChromKey &
     return py_chrom;
 }
 
+bool report_to_dict(PyObject *result, const ImportReport &report)
+{
+    const UnknownChroms &unknown = report.unknown;
+    PMPY py_unknown(string_list(unknown.names()), true);
+    PMPY py_primary(string_list(unknown.primary_names()), true);
+    PMPY py_num_unknown(PyLong_FromUnsignedLongLong(unknown.num()), true);
+    PMPY py_truncated(PyBool_FromLong(unknown.truncated()), true);
+    PMPY py_num_primary(PyLong_FromUnsignedLongLong(unknown.num_primary()), true);
+    PMPY py_num_matched(PyLong_FromUnsignedLongLong(report.num_matched), true);
+    PMPY py_num_clipped(PyLong_FromUnsignedLongLong(report.num_clipped), true);
+    PMPY py_num_dropped(PyLong_FromUnsignedLongLong(report.num_dropped), true);
+    PMPY py_first_clipped(PyUnicode_DecodeUTF8(report.first_clipped.data(), report.first_clipped.size(), "replace"), true);
+    if (!py_unknown || !py_primary || !py_num_unknown || !py_truncated || !py_num_primary || !py_num_matched || !py_num_clipped ||
+        !py_num_dropped || !py_first_clipped)
+        return false;
+
+    PyDict_SetItemString(result, "unknown", py_unknown);
+    PyDict_SetItemString(result, "num_unknown", py_num_unknown);
+    PyDict_SetItemString(result, "truncated", py_truncated);
+    PyDict_SetItemString(result, "unknown_primary", py_primary);
+    PyDict_SetItemString(result, "num_primary", py_num_primary);
+    PyDict_SetItemString(result, "num_matched", py_num_matched);
+    PyDict_SetItemString(result, "num_clipped", py_num_clipped);
+    PyDict_SetItemString(result, "num_dropped", py_num_dropped);
+    PyDict_SetItemString(result, "first_clipped", py_first_clipped);
+    return true;
+}
+
 // Fills result with chrom, start and end of intervals and the reports of the reader (see
 // pm_parse_bigwig). false on error.
 static bool fill_result(PyObject *result, const GIntervals &intervals, const BigWig &reader, const GenomeChromKey &chromkey)
@@ -437,34 +615,17 @@ static bool fill_result(PyObject *result, const GIntervals &intervals, const Big
         ((int64_t *)PyArray_DATA((PyArrayObject *)*py_end))[i] = intervals[i].end;
     }
 
-    const UnknownChroms &unknown = reader.get_unknown_chroms();
-    PMPY py_unknown(string_list(unknown.names()), true);
-    PMPY py_primary(string_list(unknown.primary_names()), true);
-    PMPY py_num_unknown(PyLong_FromUnsignedLongLong(unknown.num()), true);
-    PMPY py_truncated(PyBool_FromLong(unknown.truncated()), true);
-    PMPY py_num_primary(PyLong_FromUnsignedLongLong(unknown.num_primary()), true);
-    PMPY py_num_matched(PyLong_FromUnsignedLongLong(reader.get_num_matched_chroms()), true);
-    PMPY py_num_clipped(PyLong_FromUnsignedLongLong(reader.get_num_clipped()), true);
-    PMPY py_num_dropped(PyLong_FromUnsignedLongLong(reader.get_num_dropped()), true);
-    const string &first_clipped = reader.get_first_clipped();
-    PMPY py_first_clipped(PyUnicode_DecodeUTF8(first_clipped.data(), first_clipped.size(), "replace"), true);
-    if (!py_unknown || !py_primary || !py_num_unknown || !py_truncated || !py_num_primary || !py_num_matched || !py_num_clipped ||
-        !py_num_dropped || !py_first_clipped)
-        return false;
-
     PyDict_SetItemString(result, "chrom", py_chrom);
     PyDict_SetItemString(result, "start", py_start);
     PyDict_SetItemString(result, "end", py_end);
-    PyDict_SetItemString(result, "unknown", py_unknown);
-    PyDict_SetItemString(result, "num_unknown", py_num_unknown);
-    PyDict_SetItemString(result, "truncated", py_truncated);
-    PyDict_SetItemString(result, "unknown_primary", py_primary);
-    PyDict_SetItemString(result, "num_primary", py_num_primary);
-    PyDict_SetItemString(result, "num_matched", py_num_matched);
-    PyDict_SetItemString(result, "num_clipped", py_num_clipped);
-    PyDict_SetItemString(result, "num_dropped", py_num_dropped);
-    PyDict_SetItemString(result, "first_clipped", py_first_clipped);
-    return true;
+
+    ImportReport report;
+    report.unknown = reader.get_unknown_chroms();
+    report.num_matched = reader.get_num_matched_chroms();
+    report.num_clipped = reader.get_num_clipped();
+    report.num_dropped = reader.get_num_dropped();
+    report.first_clipped = reader.get_first_clipped();
+    return report_to_dict(result, report);
 }
 
 /*

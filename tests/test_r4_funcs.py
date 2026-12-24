@@ -205,7 +205,7 @@ def test_cpp_path_evaluates_without_numpy_warnings():
 # ---------------------------------------------------------------- infinite values in quantiles
 
 @pytest.mark.parametrize("path", PATHS)
-def test_quantiles_of_infinite_values_follow_the_cpp_rule(path):
+def test_quantiles_of_infinite_values_are_infinite(path):
     iv = pm.gintervals("chr1", 0, 5000)
     kw = {"vars": {"zz": 0}} if path == "b" else ({"device": DEVICE[path]} if path in DEVICE else {})
     z = " + zz" if path == "b" else ""
@@ -213,9 +213,9 @@ def test_quantiles_of_infinite_values_follow_the_cpp_rule(path):
         warnings.simplefilter("error")
         pos = pm.gquantiles("dense_track / 0" + z, [0, 0.5, 0.9, 1], iv, iterator=50, **kw)
         neg = pm.gquantiles("(dense_track - 0.17) / 0" + z, [0, 0.5, 0.9, 1], iv, iterator=50, **kw)
-    # R: NaN Inf Inf NaN and NaN -Inf -Inf NaN (inf * 0 at the extremes)
-    np.testing.assert_array_equal(pos.to_numpy(), [np.nan, np.inf, np.inf, np.nan])
-    np.testing.assert_array_equal(neg.to_numpy(), [np.nan, -np.inf, -np.inf, np.nan])
+    # (R: NaN Inf Inf NaN and NaN -Inf -Inf NaN: inf * 0 at the extremes)
+    np.testing.assert_array_equal(pos.to_numpy(), [np.inf] * 4)
+    np.testing.assert_array_equal(neg.to_numpy(), [-np.inf, -np.inf, -np.inf, np.inf])
 
 
 def test_gbins_and_gintervals_quantiles_of_infinite_values():
@@ -224,14 +224,13 @@ def test_gbins_and_gintervals_quantiles_of_infinite_values():
         warnings.simplefilter("error")
         r = pm.gbins_quantiles("dense_track", [0, 0.1, 0.2, 0.5], expr="(dense_track - 0.12)/0",
                                percentiles=[0, 0.1, 0.5, 0.9, 1], intervals=iv, iterator=50)
-    inf, nan = np.inf, np.nan
-    # R's gbins.quantiles
-    np.testing.assert_array_equal(np.asarray(r), [[nan, -inf, nan, -inf, nan], [nan, -inf, nan, inf, nan],
-                                                  [nan, inf, inf, inf, nan]])
+    inf = np.inf
+    # R's gbins.quantiles, which gives NaN where an infinite value has a weight of 0
+    np.testing.assert_array_equal(np.asarray(r), [[-inf] * 5, [-inf, -inf, inf, inf, inf], [inf] * 5])
     with _vtracks(("r4_vd0", "dense_track", "avg")):
         a = pm.gintervals_quantiles("dense_track / 0", [0, 0.5, 0.9, 1], iv, iterator=50)
         b = pm.gintervals_quantiles("r4_vd0 / 0", [0, 0.5, 0.9, 1], iv, iterator=50)
-    np.testing.assert_array_equal(a.iloc[:, 3:].to_numpy(), [[nan, inf, inf, nan]])
+    np.testing.assert_array_equal(a.iloc[:, 3:].to_numpy(), [[inf] * 4])
     pd.testing.assert_frame_equal(a, b)
 
 

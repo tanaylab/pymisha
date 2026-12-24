@@ -670,7 +670,7 @@ class TestChunksDoNotChangeResults:
 
         if prior == "explicit":
             prior = np.random.RandomState(1).rand(16, 4) * np.array([1, 1, 0, 1])
-            prior[3] = 0  # a row of zeros: uniform
+            prior[3] = [0, 0, 0, 2]
         model = pm.gsynth_train(DIM_D, DIM_G, intervals=many_intervals, iterator=100, k=2, prior=prior,
                                 pseudocount=pseudocount, max_chunk_size=20000, num_cores=3)
         iv = _canonic_keep_touching(many_intervals)

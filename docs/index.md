@@ -38,12 +38,12 @@ The plugin's `using-pymisha` skill has the agent read the guides that match your
 
 ## Features
 
-- **1D and 2D track support** — Dense, sparse, and 2D (rectangle/point) tracks with full CRUD
-- **C++ streaming backends** — Extraction, summary, quantiles, distribution, lookup, and more
-- **Virtual tracks** — Computed-on-the-fly views with 30+ aggregation functions
-- **Interval operations** — Union, intersection, difference, neighbors, liftover, and more
-- **Sequence analysis** — K-mer counting, PWM/PSSM scoring, Markov-chain synthesis
-- **R misha compatibility** — Reads and writes the same on-disk formats (123/145 R exports covered)
+- **1D and 2D track support** - Dense, sparse, array, and 2D (rectangle/point) tracks with full CRUD
+- **C++ streaming backends** - Extraction, summary, quantiles, distribution, lookup, and more
+- **Virtual tracks** - Computed-on-the-fly views with 30+ aggregation functions
+- **Interval operations** - Union, intersection, difference, neighbors, liftover, and more
+- **Sequence analysis** - K-mer counting, PWM/PSSM scoring, Markov-chain synthesis
+- **R misha compatibility** - Reads and writes the same on-disk formats (208 of the 213 functions R misha 5.24 exports, [counted by name](guides/parity.md#coverage))
 
 ## Quick Start
 
@@ -75,12 +75,18 @@ out = pm.gextract("track1", intervals, iterator=100)
 pip install pymisha
 ```
 
-Pre-built wheels available for Linux (x86_64) and macOS (x86_64, arm64), Python 3.10--3.12.
+Pre-built wheels available for Linux (x86_64) and macOS (x86_64, arm64), Python 3.10--3.14.
 
 Reading and writing figwig (`.fw`) multi-track files (`gtrack_import_figwig`, `gtrack_export_figwig`) needs the optional [figwig](https://github.com/jmschrei/figwig) package:
 
 ```bash
 pip install "pymisha[figwig]"
+```
+
+Writing cooler files (`.cool`, `.mcool`) of 2D contact tracks (`gtrack_2d_export_cool`) and importing them (`gtrack_2d_import_cool`) needs the optional [h5py](https://www.h5py.org) package:
+
+```bash
+pip install "pymisha[cool]"
 ```
 
 ## Using pymisha with an LLM agent

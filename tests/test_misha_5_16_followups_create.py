@@ -231,7 +231,8 @@ def test_create_over_an_iterator_of_no_intervals_creates_an_empty_sparse_track(m
         info = pm.gtrack_info(track)
         assert (info["type"], info["format"]) == ("sparse", fmt), track
         assert pm.gextract(track, pm.gintervals_all()) is None
-        files = {p.name: p.stat().st_size for p in (db / "tracks" / f"{track}.track").iterdir()}
+        files = {p.name: p.stat().st_size for p in (db / "tracks" / f"{track}.track").iterdir()
+                 if p.name != ".attributes.lock"}
         if fmt == "indexed":
             assert (files["track.dat"], files["track.idx"]) == (16, 132)
         else:
@@ -357,7 +358,8 @@ def test_created_tracks_keep_only_the_indexed_files_on_an_indexed_database(array
     pm.gtrack_create("c_10", "", "dn * 2", iterator=10)
     pm.gtrack_smooth("c_sm", "", "dn", 30)
     for track in ["c_sp", "c_10", "c_sm"]:
-        assert sorted(os.listdir(db / "tracks" / f"{track}.track")) == [".attributes", "track.dat", "track.idx"]
+        files = set(os.listdir(db / "tracks" / f"{track}.track")) - {".attributes.lock"}
+        assert files == {".attributes", "track.dat", "track.idx"}
     assert pm.gextract("c_sp", pm.gintervals_all())["c_sp"].tolist() == [2]
     assert pm.gextract("c_10", pm.gintervals("chr1", 0, 20))["c_10"].tolist() == [2, 2]
     # a modified track reads back the new values, whatever reads it
