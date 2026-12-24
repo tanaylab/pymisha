@@ -201,8 +201,11 @@ def test_rejects_invalid_input():
         pm.gextract_matrix("dense_track", intervs, colnames=["a", "b"])
     with pytest.raises(ValueError, match="empty"):
         pm.gextract_matrix("dense_track", intervs.iloc[:0])
-    with pytest.raises(ValueError, match="1D"):
+    # 2D intervals take a cell size (test_gextract_matrix_2d.py)
+    with pytest.raises(ValueError, match="pair of positive integers"):
         pm.gextract_matrix("dense_track", pm.gintervals_2d("1", 0, 100, "1", 0, 100))
+    with pytest.raises(ValueError, match="1D or 2D intervals"):
+        pm.gextract_matrix("dense_track", pd.DataFrame({"chrom": ["1"], "begin": [0], "end": [100]}))
     chrom_end = int(pm.gintervals_all().set_index("chrom").loc["chr1", "end"])
     past_end = pd.DataFrame({"chrom": ["chr1"], "start": [chrom_end - 50], "end": [chrom_end + 50]})
     with pytest.raises(Exception, match="chromosome boundaries"):
@@ -312,3 +315,171 @@ def test_a_scan_refuses_to_write_outside_the_given_array():
                 (out, rows, starts, 0)]:
         with pytest.raises(Exception, match="outside the matrix|Invalid sink"):
             _pymisha.pm_extract(["dense_track"], _df2pymisha(scope), 10, pm.CONFIG, None, bad)
+
+
+def chrom_length(chrom):
+    return int(pm.gintervals_all().set_index("chrom").loc[chrom, "end"])
+
+
+def edge_windows(width, iterator, align):
+    """Windows over both ends of chr2 (whose dense_track has values at its end) and the start
+    of chr1, each with the window inside the chromosome that holds its bins inside at the same
+    positions: (windows, inside windows, the column of the inside window of each column)."""
+    length = chrom_length("chr2")
+    num_bins = width // iterator
+    rows, inside, shifts = [], [], []
+    for offset in (1, 3, iterator // 2 + 1, iterator, width // 2, width - iterator, width - 1):
+        offset = offset // align * align or align
+        for chrom, start in (("chr2", length - offset), ("chr2", offset - width), ("chr1", offset - width)):
+            if start >= chrom_length(chrom) or start + width <= 0:
+                continue
+            # shift the window by whole bins until it fits
+            shift = (start + width - chrom_length(chrom)) // -iterator if start > 0 else -(start // iterator)
+            rows.append((chrom, start))
+            inside.append((chrom, start + shift * iterator))
+            shifts.append(shift)
+    frame = pd.DataFrame(rows, columns=["chrom", "start"]).assign(end=lambda d: d["start"] + width)
+    inside = pd.DataFrame(inside, columns=["chrom", "start"]).assign(end=lambda d: d["start"] + width)
+    cols = np.arange(num_bins)[None, :] - np.array(shifts)[:, None]
+    return frame, inside, cols
+
+
+@pytest.mark.parametrize(("iterator", "align"), [(1, 1), (10, 10), (10, 1), (7, 1), (50, 50), (50, 3)])
+def test_pad_bins_inside_have_the_values_without_pad(monkeypatch, iterator, align):
+    """With pad=True a window may run past either end of its chromosome: the bins wholly inside
+    have the values of the same bins in a window inside the chromosome without pad (virtual
+    tracks with shifts included), and the other bins are NaN."""
+    pm.gvtrack_create("gxmat_vsum", "dense_track", "sum", sshift=-13, eshift=27)
+    pm.gvtrack_create("gxmat_vmax", "sparse_track", "max", sshift=-40, eshift=40)
+    try:
+        exprs = ["dense_track", "sparse_track", "gxmat_vsum", "gxmat_vmax", "dense_track * 2 + 1"]
+        width = iterator * (200 // iterator) if iterator < 50 else 500
+        win, inside, cols = edge_windows(width, iterator, align)
+        intervs = pd.concat([win, windows(width, align=align)], ignore_index=True)
+        num_bins = width // iterator
+        ref = np.full((len(intervs), num_bins, len(exprs)), np.nan)
+        unpadded = pm.gextract_matrix(exprs, inside, iterator=iterator)
+        valid = (cols >= 0) & (cols < num_bins)
+        r, c = np.nonzero(valid)
+        ref[r, c] = unpadded[r, cols[r, c]]
+        ref[len(win):] = pm.gextract_matrix(exprs, intervs.iloc[len(win):], iterator=iterator)
+
+        starts = intervs["start"].to_numpy()[:, None] + np.arange(num_bins) * iterator
+        lengths = intervs["chrom"].map(chrom_length).to_numpy()[:, None]
+        np.testing.assert_array_equal((starts >= 0) & (starts + iterator <= lengths),
+                                      np.vstack([valid, np.ones((len(intervs) - len(win), num_bins), bool)]))
+        assert not np.isnan(ref[: len(win)][valid][:, 0]).all()
+
+        a = pm.gextract_matrix(exprs, intervs, iterator=iterator, pad=True)
+        np.testing.assert_array_equal(a, ref)
+        np.testing.assert_array_equal(pm.gextract_matrix("gxmat_vsum", intervs, iterator=iterator, pad=True),
+                                      ref[:, :, 2])
+        # a bin inside has the value of gextract for that bin as an iterator interval
+        if iterator > 1:
+            in_win = np.flatnonzero(valid.any(axis=1))
+            np.testing.assert_array_equal(
+                bin_reference(exprs, inside.iloc[in_win].reset_index(drop=True), iterator), unpadded[in_win])
+
+        # the same in many chunks, in one process and with the rows of forked kids
+        with monkeypatch.context() as mp:
+            mp.setitem(pm.CONFIG, "max_data_size", 3 * num_bins)
+            np.testing.assert_array_equal(pm.gextract_matrix(exprs, intervs, iterator=iterator, pad=True), ref)
+        with monkeypatch.context() as mp:
+            mp.setitem(pm.CONFIG, "multitasking", True)
+            mp.setitem(pm.CONFIG, "min_scope4process", 0)
+            np.testing.assert_array_equal(pm.gextract_matrix(exprs, intervs, iterator=iterator, pad=True), ref)
+        monkeypatch.setitem(pm.CONFIG, "multitasking", False)
+        np.testing.assert_array_equal(pm.gextract_matrix(exprs, intervs, iterator=iterator, pad=True), ref)
+        # float32 written in place, and a caller variable (evaluated in Python)
+        out = np.zeros((len(intervs), num_bins, len(exprs)), dtype=np.float32)
+        from pymisha import extract
+        extract._gextract_matrix(exprs, intervs, iterator, None, {}, out=out, pad=True)
+        np.testing.assert_array_equal(out, ref.astype(np.float32))
+        scale = 3.0
+        np.testing.assert_array_equal(pm.gextract_matrix("dense_track * scale", intervs, iterator=iterator, pad=True),
+                                      ref[:, :, 0] * scale)
+    finally:
+        pm.gvtrack_rm("gxmat_vsum")
+        pm.gvtrack_rm("gxmat_vmax")
+
+
+def test_pad_bins_outside_or_across_a_chromosome_end_are_nan():
+    length = chrom_length("chr2")
+    intervs = pd.DataFrame({"chrom": ["chr2", "chr2", "chr2", "chr2", "chr1", "chr2"],
+                            "start": [length - 5, length + 100, -200, -95, 1000, length - 100],
+                            "end": [length + 95, length + 200, -100, 5, 1100, length]})
+    m = pm.gextract_matrix(["dense_track", "sparse_track"], intervs, iterator=10, pad=True)
+    assert np.isnan(m[:4]).all()
+    np.testing.assert_array_equal(m[4:], pm.gextract_matrix(["dense_track", "sparse_track"], intervs.iloc[4:],
+                                                            iterator=10))
+    assert not np.isnan(m[5, :, 0]).any()
+    # every window outside its chromosome
+    assert np.isnan(pm.gextract_matrix("dense_track", intervs.iloc[:4], iterator=10, pad=True)).all()
+
+
+def test_pad_rows_inside_are_extracted_as_without_pad(monkeypatch):
+    from pymisha import extract
+
+    calls = []
+    real = extract.gextract
+    monkeypatch.setattr(extract, "gextract", lambda *a, **k: calls.append((a, k)) or real(*a, **k))
+    for align, iterator in ((10, 10), (1, 7)):
+        intervs = windows(210, align=align)
+        calls.clear()
+        m = pm.gextract_matrix(["dense_track", "sparse_track"], intervs, iterator=iterator)
+        without = list(calls)
+        calls.clear()
+        np.testing.assert_array_equal(pm.gextract_matrix(["dense_track", "sparse_track"], intervs, iterator=iterator,
+                                                         pad=True), m)
+        assert len(calls) == len(without)
+        for (a1, k1), (a2, k2) in zip(calls, without, strict=True):
+            pd.testing.assert_frame_equal(a1[1], a2[1])
+            assert k1.keys() == k2.keys()
+            for x, y in zip(k1["_sink"][1:], k2["_sink"][1:], strict=True):
+                np.testing.assert_array_equal(x, y)
+
+
+def test_pad_matches_the_signals_of_a_padded_window_dataset():
+    from pymisha import ml
+
+    length = chrom_length("chr2")
+    loci = pd.DataFrame({"chrom": ["chr2", "chr2", "chr2", "chr1"], "start": [length - 100, 30, 150000, 10],
+                         "end": [length - 99, 31, 150001, 11]})
+    with pm.gwith_config(multitasking=False):
+        ds = ml.WindowDataset(loci, ["dense_track", "sparse_track"], width=700, signal_width=490, binsize=70,
+                              pad=True)
+        _, y, meta = ds[0]
+        sig = meta[["chrom", "signal_start", "signal_end"]].set_axis(["chrom", "start", "end"], axis=1)
+        m = pm.gextract_matrix(["dense_track", "sparse_track"], sig, iterator=70, pad=True)
+    assert np.isnan(m).any() and not np.isnan(m[:, :, 0]).all()
+    np.testing.assert_array_equal(m.astype(np.float32).transpose(0, 2, 1), y)
+
+
+def test_pad_chromosome_names():
+    length = chrom_length("chr2")
+    intervs = pd.DataFrame({"chrom": ["2", "chr2", "1"], "start": [length - 45, length - 45, -30],
+                            "end": [length + 55, length + 55, 70]})
+    m = pm.gextract_matrix("dense_track", intervs, iterator=10, pad=True)
+    np.testing.assert_array_equal(m[0], m[1])
+    assert not np.isnan(m[0, :4]).any() and np.isnan(m[0, 4:]).all()
+    assert np.isnan(m[2, :3]).all() and not np.isnan(m[2, 3:]).any()
+    for chroms in (intervs["chrom"].astype("category"), pd.Series([2, 2, 1])):
+        np.testing.assert_array_equal(pm.gextract_matrix("dense_track", intervs.assign(chrom=chroms), iterator=10,
+                                                         pad=True), m)
+
+
+def test_pad_checks():
+    edge = pd.DataFrame({"chrom": ["chr2"], "start": [-5], "end": [95]})
+    for bad in (1, "yes", None, np.nan):
+        with pytest.raises(ValueError, match="pad must be True or False"):
+            pm.gextract_matrix("dense_track", edge, pad=bad)
+    with pytest.raises(Exception, match='Chromosome "chrZ" does not exist'):
+        pm.gextract_matrix("dense_track", pd.DataFrame({"chrom": ["chrZ"], "start": [-5], "end": [95]}), pad=True)
+    with pytest.raises(ValueError, match="same positive width"):
+        pm.gextract_matrix("dense_track", pd.DataFrame({"chrom": ["chr2", "chr2"], "start": [-5, 0],
+                                                        "end": [95, 50]}), pad=True)
+    # without pad, gextract's errors
+    with pytest.raises(Exception, match="start coordinate must be greater or equal than zero"):
+        pm.gextract_matrix("dense_track", edge)
+    with pytest.raises(Exception, match="start coordinate must be greater or equal than zero"):
+        pm.gextract_matrix("dense_track", edge, iterator=10)

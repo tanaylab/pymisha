@@ -18,16 +18,20 @@ double, unrounded, as pymisha's C++ returns them). pwm and potts agree within fl
 lse of a Dense track matches; lse of a Sparse or Array track differs more the more values a
 window holds, since the C++ adds them one at a time in float and this module in double. The
 sequence vtracks (pwm*, kmer.*, masked.*, potts*) are computed in _gpu_seq.
-quantile is exact; gextract estimates it from a sample of 10000 values when a window holds more.
+quantile is exact; gextract samples the values of a window that holds more than
+CONFIG['max_data_size'] of them.
 sample draws from torch's generator.
 
-Loaded tracks are kept per device and checked against their files (name, size, mtime) once per
-call, so a rewritten track is read again; clear() frees them.
+Loaded tracks are kept per device and checked against their files (size, mtime, inode) as a call
+reads them: track.idx once a call, the file of a chromosome when the call first reads it. A track
+whose checked files changed is read again; clear() frees them.
 """
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
+import math
 import operator
 import os
 import re
@@ -41,6 +45,9 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from . import _logic
+from ._logic import Logical
 
 # functions computed here from the padded block of items
 _ITEM_FUNCS = {"avg", "mean", "sum", "min", "max", "nearest", "stddev", "std", "quantile",
@@ -100,9 +107,15 @@ def _same_layout(a: tuple, b: tuple) -> bool:
     return a is b or a == b
 
 
-def _chrom_file(d: Path, name: str) -> Path | None:
+def _chrom_file_names(name: str) -> tuple[str, ...]:
+    """The file names tried for chromosome ``name`` in a track directory, in order: the name,
+    then with "chr" removed or added."""
     stripped = name[3:] if name.startswith("chr") else name
-    for n in (name, stripped, "chr" + stripped):
+    return tuple(dict.fromkeys((name, stripped, "chr" + stripped)))
+
+
+def _chrom_file(d: Path, name: str) -> Path | None:
+    for n in _chrom_file_names(name):
         if (d / n).exists():
             return d / n
     return None
@@ -219,12 +232,6 @@ def _cached(cache_dir: str | None, key_fn, build):
                 raise
     return arrs
 
-
-def _dir_state(d: str) -> tuple:
-    """(name, size, mtime) of the data files of a track directory (dot files and vars/ left out)."""
-    with os.scandir(d) as it:
-        return tuple(sorted((x.name, x.stat().st_size, x.stat().st_mtime_ns) for x in it
-                            if not x.name.startswith(".") and x.is_file()))
 
 
 def _track_dir(track: str) -> Path:
@@ -430,6 +437,52 @@ class _SeqState:
         """Whether the per-chromosome file of any of the chromosome indices ``chroms`` was
         rewritten, replaced, removed or put back (another size, mtime or inode)."""
         return self.per_chrom and any(_stat(self.files[i]) != self.stats[i] for i in chroms)
+
+
+class _TrackFiles:
+    """The files a track held on a device was read from, as they were then (``_stat``):
+    track.idx and track.dat, and for a per-chromosome track the file of each chromosome, with
+    the names tried before it (``_chrom_file_names``), which were missing. ``unchanged`` checks
+    them as the CPU reader stats the files of a track: track.idx and track.dat once a call, the
+    file of a chromosome when a call first reads the chromosome."""
+
+    def __init__(self, d: Path, names: list[str]):
+        self.d, self.names = d, names
+        self.idx = _stat(d / "track.idx")
+        self.dat = _stat(d / "track.dat") if self.idx is not None else None
+        self.chroms = None if self.idx is not None else [self._chrom(i) for i in range(len(names))]
+        self.call = -1              # the call (Resident._call) that checked the files last
+        self.seen: set[int] = set()     # the chromosomes whose file that call checked
+
+    def _chrom(self, i: int) -> tuple:
+        out = []
+        for n in _chrom_file_names(self.names[i]):
+            out.append(_stat(self.d / n))
+            if out[-1] is not None:
+                break
+        return tuple(out)
+
+    def checked(self, call: int) -> None:
+        """Record that call ``call`` read the files as they are now (the track was just read)."""
+        self.call, self.seen = call, set(range(len(self.names)))
+
+    def unchanged(self, call: int, chroms: set[int] | None) -> bool:
+        """Whether the files are those the track was read from: track.idx and track.dat at the
+        first check of call ``call``, and the file of each chromosome of ``chroms`` (None: all)
+        that the call has not checked yet (another size, mtime or inode, a file removed, or one
+        put where there was none, is a change)."""
+        if call != self.call:
+            self.call, self.seen = call, set()
+            if _stat(self.d / "track.idx") != self.idx or (
+                    self.idx is not None and _stat(self.d / "track.dat") != self.dat):
+                return False
+        if self.chroms is None:
+            return True
+        todo = [i for i in (range(len(self.names)) if chroms is None else chroms) if i not in self.seen]
+        if any(self._chrom(i) != self.chroms[i] for i in todo):
+            return False
+        self.seen.update(todo)
+        return True
 
 
 def _fit(blob, size: int) -> tuple[np.ndarray, int]:
@@ -646,7 +699,7 @@ def _unwrap(x):
 
 def _holds_tensor(x) -> bool:
     """Whether x is a tensor or a list, tuple, set, dict or slice holding one."""
-    if isinstance(x, _torch().Tensor):
+    if isinstance(x, _torch().Tensor) or _is_tensor_logical(x):
         return True
     if isinstance(x, (list, tuple, set, frozenset)):
         return any(map(_holds_tensor, x))
@@ -665,6 +718,7 @@ def _truth(x) -> bool:
     """The truth value of x (if, and, or, not): of a tensor of more than one element numpy's error,
     of one NotImplementedError (numpy gives the value of a chunk of iterator intervals of one
     element, and the CPU's C++ scan raises for its buffer of several)."""
+    x = _true(x)
     if isinstance(x, _torch().Tensor):
         if x.numel() != 1:
             raise ValueError("The truth value of an array with more than one element is ambiguous. "
@@ -705,7 +759,7 @@ def _hashable(x):
 def _getitem(v, i):
     """v[i]: of a tensor only v[...], v[:], v[::1] and v[()] (v itself; any other index selects
     within a chunk of iterator intervals), and a tensor as an index NotImplementedError."""
-    v, i = _unwrap(v), _unwrap(i)
+    v, i = _value(_unwrap(v)), _unwrap(i)
     if _holds_tensor(i):
         raise NotImplementedError("a track value as an index is not supported on torch")
     if isinstance(v, _torch().Tensor):
@@ -787,9 +841,20 @@ def _reduction(f):
     return g
 
 
+def _of_values(f):
+    """f of its arguments with a Logical of tensors as numbers (_value)."""
+    def g(*args, **kw):
+        if any(map(_is_tensor_logical, args)):
+            args = tuple(_value(a) if _is_tensor_logical(a) else a for a in args)
+        return f(*args, **kw)
+    g.__name__ = f.__name__
+    return g
+
+
 # the builtins a track expression may call (_safe_eval), as they act on numpy arrays
-_BUILTINS = {"abs": _abs, "min": _reduction(min), "max": _reduction(max), "round": _round, "float": _scalar(float),
-             "int": _scalar(int), "bool": _bool}
+_BUILTINS = {k: _of_values(f) for k, f in {
+    "abs": _abs, "min": _reduction(min), "max": _reduction(max), "round": _round, "float": _scalar(float),
+    "int": _scalar(int), "bool": _bool}.items()}
 
 
 def _np_dtype(dt) -> Any:
@@ -935,6 +1000,8 @@ def _np_call(name: str, args: tuple, kw: dict, op=None):
     fn = getattr(np, name)
     args, kw = _unwrap(args), _unwrap(kw)
     vals = (*args, *kw.values())
+    if any(isinstance(a, Logical) for a in vals) and _holds_tensor(vals):
+        return _logical_call(name, args, kw)
     if not any(isinstance(a, torch.Tensor) for a in vals):
         if _holds_tensor(vals):
             raise NotImplementedError(f"np.{name}: a list, tuple, set or dict holding a track value is not "
@@ -982,6 +1049,23 @@ def _np_call(name: str, args: tuple, kw: dict, op=None):
     kw = {k: v.long() if isinstance(v, torch.Tensor) and v.dtype in via else v for k, v in kw.items()}
     r = _np_eval(name, args, kw, want, tdt, ref, probe)
     return r if out is None else r.to(out)
+
+
+@functools.cache
+def _power_half_is_sqrt() -> bool:
+    """Whether np.power(x, 0.5) is np.sqrt(x) in the installed numpy (since 2.3)."""
+    with np.errstate(all="ignore"):
+        return bool(np.isnan(np.power(np.array([-np.inf]), 0.5))[0])
+
+
+def _is_power_shortcut(dt, b) -> bool:
+    """Whether numpy computes x ** b, x an array of float dtype dt and b a numpy number of 2, 0.5 or
+    -1, as np.square, np.sqrt or np.reciprocal in dt (before numpy 2.3), and not as np.power(x, b)."""
+    if not _is_number(b) or float(b) not in (0.5, 2, -1):
+        return False
+    with np.errstate(all="ignore"):
+        r = np.array([-np.inf], dtype=dt) ** b
+    return r.dtype == dt and (float(b) != 0.5 or bool(np.isnan(r)[0]))
 
 
 # the positional arguments of the numpy functions of _TorchNP._NAMES that are not ufuncs, without out
@@ -1056,13 +1140,17 @@ def _np_eval(name: str, args: tuple, kw: dict, want, tdt, ref, probe):
             if not a.is_floating_point() and bool((b < 0).any()):
                 raise ValueError("Integers to negative integer powers are not allowed.")
             # numpy's power of float32 or float64 to a number exponent of 0.5, 2 or -1 is sqrt,
-            # square or reciprocal
+            # square or reciprocal (before numpy 2.3 the C library's pow, which gives inf for
+            # -inf ** 0.5 and 0 for -0.0 ** 0.5, and can differ from the others in the last bit)
             if tdt in (torch.float32, torch.float64) and not isinstance(args[1], torch.Tensor):
                 e = float(b)
                 if e == 1:      # exact in numpy; torch.pow on cuda is not
                     return a.to(tdt).clone()
                 if e == 0.5:
-                    return torch.sqrt(a)
+                    r = torch.sqrt(a)
+                    if _power_half_is_sqrt():
+                        return r
+                    return torch.where(a == -math.inf, math.inf, r + 0.0)       # -0.0 + 0.0 is 0.0
                 if e == 2:
                     return a * a
                 if e == -1:
@@ -1200,8 +1288,9 @@ _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 def _expr_names(expr: str) -> tuple[set[str], set[str]]:
     """Tracks and vtracks named in an expression (longest known dotted prefix, as expr.py)."""
     from . import _shared
-    from .tracks import gtrack_exists
 
+    _shared._checkroot()
+    names = _shared._track_names_set()
     tracks, vtracks = set(), set()
     for tok in set(_IDENT.findall(expr)):
         parts = tok.split(".")
@@ -1210,7 +1299,7 @@ def _expr_names(expr: str) -> tuple[set[str], set[str]]:
             if cand in _shared._VTRACKS:
                 vtracks.add(cand)
                 break
-            if cand not in ("np", "numpy") and gtrack_exists(cand):
+            if cand not in ("np", "numpy") and cand in names:
                 tracks.add(cand)
                 break
     return tracks, vtracks
@@ -1249,7 +1338,9 @@ class Resident:
         self.sizes = torch.as_tensor(sizes.copy(), device=self.device)
         self.base = torch.as_tensor(np.concatenate([[0], np.cumsum(sizes)[:-1]]), device=self.device)
         self.tracks: dict[str, dict] = {}   # by track directory
-        self._checked: set[str] = set()     # directories stat'ed in the current call
+        self._call = 0                      # counts the calls (new_call)
+        self._checked: set[str] = set()     # _SEQ_CHECK once the current call stat'ed the genome's files
+        self._chroms_of: tuple[Any, set[int] | None] = (None, None)   # the last chroms of _chrom_set, its set
         self._seq: _SeqArrays | None = None
         self._seq_state: _SeqState | None = None   # the genome's files when _seq was read
         self._seq_seen: set[int] | None = None     # chromosomes whose file this call stat'ed (None: all)
@@ -1261,9 +1352,12 @@ class Resident:
 
     # ---------------------------------------------------------------- loading
     def new_call(self) -> None:
-        """Start a call: each loaded track's files are stat'ed again, once, at its next use."""
+        """Start a call: the files of a loaded track are stat'ed again, those of a chromosome
+        when the call first reads the chromosome (_TrackFiles.unchanged)."""
         self.check_db()
+        self._call += 1
         self._checked.clear()
+        self._chroms_of = (None, None)
         self._potts_runs.clear()
         self._model_runs.clear()
         self._model_grid = None
@@ -1284,23 +1378,38 @@ class Resident:
                            f"database ({_shared._FASTA or _shared._GROOT}) is another one or its genome changed. "
                            "Make a new GpuWindows (or Resident) after gdb_init or gsetroot")
 
-    def track(self, name: str) -> dict:
-        d = str(_track_dir(name))
+    def _chrom_set(self, chroms: Any) -> set[int] | None:
+        """The chromosome indices of ``chroms`` (a tensor, an array or an iterable; None: all) as
+        a set. The set of the last tensor or array given is kept for the call: the expressions
+        of a call read their tracks over the same intervals."""
+        if chroms is None:
+            return None
+        if chroms is self._chroms_of[0]:
+            return self._chroms_of[1]
+        if hasattr(chroms, "tolist"):
+            out = set((chroms.unique() if hasattr(chroms, "unique") else np.unique(chroms)).tolist())
+            self._chroms_of = (chroms, out)
+            return out
+        return {int(i) for i in chroms}
+
+    def track(self, name: str, chroms: Any = None) -> dict:
+        """The arrays of track ``name`` on the device. ``chroms``: the chromosome indices the
+        caller reads (None: all); a track held from an earlier call whose files of these
+        chromosomes changed since it was read is read again, whole (_TrackFiles)."""
+        dpath = _track_dir(name)
+        d = str(dpath)
         old = self.tracks.get(d)
         if old is not None:
-            if d in self._checked:
-                return old
-            self._checked.add(d)
-            if _dir_state(d) == old["state"]:
+            if old["files"].unchanged(self._call, self._chrom_set(chroms)):
                 return old
             del self.tracks[d]          # the track was rewritten: read it again
         self.check_db()
-        from .tracks import gtrack_info
+        from .tracks import _track_core_info
 
-        if int(gtrack_info(name).get("dimensions", 1) or 1) != 1:
+        if int(_track_core_info(name, brief=True).get("dimensions", 1) or 1) != 1:
             raise NotImplementedError(f"2D track {name} is not supported on torch")
         torch, dev = self.torch, self.device
-        state = _dir_state(d)
+        files = _TrackFiles(dpath, self.names)     # before the read: a write during it is a change
         a = _load_track_arrays(name, self.names, self.threads, self.cache_dir)
         if self.dtype == torch.float16:
             v = np.asarray(a["v"])
@@ -1315,9 +1424,7 @@ class Resident:
             for r in _DEFAULT.values():
                 if r.device == dev:
                     r.tracks.clear()
-                    r._checked.clear()
             self.tracks.clear()
-            self._checked.clear()
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
             try:
@@ -1325,9 +1432,9 @@ class Resident:
             except torch.OutOfMemoryError as ex:
                 raise torch.OutOfMemoryError(f"track {name} does not fit in the memory of {dev} next to what "
                                              f"this call holds: {ex}") from None
-        t["state"] = state
+        files.checked(self._call)
+        t["files"] = files
         self.tracks[d] = t
-        self._checked.add(d)
         return t
 
     def _to_device(self, a) -> dict:
@@ -1358,10 +1465,7 @@ class Resident:
         genome.seq) or the per-chromosome directory are stat'ed, and the per-chromosome file of
         each chromosome in ``chroms`` (indices; None: all) the first time the call names it.
         Raises the CPU reader's error when the file of one of ``chroms`` is missing."""
-        if chroms is not None:
-            if hasattr(chroms, "tolist"):
-                chroms = chroms.unique().tolist() if hasattr(chroms, "unique") else np.unique(chroms).tolist()
-            chroms = {int(i) for i in chroms}
+        chroms = self._chrom_set(chroms)
         if self._seq is not None and self._seq_changed(chroms):
             self._seq = None
             self.__dict__.pop("_gpu_seq_lower", None)
@@ -1490,7 +1594,7 @@ class Resident:
         from . import _gpu_vt
 
         torch = self.torch
-        t = self.track(track) if isinstance(track, str) else track
+        t = self.track(track, c) if isinstance(track, str) else track
         if t["kind"] == "array":
             t = _gpu_vt.array_view(self, t, None)
         func = {"mean": "avg", "std": "stddev"}.get(func, func)
@@ -1693,7 +1797,8 @@ class Resident:
             idx = (n - 1).clamp(min=0).double() * p
             i1, i2 = idx.floor().long(), idx.ceil().long()
             w = idx - i1
-            r = srt.gather(1, i1[:, None])[:, 0].double() * (1 - w) + srt.gather(1, i2[:, None])[:, 0].double() * w
+            r = _quantile_interpolate(srt.gather(1, i1[:, None])[:, 0].double(),
+                                      srt.gather(1, i2[:, None])[:, 0].double(), w)
             return torch.where(n > 0, r.float().double(), nan)
         if func == "sample":
             u = torch.rand(len(n), generator=self.gen, device=v.device, dtype=torch.float64)
@@ -1802,11 +1907,13 @@ class Resident:
         return t.as_tensor(gs, device=self.device), t.as_tensor(ge, device=self.device)
 
     def eval(self, expr: str, c, s, e, float64: bool = True, raw: bool = False,
-             user_vars: dict | None = None, sub=None):
+             user_vars: dict | None = None, sub=None, logical: bool = False):
         """The value of a track expression over each interval (c, s, e): float64 tensor (Q,).
-        raw: the tensor as the expression gives it (a comparison stays bool). user_vars: numbers
+        raw: the tensor in the dtype the expression gives. logical: booleans for a logical
+        expression, False where it is missing, and raw for another (gscreen). user_vars: numbers
         the expression may name, as gextract's vars. sub: (global position, base code) per row, a
         substitution the row's sequence virtual tracks read (see _gpu_seq.vtrack)."""
+        from . import _shared
         from ._safe_eval import UnsafeExpressionError, compile_safe_expression
         from .expr import _parse_expr_vars
 
@@ -1825,9 +1932,11 @@ class Resident:
         if len(var_map) == 1 and new.strip() == next(iter(var_map)):
             return next(iter(vals.values())).double()
         try:
-            code = compile_safe_expression(new, set(var_map) | set(user_vars or ()))
+            # always: torch evaluates only what the validation allows
+            compile_safe_expression(new, set(var_map) | set(user_vars or ()), always=True)
         except UnsafeExpressionError as ex:
-            raise ValueError(f"Unsafe expression '{expr}': {ex}") from ex
+            raise _shared._unsafe_expression_error(expr, ex) from ex
+        code = _binop_calls(new, logical)
         if "CHROM" in code.co_names:
             raise NotImplementedError("CHROM is not supported on torch")
         ns = dict(user_vars or {})
@@ -1837,7 +1946,7 @@ class Resident:
         ns.update(_BUILTINS)
         ns.update(_CHECKED)
         try:
-            r = eval(_binop_calls(new), {"__builtins__": {}}, ns)  # noqa: S307 - validated by compile_safe_expression
+            r = eval(code, {"__builtins__": {}}, ns)  # noqa: S307 - validated by compile_safe_expression
         except (NotImplementedError, MemoryError, self.torch.OutOfMemoryError):
             raise
         except (RuntimeError, TypeError, ValueError, AttributeError, OverflowError, ZeroDivisionError, IndexError,
@@ -1847,7 +1956,103 @@ class Resident:
             raise error(f"Error while evaluating expression '{expr}': {ex}") from ex
         if not isinstance(r, self.torch.Tensor):
             r = self.torch.from_numpy(np.full(len(s), _result_number(expr, r))).to(self.device)
-        return r if raw else r.double()
+        return r if raw or logical else r.double()
+
+
+def _quantile_interpolate(v1, v2, weight):
+    """_shared._quantile_interpolate of tensors."""
+    torch = _torch()
+    q = torch.where(v2.isinf(), v2, v1 * (1 - weight) + v2 * weight)
+    return torch.where((v1 == v2) | (weight <= 0) | v1.isinf(), v1, q)
+
+
+def _is_tensor_logical(x) -> bool:
+    """Whether x is a Logical (_logic) of tensors. One of a user variable (x > 3) is numpy's."""
+    return isinstance(x, Logical) and isinstance(x.true, _torch().Tensor)
+
+
+def _value(x):
+    """x with a Logical, also in a list or a tuple, as numbers: 1, 0 and NaN (_logic.value)."""
+    if _is_tensor_logical(x):
+        v = x.true.double()
+        return v if x.na is None else v.masked_fill(x.na, float("nan"))
+    if type(x) in (list, tuple):
+        return type(x)(map(_value, x))
+    return _logic.value(x)
+
+
+def _true(x):
+    """x with a Logical as booleans, False where it is missing (_logic.true)."""
+    return x.true if _is_tensor_logical(x) else _logic.true(x)
+
+
+def _missing(x):
+    """Where x, a side of a comparison, is NaN: a tensor of a floating dtype, or a number; None: nowhere."""
+    if isinstance(x, _torch().Tensor):
+        return x.isnan() if x.is_floating_point() else None
+    return True if isinstance(x, (float, np.floating)) and x != x else None
+
+
+def _compare(op: str, a, b):
+    """_logic.compare of tensors."""
+    a, b = _value(_unwrap(a)), _value(_unwrap(b))
+    if not (_holds_tensor(a) or _holds_tensor(b)):
+        return _logic.compare(op, a, b)
+    r = _binop(op, a, b)    # refuses a list or another container of tensors
+    x, y = _missing(a), _missing(b)
+    na = x if y is None else y if x is None else x | y
+    if na is True:      # a number
+        na = _torch().ones_like(r)
+    return Logical(r if na is None or op != "NotEq" else r & ~na, na)
+
+
+def _power(a, b):
+    """_logic.power of tensors."""
+    T = _torch().Tensor
+    a, b = _value(_unwrap(a)), _value(_unwrap(b))
+    if not (isinstance(a, T) or isinstance(b, T)):
+        return _logic.power(a, b)
+    a, b = (x.double() if isinstance(x, T) and not x.is_floating_point() else
+            float(x) if isinstance(x, (bool, int, np.integer, np.bool_)) else x for x in (a, b))
+    return _binop("Pow", a, b)
+
+
+def _tensor_logical(x, name: str = "") -> Any:
+    """An operand of a logical operator as a Logical (_logic._as_logical)."""
+    if _is_tensor_logical(x):
+        return x
+    if not isinstance(x, _torch().Tensor):
+        v = _logic._as_logical(x, name)
+        n = object.__new__(Logical)     # of Python's bools: a tensor takes no numpy operand
+        n.true, n.na = bool(v.true), None if v.na is None else bool(v.na)
+        return n
+    if x.dtype == _torch().bool:
+        return Logical(x)
+    if not x.is_floating_point():
+        return Logical(x != 0)
+    if name.startswith("logical_"):
+        return Logical((x != 0) & ~x.isnan(), x.isnan())
+    raise TypeError("&, | and ~ take logical values (comparisons), not numbers: compare the number, as (x != 0)")
+
+
+def _logical_call(name: str, args: tuple, kw: dict):
+    """np.<name>(*args, **kw) with a Logical of tensors among args, as Logical gives it on numpy
+    arrays (_logic.Logical.__array_ufunc__ and __array_function__)."""
+    if not kw and name in _logic._LOGICAL_UFUNCS:
+        return _logic._LOGICAL_UFUNCS[name](*(_tensor_logical(x, name) for x in args))
+
+    def logical(v):
+        return isinstance(v, _torch().Tensor) and v.dtype == _torch().bool or _logic._is_logical(v)
+    if name == "multiply" and not kw and all(map(logical, args)):
+        return _logic.product(*map(_tensor_logical, args))
+    if name == "where" and len(args) == 3 and not kw:
+        cond, x, y = _true(args[0]), args[1], args[2]
+        if logical(x) and logical(y):
+            x, y = _tensor_logical(x), _tensor_logical(y)
+            return Logical(_np_call("where", (cond, x.true, y.true), {}),
+                           _logic._na_where(lambda *a: _np_call("where", a, {}), cond, x, y))
+        return _np_call("where", (cond, _value(x), _value(y)), {})
+    return _np_call(name, tuple(map(_value, args)), {k: _value(v) for k, v in kw.items()})
 
 
 def _binop(op: str, a, b):
@@ -1855,6 +2060,14 @@ def _binop(op: str, a, b):
     (its result type and values) when an operand is a tensor; NotImplementedError for a list,
     tuple, set or dict holding one."""
     T = _torch().Tensor
+    if _is_tensor_logical(a) or _is_tensor_logical(b):
+        if op in ("BitAnd", "BitOr", "Mult"):
+            return _logical_call(_BINOP_NP[op], (_unwrap(a), _unwrap(b)), {})
+        a, b = _value(a), _value(b)
+    elif isinstance(a, T) or isinstance(b, T):
+        if op in ("BitAnd", "BitOr", "Mult") and (isinstance(a, Logical) or isinstance(b, Logical)):
+            return _logical_call(_BINOP_NP[op], (a, b), {})
+        a, b = _value(a), _value(b)
     if op in ("In", "NotIn"):
         return _contains(a, b) == (op == "In")
     if op in ("Is", "IsNot"):
@@ -1868,6 +2081,10 @@ def _binop(op: str, a, b):
                 return _np_call("square", (a,), {})
             if a.is_floating_point() and b in (0.5, -1) and type(b) is (float if b == 0.5 else int):
                 return _np_call("sqrt", (a,), {}) if b == 0.5 else _np_call("divide", (1, a), {})
+        elif op == "Pow" and not isinstance(b, T) and a.is_floating_point() and \
+                _is_power_shortcut(_np_dtype(a.dtype), _unwrap(b)):
+            e = float(_unwrap(b))
+            return _np_call("square" if e == 2 else "sqrt", (a,), {}) if e > 0 else _np_call("divide", (1, a), {})
         return _np_call(_BINOP_NP[op], (a, b), {}, _BINOPS[op])
     if isinstance(b, T):
         return _np_call(_BINOP_NP[op], (a, b), {}, _BINOPS[op])
@@ -1879,6 +2096,10 @@ def _binop(op: str, a, b):
 
 def _unop(op: str, a):
     """A unary operator (but not): numpy's function when the operand is a tensor."""
+    if _is_tensor_logical(a):
+        if op == "Invert":
+            return _logic.not_(a)
+        a = _value(a)
     if isinstance(a, _torch().Tensor):
         return _np_call(_UNOP_NP[op], (a,), {})
     if _holds_tensor(a):
@@ -2017,17 +2238,29 @@ _UNOP_NP = {"USub": "negative", "UAdd": "positive", "Invert": "invert"}
 _UNOPS: dict[str, Any] = {"USub": operator.neg, "UAdd": operator.pos, "Invert": operator.invert}
 
 
-# the functions _BinopCalls calls
-_CHECKED = {"__binop": _binop, "__unop": _unop, "__not": _not, "__truth": _truth, "__getitem": _getitem,
+# the functions _BinopCalls and _logic.rewrite call
+_CHECKED = {"__pm_compare": _compare, "__pm_power": _power, "__pm_value": _value, "__pm_true": _true,
+            "__binop": _binop, "__unop": _unop, "__not": _not, "__truth": _truth, "__getitem": _getitem,
             "__slice": slice, "__attr": _attr, "__hashable": _hashable}
 
 
-def _binop_calls(expr: str):
-    """The code of a validated expression with its operators as calls (_BinopCalls)."""
-    from ._safe_eval import _normalize_logical_precedence
+# By expression and logical: _binop_calls's code, a function of the two (expr._memo_put bounds it)
+_BINOP_CODE: dict[tuple[str, bool], types.CodeType] = {}
 
-    tree = _BinopCalls().visit(ast.parse(_normalize_logical_precedence(expr), mode="eval"))
-    return compile(ast.fix_missing_locations(tree), "<string>", "eval")
+
+def _binop_calls(expr: str, logical: bool = False):
+    """The code of a validated expression as compile_safe_expression compiles it, with its operators
+    as calls (_BinopCalls)."""
+    from ._logic import rewrite
+    from ._safe_eval import _normalize_logical_precedence
+    from .expr import _memo_put
+
+    code = _BINOP_CODE.get((expr, logical))
+    if code is None:
+        tree = _BinopCalls().visit(rewrite(ast.parse(_normalize_logical_precedence(expr), mode="eval"), logical))
+        code = compile(ast.fix_missing_locations(tree), "<string>", "eval")
+        _memo_put(_BINOP_CODE, (expr, logical), code)
+    return code
 
 
 _DEFAULT: dict[tuple, Resident] = {}
@@ -2144,20 +2377,20 @@ def _intersect(r: Resident, scope, ic, is_, ie):
     return c[row], np.maximum(igs[k], gs[row]) - base[c[row]], np.minimum(ige[k], ge[row]) - base[c[row]], row
 
 
-def _iterator_spec(r: Resident, exprs: list[str], iterator):
+def _iterator_spec(r: Resident, exprs: list[str], iterator, chroms: Any = None):
     """An integer bin size, iterator intervals (chrom index, start, end; sorted, overlaps merged),
     or "scope" (each scope interval is a row)."""
     from ._shared import _check_bin_size, _check_iterator_intervals, _pymisha, _with_canonical_chroms
     from .extract import _implicit_iterator
     from .intervals import gintervals_canonic, gintervals_load
-    from .tracks import gtrack_exists, gtrack_info
+    from .tracks import _track_core_info, gtrack_exists
 
     if isinstance(iterator, (bool, np.bool_)):
         raise _pymisha.error("Invalid format of intervals argument")   # as the CPU, as R
     if isinstance(iterator, (int, np.integer)):
         _check_bin_size(iterator)
-        if iterator <= 0:      # -1: the scope intervals as they are, which the CPU takes unmerged
-            raise NotImplementedError(f"iterator {iterator} is not supported on torch")
+        if iterator <= 0:      # _SCOPE_ITERATOR: the scope intervals as they are, which the CPU takes unmerged
+            raise NotImplementedError("the scope intervals as the iterator are not supported on torch")
         return int(iterator)
     if iterator is None:
         iterator = _implicit_iterator(exprs)     # gextract's rules and errors
@@ -2166,9 +2399,9 @@ def _iterator_spec(r: Resident, exprs: list[str], iterator):
         if isinstance(iterator, (int, np.integer)):
             return int(iterator)
     if isinstance(iterator, str) and gtrack_exists(iterator):
-        if int(gtrack_info(iterator).get("dimensions", 1) or 1) != 1:
+        if int(_track_core_info(iterator, brief=True).get("dimensions", 1) or 1) != 1:
             raise NotImplementedError(f"2D track {iterator} is not supported on torch")
-        t = r.track(iterator)
+        t = r.track(iterator, chroms)
         if t["kind"] == "dense":
             return t["binsize"]
         base = r.base.cpu().numpy()
@@ -2193,10 +2426,9 @@ def _iterator_spec(r: Resident, exprs: list[str], iterator):
 def _iterator_arg(iterator: Any) -> Any:
     """A float bin size as the CPU takes it: truncated to an integer."""
     if isinstance(iterator, (float, np.floating)):
-        if not np.isfinite(iterator):
-            from . import error
+        from ._shared import _check_bin_size
 
-            raise error("iterator must be a finite number")    # the CPU's error
+        _check_bin_size(iterator)
         return int(iterator)
     return iterator
 
@@ -2216,7 +2448,7 @@ def _row_pieces(r: Resident, exprs: list[str], intervals, iterator, *, canonic: 
     from . import _gpu_vt
 
     scope = _scope(r, intervals, canonic=canonic)
-    spec = _iterator_spec(r, exprs, iterator)
+    spec = _iterator_spec(r, exprs, iterator, scope[0])
     c, s, e, order = scope
     r._model_grid = isinstance(spec, int)
     if isinstance(spec, str):     # "scope"
@@ -2295,8 +2527,8 @@ def gextract_torch(expr: str | list[str], intervals: pd.DataFrame | str | None =
     the float mean and stddev of each unmasked part, so they differ more the larger the mean is
     against the spread (1e-3 relative for values near 10000 that spread over 0.1);
     sample and sample.pos.* draw from torch's
-    generator, not misha's; and quantile is exact where :func:`gextract` estimates it from a
-    sample of 10000 values (a window holding more values than that). Where two source
+    generator, not misha's; and quantile is exact where :func:`gextract` samples the values (a
+    window holding more than ``CONFIG['max_data_size']`` of them). Where two source
     intervals of a distance function are equally near and give different values (misha's answer
     then depends on its search tree), those rows are computed by :func:`gextract`'s code on the
     CPU, as are the rows of nearest under a filter on a Sparse or Array track that have no

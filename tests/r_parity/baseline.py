@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from _band_edge import band_d2_edge
 
 from pymisha import _r_serialize
 
@@ -284,13 +285,15 @@ def _assert_mean_rel_close(
 # --------------------------------------------------------------------------- #
 
 
-def assert_matches_list_baseline(py_obj: dict[str, Any], baseline_id: str, *, tol: float = _RTOL) -> None:
+def assert_matches_list_baseline(py_obj: dict[str, Any], baseline_id: str, *, tol: float = _RTOL,
+                                 bands: dict[str, tuple[float, float]] | None = None) -> None:
     """Assert a dict of results matches an R *named list* baseline element-wise.
 
     Several ``test-2d-hic-analysis.R`` cases freeze ``list(up = ..., down = ...)``
     etc. ``py_obj`` must be a dict with the same keys; each value is compared with
     the same normalization as :func:`assert_matches_baseline`. An empty/`None`
-    side matches an empty/`None` other side.
+    side matches an empty/`None` other side. ``bands``: the band of each key's
+    query, as :func:`assert_matches_baseline`'s.
     """
     base = load_baseline(baseline_id)
     if not isinstance(base, dict):
@@ -307,18 +310,19 @@ def assert_matches_list_baseline(py_obj: dict[str, Any], baseline_id: str, *, to
                 raise AssertionError(f"[{baseline_id}][{key}] one side empty: pymisha={p_empty=}, R={b_empty=}")
             continue
         if isinstance(b, pd.DataFrame):
-            _assert_df_matches(p, b, f"{baseline_id}[{key}]", tol)
+            _assert_df_matches(p, band_d2_edge(b, (bands or {}).get(key)), f"{baseline_id}[{key}]", tol)
         else:
             _assert_numeric_close(_coerce_vector(p), _coerce_vector(b), tol, f"{baseline_id}[{key}]", "vector")
 
 
 def assert_matches_baseline(py_obj: Any, baseline_id: str, *, tol: float = _RTOL,
-                            mean_rel_cols: tuple[str, ...] = ()) -> None:
+                            mean_rel_cols: tuple[str, ...] = (), band: tuple[float, float] | None = None) -> None:
     """Assert ``py_obj`` matches R's frozen ``.rds`` baseline for ``baseline_id``.
 
     Mirrors R's ``expect_regression`` (tolerance 1e-5) with cross-implementation
-    normalizations applied. Raises ``AssertionError`` with a focused diff on
-    mismatch.
+    normalizations applied. ``band`` is the band of the query, whose d2 edge R
+    cuts one base later (``band_d2_edge``). Raises ``AssertionError`` with a
+    focused diff on mismatch.
     """
     base = load_baseline(baseline_id)
 
@@ -335,7 +339,7 @@ def assert_matches_baseline(py_obj: Any, baseline_id: str, *, tol: float = _RTOL
                 f"[{baseline_id}] R baseline is a DataFrame but pymisha returned "
                 f"{type(py_obj).__name__}"
             )
-        _assert_df_matches(py_obj, base, baseline_id, tol, mean_rel_cols)
+        _assert_df_matches(py_obj, band_d2_edge(base, band), baseline_id, tol, mean_rel_cols)
         return
 
     # string-sequence baseline (e.g. gvtrack.ls, gtrack.ls -> R character vector).

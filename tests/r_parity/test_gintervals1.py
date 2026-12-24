@@ -82,7 +82,8 @@ def test_gintervals1(bid, request):
     fn, reason = _CASES[bid]
     if reason is not None:
         request.node.add_marker(pytest.mark.xfail(reason=reason, strict=True))
-    assert_matches_baseline(fn(), bid)
+    band = (-198743, 23456) if bid.startswith("gintervals.2d.band_intersect.") else None
+    assert_matches_baseline(fn(), bid, band=band)
 
 
 # ----------------------------------------------------------------------------

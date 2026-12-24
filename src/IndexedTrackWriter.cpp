@@ -1,5 +1,6 @@
 #include "IndexedTrackWriter.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <unistd.h>
@@ -106,22 +107,6 @@ void IndexedTrackWriter::append_chrom(int chromid, const void *payload,
         current_offset += length;
     }
     entries.push_back(entry);
-
-#pragma pack(push, 1)
-    struct DiskContigEntry {
-        uint32_t chrom_id;
-        uint64_t offset;
-        uint64_t length;
-        uint32_t reserved;
-    };
-#pragma pack(pop)
-    DiskContigEntry de;
-    de.chrom_id = entry.chrom_id;
-    de.offset = entry.offset;
-    de.length = entry.length;
-    de.reserved = entry.reserved;
-    if (fwrite(&de, sizeof(de), 1, idx_fp) != 1)
-        TGLError<GenomeTrack>("Failed to write index entry to %s", idx_tmp.c_str());
 }
 
 void IndexedTrackWriter::begin_chrom(int chromid)
@@ -132,6 +117,14 @@ void IndexedTrackWriter::begin_chrom(int chromid)
     entry.length = 0;
     entry.reserved = 0;
     entries.push_back(entry);
+}
+
+void IndexedTrackWriter::begin_chrom_at(int chromid, std::uint64_t offset)
+{
+    if (offset != current_offset && fseeko(dat_fp, (off_t)offset, SEEK_SET))
+        TGLError<GenomeTrack>("Failed to write %s: %s", dat_tmp.c_str(), strerror(errno));
+    current_offset = offset;
+    begin_chrom(chromid);
 }
 
 void IndexedTrackWriter::stream_bytes(const void *data, std::size_t n)
@@ -147,6 +140,71 @@ void IndexedTrackWriter::end_chrom()
 {
     TrackContigEntry &entry = entries.back();
     entry.length = current_offset - entry.offset;
+}
+
+void IndexedTrackWriter::reorder_dat()
+{
+    const std::string path = dat_path + ".sorted.tmp";
+    FILE *in = fopen(dat_tmp.c_str(), "rb");
+    FILE *out = fopen(path.c_str(), "wb");
+    std::vector<char> buf(1 << 20);
+    int err = in && out ? 0 : errno;
+
+    for (size_t i = 0; !err && i < entries.size(); ++i) {
+        if (fseeko(in, (off_t)entries[i].offset, SEEK_SET))
+            err = errno;
+        for (uint64_t left = entries[i].length; !err && left; ) {
+            size_t n = std::min<uint64_t>(left, buf.size());
+
+            if (fread(buf.data(), 1, n, in) != n)
+                err = ferror(in) && errno ? errno : EIO;
+            else if (fwrite(buf.data(), 1, n, out) != n)
+                err = errno ? errno : EIO;
+            left -= n;
+        }
+    }
+    if (in)
+        fclose(in);
+    if (out) {
+        int close_err = close_written(out);
+        if (!err)
+            err = close_err;
+    }
+    if (!err && rename(path.c_str(), dat_tmp.c_str()))
+        err = errno;
+    if (err) {
+        unlink(path.c_str());
+        TGLError<GenomeTrack>("Failed to write %s: %s", dat_path.c_str(), strerror(err));
+    }
+}
+
+void IndexedTrackWriter::finish()
+{
+    if ((uint32_t)entries.size() != num_chroms)
+        TGLError<GenomeTrack>("IndexedTrackWriter: wrote %u entries, expected %u",
+                              (unsigned)entries.size(), (unsigned)num_chroms);
+
+    std::sort(entries.begin(), entries.end(),
+              [](const TrackContigEntry &a, const TrackContigEntry &b) { return a.chrom_id < b.chrom_id; });
+
+    // Checked, or a short file is renamed into place as a complete track (misha's
+    // GenomeTrackIndexedWriter checks both). On failure the destructor removes the temporary files.
+    int dat_err = close_written(dat_fp);
+    dat_fp = nullptr;
+    if (dat_err)
+        TGLError<GenomeTrack>("Failed to write %s: %s", dat_path.c_str(), strerror(dat_err));
+
+    // The offsets that the order of the ids gives. A chromosome without data has the offset of the next one.
+    std::vector<uint64_t> offsets;
+    bool in_order = true;
+    uint64_t offset = 0;
+    for (const auto &entry : entries) {
+        offsets.push_back(offset);
+        in_order = in_order && (!entry.length || entry.offset == offset);
+        offset += entry.length;
+    }
+    if (!in_order)
+        reorder_dat();
 
 #pragma pack(push, 1)
     struct DiskContigEntry {
@@ -156,20 +214,16 @@ void IndexedTrackWriter::end_chrom()
         uint32_t reserved;
     };
 #pragma pack(pop)
-    DiskContigEntry de;
-    de.chrom_id = entry.chrom_id;
-    de.offset = entry.offset;
-    de.length = entry.length;
-    de.reserved = entry.reserved;
-    if (fwrite(&de, sizeof(de), 1, idx_fp) != 1)
-        TGLError<GenomeTrack>("Failed to write index entry to %s", idx_tmp.c_str());
-}
-
-void IndexedTrackWriter::finish()
-{
-    if ((uint32_t)entries.size() != num_chroms)
-        TGLError<GenomeTrack>("IndexedTrackWriter: wrote %u entries, expected %u",
-                              (unsigned)entries.size(), (unsigned)num_chroms);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        entries[i].offset = offsets[i];
+        DiskContigEntry de;
+        de.chrom_id = entries[i].chrom_id;
+        de.offset = entries[i].offset;
+        de.length = entries[i].length;
+        de.reserved = entries[i].reserved;
+        if (fwrite(&de, sizeof(de), 1, idx_fp) != 1)
+            TGLError<GenomeTrack>("Failed to write index entry to %s", idx_tmp.c_str());
+    }
 
     misha::CRC64 crc64;
     uint64_t checksum = crc64.init_incremental();
@@ -188,15 +242,10 @@ void IndexedTrackWriter::finish()
     if (fwrite(&checksum, sizeof(checksum), 1, idx_fp) != 1)
         TGLError<GenomeTrack>("Failed to write checksum to %s", idx_tmp.c_str());
 
-    // Checked, or a short file is renamed into place as a complete track (misha's
-    // GenomeTrackIndexedWriter checks both). On failure the destructor removes the temporary files.
-    int dat_err = close_written(dat_fp);
-    dat_fp = nullptr;
     int idx_err = close_written(idx_fp);
     idx_fp = nullptr;
-    if (dat_err || idx_err)
-        TGLError<GenomeTrack>("Failed to write %s: %s", (dat_err ? dat_path : idx_path).c_str(),
-                              strerror(dat_err ? dat_err : idx_err));
+    if (idx_err)
+        TGLError<GenomeTrack>("Failed to write %s: %s", idx_path.c_str(), strerror(idx_err));
 
     if (rename(dat_tmp.c_str(), dat_path.c_str()) != 0)
         TGLError<GenomeTrack>("Failed to rename %s -> %s: %s",

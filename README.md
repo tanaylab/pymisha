@@ -39,13 +39,13 @@ The plugin's `using-pymisha` skill has the agent read the guides that match your
 
 ## Features
 
-- **1D and 2D track support:** Dense, sparse, and 2D (rectangle/point) tracks with full CRUD operations.
+- **1D and 2D track support:** Dense, sparse, array, and 2D (rectangle/point) tracks with full CRUD operations.
 - **C++ streaming backends:** Extraction, summary, quantiles, distribution, lookup, segmentation, Wilcoxon tests, correlation, and sampling all stream through C++ for performance.
 - **Virtual tracks:** Computed-on-the-fly track views with filtering, shifting, and 30+ aggregation functions.
 - **Interval operations:** Union, intersection, difference, canonicalization, neighbors, annotation, normalization, random generation, and liftover.
 - **Sequence analysis:** Extraction, k-mer counting, PWM/PSSM scoring, and Markov-chain synthesis (`gsynth`).
 - **Database management:** Create, link, convert, and manage misha-compatible genomic databases.
-- **R misha compatibility:** Reads and writes the same on-disk formats as R misha (123/145 R exports covered).
+- **R misha compatibility:** Reads and writes the same on-disk formats as R misha (208 of the 213 functions R misha 5.24 exports, [counted by name](https://tanaylab.github.io/pymisha/guides/parity/#coverage)).
 
 ## Installation
 
@@ -53,7 +53,7 @@ The plugin's `using-pymisha` skill has the agent read the guides that match your
 pip install pymisha
 ```
 
-Pre-built wheels are available for Linux (x86_64) and macOS (x86_64 and arm64), Python 3.10-3.12.
+Pre-built wheels are available for Linux (x86_64) and macOS (x86_64 and arm64), Python 3.10-3.14.
 
 Reading and writing figwig (`.fw`) multi-track files (`gtrack_import_figwig`, `gtrack_export_figwig`) needs the optional [figwig](https://github.com/jmschrei/figwig) package:
 
@@ -61,7 +61,13 @@ Reading and writing figwig (`.fw`) multi-track files (`gtrack_import_figwig`, `g
 pip install "pymisha[figwig]"
 ```
 
-To install from source (requires a C++17 compiler and numpy):
+Writing cooler files (`.cool`, `.mcool`) of 2D contact tracks (`gtrack_2d_export_cool`) and importing them (`gtrack_2d_import_cool`) needs the optional [h5py](https://www.h5py.org) package:
+
+```bash
+pip install "pymisha[cool]"
+```
+
+To install from source (requires a C++17 compiler and the zlib headers, `zlib1g-dev` on Debian and Ubuntu; pip fetches the numpy it builds against):
 
 ```bash
 pip install -e ".[dev]"
@@ -112,7 +118,7 @@ stats = pm.gsummary("track1", intervals)
 
 PyMisha inherits R misha's single-threaded design. Keep the following constraints in mind:
 
-- **Calls run one at a time.** All module-level state (`_GROOT`, `_UROOT`, `_VTRACKS`, `CONFIG`) is process-global. Calls from different threads do not run in parallel: a call waits until the call of another thread has ended. So a call must not wait on another thread's call: a function in a track expression that waits for a pymisha call running in another thread (for example through a thread pool) never returns. Changing the database, virtual tracks or `CONFIG` in one thread affects the calls of the others.
+- **Calls run one at a time.** All module-level state (`_GROOT`, `_UROOT`, `_VTRACKS`, `CONFIG`) is process-global. Calls from different threads do not run in parallel: a call waits until the call of another thread has ended. So a call must not wait on another thread's call: a progress callback that waits for a pymisha call running in another thread (for example through a thread pool) never returns. Changing the database, virtual tracks or `CONFIG` in one thread affects the calls of the others.
 - **One database per process.** You cannot have two databases open simultaneously; `gsetroot()` replaces the active database globally.
 - **`CONFIG` is global.** Changing settings like `max_processes` affects every subsequent operation in the process.
 - **Multiprocessing uses `fork()`.** The C++ backend parallelizes via `fork()` with shared memory (mmap) and semaphores. This is transparent to the caller but means PyMisha should not be used inside already-forked worker processes or with `fork`-unsafe libraries.
@@ -145,7 +151,7 @@ import pymisha as pm
 pm.gdb_create_genome("hg38", path="/data/genomes")   # creates /data/genomes/hg38/
 pm.gsetroot("/data/genomes/hg38")
 
-pm.gchrom_sizes()  # verify it worked
+pm.gintervals_all()  # verify it worked: one row per chromosome
 ```
 
 To build a database from your own FASTA files (e.g. a custom assembly):
@@ -159,8 +165,15 @@ See the [Creating Genome Databases](https://tanaylab.github.io/pymisha/tutorials
 
 ## Optional dependencies
 
-- `pyreadr` + `Rscript`: For loading R-serialized big interval sets.
-- `PyYAML`: For richer `gdataset_info` metadata parsing.
+pip installs numpy, pandas and PyYAML with pymisha. The packages below are imported only by the functions that need them:
+
+- `torch`: the functions that take `device=`, `gextract_torch`, `GpuWindows`, `gseq_extract_edited` and `ml.torch_loader`.
+- `h5py`: `gtrack_2d_export_cool` and `gtrack_2d_import_cool` (`pip install "pymisha[cool]"`).
+- `figwig`: `gtrack_import_figwig` and `gtrack_export_figwig` (`pip install "pymisha[figwig]"`).
+- `zarr` (version 3 or later): `gextract_to_npy` to a path ending in `.zarr`.
+- `rich` or `tqdm`: the progress bars; without them progress is printed as text.
+
+R is not needed: files that R misha wrote are read by pymisha itself. When `Rscript` is installed, `gdb_set_readonly_attrs` uses it to write the list in R's format.
 
 ## Using pymisha with an LLM agent
 
@@ -196,8 +209,10 @@ The guides mirror the equivalent set in [R misha](https://github.com/tanaylab/mi
 
 Compared to R misha, the following are not yet implemented:
 
-- **Track Arrays:** `gtrack.array.*` and `gvtrack.array.slice`.
-- **Legacy Conversion:** `gtrack.convert` (for migrating old 2D formats).
+- **Legacy conversion:** `gtrack.convert` (for migrating old 2D formats).
+- **R-specific helpers**, which are not planned: `gcluster.run`, `gwget`, `gdb.install_gff3_converter` and `gdb.install_gtf_converter`.
+
+The [parity notes](https://tanaylab.github.io/pymisha/guides/parity/) list every known difference.
 
 ## License
 

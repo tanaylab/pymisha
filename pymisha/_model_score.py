@@ -3,27 +3,23 @@
 from __future__ import annotations
 
 import contextlib
-import datetime
-import errno
+import hashlib
 import heapq
-import json
 import numbers
 import os
 import queue
-import re
-import secrets
-import shutil
-import socket
+import shutil  # noqa: F401 - the rank tests patch shutil.copyfile through this module
 import sys
 import threading
-import warnings
+import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from ._log import user_stacklevel
+from . import _ranks, _seq_source
 
 _FN = "gseq_model_score"
 
@@ -57,6 +53,54 @@ def _keep(names: list[str], heads: list[str] | None, fn: str) -> list[int] | Non
     return [names.index(h) for h in heads]
 
 
+def _head_tracks(names: list[str], heads: Any, prefix: str, suffix: str, fn: str) -> tuple[list[str], list[str]]:
+    """The heads to write and the track of each: *heads* is None, a list, or a dict of head -> track."""
+    if not isinstance(heads, dict):
+        _keep(names, heads, fn)
+        found = names if heads is None else list(heads)
+        return found, [prefix + h + suffix for h in found]
+    if prefix or suffix:
+        raise ValueError(f"{fn}: heads as a dict gives the tracks their names; prefix and suffix do not go with it")
+    found, tracks = list(heads), list(heads.values())
+    _keep(names, found, fn)
+    if not all(isinstance(t, str) and t for t in tracks):
+        raise ValueError(f"{fn}: heads as a dict must map each head to the name of its track, got {heads!r}")
+    twice = [t for i, t in enumerate(tracks) if t in tracks[:i]]
+    if twice:
+        raise ValueError(f"{fn}: two heads were given the track {twice[0]}")
+    return found, tracks
+
+
+def _canonic(intervals: Any, fn: str) -> pd.DataFrame:
+    """The *intervals* of a call, sorted and merged."""
+    from .extract import _check_scope_arg, _is_2d_intervals, _maybe_load_intervals_set
+    from .intervals import gintervals_canonic
+
+    iv = _maybe_load_intervals_set(_check_scope_arg(intervals))
+    if _is_2d_intervals(iv):
+        raise ValueError(f"{fn}: intervals must be 1D intervals")
+    canonic = gintervals_canonic(iv)
+    if canonic is None:
+        raise ValueError(f"{fn}: intervals is empty")
+    return canonic
+
+
+def _scope(iv: pd.DataFrame, chrom_names: list[str], sizes: np.ndarray, binsize: int
+           ) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The bins of *binsize* bp that the intervals *iv* (:func:`_canonic`) overlap, as the starts and
+    ends of runs of bins, for each chromosome."""
+    chrom = pd.Index(chrom_names).get_indexer(iv["chrom"].astype(str))
+    start, end = iv["start"].to_numpy(dtype=np.int64), iv["end"].to_numpy(dtype=np.int64)
+    out = []
+    for c, size in enumerate(sizes):
+        mine = chrom == c
+        first, last = start[mine] // binsize, -(-end[mine] // binsize)
+        new = np.ones(len(first), dtype=bool)       # the intervals are sorted and disjoint, their bins
+        new[1:] = first[1:] > last[:-1]             # may meet
+        out.append((first[new] * binsize, np.minimum(last[np.roll(new, -1)] * binsize, size)))
+    return out
+
+
 def _models(model: Any, fn: str) -> list[Any]:
     """The models to run, one per device. A list means one worker per entry."""
     # a model may itself be a tuple (a named tuple with a score method)
@@ -71,22 +115,55 @@ def _models(model: Any, fn: str) -> list[Any]:
 
 def _score_chrom(model: Any, c: int, *, chrom_names: list[str], sizes: np.ndarray, seq_len: int,
                  span: int, step: int, offset: int, bin_size: int, bins: int, keep: list[int] | None,
-                 ntracks: int, fn: str) -> np.ndarray | None:
-    """One chromosome of output on the track's bins, or None if it holds no bin."""
+                 ntracks: int, fn: str, seq_root: str = "",
+                 scope: list[tuple[np.ndarray, np.ndarray]] | None = None) -> np.ndarray | None:
+    """One chromosome of output on the model's bins, or None if it holds no bin. With *scope*
+    (:func:`_scope`), the bins of the windows whose output meets it."""
     from . import _model_vt
 
     size = sizes[c]
-    w = _model_vt.plan_grid([c], [0], [size], sizes, seq_len, span, step, bin_size, offset)
+    start, end = ([0], [size]) if scope is None else scope[c]
+    w = _model_vt.plan_grid([c] * len(start), start, end, sizes, seq_len, span, step, bin_size, offset)
     _, bstart, _, win, ob, _ = _model_vt.bins_of(w, span, bin_size, sizes)
     if not len(bstart):
         return None     # no bin from offset on: the writer fills it with NaN
     with _errors(fn), _model_vt.in_pieces():    # every window is new: the cache would only evict
         out = _model_vt._on_host(_model_vt.run_model(model, w, chrom_names, bins=bins, keep=keep,
-                                                     kept=(win, ob), name=fn))
+                                                     kept=(win, ob), name=fn, seq_root=seq_root))
     dense = np.full((-(-int(size) // bin_size), ntracks), np.nan, dtype=np.float32)
     dense[bstart // bin_size] = out
     dense[~np.isfinite(dense)] = np.nan
     return dense
+
+
+def _track_columns(dense: np.ndarray, bin_size: int, binsize: int, size: int) -> Iterable[np.ndarray]:
+    """The columns of *dense* (one chromosome of *size* bp on the model's bins, as
+    :func:`_score_chrom` returns it) on the track's bins of *binsize* bp, one at a time.
+
+    On another bin size than the model's, a track bin is the mean of the model bins it
+    overlaps, weighted by the overlap, over those with a value (NaN if none has one), as
+    ``write`` of gtrack_writer computes it from the model's bins."""
+    if binsize == bin_size:
+        return (dense[:, j] for j in range(dense.shape[1]))
+    from .tracks import _dense_bin_columns
+
+    starts = np.arange(len(dense), dtype=np.int64) * bin_size
+    return _dense_bin_columns(starts, np.minimum(starts + bin_size, size), dense, binsize, size)
+
+
+def _in_scope(columns: Iterable[np.ndarray], runs: tuple[np.ndarray, np.ndarray], binsize: int
+              ) -> Iterable[np.ndarray]:
+    """*columns* on the track's bins of *binsize* bp, NaN outside *runs* of bins (one chromosome of
+    :func:`_scope`)."""
+    starts, ends = runs
+    outside = None
+    for col in columns:
+        if outside is None:
+            outside = np.ones(len(col), dtype=bool)
+            for a, b in zip((starts // binsize).tolist(), (-(-ends // binsize)).tolist(), strict=True):
+                outside[a:b] = False
+        col[outside] = np.nan
+        yield col
 
 
 def _torch_modes() -> Any:
@@ -128,13 +205,24 @@ def _wait(ended: threading.Event, stop: threading.Event) -> None:
         raise interrupt
 
 
+def _loads(plan: dict[str, Any]) -> Any:
+    """What each chromosome costs to score: its base pairs, or with intervals its windows."""
+    from . import _model_vt
+
+    if plan["scope"] is None:
+        return plan["sizes"]
+    return [len(_model_vt.plan_grid([c] * len(start), start, end, plan["sizes"], plan["seq_len"], plan["span"],
+                                    plan["step"], plan["bin_size"], plan["offset"]).chrom)
+            for c, (start, end) in enumerate(plan["scope"])]
+
+
 def _largest_first(sizes: Any) -> list[int]:
     """Chromosome indices, largest first (genome order on a tie)."""
     return sorted(range(len(sizes)), key=lambda c: -int(sizes[c]))
 
 
-def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: list[int] | None = None) -> None:
-    """Score every chromosome on *models*, largest first, writing on another thread.
+def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: list[int]) -> None:
+    """Score the chromosomes *chroms* on *models*, in the order given, writing on another thread.
 
     One model runs in the calling thread, as a model virtual track does, so the caller's
     thread-local state (torch autocast, the current device) and its interrupts apply to it.
@@ -142,11 +230,10 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
     ever holds the chromosome it is scoring. The writes go to a thread of their own, so the
     next chromosome is scored while the last one is still being written. The first failure
     in any thread, whatever its type, stops the others and is raised here, which makes the
-    writer roll the tracks back. This returns only once the writer has. *chroms* limits the
-    chromosomes scored, in the order given.
+    writer roll the tracks back. This returns only once the writer has.
     """
     jobs: queue.Queue = queue.Queue()
-    for c in _largest_first(plan["sizes"]) if chroms is None else chroms:
+    for c in chroms:
         jobs.put(c)
     # ponytail: one writer thread. The filer sets the write rate, not this code, and the bound
     # keeps at most one scored chromosome per model waiting in the queue.
@@ -180,7 +267,7 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
                 continue
             while not stop.is_set():        # waits here rather than growing the queue
                 with contextlib.suppress(queue.Full):
-                    scored.put((plan["chrom_names"][c], dense), timeout=0.2)
+                    scored.put((c, dense), timeout=0.2)
                     break
             del dense       # not held while the next chromosome is scored
 
@@ -195,12 +282,16 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
         while not stop.is_set():
             finished = done.is_set()        # read before the get: no put can follow it
             try:
-                name, dense = scored.get(timeout=0.2)
+                c, dense = scored.get(timeout=0.2)
             except queue.Empty:
                 if finished:
                     return
                 continue
-            writer._write_dense(name, (dense[:, j] for j in range(plan["ntracks"])))
+            name = plan["chrom_names"][c]
+            columns = _track_columns(dense, plan["bin_size"], writer._binsize, writer._sizes[name])
+            if plan["scope"] is not None:
+                columns = _in_scope(columns, plan["scope"][c], writer._binsize)
+            writer._write_dense(name, columns)
 
     wrote = threading.Event()       # the writer has returned
     writing = threading.Thread(target=guarded(write, wrote), name=f"{plan['fn']} write", daemon=True)
@@ -212,13 +303,20 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
             workers = [threading.Thread(target=guarded(worker), args=(m,), name=f"{plan['fn']} {i}",
                                         daemon=True) for i, m in enumerate(models)]
             for t, m in zip(workers, models, strict=True):
-                with _BUSY_LOCK:
-                    _BUSY.add(id(m))
                 try:
-                    t.start()
-                except BaseException:
                     with _BUSY_LOCK:
-                        _BUSY.discard(id(m))
+                        _BUSY.add(id(m))
+                    t.start()
+                except BaseException as exc:
+                    # An interrupt can come once the thread runs: it scores a chromosome and
+                    # frees the model itself. A thread that did not start has no ident.
+                    if not isinstance(exc, Exception):
+                        for _ in range(100):
+                            if t.ident is None:
+                                time.sleep(0.01)
+                    if t.ident is None:
+                        with _BUSY_LOCK:
+                            _BUSY.discard(id(m))
                     raise
             for t in workers:   # a worker checks for the stop between chromosomes, not inside one
                 t.join()
@@ -389,20 +487,27 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     return _model_vt._on_host(out)
 
 
-def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix: str = "", suffix: str = "",
+def gtrack_create_from_model(model: Any, heads: list[str] | dict[str, str] | None = None,
+                             prefix: str = "", suffix: str = "",
                              stride: int | None = None, description: str = "", overwrite: bool = False,
                              attrs: dict[str, Any] | None = None, offset: int | None = None,
                              rank: int | None = None, world_size: int | None = None,
-                             staging: str | os.PathLike[str] | None = None) -> list[str]:
+                             staging: str | os.PathLike[str] | None = None,
+                             binsize: int | None = None,
+                             seq: str | os.PathLike[str] | None = None,
+                             intervals: pd.DataFrame | str | None = None) -> list[str]:
     """
     Write a sequence model's output over the whole genome as Dense tracks, one per head.
+
+    With ``intervals``, only over them: the rest of each track is NaN.
 
     The model runs once over the genome for all the heads together, one
     chromosome at a time. The values are those :func:`gextract` gives for a
     model virtual track of the head (``pm.gvtrack_create(name, model,
     head=head, stride=stride, offset=offset)``) with ``iterator=model.bin_size``;
     :func:`gtrack_create` over such a virtual track writes one head per call
-    and runs the model again for each.
+    and runs the model again for each. With another ``binsize``, a track bin
+    holds the mean of those values over the bin, weighted by the overlap.
 
     Give a list of models, each on its own device, to use several GPUs: they
     take chromosomes off one queue, largest first. Every chromosome is planned
@@ -427,10 +532,13 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
         must agree on ``seq_len``, ``bin_size``, ``batch_size``, ``stride``,
         ``offset``, the number of output bins and ``track_names``, and no
         model may appear twice.
-    heads : list of str, optional
+    heads : list of str or dict of str to str, optional
         The heads to write, names out of ``model.track_names``. Default: all.
+        A dict gives each head it holds the name of its track, in full:
+        ``{"CTCF_ES": "pred.ctcf"}``.
     prefix, suffix : str
-        The track of a head is named ``prefix + head + suffix``.
+        The track of a head is named ``prefix + head + suffix``. Not with a
+        dict in ``heads``.
     stride : int, optional
         Distance between windows, a multiple of ``model.bin_size`` no larger
         than the model's output span. Default: the model's ``stride``
@@ -450,8 +558,18 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
         The number of this process, from 0 to ``world_size - 1``, and the
         number of processes, as ``torch.distributed`` names them. Every
         process splits the chromosomes the same way: largest first, each to
-        the process with the fewest base pairs so far. Give both with
+        the process with the fewest base pairs so far (with ``intervals``, by
+        the number of windows to score instead of base pairs). Give both with
         ``staging``.
+    seq : str or path-like, optional
+        Score the sequence of another genome: a FASTA file with its ``.fai``
+        index, as :func:`gsetroot` takes one, or the root of another database
+        (a designed genome built on the assembly the database holds, for
+        example). The chromosomes, the windows and the tracks written stay
+        those of the open database, and the other genome must give every
+        chromosome the same name and the same size, else the call is refused.
+        With ranks it is one of the arguments they must agree on, by the
+        absolute path it was given as.
     staging : str or path-like, optional
         The directory the processes write into, the same for all of them, on
         a filesystem that every process and the call of
@@ -461,6 +579,19 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
         missing and outlives the call. It must be empty or hold only the
         files of this same run: a directory with files of a run with other
         arguments, or with other files, is refused.
+    binsize : int, optional
+        Bin size of the tracks in base pairs, any positive integer: it need
+        not be a multiple or a divisor of ``model.bin_size``. Default: the
+        model's ``bin_size``. At another bin size a track bin holds the mean
+        of the model's bins it overlaps, weighted by the overlap, as the
+        ``write`` of :func:`gtrack_writer` computes it from the model's bins.
+    intervals : DataFrame or str, optional
+        Score only these 1D intervals (or the intervals set of this name).
+        Every track bin that overlaps one of them holds the value it has
+        without ``intervals``, whole also where an interval covers part of
+        it, and every other bin is NaN. Only the windows whose output spans
+        those bins are scored. The intervals may overlap and be in any order.
+        Default: the whole genome.
 
     Returns
     -------
@@ -471,10 +602,15 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
 
     Notes
     -----
-    The tracks have the model's ``bin_size``. Bins the model does not predict
-    (a last bin cut by the chromosome end, the bins before ``offset``) are
-    NaN, and so are infinite values, which the virtual track returns as they
-    are. The session cache of model outputs is not used.
+    At the model's ``bin_size``, bins the model does not predict (a last bin
+    cut by the chromosome end, the bins before ``offset``) are NaN, and so are
+    infinite values, which the virtual track returns as they are. At another
+    ``binsize`` the mean is over the model bins with a finite value, and a
+    track bin is NaN only if it overlaps none: a track bin across ``offset``,
+    or across the end of the last whole model bin of a chromosome, holds the
+    mean of its part that the model predicts. The last track bin of a
+    chromosome ends at the chromosome end, as in any Dense track. The
+    session cache of model outputs is not used.
 
     One model runs in the calling thread, as a model virtual track does.
     Several models run on a thread each, under the calling thread's torch grad
@@ -482,7 +618,8 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
     ``torch.autocast`` or the current CUDA device, is not carried over to them,
     so a model that depends on it should set it in its ``score``. Writing runs
     on another thread, so the next chromosome is scored while the last one is
-    still being written.
+    still being written; at another ``binsize`` that thread also computes
+    the track bins.
 
     Memory grows with the largest chromosome. While a chromosome is scored its
     windows are planned at once (more of them at a smaller stride) and the
@@ -491,7 +628,13 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
     float32 array in host memory of the chromosome's bins for the heads
     written.
     Each model can have up to two such arrays waiting to be written, and the
-    writer holds one more. The whole run must fit in host memory this way.
+    writer holds one more. At another ``binsize`` the writer computes the
+    track bins of a chromosome one track at a time, which takes about 80
+    bytes per model bin and per track bin of the chromosome on top (1.6 GB
+    for chr1 of hg38 from 32 bp to 20 bp, 20 GB to 1 bp). The whole run must
+    fit in host memory this way. With ``intervals`` the model's output is
+    held for the windows scored only, and the arrays are still of all the
+    chromosome's bins.
 
     If any model fails, the others stop after the chromosome they are on and no
     track is created. An interrupt returns once the current write ends, with no
@@ -501,21 +644,31 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
 
     With ``staging``, a process writes its chromosomes as the files of the
     tracks into a directory of its own inside ``staging``, and records the
-    arguments of the run there: the tracks and heads, bin size, stride,
-    offset, the model's ``seq_len``, ``batch_size`` and output bins, the number of
+    arguments of the run there: the tracks and heads, the model's
+    ``bin_size`` and the tracks' ``binsize``, stride, offset, the model's
+    ``seq_len``, ``batch_size`` and output bins, the number of
     processes and the split of the chromosomes, the database's chromosomes
     and their sizes, the directories of the tracks relative to the database's
-    root, ``description``, ``overwrite`` and ``attrs``. The path of the
+    root, ``description``, ``overwrite``, ``attrs``, the path of ``seq``
+    when one is given, and a checksum of ``intervals`` (sorted and merged)
+    when they are given. The path of the
     database and the version of pymisha are not recorded, so the processes
-    may run on nodes that mount the database at different paths. The model
+    may run on nodes that mount the database at different paths; ``seq`` is,
+    so a run whose genome is mounted at different paths must be given that
+    one path. The model
     itself is not compared either: processes given different models that
     agree on all of the above are accepted, and the tracks then mix their
     outputs. A process whose arguments differ from those another process
-    recorded is refused when it starts. Without ``overwrite``, a process also refuses to
-    start if a track exists. A process that fails removes its files and
+    recorded is refused when it starts. A process also refuses to start if
+    an interval set has the name of a track, or, without ``overwrite``, if a
+    track exists. A process that fails removes its files and
     records the failure; one that is killed leaves its files and is seen as
     unfinished. Run that rank again: it starts over and replaces what it wrote
-    before, and the files of the other ranks are kept. pymisha never removes a
+    before, and the files of the other ranks are kept. If the process it
+    replaces is still running, that process removes its files when it ends
+    and raises ``ValueError`` (or the interrupt that stopped it) without
+    recording anything, so it cannot undo the new run's record. pymisha
+    never removes a
     staging directory, nor the files of another run in it: to change the
     arguments, give another directory or remove this one.
 
@@ -538,6 +691,15 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
     >>> pm.gtrack_create_from_model(GcModel(), prefix="pred_")
     ['pred_gc']
     >>> pm.gtrack_rm("pred_gc", force=True)
+
+    Only over two intervals, into a track of another name:
+
+    >>> pm.gtrack_create_from_model(GcModel(), heads={"gc": "gc_at_peaks"},
+    ...                             intervals=pm.gintervals("1", [1000, 5000], [1200, 5200]))
+    ['gc_at_peaks']
+    >>> pm.gsummary("gc_at_peaks")[["Total intervals", "NaN intervals"]].astype(int).tolist()
+    [62500, 62474]
+    >>> pm.gtrack_rm("gc_at_peaks", force=True)
     """
     from . import _model_vt
     from .intervals import gintervals_all
@@ -546,7 +708,9 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
     fn = "gtrack_create_from_model"
     if not isinstance(prefix, str) or not isinstance(suffix, str):
         raise ValueError(f"{fn}: prefix and suffix must be strings")
-    ranked = _rank_args(rank, world_size, staging, fn)
+    if binsize is not None and not _model_vt._positive_int(binsize):
+        raise ValueError(f"{fn}: binsize must be a positive integer, got {binsize!r}")
+    ranked = _ranks.rank_args(rank, world_size, staging, fn)
     models = _models(model, fn)
     with _BUSY_LOCK:
         busy = any(id(m) in _BUSY for m in models)
@@ -578,86 +742,37 @@ def gtrack_create_from_model(model: Any, heads: list[str] | None = None, prefix:
         if not isinstance(offset, numbers.Integral) or isinstance(offset, (bool, np.bool_)) or offset < 0:
             raise ValueError(f"{fn}: offset must be a non-negative integer, got {offset!r}")
         offset = _model_vt.resolve_offset({"offset": offset}, step, bin_size, fn)
-    keep = _keep(names, heads, fn)
-    tracks = [prefix + h + suffix for h in (names if heads is None else heads)]
+    binsize = bin_size if binsize is None else int(binsize)
+    written, tracks = _head_tracks(names, heads, prefix, suffix, fn)
+    keep = None if heads is None else _keep(names, written, fn)
+    canonic = None if intervals is None else _canonic(intervals, fn)
     genome = gintervals_all()
+    chrom_names = [str(c) for c in genome["chrom"]]
+    sizes = genome["end"].to_numpy(dtype=np.int64)
     plan = {
-        "chrom_names": [str(c) for c in genome["chrom"]],
-        "sizes": genome["end"].to_numpy(dtype=np.int64),
+        "chrom_names": chrom_names, "sizes": sizes,
         "seq_len": seq_len, "span": span, "step": step, "offset": offset, "bin_size": bin_size, "bins": bins,
         "keep": keep, "ntracks": len(tracks), "fn": fn,
+        "scope": None if canonic is None else _scope(canonic, chrom_names, sizes, binsize),
+        # the tracks are over every chromosome, so the whole genome must match
+        "seq_root": _seq_source.root_for(seq, chrom_names, sizes),
     }
 
     if ranked is not None:
         rank_, world, path = ranked
-        _outside_tracks(path, fn)
-        run = _run(plan, tracks, names if heads is None else list(heads), names, batch, world,
-                   description, overwrite, attrs, fn)
+        _ranks.outside_tracks(path, fn)
+        run = _run(plan, tracks, written, names, batch, binsize, world, description, overwrite, attrs, fn,
+                   _seq_source.record(seq), canonic)
         _score_rank(models, plan, run, rank_, path, fn)
         return tracks
-    with gtrack_writer(tracks, bin_size, description, overwrite, attrs) as writer:
-        _score_genome(models, writer, plan)
+    with gtrack_writer(tracks, binsize, description, overwrite, attrs) as writer:
+        _score_genome(models, writer, plan, _largest_first(_loads(plan)))
     return tracks
 
 
-# The staging directory of gtrack_create_from_model's ranks. All of it is private:
-#   rank-<r>.json           the record of rank r: the arguments of the run ("plan"), its
-#                           state (running, failed or done), and the directory of its files
-#   rank-<r>.<token>/       the files of one run of rank r, as <track>/<chrom>
-#   finished.json           written by gtrack_create_from_model_finish once it has published
-#   .<name>.<token>         a record being written, renamed over <name> when complete
-_STAGING_FORMAT = 1
-_STAGING_ENTRY = re.compile(r"rank-(0|[1-9][0-9]*)(\.json|\.[0-9a-f]{12})|finished\.json"
-                            r"|\.(rank-(0|[1-9][0-9]*)|finished)\.json\.[0-9a-f]{12}"
-                            r"|\.nfs[0-9a-fA-F]+")      # what NFS renames a file removed while open to
-_RECORD = re.compile(r"rank-(0|[1-9][0-9]*)\.json")
-_DATA = re.compile(r"rank-(0|[1-9][0-9]*)\.[0-9a-f]{12}")
-# os.link errors that mean the filesystem cannot link these two paths
-_NO_LINK = {errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
-
-
-def _rank_args(rank: Any, world_size: Any, staging: Any, fn: str) -> tuple[int, int, Path] | None:
-    """``(rank, world_size, staging)`` checked, or None when none of them is given."""
-    from . import _model_vt
-
-    given = [x is not None for x in (rank, world_size, staging)]
-    if not any(given):
-        return None
-    if not all(given):
-        raise ValueError(f"{fn}: rank, world_size and staging go together; give all three or none")
-    if not _model_vt._positive_int(world_size):
-        raise ValueError(f"{fn}: world_size must be a positive integer, got {world_size!r}")
-    if (not isinstance(rank, numbers.Integral) or isinstance(rank, (bool, np.bool_))
-            or not 0 <= int(rank) < int(world_size)):
-        raise ValueError(f"{fn}: rank must be an integer from 0 to world_size - 1 ({int(world_size) - 1}), "
-                         f"got {rank!r}")
-    return int(rank), int(world_size), _staging_path(staging, fn)
-
-
-def _staging_path(staging: Any, fn: str) -> Path:
-    path = os.fspath(staging) if isinstance(staging, (str, os.PathLike)) else None
-    if not isinstance(path, str) or not path:
-        raise ValueError(f"{fn}: staging must be the path of a directory, got {staging!r}")
-    return Path(os.path.abspath(path))
-
-
-def _outside_tracks(path: Path, fn: str) -> None:
-    """Refuse a staging directory where a database scan would read it."""
-    from . import _shared
-
-    real = os.path.realpath(path)
-    for root in (_shared._GROOT, _shared._UROOT):
-        if root is None:
-            continue
-        tracks = os.path.realpath(os.path.join(root, "tracks"))
-        if real == tracks or real.startswith(tracks + os.sep):
-            raise ValueError(f"{fn}: the staging directory {path} is inside the tracks directory of the "
-                             f"database {root}; give a directory outside it")
-
-
 def _split(sizes: list[int], world_size: int) -> list[int]:
-    """The rank of each chromosome: largest first, each to the rank with the fewest base pairs
-    so far, the lowest rank on a tie. Every rank computes the same split."""
+    """The rank of each chromosome, given what each costs (:func:`_loads`): largest first, each to
+    the rank with the least so far, the lowest rank on a tie. Every rank computes the same split."""
     owner = [0] * len(sizes)
     loads = [(0, r) for r in range(world_size)]        # a heap
     for c in _largest_first(sizes):
@@ -667,195 +782,67 @@ def _split(sizes: list[int], world_size: int) -> list[int]:
     return owner
 
 
+def _share(run: dict[str, Any], rank: int) -> list[int]:
+    """The chromosomes of *rank* in the split of *run*, largest first, as indices."""
+    return [c for c in _largest_first(run["sizes"]) if run["split"][c] == rank]
+
+
 def _run(plan: dict[str, Any], tracks: list[str], heads: list[str], names: list[str], batch: int,
-         world_size: int, description: str, overwrite: bool, attrs: dict[str, Any] | None,
-         fn: str) -> dict[str, Any]:
-    """The arguments of a run of ranks, as its records hold them."""
-    from .tracks import _validate_track_name, _writer_attrs
-
-    for t in tracks:
-        _validate_track_name(t)
-    if attrs is not None and not isinstance(attrs, dict):
-        raise ValueError(f"{fn}: attrs must be a dict of attribute name -> value")
-    if attrs and not all(isinstance(k, str) and k for k in attrs):
-        raise ValueError(f"{fn}: attrs keys must be non-empty strings")
-    sizes = [int(s) for s in plan["sizes"]]
-    run = {
-        "track_dirs": _track_dirs(tracks),
-        "tracks": tracks, "heads": heads, "track_names": names,
-        "seq_len": int(plan["seq_len"]), "bin_size": int(plan["bin_size"]), "bins": int(plan["bins"]),
-        "span": int(plan["span"]), "batch_size": int(batch), "stride": int(plan["step"]),
-        "offset": int(plan["offset"]),
-        "chroms": plan["chrom_names"], "sizes": sizes,
-        "world_size": world_size, "split": _split(sizes, world_size),
-        "description": str(description), "overwrite": bool(overwrite),
-        "attrs": _writer_attrs(tracks, attrs),
-    }
-    out: dict[str, Any] = json.loads(json.dumps(run))      # as a record reads back
-    return out
+         binsize: int, world_size: int, description: str, overwrite: bool, attrs: dict[str, Any] | None,
+         fn: str, seq: str | None = None, intervals: pd.DataFrame | None = None) -> dict[str, Any]:
+    """The arguments of a run of ranks. A new argument goes here, into _MODEL's keys, and into
+    _MODEL's defaults with the value that records of earlier versions stand for."""
+    return _ranks.run_of(
+        tracks, world_size, description, overwrite, attrs, fn,
+        heads=heads, track_names=names,
+        seq_len=int(plan["seq_len"]), bin_size=int(plan["bin_size"]), bins=int(plan["bins"]),
+        span=int(plan["span"]), batch_size=int(batch), stride=int(plan["step"]), offset=int(plan["offset"]),
+        binsize=binsize, seq=seq, intervals=None if intervals is None else _checksum(intervals),
+        split=_split([int(s) for s in _loads(plan)], world_size))
 
 
-def _track_dirs(tracks: list[str]) -> list[str]:
-    """The directories the tracks are created in, relative to the working database's root, so
-    that a database mounted at another path on another node gives the same."""
-    from . import _shared
-    from .tracks import _track_dir_for_create
-
-    root = os.path.realpath(str(_shared._GROOT))
-    return [os.path.relpath(os.path.realpath(_track_dir_for_create(t)), root) for t in tracks]
+def _checksum(iv: pd.DataFrame) -> str:
+    """A checksum of the intervals of :func:`_canonic`, whose chromosomes are named as the database's."""
+    text = "\n".join(f"{c}\t{s}\t{e}" for c, s, e in zip(iv["chrom"], iv["start"], iv["end"], strict=True))
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _write_json(path: Path, name: str, obj: Any) -> None:
-    """Write ``path / name`` whole or not at all: other processes read it at any time."""
-    from .tracks import _fsync_dir
-
-    tmp = path / f".{name}.{secrets.token_hex(6)}"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(obj, f, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path / name)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
-    _fsync_dir(path)
-
-
-def _records(path: Path, fn: str) -> dict[int, dict[str, Any]]:
-    """The records of the ranks in a staging directory, by rank. Any file gtrack_create_from_model
-    did not write is an error: the directory is someone else's."""
-    out: dict[int, dict[str, Any]] = {}
-    for entry in sorted(os.listdir(path)):
-        if not _STAGING_ENTRY.fullmatch(entry):
-            raise ValueError(f"{fn}: {path} holds {entry!r}, which gtrack_create_from_model did not write; "
-                             "give a new or empty staging directory")
-        m = _RECORD.fullmatch(entry)
-        if m is None:
-            continue
-        rank = int(m.group(1))
-        try:
-            with open(path / entry) as f:
-                rec = json.load(f)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"{fn}: cannot read {path / entry}: {exc}") from None
-        data = _DATA.fullmatch(str(rec.get("data"))) if isinstance(rec, dict) else None
-        if (data is None or int(data.group(1)) != rank or rec.get("format") != _STAGING_FORMAT
-                or rec.get("rank") != rank or not isinstance(rec.get("plan"), dict)):
-            raise ValueError(f"{fn}: {path / entry} is not a record of this version of "
-                             "gtrack_create_from_model")
-        out[rank] = rec
-    return out
+def _check_shares(records: _ranks.Records, run: dict[str, Any], fn: str) -> None:
+    """Each rank scored its share of the chromosomes of the split, and no other."""
+    chroms = run["chroms"]
+    times: dict[str, int] = dict.fromkeys(chroms, 0)
+    for r in range(run["world_size"]):
+        rec = records[r]
+        share = [chroms[c] for c in _share(run, r)]
+        written = rec.get("written")
+        if (rec.get("chroms") != share or not isinstance(written, list)
+                or len(set(written)) != len(written) or not set(written) <= set(share)):
+            raise ValueError(f"{fn}: rank {r} did not score its share of the chromosomes; run it again")
+        for c in share:
+            times[c] += 1
+    off = [c for c, n in times.items() if n != 1]
+    if off:
+        raise ValueError(f"{fn}: chromosome {off[0]} was scored by {times[off[0]]} ranks, not 1")
 
 
-# the arguments of a run in the order a difference is reported, the one a user changed first
-_RUN_KEYS = ("tracks", "heads", "track_names", "seq_len", "bin_size", "bins", "span", "batch_size", "stride",
-             "offset", "world_size", "split", "chroms", "sizes", "track_dirs", "description", "overwrite", "attrs")
-
-
-def _differs(theirs: dict[str, Any], ours: dict[str, Any], who: str, us: str) -> str:
-    """The first argument two runs differ in, as a phrase."""
-    keys = [*_RUN_KEYS, *sorted((set(theirs) | set(ours)) - set(_RUN_KEYS))]
-    key = next(k for k in keys if theirs.get(k) != ours.get(k))
-    a, b = theirs.get(key), ours.get(key)
-    if len(repr(a)) + len(repr(b)) <= 100:
-        return f"{who} has {key} {a!r}, {us} {b!r}"
-    return f"{who} and {us} differ in {key}"
-
-
-def _published(path: Path) -> str | None:
-    """How the finish call described the publication of a staging directory, or None."""
-    try:
-        with open(path / "finished.json") as f:
-            done = json.load(f)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except (OSError, ValueError):
-        return f"{path} was already published"
-    if not isinstance(done, dict):
-        return f"{path} was already published"
-    return (f"{path} was already published on {done.get('date')}, as the tracks "
-            f"{', '.join(map(str, done.get('tracks', [])))}")
+# What a run of gtrack_create_from_model records
+_MODEL = _ranks.Form(
+    "gtrack_create_from_model", function=None, binsize="binsize", did="scored", check=_check_shares,
+    keys=("tracks", "heads", "track_names", "seq_len", "bin_size", "bins", "span", "batch_size", "stride",
+          "offset", "binsize", "seq", "intervals", "world_size", "split", "chroms", "sizes", "track_dirs",
+          "description", "overwrite", "attrs"),
+    # pymisha 0.37.0 knew none of these: its tracks have the model's bin size, from the database's
+    # sequence over the whole genome
+    defaults=lambda plan: {"binsize": plan.get("bin_size"), "seq": None, "intervals": None})
 
 
 def _score_rank(models: list[Any], plan: dict[str, Any], run: dict[str, Any], rank: int, path: Path,
                 fn: str) -> None:
     """Score this rank's share of the chromosomes into a directory of its own in *path*."""
-    from . import _shared
-    from .tracks import _ensure_track_absent, _fsync_tree, _TrackWriter
-
-    if os.path.lexists(path) and not path.is_dir():
-        raise ValueError(f"{fn}: staging must be a directory, but {path} is not one")
-    records = _records(path, fn) if path.is_dir() else {}
-    published = _published(path)
-    if published is not None:
-        raise ValueError(f"{fn}: {published}; give another staging directory")
-    for r, rec in sorted(records.items()):
-        if rec["plan"] != run:
-            raise ValueError(f"{fn}: {path} holds the files of a run with other arguments: "
-                             f"{_differs(rec['plan'], run, f'its rank {r}', 'this call')}. Give another "
-                             "staging directory, or remove this one if that run is abandoned")
-    tracks = run["tracks"]
-    if not run["overwrite"]:        # what the publication would refuse, before the scoring
-        for t in tracks:
-            _ensure_track_absent(t)
-    with _shared._with_umask():
-        path.mkdir(parents=True, exist_ok=True)
-    data = path / f"rank-{rank}.{secrets.token_hex(6)}"
-    record = {"format": _STAGING_FORMAT, "rank": rank, "plan": run, "data": data.name, "state": "running",
-              "host": socket.gethostname(), "pid": os.getpid()}
-    _write_json(path, f"rank-{rank}.json", record)
-    _remove_data(path, rank)        # this rank's earlier runs, finished or not: it starts over
-    mine = [c for c in _largest_first(run["sizes"]) if run["split"][c] == rank]
-    writer = None
-    try:
-        with _shared._with_umask():
-            for t in tracks:
-                (data / t).mkdir(parents=True)
-        writer = _TrackWriter(tracks, [data / t for t in tracks], run["bin_size"])
-        _score_genome(models, writer, plan, mine)
-        _fsync_tree(data)
-    except BaseException as exc:
-        if writer is not None:
-            writer._close()
-        shutil.rmtree(data, ignore_errors=True)
-        with contextlib.suppress(Exception):
-            _write_json(path, f"rank-{rank}.json",
-                        {**record, "state": "failed", "error": f"{type(exc).__name__}: {exc}"})
-        raise
-    chroms = [run["chroms"][c] for c in mine]
-    _write_json(path, f"rank-{rank}.json", {**record, "state": "done", "chroms": chroms,
-                                             "written": [c for c in chroms if c in writer._written]})
-
-
-def _remove_data(path: Path, rank: int | None = None) -> None:
-    """Remove the files of *rank* (of every rank if None) from the staging directory *path*."""
-    for entry in os.listdir(path):
-        m = _DATA.fullmatch(entry)
-        if m is not None and (rank is None or int(m.group(1)) == rank):
-            shutil.rmtree(path / entry, ignore_errors=True)
-
-
-def _place(src: Path, dst: Path, size: int, link: bool, mode: int, fn: str) -> bool:
-    """Put the staged file *src* at *dst*, a hard link if *link*, else a copy. Returns whether
-    links work."""
-    try:
-        got = os.stat(src).st_size
-    except FileNotFoundError:
-        raise ValueError(f"{fn}: {src} is missing; run its rank again") from None
-    if got != size:
-        raise ValueError(f"{fn}: {src} holds {got} bytes, not {size}; run its rank again")
-    if link:
-        try:
-            os.link(src, dst)
-            return True
-        except OSError as exc:
-            if exc.errno not in _NO_LINK:
-                raise
-    shutil.copyfile(src, dst)
-    os.chmod(dst, mode)
-    return False
+    mine = _share(run, rank)
+    loads = _loads(plan)
+    with _ranks.rank_files(_MODEL, run, rank, path, fn, share=[run["chroms"][c] for c in mine]) as writer:
+        _score_genome(models, writer, plan, sorted(mine, key=lambda c: -int(loads[c])))
 
 
 def gtrack_create_from_model_finish(staging: str | os.PathLike[str]) -> list[str]:
@@ -866,10 +853,10 @@ def gtrack_create_from_model_finish(staging: str | os.PathLike[str]) -> list[str
     returned, in the database the processes ran in (which may be mounted at
     another path here) and in the directory (:func:`gdir_cd`) they ran in.
     The database is recognized by its chromosomes and their sizes. The
-    tracks take the ``description`` and ``attrs`` the processes were given,
-    and are published as one unit, as :func:`gtrack_writer` publishes them:
-    if anything fails, no track is created, and the tracks being replaced
-    (``overwrite=True``) are kept.
+    tracks take the ``binsize``, ``description`` and ``attrs`` the processes
+    were given, and are published as one unit, as :func:`gtrack_writer`
+    publishes them: if anything fails, no track is created, and the tracks
+    being replaced (``overwrite=True``) are kept.
 
     Parameters
     ----------
@@ -934,94 +921,4 @@ def gtrack_create_from_model_finish(staging: str | os.PathLike[str]) -> list[str
     >>> pm.gtrack_rm("pred_gc", force=True)
     >>> shutil.rmtree(staging)
     """
-    from . import _shared
-    from .intervals import gintervals_all
-    from .tracks import _end_writer, _stage_tracks, _TrackWriter
-
-    fn = "gtrack_create_from_model_finish"
-    _shared._checkroot()
-    path = _staging_path(staging, fn)
-    if not path.is_dir():
-        raise ValueError(f"{fn}: there is no directory {path}")
-    records = _records(path, fn)
-    published = _published(path)
-    if published is not None:
-        raise ValueError(f"{fn}: {published}")
-    if not records:
-        raise ValueError(f"{fn}: no rank of gtrack_create_from_model has written to {path}")
-    first = min(records)
-    run = records[first]["plan"]
-    for r, rec in sorted(records.items()):
-        if rec["plan"] != run:
-            raise ValueError(f"{fn}: the ranks in {path} were given different arguments: "
-                             f"{_differs(rec['plan'], run, f'rank {r}', f'rank {first}')}")
-    world = run["world_size"]
-    problems = []
-    for r in range(world):
-        got = records.get(r)
-        if got is None:
-            problems.append(f"rank {r} has not run")
-        elif got.get("state") == "running":
-            problems.append(f"rank {r} has not finished (it started on {got.get('host')} as process "
-                            f"{got.get('pid')}, and is still running or was killed)")
-        elif got.get("state") == "failed":
-            problems.append(f"rank {r} failed ({got.get('error')})")
-        elif got.get("state") != "done":
-            problems.append(f"rank {r} is in an unknown state")
-    if problems:
-        raise ValueError(f"{fn}: the tracks of {path} cannot be created: {'; '.join(problems)}. Run "
-                         f"{'that rank' if len(problems) == 1 else 'those ranks'} again, then {fn} again")
-
-    chroms, sizes, split = run["chroms"], run["sizes"], run["split"]
-    order = _largest_first(sizes)
-    times: dict[str, int] = dict.fromkeys(chroms, 0)
-    for r in range(world):
-        rec = records[r]
-        share = [chroms[c] for c in order if split[c] == r]
-        written = rec.get("written")
-        if (rec.get("chroms") != share or not isinstance(written, list)
-                or len(set(written)) != len(written) or not set(written) <= set(share)):
-            raise ValueError(f"{fn}: rank {r} did not score its share of the chromosomes; run it again")
-        if not (path / rec["data"]).is_dir():
-            raise ValueError(f"{fn}: the files of rank {r} ({path / rec['data']}) are missing; run it again")
-        for c in share:
-            times[c] += 1
-    off = [c for c, n in times.items() if n != 1]
-    if off:
-        raise ValueError(f"{fn}: chromosome {off[0]} was scored by {times[off[0]]} ranks, not 1")
-
-    groot = str(_shared._GROOT)
-    genome = gintervals_all()
-    if [str(c) for c in genome["chrom"]] != chroms or [int(e) for e in genome["end"]] != sizes:
-        raise ValueError(f"{fn}: the chromosomes of the working database {groot} or their sizes are not "
-                         "those the ranks scored; call gsetroot on the ranks' database first")
-    tracks: list[str] = run["tracks"]
-    for t, here, planned in zip(tracks, _track_dirs(tracks), run["track_dirs"], strict=True):
-        if here != planned:
-            raise ValueError(f"{fn}: the track {t} would be created at {here} in the database, but the ranks "
-                             f"ran for {planned}; call gdir_cd to the directory the ranks ran in")
-
-    bin_size = run["bin_size"]
-    size_of = dict(zip(chroms, sizes, strict=True))
-    with _stage_tracks(tracks, run["overwrite"]) as stage_dirs:
-        writer = _TrackWriter(tracks, stage_dirs, bin_size, groot)
-        link = True
-        for r in range(world):
-            data = path / records[r]["data"]
-            for chrom in records[r]["written"]:
-                nbytes = 4 + 4 * -(-size_of[chrom] // bin_size)
-                for t, stage_dir in zip(tracks, stage_dirs, strict=True):
-                    link = _place(data / t / chrom, stage_dir / chrom, nbytes, link, writer._mode, fn)
-                writer._written.add(chrom)
-        _end_writer(writer, run["description"], run["attrs"])
-
-    try:
-        _write_json(path, "finished.json", {"format": _STAGING_FORMAT, "tracks": tracks,
-                                            "date": datetime.datetime.now().ctime(),
-                                            "host": socket.gethostname()})
-    except OSError as exc:
-        warnings.warn(f"{fn}: the tracks were created, but {path} could not be marked as published "
-                      f"({exc}); remove it", stacklevel=user_stacklevel())
-    else:
-        _remove_data(path)      # the tracks hold them now
-    return tracks
+    return _ranks.publish(_MODEL, staging, "gtrack_create_from_model_finish")

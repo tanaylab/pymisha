@@ -148,3 +148,68 @@ class TestGtrackInfo:
         """gtrack_info raises error for non-existent track."""
         with pytest.raises(Exception):
             pm.gtrack_info("nonexistent_track_xyz")
+
+
+class TestBriefTrackInfo:
+    """The brief lookup of a track's type, dimensions, format and bin size that pymisha's own
+    functions use where gtrack_info would stat every file of the track."""
+
+    KEYS = ("type", "dimensions", "format", "bin_size")
+
+    @staticmethod
+    def _check_all_tracks():
+        from pymisha.tracks import _track_core_info
+
+        names = pm.gtrack_ls()
+        assert names
+        for t in names:
+            full = pm.gtrack_info(t)
+            brief = _track_core_info(t, brief=True)
+            assert brief == {k: full[k] for k in TestBriefTrackInfo.KEYS if k in full}, t
+        return names
+
+    def test_brief_info_is_gtrack_info_without_sizes(self):
+        self._check_all_tracks()
+        from pymisha.tracks import _track_core_info
+
+        assert "size_in_bytes" not in pm._pymisha.pm_track_info("dense_track", False, True)
+        with pytest.raises(pm.error) as full:
+            pm.gtrack_info("nonexistent_track_xyz")
+        with pytest.raises(pm.error) as brief:
+            _track_core_info("nonexistent_track_xyz", brief=True)
+        assert str(brief.value) == str(full.value)
+
+    def test_brief_info_of_indexed_tracks(self, tmp_path):
+        """Indexed tracks, a 2D one included, whose type the Python wrapper reads from the
+        header of its track.idx."""
+        import shutil
+
+        from _dbpath import TESTDB_ROOT
+
+        root = tmp_path / "test"
+        shutil.copytree(TESTDB_ROOT, root, ignore=shutil.ignore_patterns("*.trash.*", ".db.cache*"))
+        try:
+            pm.gdb_init(str(root))
+            pm.gdb_convert_to_indexed(str(root), convert_tracks=True, remove_old_files=True)
+            idx = root / "tracks" / "rects_track.track" / "track.idx"
+            assert idx.read_bytes()[:8] == b"MISHT2D\x00"
+            names = self._check_all_tracks()
+            assert {pm.gtrack_info(t)["format"] for t in names} == {"indexed"}
+        finally:
+            pm.gdb_init(str(TESTDB_ROOT))
+
+    def test_gvtrack_create_reads_no_full_track_info(self, monkeypatch):
+        from pymisha import tracks
+
+        def full_info(*args, **kwargs):
+            raise AssertionError("gtrack_info called")
+
+        monkeypatch.setattr(tracks, "gtrack_info", full_info)
+        pm.gvtrack_create("brief_vt", "dense_track", func="global.percentile")
+        try:
+            with pytest.raises(ValueError, match="global.percentile is not supported by sparse"):
+                pm.gvtrack_create("brief_vt2", "sparse_track", func="global.percentile")
+            with pytest.raises(ValueError, match="area is not supported by dense"):
+                pm.gvtrack_create("brief_vt2", "dense_track", func="area")
+        finally:
+            pm.gvtrack_rm("brief_vt")

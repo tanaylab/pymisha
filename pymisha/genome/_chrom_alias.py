@@ -625,8 +625,12 @@ def _merge_chrom_aliases_tsv(groot: str | os.PathLike, alias_df: pd.DataFrame, c
         warnings.warn(f"chrom_aliases.tsv: {conflicts} alias->canonical conflict(s) preserved as existing.",
                       stacklevel=3)
     out = pd.concat([existing, *new_rows], ignore_index=True)
-    # as R's write.table(sep = "\t", quote = FALSE): the values as they are
+    # as R's write.table(sep = "\t", quote = FALSE): the values as they are, under the database's
+    # permissions (CONFIG["permissions_umask"], R's .gwith_umask), so that the other users of the
+    # database read it too
+    from .._shared import _with_umask
+
     lines = ["\t".join(map(str, out.columns))]
     lines += ["\t".join(row) for row in out.astype(str).itertuples(index=False, name=None)]
-    with open(path, "w", encoding="utf-8", newline="") as fh:
+    with _with_umask(), open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write("".join(f"{line}\n" for line in lines))

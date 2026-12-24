@@ -217,7 +217,7 @@ def test_min_mapq_needs_pairs_with_mapq_columns(pairs_db):
         pm.gtrack_2d_import_contacts("pairs_bad", "test", tsv, min_mapq=1)
     fends = pairs_db / "fends.tsv"
     fends.write_text("fend\tchr\tcoord\n1\tchr1\t100\n")
-    with pytest.raises(ValueError, match="fends=None"):
+    with pytest.raises(ValueError, match="not a .pairs file"):
         pm.gtrack_2d_import_contacts("pairs_bad", "test", tsv, fends=str(fends), min_mapq=30)
     for bad in (-1, 1.5, "30", True, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="min_mapq"):
@@ -237,14 +237,6 @@ def test_all_filtered_out(pairs_db):
     with pytest.raises(ValueError, match="No contacts were read"):
         pm.gtrack_2d_import_contacts("pairs_bad", "test", header_only)
     assert not pm.gtrack_exists("pairs_bad")
-
-
-def test_pairs_with_fends_refused(pairs_db):
-    pairs = write_pairs(pairs_db / "c.pairs", pairs_text(random_pairs(10, 8)))
-    fends = pairs_db / "fends.tsv"
-    fends.write_text("fend\tchr\tcoord\n1\tchr1\t100\n")
-    with pytest.raises(ValueError, match="is a .pairs file, which is read with fends=None"):
-        pm.gtrack_2d_import_contacts("pairs_bad", "test", pairs, fends=str(fends))
 
 
 def test_unmapped_and_unknown_chromosomes(pairs_db):
@@ -362,3 +354,54 @@ def test_created_by(pairs_db):
     pm.gtrack_2d_import_contacts("pairs_attr", "test", pairs)
     assert pm.gtrack_attr_get("pairs_attr", "created.by").endswith(", NULL, True)")
     pm.gtrack_rm("pairs_attr", force=True)
+
+
+def _logged(caplog, files, **kwargs):
+    """import_md5, and the messages of the import about duplicates"""
+    caplog.clear()
+    with caplog.at_level("INFO", logger="pymisha"):
+        md5 = import_md5(files, **kwargs)[0]
+    return md5, [r.getMessage() for r in caplog.records if "duplicates" in r.getMessage()]
+
+
+def test_lines_marked_as_duplicates_are_skipped_and_counted(pairs_db, caplog):
+    def message(n, name):
+        return [f"{n} line(s) in {name} are marked as duplicates (pair_type DD) and were skipped."]
+
+    d = random_pairs(3000, 21)
+    # pairtools marks duplicates of every kind of pair as DD, and codes of other pairs share its letters
+    rng = np.random.default_rng(60427)
+    d["pair_type"] = rng.choice(["UU", "DD", "UR", "RU", "dd", "D", "DDx", "XX", ""], len(d))
+    dup = d["pair_type"] == "DD"
+    for min_mapq in (0, 30):
+        ref = import_md5(write_intervals(pairs_db / "ref.tsv", d[~dup], min_mapq))[0]
+        for how in ("plain", "gzip", "bgzip"):
+            pairs = write_pairs(pairs_db / f"{how}.pairs", pairs_text(d), how)
+            for tracks._PAIRS_PART_SIZE in (10_000, 10**9):
+                assert _logged(caplog, pairs, min_mapq=min_mapq) == (ref, message(dup.sum(), pairs))
+
+    # pair_type as the last column, with CRLF line ends, and two files
+    last = d[["readID", "chrom1", "pos1", "chrom2", "pos2", "strand1", "strand2", "pair_type"]]
+    columns = " ".join(last.columns)
+    pairs = write_pairs(pairs_db / "last.pairs", pairs_text(last, columns).replace("\n", "\r\n"))
+    ref = import_md5(write_intervals(pairs_db / "ref.tsv", pd.concat([d[~dup], d[~dup]])))[0]
+    assert _logged(caplog, [pairs, pairs]) == (ref, message(2 * dup.sum(), f"{pairs} and 1 other file(s)"))
+
+    # a line that ends before its pair_type is not a duplicate
+    text = pairs_header(columns) + "a\tchr1\t10\tchr1\t20\t+\t-\tDD\nb\tchr1\t10\tchr1\t30\t+\t-\n"
+    pm.gtrack_2d_import_contacts("short", "", write_pairs(pairs_db / "short.pairs", text))
+    assert pm.gextract("short", pm.gintervals_2d("chr1", 0, 15, "chr1", 0, 100))["start2"].tolist() == [29]
+
+
+def test_without_a_pair_type_column_every_line_is_a_contact(pairs_db, caplog):
+    d = random_pairs(500, 22, unknown_frac=0)
+    d["pair_type"] = "DD"
+    ref = import_md5(write_intervals(pairs_db / "ref.tsv", d))[0]
+    for columns in (None, PAIRTOOLS_COLUMNS.replace("pair_type", "other")):
+        assert _logged(caplog, write_pairs(pairs_db / "c.pairs", pairs_text(d, columns))) == (ref, [])
+
+    # nothing but duplicates
+    pairs = write_pairs(pairs_db / "dd.pairs", pairs_text(d))
+    with pytest.raises(ValueError, match=r"No contacts were read.*500 line\(s\) marked as duplicates"):
+        pm.gtrack_2d_import_contacts("pairs_bad", "", pairs)
+    assert not pm.gtrack_exists("pairs_bad")

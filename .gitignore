@@ -47,3 +47,5 @@ site/
 .claude/
 .gpu-tests/
 .pymisha-publish.lock
+.attributes.lock
+.iattr.lock

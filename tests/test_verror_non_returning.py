@@ -46,16 +46,16 @@ def test_verror_with_no_pymisha_on_the_stack_does_not_crash():
 
 def test_a_failed_check_db_call_does_not_change_the_next_call():
     """The leaked ref count used to make the same call behave differently after."""
-    path = os.path.join(tempfile.mkdtemp(), "bad.wig")
+    path = os.path.join(tempfile.mkdtemp(), "bad.parquet")
     with open(path, "w") as fh:
-        fh.write("fixedStep chrom=chr1 start=1 step=1\n1.0\nNOT_A_NUMBER\n")
+        fh.write("NOT_A_PARQUET_FILE")
 
     r = _run(
         "import _pymisha\n"
         f"path = {path!r}\n"
         "def probe():\n"
         "    try:\n"
-        "        _pymisha.pm_parse_wig_or_bedgraph(path)\n"
+        "        _pymisha.pm_parquet_columns(path, path)\n"
         "        return 'RETURNED'\n"
         "    except BaseException as e:\n"
         "        return type(e).__name__\n"
@@ -70,19 +70,3 @@ def test_a_failed_check_db_call_does_not_change_the_next_call():
     before, after = r.stdout.split()
     # Before the fix: SystemError, then RuntimeError.
     assert before == after == "error", r.stdout
-
-
-def test_malformed_wig_raises_instead_of_returning_a_dict():
-    """It used to parse past the bad line and return a dict with an error set."""
-    path = os.path.join(tempfile.mkdtemp(), "bad.wig")
-    with open(path, "w") as fh:
-        fh.write("fixedStep chrom=chr1 start=1 step=1\n1.0\nNOT_A_NUMBER\n2.0\n")
-
-    import _pymisha
-
-    try:
-        _pymisha.pm_parse_wig_or_bedgraph(path)
-    except pm.error as exc:
-        assert "Cannot parse" in str(exc)
-    else:
-        raise AssertionError("expected pymisha.error")

@@ -84,7 +84,7 @@ public:
 	void read_ahead(const GInterval *intervals, unsigned num_intervals, int64_t sshift, int64_t eshift,
 	                int64_t chrom_size, uint64_t &budget);
 	void write_next_bin(float val);
-	void write_next_bins(float *vals, uint64_t num_vals);
+	void write_next_bins(const float *vals, uint64_t num_vals);
 
 	// Drops the mapped files kept between reads (cached_mmap). Called where the tracks of the
 	// database may have changed: a database loaded or reloaded, a track created, removed or
@@ -192,7 +192,8 @@ protected:
 	static std::shared_ptr<MmapFile> cached_mmap(const std::string &path);
 	const float *m_mmap_data{nullptr};  // points to first bin value in mmap'd region
 	int64_t m_mmap_num_bins{0};
-	// read_ahead: what was asked for or skipped last on this chromosome, and the ranges of a call
+	// read_ahead: what was asked for or skipped last in this mapping (a scan of an indexed track.dat
+	// goes on from chromosome to chromosome), and the ranges of a call
 	ReadAhead::Last m_ra_last;
 	std::vector<ReadAhead::Range> m_ra_ranges;
 	int64_t m_cur_bin{0};  // current bin index for mmap path
@@ -288,7 +289,7 @@ inline void GenomeTrackFixedBin::write_next_bin(float val)
 	m_cur_coord += m_bin_size;
 }
 
-inline void GenomeTrackFixedBin::write_next_bins(float *vals, uint64_t num_vals)
+inline void GenomeTrackFixedBin::write_next_bins(const float *vals, uint64_t num_vals)
 {
 	uint64_t size = sizeof(vals[0]) * num_vals;
 	if (m_bfile.write(vals, size) != size) {

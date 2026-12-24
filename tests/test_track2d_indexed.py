@@ -86,7 +86,7 @@ class TestTrack2DConvertToIndexed:
             # Per-pair files should be removed
             remaining = [
                 f for f in os.listdir(tdir)
-                if f not in {".attributes", "track.idx", "track.dat"}
+                if f not in {".attributes", ".attributes.lock", "track.idx", "track.dat"}
             ]
             assert len(remaining) == 0
 
@@ -1795,7 +1795,7 @@ class TestPhysicalStructureValidation:
             # After conversion: per-pair files removed
             remaining = [
                 f for f in os.listdir(tdir)
-                if f not in {".attributes", "track.idx", "track.dat"}
+                if f not in {".attributes", ".attributes.lock", "track.idx", "track.dat"}
             ]
             assert len(remaining) == 0
 

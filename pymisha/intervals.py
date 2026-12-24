@@ -11,6 +11,7 @@ import re
 import shutil
 import struct
 import tempfile
+import time
 import urllib.request
 import warnings
 from collections.abc import Callable
@@ -19,7 +20,7 @@ from typing import IO, Any, cast, overload
 
 import pandas as pd
 
-from . import _vt_edits
+from . import _shared, _vt_edits
 from ._crc64 import (
     crc64_finalize as _crc64_finalize,
 )
@@ -29,14 +30,25 @@ from ._crc64 import (
 from ._crc64 import (
     crc64_init as _crc64_init,
 )
-from ._db_trash import _gdb_trash, _namespace_publication_lock, _publication_locks
+from ._db_trash import (
+    _attributes_lock,
+    _gdb_staging_name,
+    _gdb_trash,
+    _namespace_publication_lock,
+    _publication_locks,
+    _replaced_file,
+    _retry_stale,
+    _stat_file,
+)
 from ._log import get_logger, user_stacklevel
 from ._name_validation import validate_dotted_name
 from ._shared import (
     CONFIG,
     _canonic_scope,
+    _check_concat,
     _check_flag,
     _check_intervals_strand,
+    _check_memory,
     _check_result_size,
     _check_strand_column,
     _checkroot,
@@ -77,11 +89,12 @@ def _normalize_chroms(chroms: Any) -> Any:
     return list(_pymisha.pm_normalize_chroms(list(chroms)))
 
 
-def _resolve_intervals(intervals: pd.DataFrame | str) -> pd.DataFrame | str:
+def _resolve_intervals(intervals: pd.DataFrame | str) -> pd.DataFrame:
     """Transparently load a named interval set, or a track's geometry, by name.
 
     R parity: `gintervals.intersect` / `.diff` / `.union` accept a *track* name
-    as well as an interval-set name.
+    as well as an interval-set name; a name that is neither is an error, as R's
+    ``.gintervals.load_ext`` gives it.
     """
     if isinstance(intervals, str):
         if gintervals_exists(intervals):
@@ -89,6 +102,7 @@ def _resolve_intervals(intervals: pd.DataFrame | str) -> pd.DataFrame | str:
         from .tracks import gtrack_exists
         if gtrack_exists(intervals):
             return gintervals_load(intervals)
+        raise ValueError(_shared._with_unlisted_hint(f"Intervals set '{intervals}' does not exist", intervals))
     return intervals
 
 
@@ -170,11 +184,31 @@ def _interv_file(intervals_set: str) -> Path | None:
         if root is None:
             return None
         base = Path(root) / "tracks"
+    found = _find_set_file([base], intervals_set)
+    return None if found is None else found[1]
+
+
+def _find_set_file(bases: list[Path], intervals_set: str) -> tuple[Path, Path] | None:
+    """The first of the directories *bases* that holds an interval set and the set's file or
+    directory in it, None if there is none.
+
+    A set of the session's list that is not found is looked for again, for up to 20 ms: on NFS,
+    while processes of two hosts replace its file (gintervals_update), there is none for a
+    millisecond or so, and a client keeps the answer that there is none for up to half a minute.
+    Opening the directory makes it ask the server."""
     path_part = intervals_set.replace(".", "/")
-    for suffix in (".interv", ".interv2d"):
-        p = base / f"{path_part}{suffix}"
-        if p.exists():
-            return p
+    paths = [(base, base / f"{path_part}{suffix}") for base in bases for suffix in (".interv", ".interv2d")]
+    for base, p in paths:
+        if _stat_file(p) is not None:
+            return base, p
+    if intervals_set in _pymisha.pm_interv_names():
+        for _ in range(10):
+            time.sleep(0.002)
+            for base, p in paths:
+                with contextlib.suppress(OSError):
+                    os.close(os.open(p.parent, os.O_RDONLY))
+                if _stat_file(p) is not None:
+                    return base, p
     return None
 
 
@@ -236,13 +270,13 @@ def _intervset_is_indexed(path: Path, allow_updates: bool = True) -> bool:
         return False
     if not allow_updates:
         return True
-    files = {p.name for p in path.iterdir()}
+    # (hidden files are not data, as for R's list.files(): .meta, the set's attributes and their lock)
+    files = {p.name for p in path.iterdir() if not p.name.startswith(".")}
     reserved = {
         "intervals.idx",
         "intervals.dat",
         "intervals2d.idx",
         "intervals2d.dat",
-        ".meta",
     }
     return len(files - reserved) == 0
 
@@ -410,8 +444,6 @@ def gintervals(
         Strand information. Accepts numeric ``-1``/``0``/``1`` or the
         BED-style characters ``"+"``/``"-"``/``"."``/``"*"``/``""``
         (``"."``/``"*"``/``""`` map to ``0``). Output is always numeric.
-        Note: this interval convention differs from liftover chain tables,
-        where strand fields are encoded as ``0`` (``+``) or ``1`` (``-``).
 
     Returns
     -------
@@ -704,10 +736,11 @@ def gintervals_2d_all(mode: str | None = None) -> pd.DataFrame:
     n = len(intervals)
     threshold = int(cast("int", CONFIG.get("multicontig_2d_threshold", 100)))
     if mode is None:
+        mode_set = _multicontig_2d_mode()
         if n <= threshold:
             mode = "full"
         else:
-            mode = _multicontig_2d_mode() or "diagonal"
+            mode = mode_set or "diagonal"
             if CONFIG.get("multicontig_2d_mode") is None:
                 warnings.warn(
                     f"The database has more than CONFIG['multicontig_2d_threshold'] ({threshold}) contigs: "
@@ -738,7 +771,8 @@ def _multicontig_2d_mode() -> str | None:
     """CONFIG["multicontig_2d_mode"], checked: "full", "diagonal" or None (unset)."""
     mode = CONFIG.get("multicontig_2d_mode")
     if mode is not None and mode not in ("diagonal", "full"):
-        raise ValueError(f"Unknown 2D generation mode: {mode}. Must be 'diagonal' or 'full'")
+        raise ValueError(f"Unknown 2D generation mode: {mode}. CONFIG['multicontig_2d_mode'] must be 'diagonal' "
+                         "or 'full', or None")
     return cast("str | None", mode)
 
 
@@ -750,8 +784,8 @@ def _whole_genome_2d(cis: bool = False) -> pd.DataFrame:
     With cis, only its cis pairs, for a caller that uses no others."""
     intervals = gintervals_all()
     mode = "full"
+    mode_set = _multicontig_2d_mode()
     if len(intervals) > int(cast("int", CONFIG.get("multicontig_2d_threshold", 100))):
-        mode_set = _multicontig_2d_mode()
         if mode_set is None:
             raise ValueError(_DEFERRED_2D_SCOPE_MSG)
         mode = mode_set
@@ -799,7 +833,8 @@ def gintervals_2d_band_intersect(
     Each 2D interval is intersected with the band defined by two distances
     d1 and d2 from the main diagonal (where x == y). The band captures the
     region where d1 <= (start1 - start2) < d2. If the intersection is non-empty,
-    the interval is shrunk to the minimal bounding rectangle of the intersection.
+    the interval is shrunk to the minimal bounding rectangle of the intersection:
+    the d2 diagonal is outside the band, so the box stops one base before it.
 
     Only cis (same-chromosome) intervals can intersect a band; trans intervals
     are removed.
@@ -887,14 +922,15 @@ def gintervals_2d_band_intersect(
         sx2 = rx2[need_shrink]
         sy2 = ry2[need_shrink]
 
-        # Mirror misha C++ DiagonalBand::shrink2intersected exactly.
+        # Mirror C++ DiagonalBand::shrink2intersected exactly: the band holds the points
+        # with d1 <= x - y <= d2 - 1, so on the d2 side it stops one before the diagonal.
         delta1 = sx1 - sy1
         sx1 = np.where(delta1 < d1, sy1 + d1, sx1)
-        sy1 = np.where(delta1 > d2, sx1 - d2, sy1)
+        sy1 = np.where(delta1 >= d2, sx1 - d2 + 1, sy1)
 
         delta2 = sx2 - sy2
         sy2 = np.where(delta2 < d1, sx2 - d1, sy2)
-        sx2 = np.where(delta2 > d2, sy2 + d2, sx2)
+        sx2 = np.where(delta2 >= d2, sy2 + d2 - 1, sx2)
 
         rx1[need_shrink] = sx1
         ry1[need_shrink] = sy1
@@ -1161,11 +1197,17 @@ def _intersect_2d_rects(
 
         q_idx_list: list[int] = []
         o_idx_list: list[int] = []
+        checked = 0
         for j in range(len(qs1)):
             cand = qt.query(int(qs1[j]), int(qs2[j]), int(qe1[j]), int(qe2[j]))
             if cand:
                 q_idx_list.extend([j] * len(cand))
                 o_idx_list.extend(cand)
+                if len(o_idx_list) - checked >= 10_000:
+                    # The pairs of overlapping rectangles, which can be more than the rectangles: measured
+                    # 286 to 302 bytes each at 250,000 to 1M, of which these lists hold about 50
+                    checked = len(o_idx_list)
+                    _check_memory("gintervals_2d_intersect", len(out_c1) + checked, 250, "intervals")
         if not o_idx_list:
             continue
 
@@ -1282,6 +1324,8 @@ def gintervals_2d_intersect(intervals1: pd.DataFrame | str, intervals2: pd.DataF
     if len(intervals1) == 0 or len(intervals2) == 0:
         return None
 
+    # measured: 437 bytes at 2M intervals in each set
+    _check_memory("gintervals_2d_intersect", len(intervals1) + len(intervals2), 220, "intervals")
     # by the database's names, as R's: an alias (1 for chr1) is its chromosome
     result = _intersect_2d_rects(_with_canonical_chroms(intervals1, _CHROM_COLS_2D),
                                  _with_canonical_chroms(intervals2, _CHROM_COLS_2D))
@@ -1431,6 +1475,11 @@ def gintervals_from_strings(regions: str | list[str]) -> pd.DataFrame:
     Parses strings of the form ``"chr1:100-200"`` or ``"chr1:100-200:+"``
     into an intervals DataFrame. If only a chromosome name is given
     (e.g. ``"chr1"``), the full chromosome extent is used.
+
+    The numbers are taken as they are, 0-based and half-open like every misha
+    interval: ``"chr1:100-200"`` is ``start=100, end=200``, 100 bases. A region
+    written in 1-based closed coordinates, as genome browsers and samtools
+    write them, needs its start lowered by 1.
 
     Parameters
     ----------
@@ -1719,7 +1768,8 @@ def gintervals_import_bed(
     functions that take intervals accept unsorted ones. ``gextract``, ``gscreen``,
     ``gintervals_canonic`` and the set operations return their rows in
     genomic order (``gextract``'s ``intervalID`` column gives the input
-    row, 1-based), while ``gseq_extract``, ``gintervals_neighbors``,
+    row, 1-based, and ``gextract(keep_order=True)`` returns its rows in
+    input order), while ``gseq_extract``, ``gintervals_neighbors``,
     ``gintervals_annotate``, ``gintervals_normalize`` and
     ``gintervals_summary`` return one row per input row in input order.
     ``gintervals()`` sorts its input.
@@ -2275,12 +2325,15 @@ def gintervals_force_range(
     ----------
     intervals : DataFrame
         1D intervals with columns: chrom, start, end.
+    intervals_set_out : str, optional
+        Name of a new interval set to save the result in, instead of
+        returning it. A result without rows is not saved.
 
     Returns
     -------
     DataFrame or None
-        Clamped intervals, or ``None`` if all intervals are out of range
-        or the input is empty.
+        Clamped intervals, or ``None`` if all intervals are out of range,
+        the input is empty, or *intervals_set_out* is given.
 
     Raises
     ------
@@ -2381,7 +2434,8 @@ def gintervals_force_range(
             return None
         return result
 
-    # 1D intervals
+    # 1D intervals. Measured: 116 to 141 bytes an interval at 2M to 9M.
+    _check_memory("gintervals_force_range", len(intervals), 145, "intervals")
     chrom_arr, start_c, end_c, keep = _force_axis(
         intervals["chrom"], intervals["start"], intervals["end"]
     )
@@ -2475,6 +2529,16 @@ def _intervals_to_cpp(intervals: pd.DataFrame) -> Any:
     ]
 
 
+def _refuse_invalid_coords(start_arr: Any, end_arr: Any) -> None:
+    """A missing, infinite or out-of-range coordinate is an invalid interval, as in R's
+    convert_rintervs."""
+    if start_arr.dtype.kind not in "iu" or end_arr.dtype.kind not in "iu":
+        valid = (_valid_coord(_pandas.to_numeric(_pandas.Series(start_arr), errors="coerce").to_numpy(dtype=float))
+                 & _valid_coord(_pandas.to_numeric(_pandas.Series(end_arr), errors="coerce").to_numpy(dtype=float)))
+        if not valid.all():
+            raise ValueError(f"Invalid format of interval at index {int(_numpy.argmax(~valid)) + 1}")
+
+
 def _validate_interval_coords(
     chrom_arr: Any, start_arr: Any, end_arr: Any
 ) -> None:
@@ -2485,14 +2549,9 @@ def _validate_interval_coords(
     check pymisha silently dropped zero-width intervals and passed inverted
     (start > end) intervals straight through, corrupting downstream results.
     Vectorized so it adds negligible cost on large inputs. A missing, infinite
-    or out-of-range coordinate is first an invalid interval, as in R's
-    convert_rintervs.
+    or out-of-range coordinate is first an invalid interval.
     """
-    if start_arr.dtype.kind not in "iu" or end_arr.dtype.kind not in "iu":
-        valid = (_valid_coord(_pandas.to_numeric(_pandas.Series(start_arr), errors="coerce").to_numpy(dtype=float))
-                 & _valid_coord(_pandas.to_numeric(_pandas.Series(end_arr), errors="coerce").to_numpy(dtype=float)))
-        if not valid.all():
-            raise ValueError(f"Invalid format of interval at index {int(_numpy.argmax(~valid)) + 1}")
+    _refuse_invalid_coords(start_arr, end_arr)
     bad = start_arr >= end_arr
     if bad.any():
         i = int(_numpy.argmax(bad))
@@ -2527,12 +2586,16 @@ def gintervals_union(
         First set of 1D intervals (chrom, start, end).
     intervals2 : DataFrame
         Second set of 1D intervals (chrom, start, end).
+    intervals_set_out : str, optional
+        Name of a new interval set to save the result in, instead of
+        returning it. A result without rows is not saved.
 
     Returns
     -------
     DataFrame or None
         Union intervals sorted by chrom and start, or ``None`` if both
-        inputs are empty.
+        inputs are empty,
+        or if *intervals_set_out* is given.
 
     See Also
     --------
@@ -2571,6 +2634,8 @@ def gintervals_union(
         return out
 
     _checkroot()
+    # measured: 131 bytes an interval of the two sets, at 4M to 18M
+    _check_memory("gintervals_union", len(intervals1) + len(intervals2), 133, "intervals")
     result = _pymisha.pm_intervals_union(
         _intervals_to_cpp(intervals1),
         _intervals_to_cpp(intervals2)
@@ -2603,12 +2668,16 @@ def gintervals_intersect(
         First set of 1D intervals (chrom, start, end).
     intervals2 : DataFrame
         Second set of 1D intervals (chrom, start, end).
+    intervals_set_out : str, optional
+        Name of a new interval set to save the result in, instead of
+        returning it. A result without rows is not saved.
 
     Returns
     -------
     DataFrame or None
         Intersection intervals sorted by chrom and start, or ``None``
-        if the intersection is empty.
+        if the intersection is empty,
+        or if *intervals_set_out* is given.
 
     See Also
     --------
@@ -2640,6 +2709,8 @@ def gintervals_intersect(
         return None
 
     _checkroot()
+    # measured: 115 to 119 bytes an interval of the two sets, at 4M to 18M
+    _check_memory("gintervals_intersect", len(intervals1) + len(intervals2), 120, "intervals")
     result = _pymisha.pm_intervals_intersect(
         _intervals_to_cpp(intervals1),
         _intervals_to_cpp(intervals2)
@@ -2672,12 +2743,16 @@ def gintervals_diff(
         First set of 1D intervals (chrom, start, end).
     intervals2 : DataFrame
         Second set of 1D intervals (chrom, start, end).
+    intervals_set_out : str, optional
+        Name of a new interval set to save the result in, instead of
+        returning it. A result without rows is not saved.
 
     Returns
     -------
     DataFrame or None
         Difference intervals sorted by chrom and start, or ``None``
-        if the result is empty.
+        if the result is empty,
+        or if *intervals_set_out* is given.
 
     See Also
     --------
@@ -2721,6 +2796,9 @@ def gintervals_diff(
     intervals2 = canon2[['chrom', 'start', 'end']]
 
     _checkroot()
+    # measured: 162 to 170 bytes an interval of the two sets at 4M to 18M, of which 45 (their canonic
+    # copies) are held here
+    _check_memory("gintervals_diff", len(intervals1) + len(intervals2), 120, "intervals")
     result = _pymisha.pm_intervals_diff(
         _intervals_to_cpp(intervals1),
         _intervals_to_cpp(intervals2)
@@ -2734,6 +2812,31 @@ def gintervals_diff(
         gintervals_save(out, intervals_set_out)
         return None
     return out
+
+
+class _RowMapping(_numpy.ndarray):
+    """The ``mapping`` in a DataFrame's ``attrs``: an array, whose comparison pandas can use.
+
+    ``pandas.concat`` keeps the ``attrs`` its frames share, for which it takes the truth of
+    ``attrs == attrs``; that of a plain array comparison is an error. Here arrays of different
+    shapes are not equal, and the truth of an array is that of all its elements. Everything
+    else, elementwise comparison included, is as for an array.
+    """
+
+    def __eq__(self, other: Any) -> Any:
+        if isinstance(other, _numpy.ndarray) and other.shape != self.shape:
+            return False
+        return super().__eq__(other)
+
+    def __ne__(self, other: Any) -> Any:
+        if isinstance(other, _numpy.ndarray) and other.shape != self.shape:
+            return True
+        return super().__ne__(other)
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __bool__(self) -> bool:
+        return bool(_numpy.asarray(self).all())
 
 
 def gintervals_canonic(
@@ -2797,6 +2900,8 @@ def gintervals_canonic(
     # is an error
     _check_intervals_strand(intervals)
 
+    # measured: 106 to 128 bytes an interval at 2M to 9M
+    _check_memory("gintervals_canonic", len(intervals), 130, "intervals")
     # Use C++ for the heavy lifting (sort + merge + mapping)
     cpp_result = _pymisha.pm_intervals_canonic(
         _intervals_to_cpp(intervals),
@@ -2813,7 +2918,7 @@ def gintervals_canonic(
 
     result = _pandas.DataFrame(result_dict)
     # 1-based, as R's "mapping" attribute
-    result.attrs['mapping'] = _numpy.asarray(mapping, dtype=_numpy.int64) + 1
+    result.attrs['mapping'] = (_numpy.asarray(mapping, dtype=_numpy.int64) + 1).view(_RowMapping)
     return result
 
 
@@ -2840,7 +2945,7 @@ def _gintervals_canonic_2d(intervals: pd.DataFrame) -> pd.DataFrame:
                                       cids[1][order], result["start2"].to_numpy(), result["end2"].to_numpy())
     mapping = np.empty(n, dtype=np.int64)
     mapping[order] = np.arange(1, n + 1)
-    result.attrs['mapping'] = mapping
+    result.attrs['mapping'] = mapping.view(_RowMapping)
     return result
 
 
@@ -2893,6 +2998,7 @@ def gintervals_covered_bp(intervals: pd.DataFrame | str, src: pd.DataFrame | str
         return 0
 
     _checkroot()
+    _check_memory("gintervals_covered_bp", len(intervals), 130, "intervals")     # as gintervals_canonic
     return int(_pymisha.pm_intervals_covered_bp(
         _intervals_to_cpp(intervals)
     ))
@@ -3081,8 +3187,7 @@ def _neighbors_2d_via_cpp_nn(
         used.add(new)
     # For NA rows, take the first i2 row as a template and overwrite to NA.
     if i2.shape[0] > 0:
-        right = i2.iloc[[max(k, 0) for k in id2_arr]].reset_index(drop=True)
-        right.rename(columns=rename2, inplace=True)
+        right = i2.iloc[[max(k, 0) for k in id2_arr]].reset_index(drop=True).rename(columns=rename2)
         for col in rename2.values():
             mask = [k < 0 for k in id2_arr]
             if any(mask):
@@ -3104,6 +3209,8 @@ def _verify_neighbors_size(n: int) -> None:
     limit = _config_limit("max_data_size")
     if n > limit:
         _pymisha.pm_verify_max_data_size(limit + 1)
+    # measured: 435 to 549 bytes a row at 100,000, of which the lists of the rows hold about 150
+    _check_memory("gintervals_neighbors", n, 400)
 
 
 def _neighbor_2d_coords(k: int, x1: Any, x2: Any, y1: Any, y2: Any) -> tuple[int, int, int, int]:
@@ -3147,6 +3254,8 @@ def _neighbors_2d(
     # downstream per-chrom-pair grouping is a literal string compare, so
     # normalise both sides first (mirrors `gintervals_neighbors` 1D behaviour
     # via `_df2pymisha`'s implicit normalisation).
+    _verify_2d_intervals(i1)
+    _verify_2d_intervals(i2)
     i1 = _normalize_interval_df(i1.copy())
     i2 = _normalize_interval_df(i2.copy())
 
@@ -3318,23 +3427,29 @@ def gintervals_neighbors(
         Target intervals to search for neighbors.
     maxneighbors : int, default 1
         Maximum number of neighbors to return per query interval.
-    mindist : float, default -1e9
-        Minimum 1D distance (negative means target is upstream/left of query).
-    maxdist : float, default 1e9
-        Maximum 1D distance (positive means target is downstream/right of query).
+    mindist, maxdist : float, default -1e9 and 1e9
+        Range of the 1D distance, both ends included. The distance is the
+        number of bases between the two intervals: 0 when they overlap or
+        touch, and with a sign only where a strand gives it one. By default
+        the strand is that of the target (*intervals2*): positive when the
+        query lies downstream of the target in the target's direction,
+        negative when it lies upstream. When *intervals2* has no ``strand``
+        column the distance is never negative. See *use_intervals1_strand*
+        for the other rule. Not used with 2D intervals.
     mindist1, maxdist1, mindist2, maxdist2 : float, optional
-        Per-dimension distance ranges for **2D** intervals. Accepted for
-        R-misha API parity. PyMisha currently does not implement 2D neighbor
-        search, so any 2D input raises ``NotImplementedError``.
+        Ranges of the distance along the first and along the second axis of
+        **2D** intervals. 2D distances have no sign. The neighbors of a query
+        are ranked by the sum of the two distances, which are returned as
+        ``dist1`` and ``dist2``. Not used with 1D intervals.
     na_if_notfound : bool, default False
         If True, include queries with no neighbors (with NA values).
     use_intervals1_strand : bool, default False
-        If True, use intervals1 strand column for distance directionality
-        instead of intervals2 strand. This is useful for TSS analysis where
-        you want upstream/downstream distances relative to gene direction.
-        When True:
-        - + strand queries: negative distance = upstream, positive = downstream
-        - - strand queries: negative distance = downstream, positive = upstream
+        If True, the sign of the distance follows the strand of the query
+        (*intervals1*) instead: positive when the target lies downstream of
+        the query, negative when it lies upstream, on either strand. So the
+        target of a positive distance is to the right of a + strand query and
+        to the left of a - strand one. A query set without a ``strand`` column
+        counts as + strand; a numeric strand must be 1 or -1.
     warn_ignored_strand : bool, default True
         Emit a warning when ``intervals1`` carries a ``strand`` column and
         ``use_intervals1_strand=False`` (the strand would be silently
@@ -3347,9 +3462,16 @@ def gintervals_neighbors(
     Returns
     -------
     DataFrame or None
-        DataFrame with query and neighbor coordinates plus distance column.
+        DataFrame with query and neighbor coordinates plus a ``dist`` column
+        (``dist1`` and ``dist2`` for 2D intervals).
         ``None`` if no neighbors are found, or if *intervals_set_out* was
         provided.
+
+    Raises
+    ------
+    ValueError
+        If an interval of either set has ``start >= end``, a negative start or
+        an end past its chromosome.
 
     Examples
     --------
@@ -3375,10 +3497,10 @@ def gintervals_neighbors(
     def _resolve_2d_track_name(x):
         if not isinstance(x, str):
             return x
-        from .tracks import gtrack_exists, gtrack_info
+        from .tracks import _track_core_info, gtrack_exists
         if not gtrack_exists(x):
             return x
-        info = gtrack_info(x)
+        info = _track_core_info(x, brief=True)
         if int(info.get("dimensions", 1) or 1) != 2:
             return x
         from .extract import gextract
@@ -3487,6 +3609,8 @@ def gintervals_neighbors(
     if len(intervals2):
         intervals2 = intervals2.assign(chrom=_normalize_chroms(_chrom_names(intervals2["chrom"]).tolist()))
 
+    for df in (intervals1, intervals2):
+        _refuse_invalid_coords(df["start"].to_numpy(), df["end"].to_numpy())
     result = _pymisha.pm_find_neighbors(
         _df2pymisha(intervals1),
         _df2pymisha(intervals2),
@@ -3609,14 +3733,16 @@ def gintervals_neighbors_upstream(
     Find upstream neighbors of query intervals using strand directionality.
 
     Upstream neighbors are those located in the 5' direction relative to the
-    query strand: left (negative distance) for + strand queries, right (positive
-    distance) for - strand queries.
+    query strand: left of a + strand query, right of a - strand one. Their
+    distance is negative on either strand (0 for an overlapping or touching
+    interval).
 
     Parameters
     ----------
     intervals1 : DataFrame
-        Query intervals. If 'strand' column is present, it determines direction.
-        Missing or strand=0 is treated as + strand.
+        Query intervals. A 'strand' column determines the direction; without
+        one all queries are taken as + strand. A numeric strand must be 1 or
+        -1 (0 raises ``ValueError``).
     intervals2 : DataFrame
         Target intervals to search for neighbors.
     maxneighbors : int, default 1
@@ -3671,14 +3797,16 @@ def gintervals_neighbors_downstream(
     Find downstream neighbors of query intervals using strand directionality.
 
     Downstream neighbors are those located in the 3' direction relative to the
-    query strand: right (positive distance) for + strand queries, left (negative
-    distance) for - strand queries.
+    query strand: right of a + strand query, left of a - strand one. Their
+    distance is positive on either strand (0 for an overlapping or touching
+    interval).
 
     Parameters
     ----------
     intervals1 : DataFrame
-        Query intervals. If 'strand' column is present, it determines direction.
-        Missing or strand=0 is treated as + strand.
+        Query intervals. A 'strand' column determines the direction; without
+        one all queries are taken as + strand. A numeric strand must be 1 or
+        -1 (0 raises ``ValueError``).
     intervals2 : DataFrame
         Target intervals to search for neighbors.
     maxneighbors : int, default 1
@@ -3739,8 +3867,9 @@ def gintervals_neighbors_directional(
     Parameters
     ----------
     intervals1 : DataFrame
-        Query intervals. If 'strand' column is present, it determines direction.
-        Missing or strand=0 is treated as + strand.
+        Query intervals. A 'strand' column determines the direction; without
+        one all queries are taken as + strand. A numeric strand must be 1 or
+        -1 (0 raises ``ValueError``).
     intervals2 : DataFrame
         Target intervals to search for neighbors.
     maxneighbors_upstream : int, default 1
@@ -3811,7 +3940,8 @@ def gintervals_ls(pattern: str = "", ignore_case: bool = False, db: str | None =
         :func:`gintervals_dataset` reports them.
     perl : bool, default False
         Accepted as in R: the pattern is a Python regular expression either
-        way, a dialect close to R's ``perl = TRUE``.
+        way, a dialect close to R's ``perl = TRUE``; POSIX classes such as
+        ``[[:digit:]]`` stand for their ASCII characters.
     fixed : bool, default False
         If True, the pattern is a string searched for as it is, not a
         regular expression; *ignore_case* and *perl* are then ignored with
@@ -4094,12 +4224,9 @@ def gintervals_dataset(intervals: str | list[str] | None = None) -> str | None |
     roots.append(_shared._GROOT)
     roots.extend(reversed(_shared._GDATASETS))
 
-    path_part = intervals.replace(".", "/")
-    for root in roots:
-        for suffix in (".interv", ".interv2d"):
-            if (Path(root) / "tracks" / f"{path_part}{suffix}").exists():
-                return root
-    return None
+    root_of = {Path(root) / "tracks": root for root in reversed(roots)}
+    found = _find_set_file([Path(root) / "tracks" for root in roots], intervals)
+    return None if found is None else root_of[found[0]]
 
 
 def gintervals_chrom_sizes(intervals: pd.DataFrame | str) -> pd.DataFrame:
@@ -4115,8 +4242,9 @@ def gintervals_chrom_sizes(intervals: pd.DataFrame | str) -> pd.DataFrame:
     Returns
     -------
     DataFrame
-        DataFrame with 'chrom' column containing unique chromosomes present
-        in the input intervals.
+        One row per chromosome (1D) or chromosome pair (2D) that has
+        intervals: ``chrom`` (or ``chrom1`` and ``chrom2``) and ``size``, the
+        number of intervals on it.
 
     Examples
     --------
@@ -4136,7 +4264,8 @@ def gintervals_chrom_sizes(intervals: pd.DataFrame | str) -> pd.DataFrame:
 
         resolved = _maybe_load_intervals_set(intervals)
         if isinstance(resolved, str):
-            raise ValueError(f"Interval set or track '{intervals}' does not exist")
+            raise ValueError(_shared._with_unlisted_hint(f"Interval set or track '{intervals}' does not exist",
+                                                         intervals))
         intervals = resolved
     _check_intervals_strand(intervals)
 
@@ -4198,6 +4327,14 @@ def _read_serialized_dataframe(payload: bytes) -> pd.DataFrame:
 
 
 def _load_serialized_dataframe(path: str | Path) -> pd.DataFrame:
+    if _shared._memory_limit():
+        # measured: 6.8 times the bytes of the serialized object at 4M to 20M intervals (180 bytes each)
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if f.read(2) == b"\x1f\x8b" and size > 4:    # gzip ends with the size of the data (modulo 2**32)
+                f.seek(-4, os.SEEK_END)
+                size = max(size, int.from_bytes(f.read(4), "little"))
+        _check_memory("gintervals_load", size, 7, "bytes", False)
     return _decode_r_obj_to_bytes(path)
 
 
@@ -4332,6 +4469,15 @@ def _normalize_chrom_column(df: pd.DataFrame, col: str) -> None:
         df[col] = _pandas.Series(df[col])
 
 
+def _refuse_dense_track_as_set(track: str) -> None:
+    """A sparse, array or 2D track stands for its intervals wherever a set is taken; a dense one,
+    which has bins, is an error, as in R."""
+    from .tracks import _track_core_info
+
+    if _track_core_info(track, brief=True).get("type") == "dense":
+        raise ValueError(f"Track {track} is of type dense which cannot be used as a substitute for an intervals set")
+
+
 def _gintervals_load_track(
     track: str,
     chrom: str | None,
@@ -4341,8 +4487,8 @@ def _gintervals_load_track(
     """Return a track's geometry as if it were a saved interval set.
 
     Mirrors R's ``gtrack_intervals_load`` (called by ``.gintervals.load_file``
-    when ``intervals.set`` resolves to a track): a 1D track yields per-bin
-    ``(chrom, start, end)``; a 2D track yields per-rect
+    when ``intervals.set`` resolves to a track): a sparse or array track yields its
+    ``(chrom, start, end)``, a dense one is an error; a 2D track yields per-rect
     ``(chrom1, start1, end1, chrom2, start2, end2)``. Empty per-chrom queries
     return an empty DataFrame with the right schema (not ``None``) - the R
     baselines for empty chrom slices are zero-row data frames.
@@ -4350,6 +4496,7 @@ def _gintervals_load_track(
     from . import _shared
     from .extract import gextract
 
+    _refuse_dense_track_as_set(track)
     is_2d = _shared._GROOT is not None and _track_is_2d(track)
 
     if chrom is not None and is_2d:
@@ -4387,9 +4534,9 @@ def _gintervals_load_track(
 
 def _track_is_2d(track: str) -> bool:
     """True iff *track* is a 2D track (uses chrom1/chrom2 geometry)."""
-    from .tracks import gtrack_info
+    from .tracks import _track_core_info
     try:
-        info = gtrack_info(track)
+        info = _track_core_info(track, brief=True)
     except (_pymisha.error, ValueError):
         _logger.debug("no track info for %r; treating it as not 2D", track, exc_info=True)
         return False
@@ -4426,24 +4573,32 @@ def gintervals_load(
     Parameters
     ----------
     intervals_set : str
-        Name of the interval set to load (e.g., "annotations", "genes.coding").
+        Name of the interval set to load (e.g., "annotations", "genes.coding"),
+        or of a sparse, array or 2D track, whose intervals are then loaded.
     chrom : str, optional
         If specified, only load intervals from this chromosome.
     chrom1 : str, optional
         If specified, load only intervals for this chromosome (2D only).
     chrom2 : str, optional
         If specified, load only intervals for this chromosome (2D only).
+    progress : bool, default False
+        Show a progress bar while the chromosomes of a big interval set are
+        read. No effect on a small set.
 
     Returns
     -------
     DataFrame or None
         DataFrame with columns 'chrom', 'start', 'end' plus any additional columns
-        stored in the interval set. Returns None if no intervals match.
+        stored in the interval set. When the set has no interval on the asked
+        chromosome, a DataFrame of no rows. *intervals_set* can also be a
+        DataFrame, which is filtered by the chromosomes (None if nothing is
+        left).
 
     Raises
     ------
     ValueError
-        If the interval set does not exist.
+        If the interval set does not exist, or the name is that of a dense
+        track.
 
     Examples
     --------
@@ -4504,16 +4659,19 @@ def gintervals_load(
 
     # R parity: if the name resolves to a *track* rather than an interval set,
     # return the track's underlying geometry (R's `.gcall("gtrack_intervals_load", ...)`).
-    # Used for both sparse 1D tracks (sparse-set coords) and 2D RECTS tracks
-    # (per-rect coords). Aligned with R's precedence in `.gintervals.load_file`:
+    # Used for sparse and array 1D tracks (their intervals' coords) and 2D RECTS tracks
+    # (per-rect coords); a dense track is an error. Aligned with R's precedence in `.gintervals.load_file`:
     # tracks first, then interval sets.
     from .tracks import gtrack_exists
     if gtrack_exists(intervals_set) and not gintervals_exists(intervals_set):
         return _gintervals_load_track(intervals_set, chrom, chrom1, chrom2)
+    if _interv_file(intervals_set) is None:
+        # (the name may be a track another session or process created after the names were listed)
+        raise ValueError(_shared._with_unlisted_hint(f"Intervals set '{intervals_set}' does not exist", intervals_set))
 
     interv_path = _intervset_path(intervals_set)
 
-    if interv_path.is_dir():
+    if _retry_stale(interv_path.is_dir):
         stats, zeroline = _decode_intervals_meta(interv_path / ".meta")
         stats = stats.copy()
         if "chrom" in stats.columns:
@@ -4557,6 +4715,7 @@ def gintervals_load(
                             cb(done, len(idx_entries), pct)
                 if not dfs:
                     return _normalize_interval_df(zeroline)
+                _check_concat("gintervals_load", dfs)
                 df = _pandas.concat(dfs, ignore_index=True)
                 return _normalize_interval_df(df)
 
@@ -4588,6 +4747,7 @@ def gintervals_load(
                         cb(done, len(stats), pct)
             if not dfs:
                 return _normalize_interval_df(zeroline)
+            _check_concat("gintervals_load", dfs)
             df = _pandas.concat(dfs, ignore_index=True)
             return _normalize_interval_df(df)
 
@@ -4632,6 +4792,7 @@ def gintervals_load(
                         cb(done, len(idx_entries_2d), pct)
             if not dfs:
                 return _normalize_interval_df(zeroline)
+            _check_concat("gintervals_load", dfs)
             df = _pandas.concat(dfs, ignore_index=True)
             return _normalize_interval_df(df)
 
@@ -4664,6 +4825,7 @@ def gintervals_load(
                     cb(done, len(stats), pct)
         if not dfs:
             return _normalize_interval_df(zeroline)
+        _check_concat("gintervals_load", dfs)
         df = _pandas.concat(dfs, ignore_index=True)
         return _normalize_interval_df(df)
 
@@ -4698,63 +4860,8 @@ def gintervals_load(
     return df
 
 
-def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
-    """
-    Save intervals to the database as a named interval set.
-
-    Parameters
-    ----------
-    intervals : DataFrame
-        Intervals to save. Must have either 'chrom', 'start', 'end' columns
-        (1D) or 'chrom1', 'start1', 'end1', 'chrom2', 'start2', 'end2'
-        columns (2D).
-    intervals_set : str
-        Name for the interval set. Must start with a letter and contain
-        only alphanumeric characters, underscores, and dots.
-
-    Raises
-    ------
-    ValueError
-        If the name is invalid or already belongs to an interval set or a track.
-    BlockingIOError
-        If another writer is publishing in the same tracks namespace.
-
-    Examples
-    --------
-    >>> import pymisha as pm
-    >>> _ = pm.gdb_init_examples()
-    >>> intervals = pm.gintervals(["1", "2"], [100, 200], [1000, 2000])
-    >>> pm.gintervals_save(intervals, "my_intervals")  # doctest: +SKIP
-
-    Returns
-    -------
-    None
-
-    See Also
-    --------
-    gintervals_load : Load a named interval set.
-    gintervals_update : Update a chromosome in an existing set.
-    gintervals_exists : Check if a named interval set exists.
-    gintervals_ls : List named interval sets.
-    gintervals_rm : Remove a named interval set.
-    """
-    _checkroot()
-    from . import _shared
-    assert _shared._GROOT is not None
-
-    # Validate name
-    validate_dotted_name(intervals_set, "interval set name")
-
-    # Check if already exists
-    if gintervals_exists(intervals_set):
-        raise ValueError(f"Intervals set '{intervals_set}' already exists")
-    _check_intervals_strand(intervals)
-
-    _shared._check_writable("save interval sets")
-    # written under the working directory (gdir_cd), as R misha does
-    path_part = intervals_set.replace(".", "/")
-    interv_path = Path(_shared._names_dir()) / f"{path_part}.interv"
-
+def _frame_to_save(intervals: pd.DataFrame) -> pd.DataFrame:
+    """The frame an interval set's file holds for *intervals*, which are checked."""
     if intervals is None:
         raise ValueError("intervals cannot be None")
 
@@ -4817,6 +4924,71 @@ def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
         # does; a 0-length interval makes every later use of the set fail
         df["end"] = df["end"].where(df["start"] != df["end"], df["end"] + 1)
 
+    return df
+
+
+def gintervals_save(intervals: pd.DataFrame, intervals_set: str) -> None:
+    """
+    Save intervals to the database as a named interval set.
+
+    Parameters
+    ----------
+    intervals : DataFrame
+        Intervals to save. Must have either 'chrom', 'start', 'end' columns
+        (1D) or 'chrom1', 'start1', 'end1', 'chrom2', 'start2', 'end2'
+        columns (2D).
+    intervals_set : str
+        Name for the interval set. Must start with a letter and contain
+        only alphanumeric characters, underscores, and dots.
+
+    Raises
+    ------
+    ValueError
+        If the name is invalid or already belongs to an interval set or a track.
+    BlockingIOError
+        If another writer is publishing in the same tracks namespace.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> intervals = pm.gintervals(["1", "2"], [100, 200], [1000, 2000])
+    >>> pm.gintervals_save(intervals, "my_intervals")  # doctest: +SKIP
+
+    Returns
+    -------
+    None
+
+    See Also
+    --------
+    gintervals_load : Load a named interval set.
+    gintervals_update : Update a chromosome in an existing set.
+    gintervals_exists : Check if a named interval set exists.
+    gintervals_ls : List named interval sets.
+    gintervals_rm : Remove a named interval set.
+    """
+    _checkroot()
+    from . import _shared
+    assert _shared._GROOT is not None
+
+    # Validate name
+    validate_dotted_name(intervals_set, "interval set name")
+
+    # Check if already exists
+    if gintervals_exists(intervals_set):
+        raise ValueError(f"Intervals set '{intervals_set}' already exists")
+    _check_intervals_strand(intervals)
+
+    _shared._check_writable("save interval sets")
+    # written under the working directory (gdir_cd), as R misha does
+    path_part = intervals_set.replace(".", "/")
+    interv_path = Path(_shared._names_dir()) / f"{path_part}.interv"
+
+    if intervals is not None:
+        # measured: 136 bytes an interval of three columns at 4M to 9M
+        _check_memory("gintervals_save", len(intervals), 136 + 24 * max(len(intervals.columns) - 3, 0), "intervals")
+    df = _frame_to_save(intervals)
+
     # Save using the native R-serialize writer (drops the pyreadr/librdata
     # dependency at runtime and is ~50x faster on million-row data frames
     # because we avoid the Python <-> librdata bridge per row).
@@ -4859,11 +5031,9 @@ def _replace_intervals_set(intervals: pd.DataFrame, intervals_set: str) -> None:
     because R's ``gintervals.save`` fast path verifies nothing, so an
     ordinary R-written set can hold rows that pymisha's writer refuses.
 
-    R updates a small set by rewriting the file in place
-    (``.gintervals.save_file``, no removal), so it has no window at all. This
-    is the same shape, one step safer: write under a temporary name, then
-    rename it over the original. ``os.replace`` is atomic, so a crash at any
-    point leaves either the old set or the new one, never nothing.
+    The new set is written under a hidden temporary name, which neither pymisha
+    nor R misha lists, and renamed over the original (`_replaced_file`), so a
+    failure at any point leaves either the old set or the new one.
 
     The set's attributes are kept, as R does - they describe the set, not its
     rows: a small set's ``.iattr`` companion survives the rename, and those of
@@ -4871,62 +5041,169 @@ def _replace_intervals_set(intervals: pd.DataFrame, intervals_set: str) -> None:
     set that replaces it.
     """
     from . import _shared
+    from ._r_serialize import write_dataframe
     from .intervals_attr import _iattr_path, _iattr_read, _iattr_write
     assert _shared._GROOT is not None
 
     dest = Path(_shared._names_dir()) / f"{intervals_set.replace('.', '/')}.interv"
-    attrs = _iattr_read(_iattr_path(intervals_set)) if dest.is_dir() else {}
 
-    # An underscore suffix (not a dotted one) keeps the temporary set a sibling
-    # *file* of dest rather than a new dotted namespace, so the rename below
-    # stays inside one directory - and therefore one filesystem.
-    tmp_name = f"{intervals_set}_pmtmp{os.getpid()}_{os.urandom(4).hex()}"
-    tmp_path = Path(_shared._names_dir()) / f"{tmp_name.replace('.', '/')}.interv"
+    # Raises before anything is touched if the frame is not saveable.
+    _check_intervals_strand(intervals)
+    _shared._check_writable("save interval sets")
+    df = _frame_to_save(intervals)
 
-    # Raises before anything is destroyed if the frame is not saveable.
-    gintervals_save(intervals, tmp_name)
+    with _shared._with_umask(), _publication_locks([_namespace_publication_lock(dest)]):
+        if not dest.is_dir():
+            with _replaced_file(dest) as tmp:
+                write_dataframe(tmp, df)
+            return
 
-    with contextlib.ExitStack() as publication:
+        # A directory-backed (big) set cannot be replaced by os.replace(): it is moved aside
+        # until the new file is in place, and comes back if that fails. Its name aside is a
+        # hidden one no sweep removes: if the process is killed between the two renames, it
+        # is kept there (as in gtrack_copy).
+        attrs = _iattr_read(_iattr_path(intervals_set))
+        new = dest.with_name(_gdb_staging_name(dest.name[:50]))
+        aside = dest.with_name(f".{os.urandom(6).hex()}")
+        iattr = dest.with_suffix(".iattr")
         try:
-            publication.enter_context(_publication_locks([_namespace_publication_lock(dest)]))
-            if dest.is_dir():
-                # A directory-backed (big) set cannot be replaced by os.replace().
-                # This is the one branch with a window, but the payload is already
-                # complete under tmp_name, so a failure here leaves the data
-                # recoverable rather than gone.
-                gintervals_rm(intervals_set, force=True)
-            os.replace(tmp_path, dest)
+            write_dataframe(str(new), df)
+            # (beside the directory it is not read)
+            _iattr_write(iattr, attrs)
+            os.rename(dest, aside)
+            os.replace(new, dest)
         except BaseException:
             # Deliberately BaseException, not Exception: a Ctrl-C here must still
             # clean up. Nothing is swallowed - the exception is re-raised unchanged.
-            # Only drop the temporary copy if the original survived; if it did not,
-            # the temporary set is the only copy of the data left.
-            if dest.exists():
-                try:
-                    gintervals_rm(tmp_name, force=True)
-                except Exception:
-                    # Stays broad: another exception is in flight and must win.
-                    _logger.warning("could not remove the temporary interval set %r", tmp_name,
-                                    exc_info=True)
+            if os.path.lexists(aside) and not os.path.lexists(dest):
+                os.rename(aside, dest)
+            if dest.is_dir():
+                new.unlink(missing_ok=True)
+                iattr.unlink(missing_ok=True)
             raise
+        _shared._invalidate_dir_cache(dest)
+        _gdb_trash(aside)
 
-        if attrs:
-            _iattr_write(dest.with_suffix(".iattr"), attrs)
 
-        # tmp_name's registration now points at a path that no longer exists, and
-        # dest may have been unregistered by the gintervals_rm above.
+# A big intervals set with no more intervals than this (or than CONFIG['max_data_size']) becomes a
+# one-file set when gintervals_update changes it: the default of R misha's gbig.intervals.size.
+_BIG_INTERVALS_SIZE = 1_000_000
+
+
+def _set_column_kinds(df: pd.DataFrame) -> list[str]:
+    """The type each column is stored with in an intervals set: numeric, logical or character."""
+    from ._r_serialize import _series_to_r_column
+    kinds = [_series_to_r_column(df[c])[0] for c in df.columns]
+    return ["numeric" if k in ("integer", "double") else k for k in kinds]
+
+
+def _update_rows(
+    intervals: pd.DataFrame, intervals_set: str, template: pd.DataFrame, chroms: dict[str, str],
+    typed: bool,
+) -> pd.DataFrame:
+    """The rows of *intervals* on the updated chromosome (pair) *chroms*, as they are stored. The
+    columns must be those of the set (*template*: its rows or its .meta zeroline), in its order
+    and, where both have types (*typed*: the template's), of the same type."""
+    if (list(intervals.columns) != list(template.columns)
+            or (typed and len(intervals) and _set_column_kinds(intervals) != _set_column_kinds(template))):
+        raise ValueError(f"Cannot update intervals set {intervals_set}: columns differ")
+    rows = intervals.copy()
+    keep = _numpy.ones(len(rows), dtype=bool)
+    for col, chrom in chroms.items():
+        names = _normalize_chroms(_chrom_names(rows[col], col).tolist())
+        rows[col] = _pandas.Series(names, index=rows.index, dtype=object)
+        keep &= _numpy.asarray(rows[col] == chrom, dtype=bool)
+    return rows[keep].reset_index(drop=True)
+
+
+def _big_set_rows(rows: pd.DataFrame, zeroline: pd.DataFrame, is_2d: bool, genome: list[str]) -> pd.DataFrame:
+    """*rows* as a file of a big intervals set holds them: columns of the types of the set's
+    zeroline, a point (start == end) 1 bp long, coordinates checked."""
+    rows = rows.copy()
+    for a, b in (("start1", "end1"), ("start2", "end2")) if is_2d else (("start", "end"),):
+        rows[b] = rows[b].where(rows[a] != rows[b], rows[b] + 1)
+    if is_2d:
+        _verify_2d_intervals(rows)
+    else:
+        _pymisha.pm_intervals_covered_bp(_intervals_to_cpp(rows))   # checks the coordinates as R does
+    for col in rows.columns:
+        dtype = zeroline[col].dtype
+        if col in ("chrom", "chrom1", "chrom2"):
+            rows[col] = _pandas.Categorical(rows[col], categories=genome)
+        elif isinstance(dtype, _pandas.CategoricalDtype):
+            values = rows[col].astype(object)
+            levels = [*dtype.categories, *(v for v in values.dropna().unique() if v not in dtype.categories)]
+            rows[col] = _pandas.Categorical(values, categories=levels)
+        elif dtype.kind == "f":
+            rows[col] = rows[col].astype(float)
+    return rows
+
+
+def _big_set_stat(rows: pd.DataFrame, is_2d: bool) -> dict[str, Any]:
+    """The statistics that a big intervals set's .meta keeps of a chromosome (pair) with the
+    intervals *rows* (R's gintervals_stats)."""
+    np = _numpy
+    if is_2d:
+        c = {k: rows[k].to_numpy(dtype=np.int64) for k in ("start1", "end1", "start2", "end2")}
+        ids = [np.repeat(np.asarray(_pymisha.pm_chrom_ids([str(rows[k].iloc[0])]), dtype=np.int64), len(rows))
+               for k in ("chrom1", "chrom2")]
+        overlaps = False
         try:
-            _pymisha.pm_interv_unregister(tmp_name)
-        except _pymisha.error:
-            _logger.warning("could not unregister the temporary interval set %r from the C++ cache",
-                            tmp_name, exc_info=True)
-        try:
-            _pymisha.pm_interv_register(intervals_set)
-        except _pymisha.error:
-            _logger.warning("could not register interval set %r in the C++ cache", intervals_set,
-                            exc_info=True)
+            _pymisha.pm_verify_no_overlaps_2d(ids[0], c["start1"], c["end1"], ids[1], c["start2"], c["end2"])
+        except _pymisha.error as e:
+            if "overlap" not in str(e):
+                raise
+            overlaps = True
+        surface = ((c["end1"] - c["start1"]).astype(float) * (c["end2"] - c["start2"])).sum()
+        return {"contains_overlaps": overlaps, "size": float(len(rows)), "surface": float(surface)}
 
-        _shared._touch_db_cache_dirty()
+    start, end = rows["start"].to_numpy(dtype=np.int64), rows["end"].to_numpy(dtype=np.int64)
+    order = np.argsort(start, kind="stable")
+    start, end = start[order], np.maximum.accumulate(end[order])
+    # an interval that starts a new one when overlapping (or also touching) ones are unified
+    apart, apart_touching = start[1:] >= end[:-1], start[1:] > end[:-1]
+    unified_start = start[np.r_[True, apart]]
+    unified_end = end[np.r_[apart, True]]
+    return {
+        "contains_overlaps": not bool(apart.all()),
+        "size": float(len(rows)),
+        "unified_overlap_size": float(1 + apart.sum()),
+        "unified_touching_size": float(1 + apart_touching.sum()),
+        "range": float((rows["end"] - rows["start"]).sum()),
+        "unified_overlap_range": float((unified_end - unified_start).sum()),
+    }
+
+
+def _update_big_set(
+    path: Path, rows: pd.DataFrame | None, chroms: dict[str, str], stats: pd.DataFrame, zeroline: pd.DataFrame,
+) -> None:
+    """Replaces the file of the chromosome (pair) *chroms* of the big intervals set at *path* with
+    *rows* (None: removes it) and writes its .meta. The other files, those of the set's index
+    included, are not read or written; other files named by an alias of the chromosome (pair) are
+    removed, as a reader could take them for it (R's gintervals.update)."""
+    from ._r_serialize import write_dataframe, write_dataframe_list
+
+    file = path / "-".join(chroms.values())
+
+    def save_meta() -> None:
+        with _replaced_file(path / ".meta") as tmp:
+            write_dataframe_list(tmp, {"stats": stats, "zeroline": zeroline})
+
+    with _publication_locks([_namespace_publication_lock(path)]):
+        if rows is None:
+            save_meta()   # first: .meta must not list a chromosome with no file
+            file.unlink(missing_ok=True)
+        else:
+            with _replaced_file(file) as tmp:
+                write_dataframe(tmp, rows, factors=True)
+        files = _pymisha.pm_chrom_files(str(path), len(chroms) == 2, True)
+        for *names, name in zip(*(files[c] for c in chroms), files["file"], strict=True):
+            if names == list(chroms.values()) and name != file.name:
+                (path / name).unlink(missing_ok=True)
+        if rows is not None:
+            save_meta()
+    _shared._invalidate_dir_cache(path)
+    _shared._touch_db_cache_dirty()
 
 
 def gintervals_update(
@@ -4939,15 +5216,27 @@ def gintervals_update(
     """
     Update intervals for a specific chromosome in an existing intervals set.
 
-    Replaces all intervals for the given chromosome with the new intervals.
+    Replaces all intervals for the given chromosome (pair) with those of
+    *intervals* on it; rows of *intervals* on other chromosomes are ignored.
     Pass intervals=None to delete all intervals for that chromosome.
+
+    In a big intervals set (:func:`gintervals_is_bigset`), only the file of
+    the chromosome is written. As in R misha, a big set left with at most
+    1,000,000 intervals (or ``CONFIG['max_data_size']``, if smaller) becomes a
+    one-file set.
+
+    Several processes, those of R misha included, can update one one-file set at
+    once: each waits for the lock of the set's attributes (a hidden file,
+    ``.iattr.lock``, in its directory). Updates of one big set at once can lose
+    the statistics of one of them.
 
     Parameters
     ----------
     intervals_set : str
         Name of the existing intervals set.
     intervals : DataFrame or None
-        New intervals for the chromosome, or None to delete.
+        New intervals for the chromosome, or None to delete. Its columns must
+        be those of the set, in the same order and of the same types.
     chrom : str, optional
         Chromosome to update (1D intervals). Mutually exclusive with chrom1/chrom2.
     chrom1, chrom2 : str, optional
@@ -4962,7 +5251,10 @@ def gintervals_update(
     ValueError
         If intervals set does not exist or belongs to a loaded dataset (not the
         working database), or no chrom/chrom1/chrom2 specified, or wrong
-        dimensionality (e.g. ``chrom`` on a 2D set).
+        dimensionality (e.g. ``chrom`` on a 2D set), or the columns of
+        *intervals* differ from those of the set.
+    BlockingIOError
+        If another process keeps the lock for 60 seconds.
 
     See Also
     --------
@@ -4995,48 +5287,75 @@ def gintervals_update(
     from .intervals_attr import _check_writable
     _check_writable(intervals_set)
 
-    # Load existing intervals to discover dimensionality.
-    existing = gintervals_load(intervals_set)
-    is_2d = existing is not None and {"chrom1", "chrom2"}.issubset(existing.columns)
+    path = _intervset_path(intervals_set)
+    if _retry_stale(path.is_dir):
+        _update_set(intervals_set, path, intervals, chrom, chrom1, chrom2)
+        return
+    # A one-file set is read, changed and written in full: under the lock of its attributes, as in
+    # R misha, so that an update by another process meanwhile is not lost
+    with _attributes_lock(path.with_suffix(".iattr")):
+        _update_set(intervals_set, path, intervals, chrom, chrom1, chrom2)
+
+
+def _update_set(
+    intervals_set: str, path: Path, intervals: pd.DataFrame | None,
+    chrom: str | None, chrom1: str | None, chrom2: str | None,
+) -> None:
+    """gintervals_update of the set at *path*, with its arguments checked."""
+    big = _retry_stale(path.is_dir)
+    stats = existing = None
+    if big:
+        stats, template = _decode_intervals_meta(path / ".meta")
+    else:
+        existing = gintervals_load(intervals_set)
+        template = _pandas.DataFrame(columns=["chrom", "start", "end"]) if existing is None else existing
+    is_2d = {"chrom1", "chrom2"}.issubset(template.columns)
 
     if is_2d:
         if chrom1 is None or chrom2 is None:
             raise ValueError("chrom1 and chrom2 parameters must be specified")
-        chrom1_n = _normalize_chroms([str(chrom1)])[0]
-        chrom2_n = _normalize_chroms([str(chrom2)])[0]
-        if existing is None:
-            existing = _pandas.DataFrame(
-                columns=["chrom1", "start1", "end1", "chrom2", "start2", "end2"]
-            )
-        mask = ~((existing["chrom1"] == chrom1_n) & (existing["chrom2"] == chrom2_n))
-        kept = existing[mask].copy()
-        if intervals is not None:
-            new_df = intervals.copy()
-            if "chrom1" in new_df.columns:
-                new_df["chrom1"] = _normalize_chroms(_chrom_names(new_df["chrom1"], "chrom1").tolist())
-            if "chrom2" in new_df.columns:
-                new_df["chrom2"] = _normalize_chroms(_chrom_names(new_df["chrom2"], "chrom2").tolist())
-            if len(kept) > 0 and len(new_df) > 0:
-                kept = _pandas.concat([kept, new_df], ignore_index=True)
-            elif len(new_df) > 0:
-                kept = new_df
+        chroms = {"chrom1": _normalize_chroms([str(chrom1)])[0], "chrom2": _normalize_chroms([str(chrom2)])[0]}
     else:
         if chrom is None:
             raise ValueError("chrom parameter is not specified")
-        chrom_n = _normalize_chroms([str(chrom)])[0]
-        if existing is None:
-            existing = _pandas.DataFrame(columns=["chrom", "start", "end"])
-        mask = existing["chrom"] != chrom_n
-        kept = existing[mask].copy()
-        if intervals is not None:
-            new_df = intervals.copy()
-            if "chrom" in new_df.columns:
-                new_df["chrom"] = _normalize_chroms(_chrom_names(new_df["chrom"]).tolist())
-            if len(kept) > 0 and len(new_df) > 0:
-                kept = _pandas.concat([kept, new_df], ignore_index=True)
-            elif len(new_df) > 0:
-                kept = new_df
+        chroms = {"chrom": _normalize_chroms([str(chrom)])[0]}
 
+    def others(df: pd.DataFrame) -> pd.DataFrame:
+        """The rows of *df* on the other chromosomes (pairs)."""
+        same = _numpy.ones(len(df), dtype=bool)
+        for col, name in chroms.items():
+            same &= _numpy.asarray(df[col].astype(str) == name, dtype=bool)
+        return df[~same]
+
+    rows = None
+    if intervals is not None:
+        rows = _update_rows(intervals, intervals_set, template, chroms, typed=big or len(template) > 0)
+        if len(rows) == 0:
+            rows = None
+
+    if stats is not None:
+        for col in chroms:
+            stats[col] = _normalize_chroms(stats[col].astype(str).tolist())
+        stats = others(stats)
+        if stats["size"].sum() + (0 if rows is None else len(rows)) > min(
+                _config_limit("max_data_size"), _BIG_INTERVALS_SIZE):
+            genome = gintervals_all()["chrom"].tolist()
+            if rows is not None:
+                rows = _big_set_rows(rows, template, is_2d, genome)
+                stat = _pandas.DataFrame([{**chroms, **_big_set_stat(rows, is_2d)}])[list(stats.columns)]
+                stats = _sort_by_chrom(_pandas.concat([stats, stat], ignore_index=True), list(chroms))
+            for col in chroms:
+                stats[col] = _pandas.Categorical(stats[col], categories=genome)
+            _update_big_set(path, rows, chroms, stats, template)
+            return
+        with _no_max_data_size():
+            existing = gintervals_load(intervals_set)
+
+    if existing is None:
+        existing = template
+    kept = others(existing).copy()
+    if rows is not None:
+        kept = _pandas.concat([kept, rows], ignore_index=True) if len(kept) > 0 else rows
     _replace_intervals_set(kept, intervals_set)
 
 
@@ -5512,6 +5831,11 @@ def gintervals_is_indexed(intervals_set: str) -> bool:
         stored in indexed format, ``False`` otherwise (including
         non-directory sets).
 
+    Raises
+    ------
+    ValueError
+        If the interval set does not exist.
+
     See Also
     --------
     gintervals_convert_to_indexed : Convert a 1D set to indexed format.
@@ -5577,12 +5901,16 @@ def giterator_cartesian_grid(
     max_band_idx : int, optional
         Upper bound for center-index delta filtering. Can be used only when
         ``intervals2`` is ``None``.
+    stream : bool, default False
+        If True, return a :class:`CartesianGridSpec` for ``iterator=`` instead
+        of the cells (see above).
 
     Returns
     -------
-    DataFrame
+    DataFrame or CartesianGridSpec
         2D intervals with columns:
-        ``chrom1``, ``start1``, ``end1``, ``chrom2``, ``start2``, ``end2``.
+        ``chrom1``, ``start1``, ``end1``, ``chrom2``, ``start2``, ``end2``,
+        or with ``stream=True`` a :class:`CartesianGridSpec`.
 
     Raises
     ------
@@ -5738,14 +6066,14 @@ def _resolve_2d_scope(intervals: pd.DataFrame | str | None) -> pd.DataFrame:
     - a 2D DataFrame -> returned as-is.
     """
     from .extract import gextract
-    from .tracks import gtrack_exists, gtrack_info
+    from .tracks import _track_core_info, gtrack_exists
 
     if intervals is None:
         return _whole_genome_2d()
 
     if isinstance(intervals, str):
         if gtrack_exists(intervals):
-            if int(gtrack_info(intervals).get("dimensions", 1) or 1) != 2:
+            if int(_track_core_info(intervals, brief=True).get("dimensions", 1) or 1) != 2:
                 raise ValueError(
                     f"Track '{intervals}' is not 2D; a cartesian-grid iterator "
                     "requires a 2D scope"
@@ -5954,7 +6282,7 @@ def _enumerate_2d_iterator_intervals(
     (the caller then keeps its existing behaviour).
     """
     from ._iterator_policy import CartesianGridSpec
-    from .tracks import gtrack_exists, gtrack_info
+    from .tracks import _track_core_info, gtrack_exists
 
     if isinstance(iterator, CartesianGridSpec):
         return _enumerate_cartesian_grid_cells(iterator, intervals, band)
@@ -5971,7 +6299,7 @@ def _enumerate_2d_iterator_intervals(
     if (
         isinstance(iterator, str)
         and gtrack_exists(iterator)
-        and int(gtrack_info(iterator).get("dimensions", 1) or 1) == 2
+        and int(_track_core_info(iterator, brief=True).get("dimensions", 1) or 1) == 2
     ):
         scope_df = _resolve_2d_scope(intervals)
         return _run_2d_iterator_coords(
@@ -6151,7 +6479,7 @@ def _check_iterator_expr(expr: str, iterator: Any, caller_ns: dict[str, Any]) ->
     try:
         compile_safe_expression(expr_eval, allowed)
     except UnsafeExpressionError as exc:
-        raise ValueError(f"Unsafe expression '{expr}': {exc}") from exc
+        raise _shared._unsafe_expression_error(expr, exc) from exc
 
 
 def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative, partial_bins, caller_ns):
@@ -6180,9 +6508,9 @@ def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative
     itr = iterator
     if itr is None and expr is not None:
         # Try to resolve track bin size from expression (track name)
-        from .tracks import gtrack_exists, gtrack_info
+        from .tracks import _track_core_info, gtrack_exists
         if isinstance(expr, str) and gtrack_exists(expr):
-            info = gtrack_info(expr)
+            info = _track_core_info(expr, brief=True)
             bin_size = info.get("bin_size") or info.get("bin.size")
             # Dense track -> its fixed bins. Sparse / array / 2D track -> iterate
             # over the track's own intervals: pass the track name through, to be
@@ -6197,8 +6525,8 @@ def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative
             from .extract import _implicit_iterator
             itr = _implicit_iterator([expr])
             if itr is None:
-                raise ValueError(f'Cannot implicitly determine iterator policy:\ntrack expression "{expr}" '
-                                 "does not contain any tracks.")
+                raise ValueError(_shared._with_no_tracks_hint(f'Cannot implicitly determine iterator policy:\ntrack '
+                                 f'expression "{expr}" does not contain any tracks.', expr))
         if itr is None:
             raise ValueError(
                 "Could not determine iterator from expression. "
@@ -6210,11 +6538,11 @@ def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative
 
     # Support string iterators for tracks.
     if isinstance(itr, str):
-        from .tracks import gtrack_exists, gtrack_info
+        from .tracks import _track_core_info, gtrack_exists
 
         expr_2d = iterator is None and itr == expr and not gtrack_exists(itr) and _expr_is_2d(expr)
         if gtrack_exists(itr) or expr_2d:
-            info = {"dimensions": 2} if expr_2d else gtrack_info(itr)
+            info = {"dimensions": 2} if expr_2d else _track_core_info(itr, brief=True)
             dims = int(info.get("dimensions", 1) or 1)
             if dims == 2:
                 from .extract import gextract
@@ -6258,7 +6586,7 @@ def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative
 
         intervals = _maybe_load_intervals_set(intervals)
         if isinstance(intervals, str):
-            raise ValueError(f"Intervals set '{intervals}' does not exist")
+            raise ValueError(_shared._with_unlisted_hint(f"Intervals set '{intervals}' does not exist", intervals))
         if intervals is None:
             return None
 
@@ -7086,11 +7414,14 @@ def gintervals_normalize(
           own target size.
         - A vector with ``len(intervals) == 1``: the single interval is
           replicated once per size (one-to-many expansion).
+    intervals_set_out : str, optional
+        Name of a new interval set to save the result in, instead of
+        returning it. A result without rows is not saved.
 
     Returns
     -------
-    DataFrame
-        Normalized intervals.
+    DataFrame or None
+        Normalized intervals, or ``None`` if *intervals_set_out* is given.
 
     Raises
     ------
@@ -7124,6 +7455,8 @@ def gintervals_normalize(
 
     # Normalize size to numpy array
     size = _numpy.asarray(size, dtype=_numpy.int64).ravel()
+    # one interval with several sizes gives a row a size. Measured: 148 to 185 bytes an interval at 2M to 9M
+    _check_memory("gintervals_normalize", max(len(intervals), len(size)), 180, "intervals")
     if _numpy.any(size <= 0):
         raise ValueError("size must contain only positive values")
 
@@ -7132,7 +7465,7 @@ def gintervals_normalize(
 
     # Handle one-to-many: single interval, multiple sizes
     if n_sizes > 1 and n_intervals == 1:
-        intervals = _pandas.concat([intervals] * n_sizes, ignore_index=True)
+        intervals = intervals.iloc[_numpy.zeros(n_sizes, dtype=_numpy.int64)].reset_index(drop=True)
         n_intervals = n_sizes
     elif n_sizes > 1 and n_sizes != n_intervals:
         raise ValueError(
@@ -7206,11 +7539,13 @@ def _gintervals_random_python(
     dist_from_edge: float,
     all_genome: pd.DataFrame,
     mask: pd.DataFrame | None,
+    seed: int | None = None,
 ) -> pd.DataFrame:
-    """Reference Python implementation (uses numpy's global RNG).
+    """Reference Python implementation, kept as the small-genome path.
 
-    Kept as the small-genome path. Output is deterministic against
-    ``numpy.random.seed`` set by the caller.
+    With *seed*, the positions are those numpy's global generator gives after
+    ``numpy.random.seed(seed % 2**32)``, drawn from a generator of their own.
+    Without it they are drawn from the global generator.
     """
     segments = []  # list of (chrom_name, seg_start, seg_end) where seg_end is exclusive
 
@@ -7261,7 +7596,8 @@ def _gintervals_random_python(
         raise _NoRandomPositionsError("No valid genomic positions for random intervals")
 
     cum_lengths = _numpy.cumsum(seg_lengths)
-    rand_positions = _numpy.random.randint(0, total_length, size=n)
+    randint = _numpy.random.randint if seed is None else _numpy.random.RandomState(seed % 2**32).randint
+    rand_positions = randint(0, total_length, size=n)
 
     seg_indices = _numpy.searchsorted(cum_lengths, rand_positions, side="right")
     offsets = rand_positions - _numpy.concatenate([[0], cum_lengths[:-1]])[seg_indices]
@@ -7404,8 +7740,10 @@ def gintervals_random(
     "> 1000 contigs OR > 10M bp total". The C++ path uses
     ``std::mt19937_64`` seeded with *seed* (without one, with a seed drawn
     from numpy's global generator) and is NOT bit-identical to the Python
-    path, which uses numpy's global RNG. Either way ``numpy.random.seed``
-    reproduces a call made without *seed*.
+    path, which uses a numpy generator seeded with *seed* (without one,
+    numpy's global generator). On either path the same *seed* gives the same
+    intervals, and ``numpy.random.seed`` reproduces a call made without
+    *seed*.
 
     Parameters
     ----------
@@ -7422,9 +7760,9 @@ def gintervals_random(
         ``end``). Sampled intervals are guaranteed not to overlap any
         masked region.
     seed : int, optional
-        Seed for the C++ RNG. Without it the seed is drawn from numpy's
-        global generator. Ignored when the Python fallback path is taken,
-        which draws from numpy's global generator.
+        The same seed gives the same intervals, and leaves numpy's global
+        generator as it was. Without it the intervals follow numpy's global
+        generator (``numpy.random.seed``).
     filter : DataFrame, optional
         Backward-compatible alias for ``mask``.
 
@@ -7439,8 +7777,7 @@ def gintervals_random(
     >>> _ = pm.gdb_init_examples()
     >>> pm.gintervals_random(100, 1000)  # doctest: +SKIP
     >>> pm.gintervals_random(100, 1000, chromosomes=["1"])  # doctest: +SKIP
-    >>> import numpy as np; np.random.seed(60427)
-    >>> pm.gintervals_random(100, 50)  # doctest: +SKIP
+    >>> pm.gintervals_random(100, 50, seed=60427)  # doctest: +SKIP
 
     See Also
     --------
@@ -7510,7 +7847,7 @@ def gintervals_random(
             # without a seed, one is drawn from numpy's global generator (numpy.random.seed)
             seed if seed is not None else int(_numpy.random.randint(0, 2**62, dtype=_numpy.int64)),
         )
-    return _gintervals_random_python(size, n, dist_from_edge, all_genome, mask)
+    return _gintervals_random_python(size, n, dist_from_edge, all_genome, mask, seed)
 
 
 def gintervals_rm(intervals_set: str, force: bool = False, db: str | None = None) -> None:
@@ -7526,9 +7863,9 @@ def gintervals_rm(intervals_set: str, force: bool = False, db: str | None = None
     db : str, optional
         The database or dataset (a path) to remove the set from, which must
         be connected: the working database or a loaded dataset, as R's
-        ``db =``. A set of the same name in another connected database is
-        left as it is, and listed from there. By default the set is the one
-        under the working directory.
+        ``db =``. By default the set is the one under the working directory.
+        Either way, a set of the same name in another connected database is
+        left as it is, and listed from there.
 
     Raises
     ------
@@ -7595,9 +7932,9 @@ def gintervals_rm(intervals_set: str, force: bool = False, db: str | None = None
 
     # Drop from C++ cache so gintervals_ls() / gintervals_exists() see
     # the removal immediately (no pm_dbreload required). A copy in another
-    # database is the one listed now.
+    # connected database, with db= or without, is the one listed now, as in R.
     try:
-        if db is None or _interv_file(intervals_set) is None:
+        if _interv_file(intervals_set) is None:
             _pymisha.pm_interv_unregister(intervals_set)
     except _pymisha.error:
         # The set is gone from disk either way; gintervals_ls() may keep
@@ -7690,14 +8027,14 @@ def _parse_genes_file(
         Each record is (chrom, start, end, strand, annots_or_None).
     """
     ID, CHROM, STRAND, TXSTART, TXEND = 0, 1, 2, 3, 4
-    _CDSSTART, _CDSEND, EXONCOUNT, EXONSTARTS, EXONENDS = 5, 6, 7, 8, 9
+    CDSSTART, CDSEND, EXONCOUNT, EXONSTARTS, EXONENDS = 5, 6, 7, 8, 9
     # PROTEINID=10, ALIGNID=11
     NUM_COLS = 12
 
     tss = []
     exons = []
-    utr3 = []
-    utr5 = []
+    utr3: list[Any] = []
+    utr5: list[Any] = []
 
     lineno = 0
     for raw_line in genes_file:
@@ -7751,6 +8088,13 @@ def _parse_genes_file(
         except ValueError:
             raise ValueError(
                 f"Genes file, line {lineno}: invalid txStart/txEnd value"
+            ) from None
+        try:
+            cdsstart = int(fields[CDSSTART])
+            cdsend = int(fields[CDSEND])
+        except ValueError:
+            raise ValueError(
+                f"Genes file, line {lineno}: invalid cdsStart/cdsEnd value"
             ) from None
 
         try:
@@ -7813,25 +8157,15 @@ def _parse_genes_file(
                 (chrom_norm, exon_starts[i], exon_ends_list[i], strand, annots)
             )
 
-        # UTR3
-        if txend >= 0 and exoncount > 0:
-            if strand == 1:
-                utr3_start = exon_ends_list[exoncount - 1] - 1
-                utr3_end = txend
-            else:
-                utr3_start = txstart
-                utr3_end = exon_starts[0] + 1
-            utr3.append((chrom_norm, utr3_start, utr3_end, strand, annots))
-
-        # UTR5
-        if txstart >= 0 and exoncount > 0:
-            if strand == 1:
-                utr5_start = txstart
-                utr5_end = exon_starts[0] + 1
-            else:
-                utr5_start = exon_ends_list[exoncount - 1] - 1
-                utr5_end = txend
-            utr5.append((chrom_norm, utr5_start, utr5_end, strand, annots))
+        # UTRs: the parts of the exons outside the coding region. A
+        # transcript without a coding region (cdsStart == cdsEnd) has none.
+        if cdsstart < cdsend:
+            before, after = (utr5, utr3) if strand == 1 else (utr3, utr5)
+            for start, end in zip(exon_starts, exon_ends_list, strict=True):
+                if start < min(end, cdsstart):
+                    before.append((chrom_norm, start, min(end, cdsstart), strand, annots))
+                if max(start, cdsend) < end:
+                    after.append((chrom_norm, max(start, cdsend), end, strand, annots))
 
     return tss, exons, utr3, utr5
 
@@ -7952,6 +8286,13 @@ def gintervals_import_genes(
     Reads gene definitions from ``genes_file`` and produces four sets of
     intervals: TSS, exons, 3'UTR, and 5'UTR.  A ``strand`` column is
     included (``1`` for "+", ``-1`` for "-").
+
+    The UTRs are the parts of the exons outside the coding region
+    (``cdsStart`` to ``cdsEnd``), so a UTR that an intron interrupts gives
+    one interval per exon: on the "+" strand the part before ``cdsStart`` is
+    the 5'UTR and the part after ``cdsEnd`` the 3'UTR, on the "-" strand the
+    reverse. A non-coding transcript (``cdsStart`` equal to ``cdsEnd``) has
+    no UTR.
 
     If ``annots_file`` is provided, annotations are attached to the
     intervals. ``annots_names`` must be supplied when ``annots_file`` is

@@ -5,6 +5,7 @@ import os
 import random
 import shutil
 
+import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
 
@@ -93,9 +94,9 @@ def test_track_parsers_hold_one_copy_of_the_text(db_copy, tmp_path, monkeypatch,
 
     monkeypatch.setattr(tracks.pd, "read_csv", read_csv)
     if parser == "bed":
-        df = tracks._parse_bed_fast_tab(tracks._filter_track_lines(str(path), ("#", "track", "browser")))
+        df = pd.concat(tracks._bed_frames(str(path), False))
     else:
-        df = tracks._parse_tabular_track(str(path))
+        df = pd.concat(tracks._tabular_frames(str(path), False))
     assert len(df) == 200
     assert held == []
 

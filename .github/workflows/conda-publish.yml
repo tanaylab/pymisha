@@ -10,10 +10,14 @@ on:
       version:
         description: "Package version (without v prefix)"
         required: true
+      upload:
+        description: "Upload to anaconda.org (unticked: build and test only)"
+        type: boolean
+        default: true
 
 jobs:
   build_conda:
-    name: conda (${{ matrix.os }}, py${{ matrix.python }}, np${{ matrix.numpy }})
+    name: conda (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     # a release: a tag pushed and published to PyPI, not a manual check of the wheel build
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
@@ -24,11 +28,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.10", "3.11", "3.12"]
-        numpy: ["1.26", "2.0", "2.1"]
-        exclude:
-          - python: "3.10"
-            numpy: "2.1"
+        # One package per Python: it is built against numpy 2 and runs under numpy 1.26 and later
+        # (see conda-recipe/meta.yaml).
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -108,11 +110,11 @@ jobs:
         run: |
           conda build conda-recipe/ \
             --python ${{ matrix.python }} \
-            --numpy ${{ matrix.numpy }} \
             --no-anaconda-upload \
             --output-folder conda-output/
 
       - name: Upload to anaconda.org
+        if: github.event_name != 'workflow_dispatch' || inputs.upload
         env:
           ANACONDA_TOKEN: ${{ secrets.ANACONDA_TOKEN }}
         run: |
@@ -137,7 +139,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: conda-pkg-${{ matrix.os }}-py${{ matrix.python }}-np${{ matrix.numpy }}
+          name: conda-pkg-${{ matrix.os }}-py${{ matrix.python }}
           path: |
             conda-output/**/*.tar.bz2
             conda-output/**/*.conda

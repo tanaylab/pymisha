@@ -852,3 +852,46 @@ class TestGseqKmerDistRParity:
         seq = pm.gseq_extract(iv)[0].upper()
         gc_from_seq = sum(1 for c in seq if c in "GC") / len(seq)
         assert gc == pytest.approx(gc_from_seq, abs=1e-10)
+
+
+class TestKmerDistMaskStrand:
+    """gseq_kmer_dist with a mask, checked against a brute-force count."""
+
+    @staticmethod
+    def _brute(seq, masked, k):
+        from collections import Counter
+
+        counts = Counter()
+        for i in range(len(seq) - k + 1):
+            if any(masked[i:i + k]):
+                continue
+            kmer = seq[i:i + k].upper()
+            if set(kmer) <= set("ACGT"):
+                counts[kmer] += 1
+        return counts
+
+    def _check(self, strand, k=3):
+        from collections import Counter
+
+        start, end = 2000, 2030
+        mask_start, mask_end = 2003, 2009
+        intervals = pd.DataFrame(
+            {"chrom": ["chr2"], "start": [start], "end": [end], "strand": [strand]}
+        )
+        mask = pd.DataFrame({"chrom": ["chr2"], "start": [mask_start], "end": [mask_end]})
+        seq = pm.gseq_extract(intervals)[0].upper()
+        masked = [mask_start <= start + i < mask_end for i in range(end - start)]
+        if strand == -1:
+            masked = masked[::-1]
+        expected = self._brute(seq, masked, k)
+
+        res = pm.gseq_kmer_dist(intervals, k=k, mask=mask)
+        got = Counter({r.kmer: int(r["count"]) for _, r in res.iterrows() if r["count"] > 0})
+        assert got == expected
+
+    def test_plus_strand_mask(self):
+        self._check(1)
+
+    def test_minus_strand_mask(self):
+        """The mask follows the reverse-complemented sequence, not its mirror image."""
+        self._check(-1)

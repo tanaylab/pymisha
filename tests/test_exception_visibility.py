@@ -241,7 +241,7 @@ def test_replace_intervals_set_cleans_up_on_keyboard_interrupt(monkeypatch):
         monkeypatch.undo()
         # The original survived, so the temporary copy was dropped.
         assert pm.gintervals_exists(name)
-        assert not [n for n in (pm.gintervals_ls() or []) if n.startswith(f"{name}_pmtmp")]
+        assert not [f for f in (TEST_DB / "tracks").iterdir() if f.name.startswith(f".{name}.interv.tmp.")]
     finally:
         monkeypatch.undo()
         if pm.gintervals_exists(name):
@@ -383,24 +383,6 @@ def test_2d_set_ops_still_work_with_no_database():
         if prev:
             pm.gdb_init(prev)
 
-
-def test_normalize_chroms_probe_still_falls_back_to_the_raw_name(caplog, monkeypatch):
-    from pymisha import tracks
-
-    pm.gdb_init(str(TEST_DB))
-
-    def _boom(_chroms):
-        raise _pymisha.error("normalization exploded")
-
-    monkeypatch.setattr(_pymisha, "pm_normalize_chroms", _boom)
-    import pandas as pd
-
-    df = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [10], "value": [1.0]})
-    with caplog.at_level(logging.DEBUG, logger="pymisha"):
-        out = tracks._canonicalize_known_chroms(df)
-    # Every row is dropped exactly as before, and the reason is now logged.
-    assert len(out) == 0
-    assert any(rec.levelno == logging.DEBUG for rec in caplog.records), caplog.records
 
 def test_import_set_warns_on_each_failed_file(tmp_path):
     """R's gtrack.import_set reports each failure with message(), visible with no

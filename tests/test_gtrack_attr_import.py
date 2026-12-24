@@ -96,15 +96,17 @@ class TestGtrackAttrImport:
         with pytest.raises(ValueError, match="[Ii]nvalid"):
             pymisha.gtrack_attr_import(table)
 
-    def test_empty_string_skips_attr(self):
-        """Empty string values mean 'do not set this attr' (skip)."""
+    def test_empty_string_removes_attr(self):
+        """An empty string removes the attribute, as in R; a missing value leaves it."""
         pymisha.gtrack_attr_set("dense_track", "existing", "keep")
         table = pd.DataFrame(
             {"existing": [""], "newattr": ["hello"]},
             index=["dense_track"],
         )
         pymisha.gtrack_attr_import(table)
-        # Empty string means don't set (or clear) — R behavior is to skip
+        assert pymisha.gtrack_attr_get("dense_track", "newattr") == "hello"
+        assert "existing" not in pymisha.gtrack_attr_export("dense_track").columns
+        pymisha.gtrack_attr_import(pd.DataFrame({"newattr": [None], "other": ["x"]}, index=["dense_track"]))
         assert pymisha.gtrack_attr_get("dense_track", "newattr") == "hello"
 
     def test_values_converted_to_string(self):

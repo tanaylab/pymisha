@@ -10,16 +10,21 @@ Public API:
 - ``gdb_install_intervals`` - install annotation sets (``genes``, ``rmsk``,
   ``cgi``, ``cytoband``) into an existing groot from ``ucsc``,
   ``ucsc-hub``, or ``ncbi`` sources.
+- ``gdb_install_gc_track`` - build the per-base G or C track from the sequence.
+- ``gdb_install_redb`` - build the restriction fragment files and tracks of an
+  enzyme from the sequence.
 """
 
 from __future__ import annotations
 
+import csv
 import os
 import time
 import warnings
 from pathlib import Path
 
 from .._log import get_logger
+from ._redb import gdb_install_redb
 
 _logger = get_logger(__name__)
 
@@ -165,6 +170,9 @@ def gdb_install_intervals(
         class has no family) after the coordinates. With ``overwrite``,
         a set named with the class's case (``rmsk_LINE``, the name earlier
         pymisha releases used) is removed as well.
+        ``"cgi"`` has the columns ``name``, ``length``, ``cpgNum``,
+        ``perCpg``, ``perGc`` and ``obsExp`` after the coordinates, and
+        ``"cytoband"`` has ``name`` (the band) and ``stain``.
     prefix : str, default ""
         Prefix prepended to every installed set name.
     gene_sets : dict[str, str], optional
@@ -186,7 +194,14 @@ def gdb_install_intervals(
         if there is one, as ``type``. When None, the list is downloaded
         from https://github.com/Boyle-Lab/Blacklist for a ``ucsc`` recipe
         of hg19, hg38, mm10, dm3, dm6, ce10 or ce11; other recipes do not
-        provide it.
+        provide it. Empty lines, ``#`` comments, track and browser lines
+        and a header line are skipped. The file is read before the other
+        sets are downloaded, and its rows are matched to the chromosomes
+        of the database before any set is installed or removed: a line
+        whose start or end is not a finite number, whose start is
+        negative or whose end is before its start, a file without
+        intervals, and a file with no row on a chromosome of the database
+        raise ``ValueError`` and install nothing.
     gtf_priority : tuple of str
         Order in which to try GTF sources under UCSC's ``bigZips/genes/``.
     overwrite : bool, default False
@@ -222,8 +237,9 @@ def gdb_install_intervals(
     ------
     ValueError
         If the source provides no annotations or not every requested set
-        (without ``force``), or ``naming`` is unknown or combined with
-        ``prefix`` or ``gene_sets``.
+        (without ``force``), ``naming`` is unknown or combined with
+        ``prefix`` or ``gene_sets``, or the blacklist cannot be read (see
+        ``blacklist``).
 
     See Also
     --------
@@ -249,12 +265,14 @@ def gdb_install_intervals(
         _resolve_alias_frame,
     )
     from ._install_sets import (
+        _blacklist_rows,
         _fetch_blacklist,
         _install_blacklist,
         _install_cgi,
         _install_cytoband,
         _install_genes,
         _install_rmsk,
+        _parse_blacklist_bed,
     )
     from ._ucsc import _ucsc_fetch_assets
     from .registry import _normalize_recipe, _resolve_genome, _validate_recipe
@@ -291,7 +309,10 @@ def gdb_install_intervals(
         pm.gdb_init(str(groot))
     _shared._check_writable("install interval sets")
 
-    # 5. Fetch the requested assets.
+    # 5. Fetch the requested assets: the blacklist first, so that a file that cannot be parsed
+    # stops the call before the other downloads, as in R
+    blacklist_fetched = _fetch_blacklist(recipe, blacklist) if "blacklist" in sets else None
+    blacklist_bed = _parse_blacklist_bed(*blacklist_fetched) if blacklist_fetched is not None else None
     if src == "ucsc":
         assets = _ucsc_fetch_assets(recipe, sets, gtf_priority=gtf_priority)
     elif src == "ucsc-hub":
@@ -300,9 +321,7 @@ def gdb_install_intervals(
     else:  # ncbi
         from ._ncbi import _ncbi_fetch_assets
         assets = _ncbi_fetch_assets(recipe, sets, gtf_priority=gtf_priority)
-
-    if "blacklist" in sets:
-        assets["blacklist"] = _fetch_blacklist(recipe, blacklist)
+    assets["blacklist"] = blacklist_bed
 
     # 6. Detect missing sets vs. the requested set list.
     available = {k for k in sets if assets.get(k) is not None}
@@ -330,6 +349,7 @@ def gdb_install_intervals(
             header=None,
             names=["name", "length"],
             dtype={"name": str, "length": int},
+            quoting=csv.QUOTE_NONE,
         )
         groot_chroms = chrom_sizes["name"].tolist()
         groot_lengths = chrom_sizes["length"].tolist()
@@ -351,6 +371,14 @@ def gdb_install_intervals(
             and Path(groot).is_dir()):
         _merge_chrom_aliases_tsv(groot, *_chrom_aliases_tsv_frame(alias_df, frame, match_by_length))
         pm.gdb_init(str(groot))
+
+    # The blacklist rows, named as in the database, before any set is installed or removed: a
+    # blacklist with no row on a chromosome of the database stops the call, as in R
+    blacklist_name = "ENCODE.blacklist" if tgdb else f"{prefix}blacklist"
+    blacklist_rows = None
+    if "blacklist" in available and blacklist_fetched is not None:
+        blacklist_rows = _blacklist_rows(assets["blacklist"], translator, blacklist_fetched[1], blacklist_name,
+                                         groot_chroms)
 
     # 9. Per-set installation.
     gene_set_map = dict(gene_sets) if gene_sets is not None else {
@@ -399,12 +427,9 @@ def gdb_install_intervals(
             _install_cytoband(assets["cytoband"], translator, prefix=prefix)
         )
 
-    if "blacklist" in available:
-        blacklist_name = "ENCODE.blacklist" if tgdb else f"{prefix}blacklist"
+    if blacklist_rows is not None:
         _maybe_remove([blacklist_name])
-        installed.update(
-            _install_blacklist(assets["blacklist"], translator, blacklist_name)
-        )
+        installed.update(_install_blacklist(blacklist_rows, blacklist_name))
 
     # 10. Provenance file under <groot>/tracks/.misha_install.json (atomic).
     tracks_dir = Path(groot) / "tracks"
@@ -648,4 +673,4 @@ def gdb_build_genome(
         gdb_install_gc_track(str(groot))
 
 
-__all__ = ["gdb_build_genome", "gdb_install_gc_track", "gdb_install_intervals"]
+__all__ = ["gdb_build_genome", "gdb_install_gc_track", "gdb_install_intervals", "gdb_install_redb"]

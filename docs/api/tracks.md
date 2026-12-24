@@ -92,6 +92,11 @@ Functions for creating, importing, modifying, and managing genomic tracks, inclu
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gtrack_writer_finish
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gtrack_create_from_model
     options:
       show_root_heading: true
@@ -153,6 +158,11 @@ Functions for creating, importing, modifying, and managing genomic tracks, inclu
       heading_level: 3
 
 ::: pymisha.gtrack_2d_import_contacts
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_2d_gen_insu_track
     options:
       show_root_heading: true
       heading_level: 3
@@ -261,6 +271,16 @@ Functions to export tracks to standard genomic file formats.
       heading_level: 3
 
 ::: pymisha.gtrack_export_figwig
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_2d_export_cool
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: pymisha.gtrack_2d_import_cool
     options:
       show_root_heading: true
       heading_level: 3

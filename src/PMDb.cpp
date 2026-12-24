@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <memory>
 #include <unordered_set>
+#include <cctype>
 #include <climits>
 #include <cstdlib>
 
@@ -519,6 +520,29 @@ GdbChromOrder gdb_chrom_order(const std::string &groot, const std::vector<std::s
     return res;
 }
 
+std::shared_ptr<const GenomeChromKey> PMDb::seq_source_chromkey(const std::string &groot) {
+    // the keys made so far, by root, each with the chrom_sizes.txt it was made from
+    struct Entry { int64_t mtime, size; std::shared_ptr<const GenomeChromKey> key; };
+    static std::unordered_map<std::string, Entry> keys;
+    static std::mutex mutex;
+
+    const std::string path = groot + "/chrom_sizes.txt";
+    struct stat st;
+    if (stat(path.c_str(), &st))
+        TGLError("Cannot open chromosome sizes file: %s", path.c_str());
+    const int64_t mtime = (int64_t)st.st_mtime, size = (int64_t)st.st_size;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = keys.find(groot);
+    if (it != keys.end() && it->second.mtime == mtime && it->second.size == size)
+        return it->second.key;
+    auto key = std::make_shared<GenomeChromKey>();
+    std::string warning;
+    load_chrom_sizes(groot, *key, warning);     // throws where gsetroot would
+    keys[groot] = Entry{ mtime, size, key };
+    return key;
+}
+
 void PMDb::load_chrom_sizes(const std::string &groot, GenomeChromKey &chromkey, std::string &warning) {
     std::vector<std::string> file_names;
     std::vector<uint64_t> file_sizes;
@@ -645,11 +669,9 @@ void PMDb::unregister_interv(const std::string &name) const {
     m_interv_cache.erase(name);
 }
 
-bool PMDb::refresh_track(const std::string &name) const {
-    if (!m_initialized) {
-        TGLError("Database not initialized. Call gdb_init() first.");
-    }
-
+std::string PMDb::find_track_dir(const std::string &name, std::string *root) const {
+    if (root)
+        root->clear();
     std::string path_name = name;
     std::replace(path_name.begin(), path_name.end(), '.', '/');
     auto is_dir = [](const std::string &path) {
@@ -657,26 +679,130 @@ bool PMDb::refresh_track(const std::string &name) const {
         return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
     };
 
-    bool found = false;
-    std::string root;
     if (m_gwd_subdir) {
         // the names under the working directory, relative to it (rebuild_track_cache)
-        found = is_dir(m_gwd + "/" + path_name + ".track");
-    } else {
-        std::vector<std::string> roots;
-        if (!m_uroot.empty())
-            roots.push_back(m_uroot);
-        if (!m_groot.empty())
-            roots.push_back(m_groot);
-        roots.insert(roots.end(), m_datasets.rbegin(), m_datasets.rend());
-        for (const auto &r : roots) {
-            if (is_dir(r + "/tracks/" + path_name + ".track")) {
-                found = true;
-                root = r;
-                break;
-            }
+        const std::string dir = m_gwd + "/" + path_name + ".track";
+        return is_dir(dir) ? dir : "";
+    }
+    std::vector<std::string> roots;
+    if (!m_uroot.empty())
+        roots.push_back(m_uroot);
+    if (!m_groot.empty())
+        roots.push_back(m_groot);
+    roots.insert(roots.end(), m_datasets.rbegin(), m_datasets.rend());
+    for (const auto &r : roots) {
+        const std::string dir = r + "/tracks/" + path_name + ".track";
+        if (is_dir(dir)) {
+            if (root)
+                *root = r;
+            return dir;
         }
     }
+    return "";
+}
+
+// The length of an error message that ends with unlisted_hint(): verror() cuts one at 1000 bytes
+static const size_t MAX_HINTED_MSG_LEN = 950;
+
+std::string PMDb::unlisted_hint(const std::vector<std::string> &names) const {
+    if (!m_initialized)
+        return "";
+    std::vector<std::string> dirs;
+    std::set<std::string> seen;
+    // a name as an expression writes one: letters, digits, '_' and dots between non-empty parts,
+    // so that an expression given where a name is expected is not looked for
+    auto is_name = [](const std::string &name) {
+        if (name.empty() || name.back() == '.' || !(isalpha((unsigned char)name[0]) || name[0] == '_'))
+            return false;
+        for (size_t i = 0; i < name.size(); ++i) {
+            const unsigned char c = name[i];
+            if (!(isalnum(c) || c == '_' || (c == '.' && name[i - 1] != '.')))
+                return false;
+        }
+        return true;
+    };
+    for (const auto &name : names) {
+        if (!is_name(name) || track_exists(name) || !seen.insert(name).second)
+            continue;
+        const std::string dir = find_track_dir(name);
+        if (!dir.empty())
+            dirs.push_back(dir);
+    }
+    if (dirs.empty())
+        return "";
+    // at most three directories by name, fewer if they are long: verror() cuts a message at 1000 bytes
+    std::string hint;
+    for (size_t shown = std::min<size_t>(dirs.size(), 3); shown; --shown) {
+        std::vector<std::string> items(dirs.begin(), dirs.begin() + shown);
+        if (shown < dirs.size())
+            items.push_back(std::to_string(dirs.size() - shown) + " more");
+        hint.clear();
+        for (size_t i = 0; i < items.size(); ++i)
+            hint += (!i ? "" : i + 1 == items.size() ? " and " : ", ") + items[i];
+        hint += dirs.size() == 1 ? " is on disk but not in the track list this session read: call gdb_reload() to list it."
+                                 : " are on disk but not in the track list this session read: call gdb_reload() to list them.";
+        if (hint.size() <= MAX_HINTED_MSG_LEN - 20)
+            break;
+    }
+    return hint;
+}
+
+std::vector<std::string> expr_identifiers(const std::string &expr) {
+    std::vector<std::string> names;
+    auto is_start = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    auto is_part = [&is_start](char c) { return is_start(c) || (c >= '0' && c <= '9') || c == '.'; };
+    size_t i = 0;
+    while (i < expr.size()) {
+        if (!is_start(expr[i])) {
+            // (the digits of a number, as "1e5", do not start a name)
+            if (expr[i] >= '0' && expr[i] <= '9') {
+                while (i < expr.size() && is_part(expr[i]))
+                    ++i;
+            } else
+                ++i;
+            continue;
+        }
+        size_t end = i;
+        while (end < expr.size() && is_part(expr[end]))
+            ++end;
+        std::string token = expr.substr(i, end - i);
+        names.push_back(token);
+        for (size_t dot = token.rfind('.'); dot != std::string::npos && dot > 0; dot = token.rfind('.', dot - 1))
+            names.push_back(token.substr(0, dot));
+        i = end;
+    }
+    return names;
+}
+
+std::string with_unlisted_hint(const std::string &msg, const std::vector<std::string> &names) {
+    if (!g_pmdb)
+        return msg;
+    std::string hint;
+    try {
+        hint = g_pmdb->unlisted_hint(names);
+    } catch (...) {
+        return msg;
+    }
+    if (hint.empty())
+        return msg;
+    // the advice stays whole: the message before it is shortened
+    const size_t room = hint.size() < MAX_HINTED_MSG_LEN ? MAX_HINTED_MSG_LEN - hint.size() : 0;
+    if (room >= 20 && msg.size() > room) {
+        size_t len = room - 3;
+        while (len && ((unsigned char)msg[len] & 0xC0) == 0x80)   // a UTF-8 character is not split
+            --len;
+        return msg.substr(0, len) + "... " + hint;
+    }
+    return msg + (!msg.empty() && msg.back() == '.' ? " " : ". ") + hint;
+}
+
+bool PMDb::refresh_track(const std::string &name) const {
+    if (!m_initialized) {
+        TGLError("Database not initialized. Call gdb_init() first.");
+    }
+
+    std::string root;
+    const bool found = !find_track_dir(name, &root).empty();
 
     // the track may be a new one at the path of one read before
     clear_file_caches();
@@ -702,7 +828,7 @@ std::string PMDb::track_path(const std::string &track_name) const {
 
     auto it = m_track_db.find(track_name);
     if (it == m_track_db.end()) {
-        TGLError("Track not found: %s", track_name.c_str());
+        TGLError("%s", with_unlisted_hint("Track not found: " + track_name, {track_name}).c_str());
     }
 
     // in a subdirectory (gdir_cd) the names are relative to it
@@ -784,24 +910,38 @@ bool entry_type(const std::string &path, const std::string &rel, const struct di
 // (gfind_tracks_n_intervals: <name>.track and <name>.interv entries of any type, for a name
 // without a dot), which are those .db.cache holds. With stamps, notes the stamp of every
 // directory listed (before it is listed) and what every link followed led to
-// (DbCache::ScanStamps).
+// (DbCache::ScanStamps). A directory that is one of those the scan is in (reached through a link:
+// a cycle) is not looked into, as R misha's scan (fts with FTS_LOGICAL) does not; ancestors holds
+// the file system and inode of the directories the scan is in.
 void scan_names(const std::string &dir, const std::string &rel, const std::string &prefix, DbCache::Names &names,
-                DbCache::Names *r_names, DbCache::ScanStamps *stamps) {
+                DbCache::Names *r_names, DbCache::ScanStamps *stamps,
+                std::vector<std::pair<dev_t, ino_t>> *ancestors = nullptr) {
+    std::vector<std::pair<dev_t, ino_t>> top;
+    if (!ancestors)
+        ancestors = &top;
     struct stat st;
     int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     const int open_errno = errno;
+    // (a directory that cannot be read lists nothing until its stamp changes, as in a scan; one
+    // that could not be opened for another reason may hold names)
+    const bool stated = fd >= 0 ? fstat(fd, &st) == 0 : open_errno == EACCES && stat(dir.c_str(), &st) == 0;
     if (stamps) {
-        // (a directory that cannot be read lists nothing until its stamp changes, as in a scan;
-        // one that could not be opened for another reason may hold names)
-        if ((fd >= 0 ? fstat(fd, &st) == 0 : stat(dir.c_str(), &st) == 0) && (fd >= 0 || open_errno == EACCES)) {
+        // (also of a directory that closes a cycle: its stamp is that of the one it is, as long
+        // as the link leads there)
+        if (stated) {
             FileStamp stamp;
             stamp.set(st);
-            stamps->dirs.push_back({rel, stamp.ino, stamp.size, stamp.mtime, stamp.ctime});
+            stamps->dirs.push_back({rel, stamp.ino, stamp.size, stamp.mtime, stamp.ctime, stamp.dev});
         } else
             stamps->usable = false;
     }
     if (fd < 0)
         return;
+    const std::pair<dev_t, ino_t> id{st.st_dev, st.st_ino};
+    if (stated && std::find(ancestors->begin(), ancestors->end(), id) != ancestors->end()) {
+        close(fd);
+        return;
+    }
     DIR *d = fdopendir(fd);
     if (!d) {
         close(fd);
@@ -810,6 +950,8 @@ void scan_names(const std::string &dir, const std::string &rel, const std::strin
         return;
     }
     std::unique_ptr<DIR, int (*)(DIR *)> guard(d, closedir);
+    if (stated)
+        ancestors->push_back(id);
 
     static const std::string suffix2d = ".interv2d";
     static const std::string suffix1d = ".interv";
@@ -874,8 +1016,10 @@ void scan_names(const std::string &dir, const std::string &rel, const std::strin
         if (is_track)
             names.tracks.push_back(prefixed(name.substr(0, name.size() - track_suffix.size())));
         else
-            scan_names(full_path, entry_rel, prefixed(name), names, r_names, stamps);
+            scan_names(full_path, entry_rel, prefixed(name), names, r_names, stamps, ancestors);
     }
+    if (stated)
+        ancestors->pop_back();
 }
 
 }  // namespace

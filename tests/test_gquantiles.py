@@ -75,3 +75,64 @@ def test_gquantiles_r_positional_band_says_to_pass_band_by_keyword():
     for band in ((-50000, 0), [-50000, 0], np.array([-50000, 0])):
         with pytest.raises(TypeError, match=r"vars must be a dict.*band 5th.*band="):
             pm.gquantiles("rects_track", 0.5, scope, None, band)
+
+
+def _type7_quantile(values, percentile):
+    """Type-7 quantile of a list of floats, infinities taken as limits.
+
+    numpy's own lerp returns NaN whenever an infinite order statistic takes part
+    (``inf * 0``, or ``inf - inf``), so the brute force spells the limits out: equal
+    order statistics give that value, an integral index its own element, and an
+    interpolation that touches an infinity gives that infinity.
+    """
+    v = sorted(float(x) for x in values if not np.isnan(x))
+    index = (len(v) - 1) * percentile
+    i1, i2 = int(np.floor(index)), int(np.ceil(index))
+    weight = index - i1
+    if v[i1] == v[i2] or weight <= 0:
+        return v[i1]
+    if weight >= 1:
+        return v[i2]
+    if np.isinf(v[i1]):
+        return v[i1]
+    if np.isinf(v[i2]):
+        return v[i2]
+    return v[i1] * (1 - weight) + v[i2] * weight
+
+
+@pytest.mark.parametrize("expr", ["np.log(dense_track)", "-np.log(dense_track)"])
+def test_gquantiles_infinite_values(expr):
+    """An order statistic of +-Inf is that infinity, not NaN."""
+    intervals = pm.gintervals_all()
+    values = conftest.extract_values(expr, intervals)
+    assert np.isinf(values).any()
+
+    percentiles = [0, 0.01, 0.25, 0.5, 0.75, 0.99, 1]
+    expected = [_type7_quantile(values, p) for p in percentiles]
+    result = pm.gquantiles(expr, percentiles, intervals).to_numpy()
+    np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("max_data_size", [10_000_000, 3000])
+@pytest.mark.parametrize("expr", ["np.log(dense_track)", "-np.log(dense_track)"])
+def test_infinite_quantiles_are_the_same_on_every_path(expr, max_data_size):
+    """The C++ scan, the Python path (an expression with a variable), kept whole or sampled, and torch."""
+    intervals = pm.gintervals_all()
+    percentiles = [0, 0.001, 0.01, 0.25, 0.5, 0.75, 0.99, 0.999, 1]
+    expected = pm.gquantiles(expr, percentiles, intervals)
+    assert np.isinf(expected).any() and not np.isnan(expected).any()
+    with pm.gwith_config(max_data_size=max_data_size):
+        # fewer than 100,000 values: exact at the edges kept beside the sample
+        got = pm.gquantiles(f"({expr}) * one", percentiles, intervals, vars={"one": 1})
+        np.testing.assert_array_equal(got, expected)
+    pytest.importorskip("torch")
+    np.testing.assert_array_equal(pm.gquantiles(expr, percentiles, intervals, device="cpu"), expected)
+
+
+def test_gsummary_infinite_values_keep_min_max():
+    """The min/max of a stream holding an infinity stay infinite."""
+    intervals = pm.gintervals_all()
+    values = conftest.extract_values("np.log(dense_track)", intervals)
+    res = pm.gsummary("np.log(dense_track)", intervals)
+    assert np.isneginf(res["Min"])
+    assert res["Max"] == pytest.approx(np.nanmax(values))

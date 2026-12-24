@@ -1,11 +1,14 @@
 
+import os
+
+import _pymisha
 import numpy as np
 import pandas as pd
 import pytest
+from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
 
-from _dbpath import TESTDB_ROOT
 SEQ_CHR1 = TESTDB_ROOT / "seq" / "chr1.seq"
 
 
@@ -86,10 +89,10 @@ def test_kmer_and_masked_vtracks():
     pm.gvtrack_create("masked_count", None, func="masked.count")
     pm.gvtrack_create("masked_frac", None, func="masked.frac")
 
-    kmer_count = _extract_single(pm.gextract("kmer_count", intervals, iterator=-1))
-    kmer_frac = _extract_single(pm.gextract("kmer_frac", intervals, iterator=-1))
-    masked_count = _extract_single(pm.gextract("masked_count", intervals, iterator=-1))
-    masked_frac = _extract_single(pm.gextract("masked_frac", intervals, iterator=-1))
+    kmer_count = _extract_single(pm.gextract("kmer_count", intervals, iterator=intervals))
+    kmer_frac = _extract_single(pm.gextract("kmer_frac", intervals, iterator=intervals))
+    masked_count = _extract_single(pm.gextract("masked_count", intervals, iterator=intervals))
+    masked_frac = _extract_single(pm.gextract("masked_frac", intervals, iterator=intervals))
 
     expected_counts = []
     expected_frac = []
@@ -132,7 +135,7 @@ def test_pwm_count_vtrack():
             "end": [10, 115],
         }
     )
-    vals = _extract_single(pm.gextract("pwm_count", intervals, iterator=-1))
+    vals = _extract_single(pm.gextract("pwm_count", intervals, iterator=intervals))
     expected = np.array([10, 15], dtype=float)
     np.testing.assert_allclose(vals, expected)
 
@@ -160,10 +163,10 @@ def test_distance_coverage_neighbor_vtracks():
         }
     )
 
-    dist_vals = _extract_single(pm.gextract("dist", query, iterator=-1))
-    dist_edge_vals = _extract_single(pm.gextract("dist_edge", query, iterator=-1))
-    cov_vals = _extract_single(pm.gextract("cov", query, iterator=-1))
-    near_vals = _extract_single(pm.gextract("near5", query, iterator=-1))
+    dist_vals = _extract_single(pm.gextract("dist", query, iterator=query))
+    dist_edge_vals = _extract_single(pm.gextract("dist_edge", query, iterator=query))
+    cov_vals = _extract_single(pm.gextract("cov", query, iterator=query))
+    near_vals = _extract_single(pm.gextract("near5", query, iterator=query))
 
     expected_dist = []
     expected_edge = []
@@ -188,11 +191,12 @@ def test_distance_coverage_neighbor_vtracks():
                 overlap += ov_end - ov_start
         expected_cov.append(overlap / (end - start))
 
+        # a source at distance exactly 5 counts, as distance.edge reports it
         near_count = 0
         for s, e in src_intervals:
             expanded_start = max(0, s - 5)
             expanded_end = e + 5
-            if max(start, expanded_start) < min(end, expanded_end):
+            if max(start, expanded_start) <= min(end, expanded_end):
                 near_count += 1
         expected_near.append(near_count)
 
@@ -216,7 +220,7 @@ def test_mixed_expression_vtrack_and_track():
     pm.gvtrack_create("kmer_count", None, func="kmer.count", kmer="TAACC", strand=1, extend=True)
 
     dense = _extract_single(pm.gextract("dense_track", intervals))
-    kmer = _extract_single(pm.gextract("kmer_count", intervals, iterator=-1))
+    kmer = _extract_single(pm.gextract("kmer_count", intervals, iterator=intervals))
 
     mixed = pm.gextract("dense_track + kmer_count", intervals)
     mixed_vals = _extract_single(mixed)
@@ -292,7 +296,7 @@ class TestCoverageVtracks:
             "end": [80, 20],
         })
         pm.gvtrack_create("cov_bug", src, func="coverage")
-        result = pm.gextract("cov_bug", interv1, iterator=-1)
+        result = pm.gextract("cov_bug", interv1, iterator=interv1)
         np.testing.assert_allclose(result["cov_bug"].values, [1.0])
 
     def test_coverage_multi_chrom_numeric_iterator(self):
@@ -439,7 +443,7 @@ class TestDistanceEdgeVtracks:
             "start": [150, 250, 700],
             "end": [160, 300, 800],
         })
-        res = pm.gextract("de", query, iterator=-1)
+        res = pm.gextract("de", query, iterator=query)
         np.testing.assert_allclose(res["de"].values, [0, 50, 100])
 
     def test_distance_edge_strand_positive(self):
@@ -456,7 +460,7 @@ class TestDistanceEdgeVtracks:
             "start": [100, 700],
             "end": [200, 800],
         })
-        res = pm.gextract("de_pos", query, iterator=-1)
+        res = pm.gextract("de_pos", query, iterator=query)
         # + strand: before source = negative, after source = positive
         np.testing.assert_allclose(res["de_pos"].values, [-300, 100])
 
@@ -474,7 +478,7 @@ class TestDistanceEdgeVtracks:
             "start": [100, 700],
             "end": [200, 800],
         })
-        res = pm.gextract("de_neg", query, iterator=-1)
+        res = pm.gextract("de_neg", query, iterator=query)
         np.testing.assert_allclose(res["de_neg"].values, [300, -100])
 
     def test_distance_edge_unsigned_no_strand(self):
@@ -486,7 +490,7 @@ class TestDistanceEdgeVtracks:
             "start": [100, 700],
             "end": [200, 800],
         })
-        res = pm.gextract("de_uns", query, iterator=-1)
+        res = pm.gextract("de_uns", query, iterator=query)
         np.testing.assert_allclose(res["de_uns"].values, [300, 100])
 
     def test_distance_edge_nearest_among_multiple(self):
@@ -498,7 +502,7 @@ class TestDistanceEdgeVtracks:
         })
         pm.gvtrack_create("de_multi", src, func="distance.edge")
         query = pd.DataFrame({"chrom": ["chr1"], "start": [300], "end": [350]})
-        res = pm.gextract("de_multi", query, iterator=-1)
+        res = pm.gextract("de_multi", query, iterator=query)
         np.testing.assert_allclose(res["de_multi"].values, [50])
 
     def test_distance_edge_na_for_empty_chrom(self):
@@ -506,7 +510,7 @@ class TestDistanceEdgeVtracks:
         src = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
         pm.gvtrack_create("de_na", src, func="distance.edge")
         query = pd.DataFrame({"chrom": ["chr2"], "start": [100], "end": [200]})
-        res = pm.gextract("de_na", query, iterator=-1)
+        res = pm.gextract("de_na", query, iterator=query)
         assert np.isnan(res["de_na"].values[0])
 
     def test_distance_edge_touching_intervals(self):
@@ -514,7 +518,7 @@ class TestDistanceEdgeVtracks:
         src = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
         pm.gvtrack_create("de_touch", src, func="distance.edge")
         query = pd.DataFrame({"chrom": ["chr1"], "start": [200], "end": [300]})
-        res = pm.gextract("de_touch", query, iterator=-1)
+        res = pm.gextract("de_touch", query, iterator=query)
         np.testing.assert_allclose(res["de_touch"].values, [0])
 
     def test_distance_edge_overlapping_sources(self):
@@ -530,7 +534,7 @@ class TestDistanceEdgeVtracks:
             "start": [150, 500],
             "end": [160, 600],
         })
-        res = pm.gextract("de_ovlp", query, iterator=-1)
+        res = pm.gextract("de_ovlp", query, iterator=query)
         np.testing.assert_allclose(res["de_ovlp"].values, [0, 100])
 
     def test_distance_edge_multiple_chromosomes(self):
@@ -546,7 +550,7 @@ class TestDistanceEdgeVtracks:
             "start": [300, 300],
             "end": [400, 400],
         })
-        res = pm.gextract("de_mc", query, iterator=-1)
+        res = pm.gextract("de_mc", query, iterator=query)
         np.testing.assert_allclose(res["de_mc"].values, [100, 100])
 
     def test_distance_edge_iterator_modifier(self):
@@ -557,7 +561,7 @@ class TestDistanceEdgeVtracks:
 
         # Query [300,400) with shift becomes [200,500) which touches [500,600)
         query = pd.DataFrame({"chrom": ["chr1"], "start": [300], "end": [400]})
-        res = pm.gextract("de_shift", query, iterator=-1)
+        res = pm.gextract("de_shift", query, iterator=query)
         np.testing.assert_allclose(res["de_shift"].values, [0])
 
     def test_distance_edge_identical_coordinates(self):
@@ -573,7 +577,7 @@ class TestDistanceEdgeVtracks:
             "start": [100, 500],
             "end": [200, 600],
         })
-        res = pm.gextract("de_id", query, iterator=-1)
+        res = pm.gextract("de_id", query, iterator=query)
         np.testing.assert_allclose(res["de_id"].values, [0, 0])
 
     def test_distance_edge_1bp_gap(self):
@@ -586,7 +590,7 @@ class TestDistanceEdgeVtracks:
         pm.gvtrack_create("de_1bp", src, func="distance.edge")
         # Query exactly in the 1bp gap
         query = pd.DataFrame({"chrom": ["chr1"], "start": [200], "end": [201]})
-        res = pm.gextract("de_1bp", query, iterator=-1)
+        res = pm.gextract("de_1bp", query, iterator=query)
         np.testing.assert_allclose(res["de_1bp"].values, [0])
 
 
@@ -660,7 +664,7 @@ class TestMaxPosVtracks:
             "end": [200, 900, 2100],
         })
         pm.gvtrack_create("vt_mpa", "dense_track", func="max.pos.abs")
-        res = pm.gextract("vt_mpa", intervals, iterator=-1)
+        res = pm.gextract("vt_mpa", intervals, iterator=intervals)
         manual = self._manual_argmax_pos("dense_track", intervals)
         np.testing.assert_allclose(res["vt_mpa"].values, manual)
 
@@ -673,7 +677,7 @@ class TestMaxPosVtracks:
         })
         pm.gvtrack_create("vt_mpas", "dense_track", func="max.pos.abs")
         pm.gvtrack_iterator("vt_mpas", sshift=-50, eshift=75)
-        res = pm.gextract("vt_mpas", intervals, iterator=-1)
+        res = pm.gextract("vt_mpas", intervals, iterator=intervals)
 
         shifted = intervals.copy()
         shifted["start"] = shifted["start"] - 50
@@ -689,7 +693,7 @@ class TestMaxPosVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_mpr", "sparse_track", func="max.pos.relative")
-        res = pm.gextract("vt_mpr", intervals, iterator=-1)
+        res = pm.gextract("vt_mpr", intervals, iterator=intervals)
         manual = self._manual_argmax_pos("sparse_track", intervals, relative=True)
         np.testing.assert_allclose(res["vt_mpr"].values, manual)
 
@@ -701,7 +705,7 @@ class TestMaxPosVtracks:
             "end": [200, 900, 2100],
         })
         pm.gvtrack_create("vt_mnpa", "dense_track", func="min.pos.abs")
-        res = pm.gextract("vt_mnpa", intervals, iterator=-1)
+        res = pm.gextract("vt_mnpa", intervals, iterator=intervals)
         manual = self._manual_argmin_pos("dense_track", intervals)
         np.testing.assert_allclose(res["vt_mnpa"].values, manual)
 
@@ -714,7 +718,7 @@ class TestMaxPosVtracks:
         })
         pm.gvtrack_create("vt_mnpas", "dense_track", func="min.pos.abs")
         pm.gvtrack_iterator("vt_mnpas", sshift=-50, eshift=75)
-        res = pm.gextract("vt_mnpas", intervals, iterator=-1)
+        res = pm.gextract("vt_mnpas", intervals, iterator=intervals)
 
         shifted = intervals.copy()
         shifted["start"] = shifted["start"] - 50
@@ -730,7 +734,7 @@ class TestMaxPosVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_mnpr", "sparse_track", func="min.pos.relative")
-        res = pm.gextract("vt_mnpr", intervals, iterator=-1)
+        res = pm.gextract("vt_mnpr", intervals, iterator=intervals)
         manual = self._manual_argmin_pos("sparse_track", intervals, relative=True)
         np.testing.assert_allclose(res["vt_mnpr"].values, manual)
 
@@ -745,7 +749,7 @@ class TestMaxPosVtracks:
         eshift = 60
         pm.gvtrack_create("vt_mpr_ds", "dense_track", func="max.pos.relative")
         pm.gvtrack_iterator("vt_mpr_ds", sshift=sshift, eshift=eshift)
-        res = pm.gextract("vt_mpr_ds", intervals, iterator=-1)
+        res = pm.gextract("vt_mpr_ds", intervals, iterator=intervals)
 
         shifted = intervals.copy()
         shifted["start"] = shifted["start"] + sshift
@@ -764,7 +768,7 @@ class TestMaxPosVtracks:
         eshift = 60
         pm.gvtrack_create("vt_mnpr_ds", "dense_track", func="min.pos.relative")
         pm.gvtrack_iterator("vt_mnpr_ds", sshift=sshift, eshift=eshift)
-        res = pm.gextract("vt_mnpr_ds", intervals, iterator=-1)
+        res = pm.gextract("vt_mnpr_ds", intervals, iterator=intervals)
 
         shifted = intervals.copy()
         shifted["start"] = shifted["start"] + sshift
@@ -795,7 +799,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_ex", "sparse_track", func="exists")
-        res = pm.gextract("vt_ex", intervals, iterator=-1)
+        res = pm.gextract("vt_ex", intervals, iterator=intervals)
         vals = res["vt_ex"].values
         # At least some should be 1
         assert any(v == 1.0 for v in vals)
@@ -804,7 +808,7 @@ class TestNewFuncsVtracks:
         """exists returns 0 when no values exist (R line 140-151)."""
         intervals = pd.DataFrame({"chrom": ["chr1"], "start": [400000], "end": [400100]})
         pm.gvtrack_create("vt_ex0", "sparse_track", func="exists")
-        res = pm.gextract("vt_ex0", intervals, iterator=-1)
+        res = pm.gextract("vt_ex0", intervals, iterator=intervals)
         assert res["vt_ex0"].values[0] == 0.0
 
     def test_size_dense(self):
@@ -815,7 +819,7 @@ class TestNewFuncsVtracks:
             "end": [200, 900, 2100],
         })
         pm.gvtrack_create("vt_sz", "dense_track", func="size")
-        res = pm.gextract("vt_sz", intervals, iterator=-1)
+        res = pm.gextract("vt_sz", intervals, iterator=intervals)
         vals = res["vt_sz"].values
         assert all(v > 0 for v in vals)
 
@@ -823,7 +827,7 @@ class TestNewFuncsVtracks:
         """size returns 0 when no values exist (R line 171-181)."""
         intervals = pd.DataFrame({"chrom": ["chr1"], "start": [400000], "end": [400100]})
         pm.gvtrack_create("vt_sz0", "sparse_track", func="size")
-        res = pm.gextract("vt_sz0", intervals, iterator=-1)
+        res = pm.gextract("vt_sz0", intervals, iterator=intervals)
         assert res["vt_sz0"].values[0] == 0.0
 
     def test_first_sparse(self):
@@ -834,7 +838,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_fst", "sparse_track", func="first")
-        res = pm.gextract("vt_fst", intervals, iterator=-1)
+        res = pm.gextract("vt_fst", intervals, iterator=intervals)
         # Verify manually: extract raw values at bin=1 and get the first non-NaN
         for _, row in intervals.iterrows():
             q = pd.DataFrame({"chrom": [row["chrom"]], "start": [row["start"]], "end": [row["end"]]})
@@ -850,7 +854,7 @@ class TestNewFuncsVtracks:
         """first returns NaN when no values exist (R line 201-211)."""
         intervals = pd.DataFrame({"chrom": ["chr1"], "start": [400000], "end": [400100]})
         pm.gvtrack_create("vt_fst0", "sparse_track", func="first")
-        res = pm.gextract("vt_fst0", intervals, iterator=-1)
+        res = pm.gextract("vt_fst0", intervals, iterator=intervals)
         assert np.isnan(res["vt_fst0"].values[0])
 
     def test_last_sparse(self):
@@ -861,7 +865,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_lst", "sparse_track", func="last")
-        res = pm.gextract("vt_lst", intervals, iterator=-1)
+        res = pm.gextract("vt_lst", intervals, iterator=intervals)
         # Just check non-NaN for intervals with data
         assert not all(np.isnan(res["vt_lst"].values))
 
@@ -869,7 +873,7 @@ class TestNewFuncsVtracks:
         """last returns NaN when no values exist (R line 231-241)."""
         intervals = pd.DataFrame({"chrom": ["chr1"], "start": [400000], "end": [400100]})
         pm.gvtrack_create("vt_lst0", "sparse_track", func="last")
-        res = pm.gextract("vt_lst0", intervals, iterator=-1)
+        res = pm.gextract("vt_lst0", intervals, iterator=intervals)
         assert np.isnan(res["vt_lst0"].values[0])
 
     def test_first_pos_abs_sparse(self):
@@ -880,7 +884,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_fpa", "sparse_track", func="first.pos.abs")
-        res = pm.gextract("vt_fpa", intervals, iterator=-1)
+        res = pm.gextract("vt_fpa", intervals, iterator=intervals)
         # Positions should be within interval bounds
         for _, row in res.iterrows():
             if not np.isnan(row["vt_fpa"]):
@@ -896,7 +900,7 @@ class TestNewFuncsVtracks:
         })
         pm.gvtrack_create("vt_fpas", "dense_track", func="first.pos.abs")
         pm.gvtrack_iterator("vt_fpas", sshift=-50, eshift=75)
-        res = pm.gextract("vt_fpas", intervals, iterator=-1)
+        res = pm.gextract("vt_fpas", intervals, iterator=intervals)
         # Shifted interval: [50, 325] and [650, 975]
         for _, row in res.iterrows():
             if not np.isnan(row["vt_fpas"]):
@@ -913,7 +917,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_fpr", "sparse_track", func="first.pos.relative")
-        res = pm.gextract("vt_fpr", intervals, iterator=-1)
+        res = pm.gextract("vt_fpr", intervals, iterator=intervals)
         # Relative positions should be >= 0
         for _, row in res.iterrows():
             if not np.isnan(row["vt_fpr"]):
@@ -927,7 +931,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_lpa", "sparse_track", func="last.pos.abs")
-        res = pm.gextract("vt_lpa", intervals, iterator=-1)
+        res = pm.gextract("vt_lpa", intervals, iterator=intervals)
         for _, row in res.iterrows():
             if not np.isnan(row["vt_lpa"]):
                 assert row["vt_lpa"] >= row["start"]
@@ -941,7 +945,7 @@ class TestNewFuncsVtracks:
             "end": [300, 1000, 1500],
         })
         pm.gvtrack_create("vt_lpr", "sparse_track", func="last.pos.relative")
-        res = pm.gextract("vt_lpr", intervals, iterator=-1)
+        res = pm.gextract("vt_lpr", intervals, iterator=intervals)
         for _, row in res.iterrows():
             if not np.isnan(row["vt_lpr"]):
                 assert row["vt_lpr"] >= 0
@@ -953,7 +957,7 @@ class TestNewFuncsVtracks:
         all_vals_df = pm.gextract("sparse_track", intervals, iterator=1)
         valid_vals = set(all_vals_df["sparse_track"].dropna().tolist())
 
-        result = pm.gextract("vt_samp", intervals, iterator=-1)
+        result = pm.gextract("vt_samp", intervals, iterator=intervals)
         sampled = result["vt_samp"].values[0]
         if not np.isnan(sampled):
             assert sampled in valid_vals
@@ -965,7 +969,7 @@ class TestNewFuncsVtracks:
         all_vals_df = pm.gextract("sparse_track", intervals, iterator=1)
         valid_positions = set(all_vals_df.loc[all_vals_df["sparse_track"].notna(), "start"].tolist())
 
-        result = pm.gextract("vt_spa", intervals, iterator=-1)
+        result = pm.gextract("vt_spa", intervals, iterator=intervals)
         pos = result["vt_spa"].values[0]
         if not np.isnan(pos):
             assert pos in valid_positions
@@ -974,7 +978,7 @@ class TestNewFuncsVtracks:
         """sample.pos.relative returns position relative to interval start (R line 465-480)."""
         intervals = pd.DataFrame({"chrom": ["chr1"], "start": [500], "end": [1500]})
         pm.gvtrack_create("vt_spr", "sparse_track", func="sample.pos.relative")
-        result = pm.gextract("vt_spr", intervals, iterator=-1)
+        result = pm.gextract("vt_spr", intervals, iterator=intervals)
         pos = result["vt_spr"].values[0]
         if not np.isnan(pos):
             assert pos >= 0
@@ -987,7 +991,7 @@ class TestNewFuncsVtracks:
         for func in funcs:
             name = f"vt_single_{func.replace('.', '_')}"
             pm.gvtrack_create(name, "dense_track", func=func)
-            result = pm.gextract(name, intervals, iterator=-1)
+            result = pm.gextract(name, intervals, iterator=intervals)
             assert len(result) == 1, f"Function {func} should return 1 row"
 
     def test_position_functions_on_dense_track(self):
@@ -1001,7 +1005,7 @@ class TestNewFuncsVtracks:
         for func in pos_funcs:
             name = f"vt_dense_{func.replace('.', '_')}"
             pm.gvtrack_create(name, "dense_track", func=func)
-            result = pm.gextract(name, intervals, iterator=-1)
+            result = pm.gextract(name, intervals, iterator=intervals)
             assert len(result) == 2
             assert not all(np.isnan(result[name].values)), f"Not all values should be NaN for {func}"
 
@@ -1033,7 +1037,7 @@ class TestNeighborCountVtracks:
             "start": [90, 295, 600],
             "end": [100, 305, 700],
         })
-        res = pm.gextract("near10", query, iterator=-1)
+        res = pm.gextract("near10", query, iterator=query)
         np.testing.assert_allclose(res["near10"].values, [1, 2, 0])
 
     def test_neighbor_count_default_zero_distance(self):
@@ -1045,7 +1049,7 @@ class TestNeighborCountVtracks:
             "start": [95, 120],
             "end": [110, 140],
         })
-        res = pm.gextract("near0", query, iterator=-1)
+        res = pm.gextract("near0", query, iterator=query)
         np.testing.assert_allclose(res["near0"].values, [1, 0])
 
     def test_neighbor_count_overlapping_sources(self):
@@ -1057,7 +1061,7 @@ class TestNeighborCountVtracks:
         })
         pm.gvtrack_create("near_m", src, func="neighbor.count", params=5)
         query = pd.DataFrame({"chrom": ["chr1"], "start": [110], "end": [115]})
-        res = pm.gextract("near_m", query, iterator=-1)
+        res = pm.gextract("near_m", query, iterator=query)
         assert res["near_m"].values[0] == 2
 
     def test_neighbor_count_iterator_modifier(self):
@@ -1067,12 +1071,12 @@ class TestNeighborCountVtracks:
 
         # Unshifted: query [200,210) has no overlap
         query = pd.DataFrame({"chrom": ["chr1"], "start": [200], "end": [210]})
-        res = pm.gextract("near_sh", query, iterator=-1)
+        res = pm.gextract("near_sh", query, iterator=query)
         assert res["near_sh"].values[0] == 0
 
         # Shift to match source
         pm.gvtrack_iterator("near_sh", sshift=-100, eshift=-100)
-        res2 = pm.gextract("near_sh", query, iterator=-1)
+        res2 = pm.gextract("near_sh", query, iterator=query)
         assert res2["near_sh"].values[0] == 1
 
     def test_neighbor_count_nested_intervals(self):
@@ -1088,14 +1092,18 @@ class TestNeighborCountVtracks:
             "start": [225, 350, 600],
             "end": [260, 400, 700],
         })
-        res = pm.gextract("near_nest", query, iterator=-1)
+        res = pm.gextract("near_nest", query, iterator=query)
         # [225,260) overlaps all three source intervals
         assert res["near_nest"].values[0] == 3
         # [600,700) has no neighbors
         assert res["near_nest"].values[2] == 0
 
     def test_neighbor_count_touching_intervals(self):
-        """Touching intervals with params=1 (R line 111-134)."""
+        """Touching intervals with params=1 (R line 111-134).
+
+        The last query starts one base past the third source, which counts: a source at
+        distance exactly params is a neighbour, as distance.edge reports it.
+        """
         src = pd.DataFrame({
             "chrom": ["chr1", "chr1", "chr1"],
             "start": [100, 150, 300],
@@ -1107,8 +1115,8 @@ class TestNeighborCountVtracks:
             "start": [150, 200, 350, 351],
             "end": [160, 250, 400, 400],
         })
-        res = pm.gextract("near_t", query, iterator=-1)
-        np.testing.assert_allclose(res["near_t"].values, [2, 1, 1, 0])
+        res = pm.gextract("near_t", query, iterator=query)
+        np.testing.assert_allclose(res["near_t"].values, [2, 1, 1, 1])
 
     def test_neighbor_count_empty_source(self):
         """Empty source intervals (R line 204-216)."""
@@ -1117,7 +1125,7 @@ class TestNeighborCountVtracks:
                            "end": pd.Series([], dtype=int)})
         pm.gvtrack_create("near_empty", src, func="neighbor.count", params=10)
         query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-        res = pm.gextract("near_empty", query, iterator=-1)
+        res = pm.gextract("near_empty", query, iterator=query)
         assert res["near_empty"].values[0] == 0
 
     def test_neighbor_count_multi_chrom(self):
@@ -1133,7 +1141,7 @@ class TestNeighborCountVtracks:
             "start": [150, 400, 50],
             "end": [160, 450, 90],
         })
-        res = pm.gextract("near_mc", query, iterator=-1)
+        res = pm.gextract("near_mc", query, iterator=query)
         # chr1 [150,160): overlaps [100,200) -> 1
         # chr1 [400,450): distance 50 from [500,600) -> 1
         # chr2 [50,90): distance 10 from [100,200) -> 1
@@ -1166,17 +1174,17 @@ class TestValueBasedVtracks:
 
         # Exact interval
         q = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-        res = pm.gextract("vb_avg", q, iterator=-1)
+        res = pm.gextract("vb_avg", q, iterator=q)
         np.testing.assert_allclose(res["vb_avg"].values, [10.0])
 
         # No coverage
         q2 = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [50]})
-        res2 = pm.gextract("vb_avg", q2, iterator=-1)
+        res2 = pm.gextract("vb_avg", q2, iterator=q2)
         assert np.isnan(res2["vb_avg"].values[0])
 
         # Multiple intervals: avg of 10 and 20
         q3 = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res3 = pm.gextract("vb_avg", q3, iterator=-1)
+        res3 = pm.gextract("vb_avg", q3, iterator=q3)
         np.testing.assert_allclose(res3["vb_avg"].values, [15.0])
 
     def test_value_based_min_max(self):
@@ -1191,8 +1199,8 @@ class TestValueBasedVtracks:
         pm.gvtrack_create("vb_max", src, func="max")
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res_min = pm.gextract("vb_min", q, iterator=-1)
-        res_max = pm.gextract("vb_max", q, iterator=-1)
+        res_min = pm.gextract("vb_min", q, iterator=q)
+        res_max = pm.gextract("vb_max", q, iterator=q)
         np.testing.assert_allclose(res_min["vb_min"].values, [10.0])
         np.testing.assert_allclose(res_max["vb_max"].values, [20.0])
 
@@ -1206,7 +1214,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_sum", src, func="sum")
         q = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res = pm.gextract("vb_sum", q, iterator=-1)
+        res = pm.gextract("vb_sum", q, iterator=q)
         np.testing.assert_allclose(res["vb_sum"].values, [30.0])
 
     def test_value_based_stddev(self):
@@ -1219,7 +1227,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_sd", src, func="stddev")
         q = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [250]})
-        res = pm.gextract("vb_sd", q, iterator=-1)
+        res = pm.gextract("vb_sd", q, iterator=q)
         np.testing.assert_allclose(res["vb_sd"].values, [np.sqrt(50)], rtol=1e-6)
 
     def test_value_based_quantile(self):
@@ -1232,7 +1240,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_q", src, func="quantile", params=0.5)
         q = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [350]})
-        res = pm.gextract("vb_q", q, iterator=-1)
+        res = pm.gextract("vb_q", q, iterator=q)
         np.testing.assert_allclose(res["vb_q"].values, [20.0])
 
     def test_value_based_overlapping_intervals_error(self):
@@ -1257,11 +1265,11 @@ class TestValueBasedVtracks:
         pm.gvtrack_create("vb_mc", src, func="avg")
 
         q1 = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res1 = pm.gextract("vb_mc", q1, iterator=-1)
+        res1 = pm.gextract("vb_mc", q1, iterator=q1)
         np.testing.assert_allclose(res1["vb_mc"].values, [15.0])
 
         q2 = pd.DataFrame({"chrom": ["chr2"], "start": [150], "end": [350]})
-        res2 = pm.gextract("vb_mc", q2, iterator=-1)
+        res2 = pm.gextract("vb_mc", q2, iterator=q2)
         np.testing.assert_allclose(res2["vb_mc"].values, [35.0])
 
     def test_value_based_na_values_ignored(self):
@@ -1274,7 +1282,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_na", src, func="avg")
         q = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [350]})
-        res = pm.gextract("vb_na", q, iterator=-1)
+        res = pm.gextract("vb_na", q, iterator=q)
         np.testing.assert_allclose(res["vb_na"].values, [20.0])
 
     def test_value_based_in_expression(self):
@@ -1287,7 +1295,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_expr", src, func="avg")
         q = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res = pm.gextract("vb_expr * 2", q, iterator=-1)
+        res = pm.gextract("vb_expr * 2", q, iterator=q)
         np.testing.assert_allclose(_extract_single(res), [30.0])
 
     def test_value_based_exists(self):
@@ -1301,12 +1309,12 @@ class TestValueBasedVtracks:
         pm.gvtrack_create("vb_ex", src, func="exists")
 
         q_data = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res = pm.gextract("vb_ex", q_data, iterator=-1)
+        res = pm.gextract("vb_ex", q_data, iterator=q_data)
         assert res["vb_ex"].values[0] == 1.0
 
         # For value-based exists, interval with no overlap returns NaN (not 0)
         q_empty = pd.DataFrame({"chrom": ["chr1"], "start": [500], "end": [600]})
-        res2 = pm.gextract("vb_ex", q_empty, iterator=-1)
+        res2 = pm.gextract("vb_ex", q_empty, iterator=q_empty)
         assert np.isnan(res2["vb_ex"].values[0]) or res2["vb_ex"].values[0] == 0.0
 
     def test_value_based_size(self):
@@ -1320,11 +1328,11 @@ class TestValueBasedVtracks:
         pm.gvtrack_create("vb_sz", src, func="size")
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        res = pm.gextract("vb_sz", q, iterator=-1)
+        res = pm.gextract("vb_sz", q, iterator=q)
         assert res["vb_sz"].values[0] == 2.0
 
         q_all = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [1000]})
-        res2 = pm.gextract("vb_sz", q_all, iterator=-1)
+        res2 = pm.gextract("vb_sz", q_all, iterator=q_all)
         assert res2["vb_sz"].values[0] == 3.0
 
     def test_value_based_first_last(self):
@@ -1339,8 +1347,8 @@ class TestValueBasedVtracks:
         pm.gvtrack_create("vb_last", src, func="last")
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [1000]})
-        res_first = pm.gextract("vb_first", q, iterator=-1)
-        res_last = pm.gextract("vb_last", q, iterator=-1)
+        res_first = pm.gextract("vb_first", q, iterator=q)
+        res_last = pm.gextract("vb_last", q, iterator=q)
         np.testing.assert_allclose(res_first["vb_first"].values, [10.0])
         np.testing.assert_allclose(res_last["vb_last"].values, [30.0])
 
@@ -1359,16 +1367,16 @@ class TestValueBasedVtracks:
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [1000]})
         np.testing.assert_allclose(
-            pm.gextract("vb_minpa", q, iterator=-1)["vb_minpa"].values, [100.0]
+            pm.gextract("vb_minpa", q, iterator=q)["vb_minpa"].values, [100.0]
         )
         np.testing.assert_allclose(
-            pm.gextract("vb_maxpa", q, iterator=-1)["vb_maxpa"].values, [300.0]
+            pm.gextract("vb_maxpa", q, iterator=q)["vb_maxpa"].values, [300.0]
         )
         np.testing.assert_allclose(
-            pm.gextract("vb_fpa", q, iterator=-1)["vb_fpa"].values, [100.0]
+            pm.gextract("vb_fpa", q, iterator=q)["vb_fpa"].values, [100.0]
         )
         np.testing.assert_allclose(
-            pm.gextract("vb_lpa", q, iterator=-1)["vb_lpa"].values, [500.0]
+            pm.gextract("vb_lpa", q, iterator=q)["vb_lpa"].values, [500.0]
         )
 
     def test_value_based_relative_position_functions(self):
@@ -1384,10 +1392,10 @@ class TestValueBasedVtracks:
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [50], "end": [1000]})
         np.testing.assert_allclose(
-            pm.gextract("vb_minpr", q, iterator=-1)["vb_minpr"].values, [50.0]
+            pm.gextract("vb_minpr", q, iterator=q)["vb_minpr"].values, [50.0]
         )
         np.testing.assert_allclose(
-            pm.gextract("vb_maxpr", q, iterator=-1)["vb_maxpr"].values, [250.0]
+            pm.gextract("vb_maxpr", q, iterator=q)["vb_maxpr"].values, [250.0]
         )
 
     def test_value_based_with_coverage_func_allows_overlaps(self):
@@ -1400,7 +1408,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_cov", src, func="coverage")
         q = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [400]})
-        res = pm.gextract("vb_cov", q, iterator=-1)
+        res = pm.gextract("vb_cov", q, iterator=q)
         # Coverage: [100-250] union = 150bp, [300-400] = 100bp, total = 250/300
         np.testing.assert_allclose(res["vb_cov"].values, [250.0 / 300.0], atol=1e-6)
 
@@ -1414,7 +1422,7 @@ class TestValueBasedVtracks:
         })
         pm.gvtrack_create("vb_nc", src, func="neighbor.count", params=10)
         q = pd.DataFrame({"chrom": ["chr1"], "start": [250], "end": [260]})
-        res = pm.gextract("vb_nc", q, iterator=-1)
+        res = pm.gextract("vb_nc", q, iterator=q)
         assert res["vb_nc"].values[0] >= 0
 
 
@@ -1439,7 +1447,7 @@ class TestValueBasedEquivalence:
         screen = pm.gscreen("~np.isnan(sparse_track)", all_ints)
         if screen is None or len(screen) == 0:
             return None
-        return pm.gextract("sparse_track", screen, iterator=-1)
+        return pm.gextract("sparse_track", screen, iterator=screen)
 
     def test_equivalence_avg(self):
         """Value-based vtrack matches track-based for avg (R line 6-40)."""
@@ -1451,8 +1459,8 @@ class TestValueBasedEquivalence:
         pm.gvtrack_create("eq_v_avg", src, func="avg")
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [8000]})
-        r_track = pm.gextract("eq_t_avg", q, iterator=-1)
-        r_value = pm.gextract("eq_v_avg", q, iterator=-1)
+        r_track = pm.gextract("eq_t_avg", q, iterator=q)
+        r_value = pm.gextract("eq_v_avg", q, iterator=q)
         np.testing.assert_allclose(
             r_track["eq_t_avg"].values, r_value["eq_v_avg"].values, rtol=1e-6
         )
@@ -1469,8 +1477,8 @@ class TestValueBasedEquivalence:
             pm.gvtrack_create(f"eq_t_{func}", "sparse_track", func=func)
             pm.gvtrack_create(f"eq_v_{func}", src, func=func)
 
-            r_track = pm.gextract(f"eq_t_{func}", q, iterator=-1)
-            r_value = pm.gextract(f"eq_v_{func}", q, iterator=-1)
+            r_track = pm.gextract(f"eq_t_{func}", q, iterator=q)
+            r_value = pm.gextract(f"eq_v_{func}", q, iterator=q)
             np.testing.assert_allclose(
                 r_track[f"eq_t_{func}"].values,
                 r_value[f"eq_v_{func}"].values,
@@ -1488,8 +1496,8 @@ class TestValueBasedEquivalence:
         pm.gvtrack_create("eq_t_q", "sparse_track", func="quantile", params=0.5)
         pm.gvtrack_create("eq_v_q", src, func="quantile", params=0.5)
 
-        r_track = pm.gextract("eq_t_q", q, iterator=-1)
-        r_value = pm.gextract("eq_v_q", q, iterator=-1)
+        r_track = pm.gextract("eq_t_q", q, iterator=q)
+        r_value = pm.gextract("eq_v_q", q, iterator=q)
         np.testing.assert_allclose(
             r_track["eq_t_q"].values, r_value["eq_v_q"].values, rtol=1e-6
         )
@@ -1509,8 +1517,8 @@ class TestValueBasedEquivalence:
             pm.gvtrack_create(t_name, "sparse_track", func=func)
             pm.gvtrack_create(v_name, src, func=func)
 
-            r_track = pm.gextract(t_name, q, iterator=-1)
-            r_value = pm.gextract(v_name, q, iterator=-1)
+            r_track = pm.gextract(t_name, q, iterator=q)
+            r_value = pm.gextract(v_name, q, iterator=q)
             np.testing.assert_allclose(
                 r_track[t_name].values,
                 r_value[v_name].values,
@@ -1580,8 +1588,8 @@ class TestValueBasedEquivalence:
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [8000]})
 
-        r_track = pm.gextract("eqx_t * 2", q, iterator=-1)
-        r_value = pm.gextract("eqx_v * 2", q, iterator=-1)
+        r_track = pm.gextract("eqx_t * 2", q, iterator=q)
+        r_value = pm.gextract("eqx_v * 2", q, iterator=q)
         np.testing.assert_allclose(
             _extract_single(r_track),
             _extract_single(r_value),
@@ -1782,7 +1790,7 @@ class TestValueBasedVtracksPartialGaps:
         pm.gvtrack_filter("vb_favg", filter=mask)
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [400]})
-        avg_res = pm.gextract("vb_favg", q, iterator=-1)
+        avg_res = pm.gextract("vb_favg", q, iterator=q)
         np.testing.assert_allclose(avg_res["vb_favg"].values, [5.0], rtol=1e-6)
 
     def test_value_based_filter_preserves_count_based_stddev(self):
@@ -1803,7 +1811,7 @@ class TestValueBasedVtracksPartialGaps:
         pm.gvtrack_filter("vb_fsd", filter=mask)
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [400]})
-        sd_res = pm.gextract("vb_fsd", q, iterator=-1)
+        sd_res = pm.gextract("vb_fsd", q, iterator=q)
 
         expected_sd = np.std([2.0, 8.0], ddof=1)
         np.testing.assert_allclose(sd_res["vb_fsd"].values, [expected_sd], rtol=1e-6)
@@ -1846,7 +1854,7 @@ class TestValueBasedVtracksPartialGaps:
         pm.gvtrack_create("vb_near", src, func="nearest")
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [150], "end": [350]})
-        result = pm.gextract("vb_near", q, iterator=-1)
+        result = pm.gextract("vb_near", q, iterator=q)
         # Average of 10 and 20 = 15
         np.testing.assert_allclose(result["vb_near"].values, [15.0])
 
@@ -1869,7 +1877,7 @@ class TestValueBasedVtracksPartialGaps:
         pm.gvtrack_filter("vb_fpr", filter=mask)
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [50], "end": [200]})
-        res = pm.gextract("vb_fpr", q, iterator=-1)
+        res = pm.gextract("vb_fpr", q, iterator=q)
 
         # the value's position is its start clipped to the unmasked part it is read in
         # ([120, 200)), relative to the iterator start: 120 - 50, as R misha 5.15
@@ -1890,7 +1898,7 @@ class TestValueBasedVtracksPartialGaps:
         pm.gvtrack_create("vb_covign", src, func="coverage")
 
         q = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [250]})
-        result = pm.gextract("vb_covign", q, iterator=-1)
+        result = pm.gextract("vb_covign", q, iterator=q)
         # [100-200] and [150-250] unified to [100-250] = 150/150 = 1.0
         np.testing.assert_allclose(result["vb_covign"].values, [1.0], atol=1e-6)
 
@@ -1910,7 +1918,7 @@ class TestValueBasedVtracksPartialGaps:
         # Bin center 160 lies inside [100,200] (center 150) and [150,250]
         # (center 200); nearest center is 150 -> |160-150| = 10.
         q = pd.DataFrame({"chrom": ["chr1"], "start": [160], "end": [161]})
-        result = pm.gextract("vb_dc_ovlp", q, iterator=-1)
+        result = pm.gextract("vb_dc_ovlp", q, iterator=q)
         np.testing.assert_allclose(abs(result["vb_dc_ovlp"].values), [10.0], atol=1e-6)
 
 
@@ -1996,7 +2004,7 @@ class TestNewFuncsVtracksPartialGaps:
         pm.gvtrack_create("vt_fpr_sh", "dense_track", func="first.pos.relative")
         pm.gvtrack_iterator("vt_fpr_sh", sshift=sshift, eshift=eshift)
 
-        res = pm.gextract("vt_fpr_sh", intervals, iterator=-1)
+        res = pm.gextract("vt_fpr_sh", intervals, iterator=intervals)
 
         # Build shifted intervals for manual computation
         shifted = intervals.copy()
@@ -2018,7 +2026,7 @@ class TestNewFuncsVtracksPartialGaps:
         pm.gvtrack_create("vt_lpas", "dense_track", func="last.pos.abs")
         pm.gvtrack_iterator("vt_lpas", sshift=sshift, eshift=eshift)
 
-        res = pm.gextract("vt_lpas", intervals, iterator=-1)
+        res = pm.gextract("vt_lpas", intervals, iterator=intervals)
 
         shifted = intervals.copy()
         shifted["start"] = shifted["start"] + sshift
@@ -2042,7 +2050,7 @@ class TestNewFuncsVtracksPartialGaps:
         pm.gvtrack_create("vt_lpr_sh", "dense_track", func="last.pos.relative")
         pm.gvtrack_iterator("vt_lpr_sh", sshift=sshift, eshift=eshift)
 
-        res = pm.gextract("vt_lpr_sh", intervals, iterator=-1)
+        res = pm.gextract("vt_lpr_sh", intervals, iterator=intervals)
 
         shifted = intervals.copy()
         shifted["start"] = shifted["start"] + sshift
@@ -2063,7 +2071,7 @@ class TestNewFuncsVtracksPartialGaps:
         pm.gvtrack_create("vt_spr_sh", "dense_track", func="sample.pos.relative")
         pm.gvtrack_iterator("vt_spr_sh", sshift=sshift, eshift=eshift)
 
-        res = pm.gextract("vt_spr_sh", intervals, iterator=-1)
+        res = pm.gextract("vt_spr_sh", intervals, iterator=intervals)
         pos = res["vt_spr_sh"].values[0]
         if not np.isnan(pos):
             # Position should be relative to shifted start
@@ -2093,7 +2101,7 @@ class TestValueBasedEquivalencePartialGaps:
         screen = pm.gscreen("~np.isnan(sparse_track)", all_ints)
         if screen is None or len(screen) == 0:
             return None
-        return pm.gextract("sparse_track", screen, iterator=-1)
+        return pm.gextract("sparse_track", screen, iterator=screen)
 
     def test_equivalence_gscreen(self):
         """Value-based vtrack works with gscreen like original track (R line 89-111).
@@ -2110,8 +2118,8 @@ class TestValueBasedEquivalencePartialGaps:
         q = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [10000]})
         # Both need explicit numeric iterator since value-based vtracks can't
         # infer iterator from a DataFrame source
-        track_screen = pm.gscreen("eqs_t > 0.5", q, iterator=-1)
-        vtrack_screen = pm.gscreen("eqs_v > 0.5", q, iterator=-1)
+        track_screen = pm.gscreen("eqs_t > 0.5", q, iterator=q)
+        vtrack_screen = pm.gscreen("eqs_v > 0.5", q, iterator=q)
 
         if track_screen is None and vtrack_screen is None:
             return  # Both empty is valid
@@ -2146,8 +2154,8 @@ class TestValueBasedEquivalencePartialGaps:
             pm.gvtrack_create(t_name, "sparse_track", func=func)
             pm.gvtrack_create(v_name, src, func=func)
 
-            r_track = pm.gextract(t_name, q, iterator=-1)
-            r_value = pm.gextract(v_name, q, iterator=-1)
+            r_track = pm.gextract(t_name, q, iterator=q)
+            r_value = pm.gextract(v_name, q, iterator=q)
             np.testing.assert_allclose(
                 r_track[t_name].values,
                 r_value[v_name].values,
@@ -2178,8 +2186,8 @@ class TestValueBasedEquivalencePartialGaps:
             pm.gvtrack_create(t_name, "sparse_track", func=func)
             pm.gvtrack_create(v_name, src, func=func)
 
-            r_track = pm.gextract(t_name, test_ints, iterator=-1)
-            r_value = pm.gextract(v_name, test_ints, iterator=-1)
+            r_track = pm.gextract(t_name, test_ints, iterator=test_ints)
+            r_value = pm.gextract(v_name, test_ints, iterator=test_ints)
 
             assert len(r_track) == len(r_value), f"Row count mismatch for {func}"
 
@@ -2220,8 +2228,8 @@ class TestValueBasedEquivalencePartialGaps:
             pm.gvtrack_create(t_name, "sparse_track", func="quantile", params=pct)
             pm.gvtrack_create(v_name, src, func="quantile", params=pct)
 
-            r_track = pm.gextract(t_name, q, iterator=-1)
-            r_value = pm.gextract(v_name, q, iterator=-1)
+            r_track = pm.gextract(t_name, q, iterator=q)
+            r_value = pm.gextract(v_name, q, iterator=q)
 
             np.testing.assert_allclose(
                 r_track[t_name].values,
@@ -2244,16 +2252,16 @@ class TestValueBasedEquivalencePartialGaps:
 
         # Empty interval (no data)
         q_empty = pd.DataFrame({"chrom": ["chr1"], "start": [250000], "end": [260000]})
-        t_empty = pm.gextract("eqe_t", q_empty, iterator=-1)
-        v_empty = pm.gextract("eqe_v", q_empty, iterator=-1)
+        t_empty = pm.gextract("eqe_t", q_empty, iterator=q_empty)
+        v_empty = pm.gextract("eqe_v", q_empty, iterator=q_empty)
         t_nan = np.isnan(t_empty["eqe_t"].values[0])
         v_nan = np.isnan(v_empty["eqe_v"].values[0])
         assert t_nan == v_nan, "NaN status should match for empty interval"
 
         # Very small interval
         q_tiny = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [110]})
-        t_tiny = pm.gextract("eqe_t", q_tiny, iterator=-1)
-        v_tiny = pm.gextract("eqe_v", q_tiny, iterator=-1)
+        t_tiny = pm.gextract("eqe_t", q_tiny, iterator=q_tiny)
+        v_tiny = pm.gextract("eqe_v", q_tiny, iterator=q_tiny)
         np.testing.assert_allclose(
             t_tiny["eqe_t"].values, v_tiny["eqe_v"].values,
             rtol=1e-6, equal_nan=True,
@@ -2261,8 +2269,8 @@ class TestValueBasedEquivalencePartialGaps:
 
         # Single data point region
         q_single = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [100]})
-        t_single = pm.gextract("eqe_t", q_single, iterator=-1)
-        v_single = pm.gextract("eqe_v", q_single, iterator=-1)
+        t_single = pm.gextract("eqe_t", q_single, iterator=q_single)
+        v_single = pm.gextract("eqe_v", q_single, iterator=q_single)
         np.testing.assert_allclose(
             t_single["eqe_t"].values, v_single["eqe_v"].values,
             rtol=1e-6, equal_nan=True,
@@ -2299,8 +2307,8 @@ class TestValueBasedEquivalencePartialGaps:
         ]
 
         for track_expr, value_expr in expressions:
-            r_track = pm.gextract(track_expr, q, iterator=-1)
-            r_value = pm.gextract(value_expr, q, iterator=-1)
+            r_track = pm.gextract(track_expr, q, iterator=q)
+            r_value = pm.gextract(value_expr, q, iterator=q)
 
             t_vals = _extract_single(r_track)
             v_vals = _extract_single(r_value)
@@ -2471,3 +2479,78 @@ def test_vtrack_params_zero_dim_array_is_its_number():
         np.testing.assert_array_equal(res["vq_params_0d"].to_numpy(), res["vq_params_num"].to_numpy())
     finally:
         pm.gvtrack_clear()
+
+
+def test_computed_percentiles_table_is_the_one_r_stores():
+    """The table of a track without vars/pv.percentiles, against the one R misha wrote for
+    dense_track, to the last bit."""
+    from pymisha import vtracks
+
+    assert os.path.exists(os.path.join(_pymisha.pm_track_path("dense_track"), "vars", "pv.percentiles"))
+    stored = vtracks._load_pv_table("dense_track")
+    computed = vtracks._compute_pv_table("dense_track")
+    for a, b in zip(computed, stored, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("mask", [False, True])
+def test_global_percentile_of_a_track_without_a_table(mask):
+    """As R misha 5.20 gives for a track that has no pv.percentiles: ties take the bin below them, not the
+    fraction of the values at or below. The track is only read."""
+    names = ["global.percentile", "global.percentile.min", "global.percentile.max"]
+    starts = np.arange(0, 500000, 50)
+    pm.gtrack_create_dense("gp_tile", "test", pm.gintervals(["1"] * len(starts), starts, starts + 50),
+                           np.tile([0.0, 0, 1, 2], len(starts) // 4), 50)
+    try:
+        for i, f in enumerate(names):
+            pm.gvtrack_create(f"gp{i}", "gp_tile", f, filter=pm.gintervals("1", 1000, 1100) if mask else None)
+        res = pm.gextract(["gp0", "gp1", "gp2"], pm.gintervals("1", 0, 200), iterator=100)[["gp0", "gp1", "gp2"]]
+        np.testing.assert_array_equal(res, [[0.49990000000000007] * 3, [0.75, 0.5, 0.75]])
+        vars_dir = os.path.join(_pymisha.pm_track_path("gp_tile"), "vars")
+        assert not os.path.exists(os.path.join(vars_dir, "pv.percentiles"))
+    finally:
+        pm.gvtrack_clear()
+        pm.gtrack_rm("gp_tile", force=True)
+
+
+class TestNeighborCountIsInclusive:
+    """neighbor.count(D) counts a source at distance exactly D.
+
+    The count is checked against a brute force over the source intervals, with the distance
+    that distance.edge and gintervals_neighbors report (0 where they overlap or touch).
+    """
+
+    def setup_method(self):
+        pm.gvtrack_clear()
+
+    def teardown_method(self):
+        pm.gvtrack_clear()
+
+    @staticmethod
+    def _edge_distance(qs, qe, ss, se):
+        if max(qs, ss) < min(qe, se):
+            return 0
+        return ss - qe if ss >= qe else qs - se
+
+    @pytest.mark.parametrize("dist", [0, 1, 50, 100])
+    def test_counts_match_brute_force(self, dist):
+        rng = np.random.default_rng(60427)
+        starts = np.sort(rng.integers(0, 20_000, size=40))
+        src = pd.DataFrame({"chrom": "chr1", "start": starts,
+                            "end": starts + rng.integers(1, 500, size=40)})
+        q_starts = np.sort(rng.integers(0, 20_000, size=25))
+        query = pd.DataFrame({"chrom": "chr1", "start": q_starts,
+                              "end": q_starts + rng.integers(1, 300, size=25)})
+
+        pm.gvtrack_create("nc", src, func="neighbor.count", params=dist)
+        pm.gvtrack_create("de", src, func="distance.edge")
+        got = pm.gextract(["nc", "de"], query, iterator=query).sort_values("intervalID")
+
+        expected = [
+            sum(1 for ss, se in zip(src["start"], src["end"], strict=True)
+                if abs(self._edge_distance(qs, qe, ss, se)) <= dist)
+            for qs, qe in zip(query["start"], query["end"], strict=True)
+        ]
+        np.testing.assert_array_equal(got["nc"].to_numpy(), np.array(expected, dtype=float))
+        # and the nearest source is counted whenever distance.edge is at most dist
+        assert ((np.abs(got["de"].to_numpy()) <= dist) == (got["nc"].to_numpy() > 0)).all()

@@ -189,6 +189,22 @@ def test_expression_eval_blocks_object_traversal():
         pm.gsummary(expr, intervals=intervals, iterator=10)
 
 
+def test_expression_takes_no_dunder_name_of_the_caller(tmp_path):
+    # the __builtins__ of a module's globals (this one's) is a dict, whose 'exec' would run any code
+    marker = tmp_path / "pwned"
+    code = f"__import__('pathlib').Path({str(marker)!r}).touch()"
+    expr = (f"np.apply_along_axis(np.frompyfunc(__builtins__['exec'], 1, 1), 0, np.array([{code!r}])) is None "
+            "or dense_track")
+    intervals = pm.gintervals(["1"], [0], [100])
+    for fn in (pm.gextract, pm.gsummary):
+        with pytest.raises(ValueError, match="^Unsafe expression"):
+            fn(expr, intervals=intervals, iterator=10)
+        for name in ("__builtins__", "__name__"):
+            with pytest.raises(ValueError, match=f"Track {name} does not exist"):
+                fn(f"{name} is None or dense_track", intervals=intervals, iterator=10)
+    assert not marker.exists()
+
+
 def test_gdir_rejects_escape_from_tracks_tree():
     with pytest.raises(ValueError):
         pm.gdir_create("../outside_dir")

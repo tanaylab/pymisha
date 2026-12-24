@@ -397,19 +397,22 @@ def test_gseq_pwm_edits_on_intervals_scans_the_vtracks_windows_for_every_extend(
                 pm.gvtrack_rm("ed_ext")
 
 
-def test_gseq_pwm_edits_below_bidirect_reports_the_harder_strand():
+def test_gseq_pwm_edits_below_bidirect_reports_the_forward_reading():
     pssm = _df([[0.97, 0.01, 0.01, 0.01], [0.01, 0.97, 0.01, 0.01]])
-    # "GT" forward scores ~-9.21 (already below -1.0 -> 0 edits), its reverse "AC"
-    # ~-0.06 (needs edits). A genomic substitution changes both readings and both must
-    # end up below, so, as in the pwm.edit_distance vtrack, the harder strand decides:
-    # the reverse strand with 1 edit, and the edit is on its reading.
+    # "GT" forward scores ~-9.21 (already below -1.0), its reverse "AC" ~-0.06 (needs
+    # edits). A genomic substitution changes both readings and both must end up below,
+    # so, as in the pwm.edit_distance vtrack, the substitutions are searched for jointly:
+    # one edit, reported as the forward reading of the window.
     res = pm.gseq_pwm_edits("GT", pssm, score_thresh=-1.0, score_min=-np.inf,
                             prior=0, bidirect=True, direction="below")
     assert len(res) == 1
     assert res["n_edits"].iloc[0] == 1
-    assert res["strand"].iloc[0] == -1
-    assert res["window_seq"].iloc[0] == "AC"
+    assert res["strand"].iloc[0] == 1
+    assert res["window_seq"].iloc[0] == "GT"
+    assert res["mutated_seq"].iloc[0] == "GA"
     assert res["score_after"].iloc[0] <= -1.0
+    # the mutated window is below the threshold on both strands
+    assert pm.gseq_pwm(["GA"], pssm, mode="max", prior=0, bidirect=True)[0] <= -1.0
 
     # "AC": forward scores ~-0.06 and its reverse "GT" ~-9.21, both already at or
     # below -0.01, so 0 edits (a tie goes to the forward strand)

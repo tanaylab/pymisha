@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from _band_edge import band_d2_edge
 
 import _pymisha
 import pymisha as pm
@@ -161,7 +162,7 @@ def test_computed_track_gextract_as_r(computed_track, kind):
     iterator = {"vt": q, "vt_band": q, "rect": (50000, 50000)}.get(kind)
     cols = _computed_cols(computed_track) if kind.startswith("vt") else [computed_track]
     got = pm.gextract(cols, q, iterator=iterator, band=band)
-    exp = _frame(COMPUTED[kind]).rename(columns={"computed2d": computed_track})
+    exp = band_d2_edge(_frame(COMPUTED[kind]).rename(columns={"computed2d": computed_track}), band)
     _assert_rows(got, exp, cols)
 
 
@@ -221,7 +222,7 @@ def test_gextract_2d_walks_as_r(kind):
     exprs = ["rects_track"] if kind.startswith("none") else ["rects_track", "v_area"]
     band = tuple(WALK["band"]) if kind.endswith("band") else None
     got = pm.gextract(exprs, scope, iterator=_walk_iterator(kind, it), band=band)
-    _assert_rows(got, _frame(WALK["gextract"][kind]), exprs)
+    _assert_rows(got, band_d2_edge(_frame(WALK["gextract"][kind]), band), exprs)
 
 
 @pytest.mark.parametrize("kind", list(WALK["gscreen"]))
@@ -232,7 +233,7 @@ def test_gscreen_2d_walks_as_r(kind):
     expr = "v_area > 100000" if kind == "rect" else "rects_track > 5000"
     band = tuple(WALK["band"]) if kind.endswith("band") else None
     got = pm.gscreen(expr, scope, iterator=_walk_iterator(kind, it), band=band)
-    _assert_rows(got, _frame(WALK["gscreen"][kind]))
+    _assert_rows(got, band_d2_edge(_frame(WALK["gscreen"][kind]), band))
 
 
 @pytest.mark.parametrize("kind", list(WALK["giterator"]))

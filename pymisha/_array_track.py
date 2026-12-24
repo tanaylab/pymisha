@@ -22,6 +22,7 @@ file in the track directory is an R-serialized named integer vector
 
 from __future__ import annotations
 
+import csv
 import io
 import struct
 from pathlib import Path
@@ -30,8 +31,9 @@ import numpy as _numpy
 import pandas as _pd
 from pandas.io.common import get_handle
 
+from ._db_trash import _replaced_file, _stat_file
 from ._r_serialize import read as _r_read
-from ._shared import _import_chrom_lines, _write_file
+from ._shared import _import_chrom_lines
 
 _ARRAYS_SIGNATURE = -8
 _RECORD_SIZE = 24  # 2*int64 + int64
@@ -55,7 +57,7 @@ def read_colnames(track_dir: Path | str) -> list[str]:
     integer vector (``c(col0=1, col1=2, ...)``).
     """
     cn_path = Path(track_dir) / ".colnames"
-    if not cn_path.exists():
+    if _stat_file(cn_path) is None:
         raise FileNotFoundError(
             f"missing .colnames file at {cn_path} - track is not an array track"
         )
@@ -84,7 +86,7 @@ def write_colnames(track_dir: Path | str, names: list[str]) -> None:
 
     cn_path = Path(track_dir) / ".colnames"
     payload = _serialize_named_int_vector(names)
-    with _write_file(cn_path) as fh:
+    with _replaced_file(cn_path) as tmp, open(tmp, "wb") as fh:
         fh.write(payload)
 
 
@@ -477,13 +479,14 @@ class _CSVSource:
             )
         # blank lines kept as empty rows, so that a row's index gives its line
         try:
-            df = _pd.read_csv(self._path, sep="\t", dtype={"chrom": str}, skip_blank_lines=False)
+            df = _pd.read_csv(self._path, sep="\t", dtype={"chrom": str}, skip_blank_lines=False,
+                              quoting=csv.QUOTE_NONE)
         except UnicodeDecodeError:
             # a chromosome name that is not UTF-8 is an unknown one; other bytes read escaped
             with get_handle(self._path, "rb", compression="infer", is_text=False) as h:
                 data = _import_chrom_lines(h.handle.read())
             df = _pd.read_csv(io.BytesIO(data), sep="\t", dtype={"chrom": str}, skip_blank_lines=False,
-                              encoding_errors="backslashreplace")
+                              encoding_errors="backslashreplace", quoting=csv.QUOTE_NONE)
         cols = list(df.columns)
         required = ["chrom", "start", "end"]
         if cols[:3] != required:
@@ -600,13 +603,14 @@ class _TrackSource:
     def __init__(self, track: str) -> None:
         # Lazy imports avoid circular load (tracks <-> _array_track).
         from . import _pymisha
-        from .tracks import _track_exists, gtrack_info
+        from .tracks import _track_core_info, _track_exists
 
         if not _track_exists(track):
-            raise ValueError(
-                f"gtrack_array_import: source track '{track}' does not exist"
-            )
-        info = gtrack_info(track)
+            from ._shared import _with_unlisted_hint
+            raise ValueError(_with_unlisted_hint(
+                f"gtrack_array_import: source track '{track}' does not exist", track
+            ))
+        info = _track_core_info(track, brief=True)
         if info.get("type") != "array":
             raise ValueError(
                 f"Track {track}: only array tracks can be used as a source"

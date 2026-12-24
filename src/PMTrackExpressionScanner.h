@@ -61,6 +61,13 @@ public:
     // R misha). Call before prepare().
     void set_caller_names(bool on) { m_caller_names = on; }
 
+    // Whether a name of an expression that the scan does not define (not a track, a virtual track
+    // or a variable the expression sees) refuses it, as it does by default. Off only for a scan
+    // that is prepared and never evaluated (pm_implicit_iterator), whose expressions the caller
+    // evaluates with the variables it chooses. The rest of the validation is done in any case.
+    // Call before prepare().
+    void set_check_names(bool on) { m_check_names = on; }
+
     // Advance to next value. Inside an evaluated batch a step only moves the index on (inline, as
     // misha 5.17.0); at its end next_batch() evaluates the next one.
     bool next() {
@@ -210,10 +217,12 @@ private:
     std::vector<std::vector<char>> m_cpp_out_bool;
     bool m_kid_can_scan{true};
     bool m_caller_names{true};
+    bool m_check_names{true};
     std::string m_python_scan_reason;
 
     // Internal methods
     void check(const std::vector<std::string> &exprs, ValType valtype, PyObject *py_vtracks = nullptr);
+    void compile_expr(const std::string &expr, const std::string &expr_eval, PMPY &code) const;
     void define_py_vars(unsigned eval_buf_limit);
     void prepopulate_chrom_cache(const std::vector<GInterval> &intervals);
     bool next_batch();

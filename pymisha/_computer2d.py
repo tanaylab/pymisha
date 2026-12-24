@@ -112,19 +112,19 @@ class DiagonalBand:
     def shrink2intersected(self, r: Rectangle) -> Rectangle:
         """Return the minimal rect bounding the original ∩ band.
 
-        Mirrors R's ``DiagonalBand::shrink2intersected`` (in-place there;
+        Mirrors the C++ ``DiagonalBand::shrink2intersected`` (in-place there;
         we return a new Rectangle for immutability).
         """
         x1, y1, x2, y2 = r.x1, r.y1, r.x2, r.y2
         if x1 - y1 < self.d1:
             x1 = self.x1_at(y1)
-        elif x1 - y1 > self.d2:
-            y1 = self.y2_at(x1)
+        elif x1 - y1 >= self.d2:
+            y1 = self.y2_at(x1) + 1
 
         if x2 - y2 < self.d1:
             y2 = self.y1_at(x2)
-        elif x2 - y2 > self.d2:
-            x2 = self.x2_at(y2)
+        elif x2 - y2 >= self.d2:
+            x2 = self.x2_at(y2) - 1
         return Rectangle(x1, y1, x2, y2)
 
 

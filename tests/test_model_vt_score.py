@@ -44,6 +44,94 @@ def test_codes_past_end_are_four():
     assert (codes[1, :40] >= 0).all() and (codes[1, :40] <= 4).all()
 
 
+def _codes_from_onehot(w, names, seq_len):
+    """The codes as window_codes made them from the one-hot encoding of gseq_onehot (pad=True):
+    channel c set gives c, no channel 4."""
+    from pymisha import _pymisha
+
+    n = len(w.chrom)
+    onehot = np.empty((n, 4, seq_len), dtype=np.int8)
+    _pymisha.pm_seq_onehot(list(names), np.asarray(w.chrom, dtype=np.int32), np.asarray(w.seq_start, dtype=np.int64),
+                           np.zeros(n, dtype=np.uint8), onehot, True)
+    codes = (onehot * np.arange(1, 5, dtype=np.int8)[:, None]).sum(axis=1, dtype=np.int8) - 1
+    codes[codes < 0] = 4
+    return codes
+
+
+def _scattered_windows(seq_len, sizes, n=40):
+    """n windows on random chromosomes in random order, some across or past either end."""
+    rng = np.random.default_rng(60427)
+    chrom = rng.integers(0, len(sizes), n)
+    start = rng.integers(-seq_len, np.asarray(sizes)[chrom])
+    start[:3] = [-seq_len - 7, -1, sizes[chrom[2]] + 5]
+    return _windows(chrom, start)
+
+
+@pytest.mark.parametrize("seq_len", [1, 63, 64, 65, 200, 4096])
+def test_codes_match_onehot(seq_len):
+    w = _scattered_windows(seq_len, [500000, 300000, 200000])
+    codes = window_codes(w, _NAMES, seq_len)
+    assert codes.dtype == np.int8 and codes.shape == (40, seq_len) and codes.flags["C_CONTIGUOUS"]
+    np.testing.assert_array_equal(codes, _codes_from_onehot(w, _NAMES, seq_len))
+    assert (codes[0] == 4).all() and (codes[2] == 4).all()
+
+
+def test_codes_by_parts_and_without_read_ahead(monkeypatch):
+    """Windows read a part at a time (parts of 10 windows under a budget of 8,192 bytes) and with
+    the read-ahead off give the codes of the one-hot encoding."""
+    from pymisha import _pymisha
+
+    w = _scattered_windows(777, [500000, 300000, 200000], n=95)
+    want = _codes_from_onehot(w, _NAMES, 777)
+    _pymisha.pm_readahead_stats(True, 8192)
+    try:
+        np.testing.assert_array_equal(window_codes(w, _NAMES, 777), want)
+    finally:
+        _pymisha.pm_readahead_stats(True, 0)
+    monkeypatch.setenv("PYMISHA_DISABLE_READAHEAD", "1")
+    np.testing.assert_array_equal(window_codes(w, _NAMES, 777), want)
+
+
+def test_codes_every_byte_value(tmp_path):
+    """A sequence holding every byte value: A/a, C/c, G/g, T/t give 0..3, any other byte 4."""
+    rng = np.random.default_rng(60427)
+    seq = rng.permutation(np.repeat(np.arange(256, dtype=np.uint8), 8))
+    (tmp_path / "seq").mkdir()
+    (tmp_path / "tracks").mkdir()
+    (tmp_path / "seq" / "chr1.seq").write_bytes(seq.tobytes())
+    (tmp_path / "chrom_sizes.txt").write_text(f"chr1\t{len(seq)}\n")
+    pm.gsetroot(str(tmp_path))
+    code = np.full(256, 4, dtype=np.int8)
+    for c, b in enumerate("ACGT"):
+        code[ord(b)] = code[ord(b.lower())] = c
+    for seq_len in (1, 64, 65, 300):
+        w = _scattered_windows(seq_len, [len(seq)])
+        pad = np.full(seq_len + 7, ord("N"), np.uint8)
+        padded = np.concatenate([pad, seq, pad])
+        want = np.stack([code[padded[s + seq_len + 7: s + 2 * seq_len + 7]] for s in w.seq_start])
+        codes = window_codes(w, ["chr1"], seq_len)
+        np.testing.assert_array_equal(codes, want)
+        np.testing.assert_array_equal(codes, _codes_from_onehot(w, ["chr1"], seq_len))
+
+
+def test_pm_seq_codes_checks():
+    from pymisha import _pymisha
+
+    c, s = np.zeros(2, dtype=np.int32), np.zeros(2, dtype=np.int64)
+    read_only = np.empty((2, 10), dtype=np.int8)
+    read_only.setflags(write=False)
+    for out in (np.empty((2, 10), dtype=np.uint8), np.empty((2, 1, 10), dtype=np.int8),
+                np.empty((10, 2), dtype=np.int8).T, read_only, [[0] * 10] * 2):
+        with pytest.raises(Exception, match="out must"):
+            _pymisha.pm_seq_codes(_NAMES, c, s, out)
+    with pytest.raises(Exception, match="one element per window"):
+        _pymisha.pm_seq_codes(_NAMES, c[:1], s, np.empty((2, 10), dtype=np.int8))
+    with pytest.raises(Exception, match="out of range"):
+        _pymisha.pm_seq_codes(_NAMES, np.array([0, 3], dtype=np.int32), s, np.empty((2, 10), dtype=np.int8))
+    _pymisha.pm_seq_codes(_NAMES, c[:0], s[:0], np.empty((0, 10), dtype=np.int8))
+    assert window_codes(_windows([], []), _NAMES, 10).shape == (0, 10)
+
+
 def test_batches():
     m = GcModel(seq_len=40, bins=4, bin_size=8)
     out = run_model(m, _windows(np.zeros(1000, dtype=int), np.arange(1000) * 37), _NAMES)

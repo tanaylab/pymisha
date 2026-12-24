@@ -13,8 +13,8 @@ import numpy as _numpy
 import pandas as _pandas
 
 from . import _model_vt, _shared
-from ._safe_eval import _EVAL_BUILTINS, compile_safe_expression
-from ._shared import CONFIG, _checkroot, _coerce_score_thresh, _df2pymisha, _pymisha, _seq_upper
+from ._safe_eval import UnsafeExpressionError, _eval_namespaces, compile_safe_expression
+from ._shared import _checkroot, _coerce_score_thresh, _df2pymisha, _pymisha, _seq_upper
 from .expr import _expr_safe_name, _parse_expr_vars
 from .extract import _build_vtracks_dict, _can_vtracks_use_cpp, _implicit_iterator, gextract
 from .intervals import _normalize_chroms, gintervals_all
@@ -248,11 +248,11 @@ def _gvariants_eval(
         "END": rows["end"].to_numpy(dtype=_numpy.int64),
     }
     out = _numpy.empty(len(rows), dtype=float)
-    step = int(CONFIG.get("eval_buf_size", 1000) or 1000)  # type: ignore[call-overload]
+    step = _shared._config_count("eval_buf_size")
     for lo in range(0, len(rows), step):
         sl = slice(lo, lo + step)
         local_ns = {"np": _numpy, "numpy": _numpy, **{k: v[sl] for k, v in {**coords, **ns}.items()}}
-        val = eval(code, {"__builtins__": _EVAL_BUILTINS}, local_ns)
+        val = eval(code, *_eval_namespaces(local_ns))
         out[sl] = _numpy.full(len(out[sl]), val) if _numpy.isscalar(val) else _numpy.asarray(val, dtype=float)
     return out
 
@@ -399,6 +399,12 @@ def _gextract_variants_impl(
 ) -> _pandas.DataFrame | None:
     if not isinstance(expr, str):
         raise ValueError("gextract_variants takes a single track expression")
+    from .summary import _validate_expr_security
+
+    try:    # with no variable of the caller, as gextract(vars={}) below
+        _validate_expr_security(expr)
+    except UnsafeExpressionError as exc:
+        raise _shared._unsafe_expression_error(expr, exc) from exc
     name = expr if colnames is None else colnames
     if not isinstance(name, str):
         raise ValueError("colnames must be a single string")

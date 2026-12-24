@@ -10,9 +10,10 @@ choose_num_kids forks only when num_intervals >= target, so these tests use 8
 intervals (with max_processes=4 + zeroed floor) to actually exercise the forked
 parent-merge code rather than the single-process path.
 """
+import warnings
+
 import numpy as np
 import pandas as pd
-import pytest
 
 import pymisha as pm
 
@@ -55,10 +56,11 @@ def test_multitask_matches_serial_more_workers():
     np.testing.assert_allclose(parallel, serial, rtol=0, atol=0, equal_nan=True)
 
 
-def test_multitask_subsample_runs_monotonic():
-    # Force sub-sampling (tiny reservoir) on the forked path: result is
-    # approximate but must be finite and non-decreasing in percentile.
-    with pytest.warns(RuntimeWarning):
+def test_multitask_subsample_of_few_values_is_exact():
+    # Sub-sampling (tiny reservoir) on the forked path: the scope has fewer than 100,000 values, so
+    # every quantile is among the lowest or highest values, which are kept: exact, and no warning
+    # (estimates are tested in test_multitask_kids.py).
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         q = _gq(_IV8, max_data_size=200, **_FORCE_MT)
-    assert np.all(np.isfinite(q))
-    assert np.all(np.diff(q) >= -1e-9)
+    np.testing.assert_array_equal(q, _gq(_IV8, multitasking=False))

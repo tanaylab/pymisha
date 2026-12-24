@@ -191,7 +191,7 @@ def test_gdb_convert_to_indexed_dense_global_percentile_roundtrip(tmp_path, rest
     """
     import _pymisha
 
-    from pymisha.vtracks import _GLOBAL_PERCENTILE_CACHE
+    from pymisha.vtracks import _PV_TABLE_CACHE
 
     root = tmp_path / "db"
     _write_per_chrom_db(root, [("chr1", "A" * 1000), ("chr2", "C" * 1000)])
@@ -221,7 +221,7 @@ def test_gdb_convert_to_indexed_dense_global_percentile_roundtrip(tmp_path, rest
 
     _pymisha.pm_dbreload()
     pm.gdb_init(str(root))
-    _GLOBAL_PERCENTILE_CACHE.clear()  # recompute reference + stats against the indexed track
+    _PV_TABLE_CACHE.clear()  # recompute table + stats against the indexed track
     assert pm.gtrack_info("d")["format"] == "indexed"
 
     pm.gvtrack_create("vp", "d", func="global.percentile")

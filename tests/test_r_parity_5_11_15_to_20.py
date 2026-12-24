@@ -313,12 +313,9 @@ class TestGtrackImportSkippedChroms:
 def test_max_processes_is_capped_at_32():
     """5.11.20: the auto-configured default caps at 32; past that the
     per-worker cost outweighs the parallelism. Still settable by hand."""
-    import os
+    from pymisha._shared import CONFIG, _default_max_processes, _detect_cores, _process_cpu_count
 
-    from pymisha._shared import CONFIG
-
-    cores = os.cpu_count() or 1
-    assert CONFIG["max_processes"] == max(1, min(32, int(cores * 0.7)))
+    assert CONFIG["max_processes"] == _default_max_processes(_process_cpu_count(), _detect_cores())
     assert CONFIG["max_processes"] <= 32
 
     prev = CONFIG["max_processes"]

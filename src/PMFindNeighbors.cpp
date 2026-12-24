@@ -147,6 +147,7 @@ static void parse_intervals(PMDataFrame &df,
         }
 
         GInterval interv(chromid, start, end, gi_strand, GInterval::cast2udata(i));
+        interv.verify(chromkey);
         intervals.push_back(interv);
 
         if (strands) {
@@ -252,7 +253,11 @@ PyObject *pm_find_neighbors(PyObject *self, PyObject *args) {
         bool only_positive = (mindist > 0 && maxdist > 0);
         bool only_negative = (mindist < 0 && maxdist < 0);
 
-        // Result storage
+        // Result storage. Measured with a neighbor for each interval, of 3 columns: 441 bytes a row at 2M
+        // to 9M rows, of which 137 (the sets as Python objects) are held when the call starts here; a
+        // column more takes about 24.
+        const uint64_t num_cols = df1.num_cols() + df2.num_cols();
+        pymisha.set_record_bytes("gintervals_neighbors", 304 + 24 * (num_cols > 6 ? num_cols - 6 : 0));
         vector<IntervNeighbor> results;
 
         // Segment finder for nearest neighbor queries
@@ -512,7 +517,10 @@ PyObject *pm_find_neighbors(PyObject *self, PyObject *args) {
         return_py(out_df.construct_py(true));
 
     } catch (TGLException &e) {
-        PyErr_SetString(PyExc_RuntimeError, e.msg());
+        if (e.type() == typeid(GInterval))   // a bad interval: pymisha.error, as the other functions give
+            PyMisha::handle_error(e.msg());
+        else
+            PyErr_SetString(PyExc_RuntimeError, e.msg());
         return_err();
     } catch (const bad_alloc &e) {
         PyErr_SetString(PyExc_MemoryError, "Out of memory");

@@ -2,6 +2,7 @@
 
 import contextlib
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -200,7 +201,8 @@ class TestGwilcoxRParity:
             )
 
     def test_gwilcox_screening_golden(self):
-        """Port of: gwilcox on test.fixedbin with screening — golden-master."""
+        """Port of: gwilcox on test.fixedbin with screening. R's 3150-4550 counts from the start of the
+        scope interval 374000-378300; here the coordinates are the chromosome's, inside the interval."""
         intervs = pm.gscreen("dense_track < 0.2", pm.gintervals([1, 2], 0, -1))
         result = pm.gwilcox(
             "dense_track", 100000, 1000, maxpval=0.0001, intervals=intervs,
@@ -208,8 +210,8 @@ class TestGwilcoxRParity:
         assert isinstance(result, pd.DataFrame)
         assert len(result) == 1
         assert result.iloc[0]["chrom"] == "chr1"
-        assert result.iloc[0]["start"] == 3150
-        assert result.iloc[0]["end"] == 4550
+        assert result.iloc[0]["start"] == 374000 + 3150
+        assert result.iloc[0]["end"] == 378300
 
     def test_gwilcox_intervals_set_out_golden(self):
         """Port of: gwilcox with interval setting and max data size — golden-master."""
@@ -227,6 +229,52 @@ class TestGwilcoxRParity:
         finally:
             with contextlib.suppress(Exception):
                 pm.gintervals_rm(set_name)
+
+
+class TestGwilcoxScope:
+    """The coordinates are those of the chromosome, wherever the scope starts and ends."""
+
+    @pytest.mark.parametrize("start, end", [(0, 300000), (123400, 400000), (200025, 410010), (250000, 500000)])
+    @pytest.mark.parametrize("what2find", [-1, 0, 1])
+    def test_scope_is_the_whole_chromosome_restricted(self, start, end, what2find):
+        """A hit whose windows are inside the scope is the whole chromosome's."""
+        large, small = 10000, 1000
+        args = {"maxpval": 0.01, "what2find": what2find}
+        whole = pm.gwilcox("dense_track", large, small, intervals=pm.gintervals(1), **args)
+        scope = pm.gwilcox("dense_track", large, small, intervals=pm.gintervals(1, start, end), **args)
+        lo = 0 if start == 0 else start + large
+        hi = end if end == 500000 else end - large
+
+        def inside(df):
+            return df[(df["start"] >= lo) & (df["end"] <= hi)].reset_index(drop=True)
+
+        assert len(inside(whole)) >= 5
+        pd.testing.assert_frame_equal(inside(scope), inside(whole))
+        assert (scope["start"] >= start).all()
+        assert (scope["end"] <= end).all()
+
+    def test_several_scopes_of_a_chromosome(self):
+        """Each scope of a call gives what it gives alone."""
+        scopes = pm.gintervals([1, 1, 2], [50000, 250000, 100000], [200000, 420000, 220000])
+        both = pm.gwilcox("dense_track", 10000, 1000, maxpval=0.01, intervals=scopes)
+        alone = [pm.gwilcox("dense_track", 10000, 1000, maxpval=0.01, intervals=scopes.iloc[[i]]) for i in range(3)]
+        pd.testing.assert_frame_equal(both, pd.concat(alone, ignore_index=True))
+
+    def test_hit_at_the_end_of_the_chromosome_stays_inside_it(self):
+        """The small window of the last bins goes beyond the chromosome; the hit does not."""
+        track = "test_gwilcox_tail"
+        starts = np.arange(0, 500000, 50)
+        # distinct values, high in the last 10 kb
+        values = (starts * 7919 % 500009) / 500009 + 10 * (starts >= 490000)
+        pm.gtrack_create_dense(track, "gwilcox test", pm.gintervals(["1"] * len(starts), starts, starts + 50),
+                               values, 50, 0)
+        try:
+            res = pm.gwilcox(track, 100000, 2000, maxpval=1e-6, intervals=pm.gintervals(1))
+        finally:
+            pm.gtrack_rm(track, force=True)
+        assert len(res) == 1
+        assert abs(res["start"].iloc[0] - 490000) <= 2000
+        assert res["end"].iloc[0] == 500000
 
 
 @pytest.mark.parametrize(

@@ -11,9 +11,13 @@
  *
  * A range that continues the one before it of the same reader, which itself continued the one
  * before it, is part of a scan along a chromosome and is left to the kernel's own sequential
- * read-ahead; one continuation alone (an interval cut between two buffers) is asked for. A buffer
- * asks for at most buffer_bytes(); what lies beyond is read as before. PYMISHA_DISABLE_READAHEAD=1
- * in the environment turns the read-ahead off.
+ * read-ahead; one continuation alone (an interval cut between two buffers) is asked for. A range of a
+ * mapping that starts in its first PIECE bytes, and the ranges that continue it, are left to the
+ * kernel too: when the first pages of a file mapped for reading in order (MADV_SEQUENTIAL) are asked
+ * for before a scan from its start, the kernel reads the rest of the scan a window at a time, waiting
+ * for each (Linux 4.18, NFS; R misha has the same rule). A buffer asks for at most buffer_bytes();
+ * what lies beyond is read as before. PYMISHA_DISABLE_READAHEAD=1 in the environment turns the
+ * read-ahead off.
  */
 
 #ifndef READAHEAD_H_
@@ -51,10 +55,15 @@ bool enabled();
 // Asks for the pages of ranges, of the mapping that starts at base (madvise) or, with base null, of
 // the open file fd (posix_fadvise). The ranges are sorted and merged here (a gap of up to a page is
 // asked for too). A range continues the one before it (last.range for the first) when it starts
-// inside it or up to a page after its end; it is skipped when that one continued too. last is
+// inside it or up to a page after its end; it is skipped when that one continued too. A range of a
+// mapping that starts in its first PIECE bytes is skipped, and counts as a continuation. last is
 // updated. budget is lowered by the bytes asked for, and nothing more is asked once it is 0. Errors
 // are ignored: it is a hint.
 void ask(std::vector<Range> &ranges, const unsigned char *base, int fd, Last &last, uint64_t &budget);
+
+// Asks for bytes [start, start + len) of the mapping at base, at most PIECE of them, start being the
+// start of a page. Counted in stats().
+void ask_mapped(const unsigned char *base, uint64_t start, uint64_t len);
 
 // The number of calls made and of bytes asked for in this process; reset sets them to 0 after
 // reading them (tests)

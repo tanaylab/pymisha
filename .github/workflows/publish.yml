@@ -8,23 +8,48 @@ on:
   # a release is tagged.
   workflow_dispatch:
 
+env:
+  # The CPython versions that get wheels. The build jobs' check that a wheel was built for each
+  # version and architecture reads it too.
+  CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
+  CIBW_SKIP: "*-win* *-musllinux* *i686*"
+  # Each wheel is installed into a new virtual environment with its dependencies and must import,
+  # open the example database and run a gextract, or the job fails and nothing is published.
+  CIBW_TEST_COMMAND: "python {project}/tools/wheel_smoke_test.py"
+  CIBW_BUILD_VERBOSITY: 1
+
 jobs:
   build_wheels_linux:
     name: Build wheels on Linux
     runs-on: ubuntu-latest
+    env:
+      CIBW_ARCHS: x86_64
+      # glibc 2.28 (RHEL 8 and later), cibuildwheel's default since 3.0; numpy no longer ships
+      # wheels for the older manylinux2014 image.
+      CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pypa/cibuildwheel@v2.22
-        env:
-          CIBW_BUILD: "cp310-* cp311-* cp312-*"
-          CIBW_SKIP: "*-win* *-musllinux* *i686*"
-          CIBW_ARCHS: x86_64
-          # numpy stopped shipping manylinux2014 (glibc 2.17) x86_64 wheels;
-          # the default image would build numpy from source and fail its
-          # "GCC >= 10.3" check (devtoolset-10 is 10.2.1). glibc 2.28 = RHEL8+.
-          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_BUILD_VERBOSITY: 1
+      - uses: pypa/cibuildwheel@v4.3
+
+      # The macOS job runs the same step (the alias below).
+      - &check-wheels
+        name: Check that a wheel was built for every Python and architecture
+        run: |
+          read -r -a builds <<< "$CIBW_BUILD"
+          read -r -a archs <<< "$CIBW_ARCHS"
+          missing=0
+          for build in "${builds[@]}"; do
+            py=${build%%-*}
+            for arch in "${archs[@]}"; do
+              if ! ls wheelhouse/pymisha-*-"$py"-"$py"-*_"$arch".whl > /dev/null 2>&1; then
+                echo "::error::no $py $arch wheel was built"
+                missing=1
+              fi
+            done
+          done
+          ls -l wheelhouse/
+          exit $missing
 
       - uses: actions/upload-artifact@v7
         with:
@@ -34,27 +59,27 @@ jobs:
   build_wheels_macos:
     name: Build wheels on macOS
     runs-on: macos-latest
-    # The x86_64 wheels are built on the arm64 runner from the same universal2 python.org
-    # installers as the arm64 ones, so they add no download (python.org rate limits on the
-    # shared runners are why this job once built arm64 only). A failure still blocks the publish.
-    continue-on-error: true
+    # The x86_64 wheels are built on the arm64 runner from the same universal2 python.org installers
+    # as the arm64 ones, so they add no download, and are tested under Rosetta 2, which GitHub's
+    # arm64 macOS images install.
+    #
+    # No continue-on-error here or on any build job: a job that sets it reports success to `needs`
+    # even when it fails, so the publish job's check below lets it through. The 0.15.0 and 0.15.1
+    # runs published without macOS wheels that way.
+    env:
+      CIBW_ARCHS: "x86_64 arm64"
+      CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=11.0"
     steps:
       - uses: actions/checkout@v6
 
-      - uses: pypa/cibuildwheel@v2.22
-        env:
-          CIBW_BUILD: "cp310-* cp311-* cp312-*"
-          CIBW_SKIP: "*-win* *-musllinux* *i686*"
-          CIBW_ARCHS: "x86_64 arm64"
-          CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=11.0"
-          CIBW_BUILD_VERBOSITY: 1
+      - uses: pypa/cibuildwheel@v4.3
+
+      - *check-wheels
 
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
           name: wheels-macos
           path: ./wheelhouse/*.whl
-          if-no-files-found: ignore
 
   build_sdist:
     name: Build source distribution
@@ -73,10 +98,10 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: [build_wheels_linux, build_wheels_macos, build_sdist]
-    # All three build jobs must succeed. macOS was deliberately excluded here,
-    # which is how 0.11.0 published Linux-only wheels plus an sdist that could
-    # not compile on a Mac: pip fell back to the sdist and failed. A release
-    # that cannot build on a supported platform should fail, not ship partially.
+    # All three build jobs must succeed. macOS was once left out of this condition, which is how
+    # 0.11.0 published Linux-only wheels plus an sdist that could not compile on a Mac: pip fell
+    # back to the sdist and failed. A release that cannot build on a supported platform should
+    # fail, not ship partially.
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build_wheels_linux.result == 'success' && needs.build_wheels_macos.result == 'success' && needs.build_sdist.result == 'success'
     runs-on: ubuntu-latest
     environment: pypi

@@ -205,7 +205,7 @@ def test_filtered_nearest_lse_sample(dbs, device, src):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("src", ["gpu_dense20", "dense_track"])
 def test_global_percentile(dbs, device, src):
-    """dense_track has R's pv.percentiles table; gpu_dense20 has none (the fraction of its bins)."""
+    """dense_track has R's pv.percentiles table; gpu_dense20 has none (it is computed)."""
     r, iv, filt, rng = _setup(dbs, "per-chromosome", device)
     for func in ("global.percentile", "global.percentile.min", "global.percentile.max"):
         for (ss, es), it in zip(SHIFTS[:3], (50, 333, "intervals"), strict=True):
@@ -254,6 +254,14 @@ def test_array_slices_and_functions(dbs, device, fmt):
 
 # ------------------------------------------------------------------------------------- intervals sources
 
+def _apart(src):
+    """The rows of src that neither overlap nor touch a kept one before them, as distance with a
+    margin needs."""
+    src = src.sort_values(["chrom", "start"], kind="stable")
+    prev = src.groupby("chrom")["end"].transform(lambda e: e.cummax().shift(fill_value=-1))
+    return src[src["start"] > prev]
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("stranded", [False, True])
 def test_intervals_sources(dbs, device, stranded):
@@ -261,13 +269,14 @@ def test_intervals_sources(dbs, device, stranded):
     src = _rand_source(rng, 400, strand=stranded)
     cases = [("distance", None), ("distance", 10), ("distance", [7]), ("distance.center", None),
              ("distance.edge", None), ("coverage", None), ("neighbor.count", 0), ("neighbor.count", 100),
-             ("neighbor.count", 37.5)]
+             ("neighbor.count", 37.5),
+             ("neighbor.count", 0.5)]
     for i, (func, params) in enumerate(cases):
         ss, es = SHIFTS[i % len(SHIFTS)]
         it = [10, 100, 333, "intervals"][i % 4]
         iterator = _touching(iv) if it == "intervals" else it
         for f in (None, filt):
-            _vt(src, func, f, params=params, sshift=ss, eshift=es)
+            _vt(_apart(src) if func == "distance" and params else src, func, f, params=params, sshift=ss, eshift=es)
             _compare(r, iv, iterator, f"{func}({params}) {ss},{es} it={it} filter={f is not None}")
     pm.gvtrack_clear()
 
@@ -285,7 +294,7 @@ def test_intervals_set_source_and_ties(dbs, device):
     grid = pd.DataFrame({"chrom": "chr1", "start": [0], "end": [1200]})
     for func, params in (("distance", None), ("distance", 20), ("distance.center", None), ("distance.edge", None)):
         for s in (src, src.drop(columns="strand")):
-            _vt(s, func, params=params)
+            _vt(_apart(s) if params else s, func, params=params)
             _compare(r, grid, 10, f"ties {func}({params}) stranded={'strand' in s}")
             _compare(r, grid, 1, f"ties {func}({params}) stranded={'strand' in s}")
     pm.gvtrack_clear()
@@ -336,7 +345,7 @@ def test_params_of_one_element(dbs, device):
     r, iv, filt, rng = _setup(dbs, "per-chromosome", device)
     src = _rand_source(rng, 200)
     for vsrc, func, p in (("gpu_dense20", "quantile", 0.3), ("gpu_sparse", "quantile", 0.8),
-                          (src, "distance", 40), (src, "neighbor.count", 25)):
+                          (_apart(src), "distance", 40), (src, "neighbor.count", 25)):
         _vt(vsrc, func, params=p)
         want = _compare(r, iv, 200, f"{func} params={p}")
         for form in ([p], np.float64(p)):

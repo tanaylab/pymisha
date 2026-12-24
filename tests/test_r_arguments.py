@@ -16,6 +16,7 @@ import pytest
 from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
+from pymisha import _shared
 
 
 @pytest.fixture
@@ -159,6 +160,46 @@ def test_gintervals_rm_from_a_connected_database(db, tmp_path):
     assert "shared" not in pm.gintervals_ls()
 
 
+def test_gintervals_rm_without_db_keeps_the_copy_of_a_dataset_listed(db, tmp_path):
+    """As in R: a set removed from the working database stays listed, and loads, from the loaded
+    dataset that also holds it (it was unlisted while gintervals_exists still found it)."""
+    ds = tmp_path / "ds"
+    (ds / "tracks").mkdir(parents=True)
+    shutil.copy(db / "chrom_sizes.txt", ds / "chrom_sizes.txt")
+    pm.gintervals_save(pm.gintervals("chr2", 0, 200), "shared")
+    shutil.copy(db / "tracks" / "shared.interv", ds / "tracks" / "shared.interv")
+    pm.gintervals_rm("shared", force=True)
+    pm.gintervals_save(pm.gintervals("chr1", 0, 100), "shared")
+    pm.gdataset_load(str(ds), force=True)
+
+    pm.gintervals_rm("shared")
+    assert not (db / "tracks" / "shared.interv").exists()
+    assert "shared" in pm.gintervals_ls() and pm.gintervals_exists("shared")
+    pdt.assert_frame_equal(pm.gintervals_load("shared"), pm.gintervals("chr2", 0, 200))
+
+    # the last copy: the set is no longer listed
+    pm.gintervals_rm("shared", db=str(ds))
+    assert "shared" not in pm.gintervals_ls() and not pm.gintervals_exists("shared")
+
+
+def test_gtrack_array_extract_checks_the_set_name_first(db, monkeypatch):
+    """As R's .gintervals.check_new_set: an existing or invalid name is refused before anything is
+    extracted."""
+    from pymisha import _array_track
+
+    def no_extraction(*args, **kwargs):
+        raise AssertionError("extracted before the name of the set was checked")
+
+    scope = pm.gintervals("chr1", 0, 3000)
+    pm.gintervals_save(scope, "arr_taken")
+    monkeypatch.setattr(_array_track, "extract_array", no_extraction)
+    with pytest.raises(ValueError, match="Intervals set 'arr_taken' already exists"):
+        pm.gtrack_array_extract("array_track", None, scope, intervals_set_out="arr_taken")
+    with pytest.raises(ValueError, match="Invalid interval set name 'bad name'"):
+        pm.gtrack_array_extract("array_track", None, scope, intervals_set_out="bad name")
+    assert not pm.gintervals_exists("bad name")
+
+
 def test_gtrack_array_extract_intervals_set_out(db):
     scope = pm.gintervals("chr1", 0, 3000)
     for slc in (["col1", "col3"], None):
@@ -206,3 +247,46 @@ def test_existing_calls_keep_their_results(db):
     assert pm.gtrack_var_ls("dense_track") == pm.gtrack_var_ls("dense_track", "")
     df = pm.gtrack_array_extract("array_track", None, pm.gintervals("chr1", 0, 3000))
     assert isinstance(df, pd.DataFrame) and "intervalID" in df.columns
+
+
+@pytest.mark.parametrize("fn", ["gtrack_ls", "gintervals_ls", "gvtrack_ls", "gtrack_var_ls"])
+def test_list_patterns_read_posix_classes(db, fn, recwarn):
+    # as both of R's dialects; they matched other names or none, with a FutureWarning
+    ls = _lists(db)[fn]
+    assert ls("[[:upper:]]") == ls("[A-Z]")
+    assert ls("[^[:lower:]_]") == ls("[^a-z_]") != []
+    assert ls("^[[:alpha:]_.]+$", use_bytes=True) == ls("^[A-Za-z_.]+$") != []
+    assert ls("[[:punct:]]one", ignore_case=True) == ls("[.]one", ignore_case=True)
+    assert not [w for w in recwarn if issubclass(w.category, FutureWarning)]
+    with pytest.raises((ValueError, re.error), match="unknown POSIX class"):
+        ls("[[:digits:]]")
+
+
+def test_posix_class_only_inside_a_bracket_expression():
+    match = _shared._name_matcher
+    assert pm.gtrack_ls("[[:digit:]]") == ["subdir.dense_track2"]
+    for pattern, name, want in (("[:digit:]", "xdx", True), ("[:digit:]", "123", False),  # one set of characters
+                                (r"\[[[:digit:]]\]", "[1]", True), (r"[]\][:digit:]x]", "5", True),
+                                ("[^][:space:]]", "] ", False), ("[[:word:]]", "_", True)):
+        assert match(pattern)(name) is want, (pattern, name)
+    for cls, chars in {"alnum": "aZ0", "alpha": "aZ", "digit": "09", "lower": "az", "upper": "AZ", "space": " \t\n\v",
+                       "blank": " \t", "xdigit": "0fF", "punct": "!/:@[`{~-]^\\_", "cntrl": "\x00\x1f\x7f",
+                       "graph": "!~a", "print": " ~a"}.items():
+        assert all(match(f"^[[:{cls}:]]$")(c) for c in chars), cls
+    for cls, chars in {"alnum": "_ é", "alpha": "0_", "digit": "a", "lower": "A", "upper": "a", "space": "a",
+                       "blank": "\n", "xdigit": "g", "punct": "a0 ", "cntrl": " a", "graph": " ",
+                       "print": "\x7f"}.items():
+        assert not any(match(f"^[[:{cls}:]]$")(c) for c in chars), cls
+
+
+@pytest.mark.parametrize("mode,want", [("0700", 0o700), (0o750, 0o750), ("0777", 0o770)])
+def test_track_create_dirs_mode(db, mode, want):
+    # the mode was ignored: 0770 whatever it was
+    os.chmod(db / "tracks" / "subdir", 0o755)
+    pm.gtrack_create_dirs("subdir.made.deeper.track", mode=mode)
+    for sub in ("subdir/made", "subdir/made/deeper"):
+        assert stat.S_IMODE((db / "tracks" / sub).stat().st_mode) == want
+    assert stat.S_IMODE((db / "tracks" / "subdir").stat().st_mode) == 0o755
+    with pytest.raises(ValueError, match="octal digits"):
+        pm.gtrack_create_dirs("other.track", mode="rwx")
+    assert not (db / "tracks" / "other").exists()

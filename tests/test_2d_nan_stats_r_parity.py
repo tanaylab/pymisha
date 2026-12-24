@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from _band_edge import band_d2_edge
 
 import pymisha as pm
 from pymisha import _quadtree
@@ -52,7 +53,7 @@ def _r_rows(case):
         out[col] = np.atleast_1d(v[col]).astype(int)
     for col in ["track", *FUNCS]:
         out[col] = np.array([float(x) for x in np.atleast_1d(v[col])])
-    return pd.DataFrame(out)
+    return band_d2_edge(pd.DataFrame(out), _band(case))
 
 
 def _assert_values(got, exp, col, where):
@@ -193,7 +194,7 @@ def test_summaries_give_r_values(dbs, case):
     exp = pd.DataFrame({c: np.atleast_1d(case["screen"].get(c, [])) for c in cols})
     got = pd.DataFrame(columns=cols) if sc is None else sc[cols]
     # the cells in the order R walks them
-    assert _rows(got) == _rows(exp)
+    assert _rows(got) == _rows(band_d2_edge(exp, band))
 
 
 def _rows(df):

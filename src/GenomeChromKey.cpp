@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <sys/stat.h>
 
 #include "GenomeChromKey.h"
@@ -41,16 +42,177 @@ void GenomeChromKey::report_aliases_file_warning(AliasesFile &file) const
 
 namespace {
 
-// A line without its line end ("\n", "\r\n")
-void chomp(string &line)
-{
-	while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
-		line.pop_back();
-}
-
 bool is_blank(const string &line)
 {
 	return line.find_first_not_of(' ') == string::npos;
+}
+
+// The position of the double quote that closes the field quoted at `open` in text: the first one
+// after it that is followed by a tab or by the end of the text (spaces between allowed); npos if
+// none does
+size_t closing_quote(const string &text, size_t open)
+{
+	for (size_t quote = open;;) {
+		quote = text.find('"', quote + 1);
+		if (quote == string::npos)
+			return quote;
+		size_t after = text.find_first_not_of(' ', quote + 1);
+		if (after == string::npos || text[after] == '\t')
+			return quote;
+	}
+}
+
+// The records of a file as data.table::fread reads them. A line ends at "\n", with the "\r"s
+// before it ("\r\n"), and, in a file whose first line ends with a "\r" alone, also at a "\r"
+// (elsewhere such a "\r" is part of a field). A record is a line, or several when a field opens
+// a double quote that the line does not close and a later one does: the first double quote after
+// it, followed by a tab or by the end of its line. The record then holds the line ends in between,
+// in the field. A quote that no line within MAX_SPAN_LINES closes so, or that another quote follows
+// before, stays a character of its field (a quote that does not close).
+class Records {
+public:
+	explicit Records(FILE *fp) : m_fp(fp) {}
+	~Records() { free(m_buf); }
+	Records(const Records &) = delete;
+	Records &operator=(const Records &) = delete;
+
+	// The next record and the number of its first line; false at the end of the file
+	bool next(string &record, uint64_t &lineno);
+
+private:
+	struct Line {
+		string text, end;   // the line, and its line end ("" at the end of the file)
+	};
+	static const size_t MAX_SPAN_LINES = 10000;
+	static const size_t MAX_SPAN_BYTES = 1 << 20;
+
+	// The i-th line not taken yet; false past the end of the file
+	bool peek(size_t i, Line *&line);
+	// Reads the lines up to the next "\n"; false at the end of the file
+	bool read();
+
+	FILE *m_fp;
+	char *m_buf{nullptr};
+	size_t m_cap{0};
+	bool m_first{true};
+	bool m_lone_cr{false};      // a "\r" alone ends a line
+	std::deque<Line> m_lines;   // the lines read and not taken
+	uint64_t m_taken{0};        // the lines taken
+};
+
+bool Records::read()
+{
+	ssize_t len = getline(&m_buf, &m_cap, m_fp);
+	if (len < 0)
+		return false;
+	string raw(m_buf, len);
+	if (m_first) {
+		m_first = false;
+		if (!raw.compare(0, 3, "\xEF\xBB\xBF"))
+			raw.erase(0, 3);
+		// (the first line end of the file decides, as in fread)
+		size_t cr = raw.find('\r');
+		if (cr != string::npos) {
+			size_t after = raw.find_first_not_of('\r', cr);
+			m_lone_cr = after == string::npos || raw[after] != '\n';
+		}
+	}
+	const bool newline = !raw.empty() && raw.back() == '\n';
+	if (newline)
+		raw.pop_back();
+	const string end_of_raw = newline ? "\n" : "";
+	if (!m_lone_cr) {
+		size_t end = raw.size();
+		while (end > 0 && raw[end - 1] == '\r')
+			--end;
+		m_lines.push_back({raw.substr(0, end), raw.substr(end) + end_of_raw});
+		return true;
+	}
+	for (size_t start = 0;;) {
+		size_t cr = raw.find('\r', start);
+		if (cr == string::npos) {
+			m_lines.push_back({raw.substr(start), end_of_raw});
+			break;
+		}
+		if (cr + 1 == raw.size() && newline) {
+			m_lines.push_back({raw.substr(start, cr - start), "\r\n"});
+			break;
+		}
+		m_lines.push_back({raw.substr(start, cr - start), "\r"});
+		start = cr + 1;
+		if (start == raw.size() && !newline)
+			break;
+	}
+	return true;
+}
+
+bool Records::peek(size_t i, Line *&line)
+{
+	while (m_lines.size() <= i) {
+		if (!read())
+			return false;
+	}
+	line = &m_lines[i];
+	return true;
+}
+
+bool Records::next(string &record, uint64_t &lineno)
+{
+	Line *line;
+	if (!peek(0, line))
+		return false;
+	lineno = m_taken + 1;
+	record = line->text;
+	string end = line->end;     // the line end of the record's last line
+	size_t taken = 1;
+	// the fields, looking for a quote that the record's last line opens and does not close
+	for (size_t pos = 0;;) {
+		size_t start = record.find_first_not_of(' ', pos);
+		if (start == string::npos)
+			break;
+		if (record[start] == '"') {
+			size_t close = closing_quote(record, start);
+			if (close == string::npos && record.find('"', start + 1) == string::npos && !end.empty()) {
+				string joined = record + end;
+				for (size_t k = taken; k < taken + MAX_SPAN_LINES && joined.size() <= MAX_SPAN_BYTES; ++k) {
+					Line *later;
+					if (!peek(k, later))
+						break;
+					size_t quote = later->text.find('"');
+					if (quote == string::npos) {
+						if (later->end.empty())
+							break;
+						joined += later->text + later->end;
+						continue;
+					}
+					size_t after = later->text.find_first_not_of(' ', quote + 1);
+					if (after != string::npos && later->text[after] != '\t')
+						break;
+					close = joined.size() + quote;
+					joined += later->text;
+					record.swap(joined);
+					end = later->end;
+					taken = k + 1;
+					break;
+				}
+			}
+			if (close != string::npos) {
+				size_t tab = record.find('\t', close + 1);
+				if (tab == string::npos)
+					break;
+				pos = tab + 1;
+				continue;
+			}
+		}
+		size_t tab = record.find('\t', start);
+		if (tab == string::npos)
+			break;
+		pos = tab + 1;
+	}
+	for (size_t i = 0; i < taken; ++i)
+		m_lines.pop_front();
+	m_taken += taken;
+	return true;
 }
 
 // The fields of a line as R's data.table::fread reads them: separated by tabs, each without the
@@ -73,15 +235,7 @@ void split_fields(const string &line, vector<string> &fields, bool *unclosed)
 		while (start < line.size() && line[start] == ' ')
 			++start;
 		if (start < line.size() && line[start] == '"') {
-			size_t quote = start;
-			for (;;) {
-				quote = line.find('"', quote + 1);
-				if (quote == string::npos)
-					break;
-				size_t after = line.find_first_not_of(' ', quote + 1);
-				if (after == string::npos || line[after] == '\t')
-					break;
-			}
+			size_t quote = closing_quote(line, start);
 			if (quote != string::npos) {
 				add(line, start + 1, quote - start - 1);
 				size_t next = line.find('\t', quote + 1);
@@ -137,27 +291,18 @@ void GenomeChromKey::read_aliases_file(AliasesFile &file) const
 	if (!fp)
 		return;
 
-	char *buf = NULL;
-	size_t cap = 0;
-	uint64_t lineno = 0;
+	Records records(fp);
+	uint64_t lineno = 0;        // the number of the first line of the record in `line`
 	string line;
 	bool pushed_back = false;
 
-	// the next line without its line end; false at the end of the file
+	// the next record (Records); false at the end of the file
 	auto next_line = [&]() {
 		if (pushed_back) {
 			pushed_back = false;
 			return true;
 		}
-		ssize_t len = getline(&buf, &cap, fp);
-		if (len < 0)
-			return false;
-		++lineno;
-		line.assign(buf, len);
-		if (lineno == 1 && !line.compare(0, 3, "\xEF\xBB\xBF"))
-			line.erase(0, 3);
-		chomp(line);
-		return true;
+		return records.next(line, lineno);
 	};
 
 	vector<string> header;
@@ -179,7 +324,6 @@ void GenomeChromKey::read_aliases_file(AliasesFile &file) const
 	}
 
 	if (header.empty()) {
-		free(buf);
 		fclose(fp);
 		file.warning = file.path + " is empty: it adds no chromosome aliases";
 		return;
@@ -197,7 +341,6 @@ void GenomeChromKey::read_aliases_file(AliasesFile &file) const
 	}
 
 	if (canonical_col < 0 || alias_cols.empty()) {
-		free(buf);
 		fclose(fp);
 		return;
 	}
@@ -253,6 +396,5 @@ void GenomeChromKey::read_aliases_file(AliasesFile &file) const
 	if (file.warning.empty() && unclosed)
 		file.warning = file.path + ": a field opens a double quote that does not close, so the field is read with the quote";
 
-	free(buf);
 	fclose(fp);
 }

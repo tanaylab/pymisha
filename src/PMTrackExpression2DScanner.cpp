@@ -81,7 +81,7 @@ const double *PMTrackExpr2DScanner::values() const
     return m_vars.var(0).values;
 }
 
-void PMTrackExpr2DScanner::run(
+void PMTrackExpr2DScanner::begin(
     const PMTrackExpression2DIteratorPolicy &policy,
     const std::vector<VarSpec> &vars,
     const std::vector<GInterval2D> &scope,
@@ -91,17 +91,39 @@ void PMTrackExpr2DScanner::run(
     m_vars.clear();
     m_emitted_intervals.clear();
     m_emitted_scope_idx.clear();
+    m_vals.clear();
+    m_single.clear();
     m_emitted = 0;
     m_num_intervals = 0;
+    m_vars_size = 0;
+    m_use_band = band != nullptr;
+    if (band)
+        m_band = *band;
 
     // Register all vars with their per-var shifts (throws on invalid track / func).
     for (const auto &vs : vars) {
         m_vars.add_var(vs.name, vs.func,
                        vs.sshift1, vs.eshift1,
-                       vs.sshift2, vs.eshift2);
+                       vs.sshift2, vs.eshift2, vs.param);
     }
 
-    // Build the polymorphic iterator from the policy and walk it.
+    // Build the polymorphic iterator from the policy.
+    m_itr = policy.make_iterator(scope, band);
+    m_itr->begin();
+
+    // the values of the iterated objects come with the iterator
+    m_value_track = m_itr->value_track();
+    if (m_value_track && !m_vars.uses_values(*m_value_track))
+        m_value_track = nullptr;
+}
+
+size_t PMTrackExpr2DScanner::next_rows(size_t max_rows, bool python_arrays)
+{
+    m_emitted_intervals.clear();
+    m_emitted_scope_idx.clear();
+    m_vals.clear();
+    m_single.clear();
+
     // Walk pattern: read last_interval() then call next().
     // This is correct for both Intervals2D (begin() does not prime) and
     // FixedRect (constructor calls begin()->next() so first cell is
@@ -109,25 +131,34 @@ void PMTrackExpr2DScanner::run(
     // what allows us to read before advancing).
     // run_single_var uses a different advance-first loop; both patterns
     // are correct for their respective iterator contracts.
-    auto itr = policy.make_iterator(scope, band);
-    itr->begin();
-    while (!itr->isend()) {
-        // NOTE: the full emitted set is materialized up-front. For FixedRect at HiC
-        // scale (~10^8 cells) this is several GB (sizeof(GInterval2D) ~= 32 bytes).
-        // A streaming variant will be needed in a later release; for release-1
-        // workloads (test DB) this is acceptable.
-        m_emitted_intervals.push_back(itr->last_interval());
-        m_emitted_scope_idx.push_back(static_cast<int64_t>(itr->original_interval_idx()) - 1);
-        itr->next();
+    // under a memory limit of the job, the rows of a whole result are to fit in it
+    const bool check_memory = max_rows == SIZE_MAX && g_pymisha && g_pymisha->memory_budget();
+    while (!m_itr->isend() && m_emitted_intervals.size() < max_rows) {
+        if (m_value_track) {
+            float val;
+            m_single.push_back(m_itr->last_value(val));
+            m_vals.push_back(val);
+        }
+        m_emitted_intervals.push_back(m_itr->last_interval());
+        m_emitted_scope_idx.push_back(static_cast<int64_t>(m_itr->original_interval_idx()) - 1);
+        if (check_memory) {
+            g_pymisha->verify_memory(m_emitted_intervals.size());
+            if (PyMisha::is_kid())
+                PyMisha::update_res_data_size(m_emitted_intervals.size());
+        }
+        m_itr->next();
     }
 
     m_emitted = m_emitted_intervals.size();
     m_num_intervals = m_emitted;
 
-    if (m_emitted == 0) return;
+    if (m_emitted == 0) return 0;
 
-    PMPY ldict;
-    m_vars.define_py_vars(static_cast<unsigned>(m_emitted), ldict, !PyMisha::is_kid());
+    if (python_arrays || m_emitted > m_vars_size) {
+        PMPY ldict;
+        m_vars_size = std::max(m_emitted, max_rows == SIZE_MAX ? (size_t)0 : max_rows);
+        m_vars.define_py_vars(static_cast<unsigned>(m_vars_size), ldict, python_arrays);
+    }
 
     int config_buf = g_pymisha ? g_pymisha->eval_buf_size() : 1000;
     if (config_buf <= 0) config_buf = 1000;
@@ -137,8 +168,24 @@ void PMTrackExpr2DScanner::run(
     for (unsigned cursor = 0; cursor < m_emitted; cursor += batch) {
         unsigned count = std::min(batch,
                                   static_cast<unsigned>(m_emitted - cursor));
-        m_vars.set_vars_batch(m_emitted_intervals, cursor, count, band);
+        m_vars.set_vars_batch(m_emitted_intervals, cursor, count, m_use_band ? &m_band : nullptr,
+                              m_value_track, m_value_track ? &m_vals[cursor] : nullptr,
+                              m_value_track ? &m_single[cursor] : nullptr);
     }
+    return m_emitted;
+}
+
+void PMTrackExpr2DScanner::run(
+    const PMTrackExpression2DIteratorPolicy &policy,
+    const std::vector<VarSpec> &vars,
+    const std::vector<GInterval2D> &scope,
+    const quadtree::DiagonalBand *band)
+{
+    // NOTE: the full emitted set is materialized. For FixedRect at HiC
+    // scale (~10^8 cells) this is several GB (sizeof(GInterval2D) ~= 40 bytes);
+    // begin() and next_rows() give the rows a part at a time.
+    begin(policy, vars, scope, band);
+    next_rows(SIZE_MAX, !PyMisha::is_kid());
 }
 
 const double *PMTrackExpr2DScanner::values_for_var(unsigned i) const

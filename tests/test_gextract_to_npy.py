@@ -1,6 +1,8 @@
 """Tests for gextract_to_npy: per-chromosome .npy arrays against plain gextract."""
 
 import json
+import os
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -14,6 +16,11 @@ EXPRS = ["dense_track", "sparse_track", "dense_track * 2"]
 @pytest.fixture(autouse=True)
 def _no_progress(monkeypatch):
     monkeypatch.setitem(pm.CONFIG, "progress", False)
+
+
+def _names(out):
+    """The files of an export; over NFS its lock file, removed while it is open, is a .nfs* for a moment"""
+    return sorted(p.name for p in out.iterdir() if not p.name.startswith(".nfs"))
 
 
 def reference(exprs, chrom, size, binsize):
@@ -43,7 +50,7 @@ def test_values_match_gextract(tmp_path, binsize, max_memory_gb):
         ref = reference(EXPRS, chrom, size, binsize)
         assert np.isnan(ref).any() and not np.isnan(ref).all()
         np.testing.assert_array_equal(a, ref)
-    assert sorted(p.name for p in out.iterdir()) == sorted([f"{c}.npy" for c in sizes] + ["metadata.json"])
+    assert _names(out) == sorted([f"{c}.npy" for c in sizes] + ["metadata.json"])
 
 
 def test_manifest(tmp_path):
@@ -208,10 +215,31 @@ def test_interrupted_run_leaves_no_manifest(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         pm.gextract_to_npy("dense_track", 100, out, overwrite=True)
     # the old manifest is gone, and no half-written file has a chromosome's name
-    assert sorted(p.name for p in out.iterdir()) == ["chr1.npy", "chr2.npy", "chrX.npy"]
+    assert _names(out) == ["chr1.npy", "chr2.npy", "chrX.npy"]
     monkeypatch.undo()
     with pytest.raises(FileExistsError):
         pm.gextract_to_npy("dense_track", 100, out)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="needs /proc")
+def test_interrupted_run_unmaps_its_file_before_deleting_it(tmp_path, monkeypatch):
+    """Over NFS a deleted file that is still mapped stays as .nfs*, and the directory cannot be removed."""
+    mapped = []
+
+    class Staging(tempfile.TemporaryDirectory):
+        def cleanup(self):
+            with open("/proc/self/maps") as f:
+                mapped.append([line for line in f if self.name in line])
+            super().cleanup()
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pm.extract.tempfile, "TemporaryDirectory", Staging)
+    monkeypatch.setattr(pm.extract, "gextract", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        pm.gextract_to_npy("dense_track", 100, tmp_path / "out")
+    assert mapped == [[]]
 
 
 def test_bad_arguments(tmp_path):

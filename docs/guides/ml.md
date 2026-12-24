@@ -73,11 +73,11 @@ Each sampler returns a DataFrame of intervals (`chrom`, `start`, `end`), so its 
 |---|---|
 | `gsample_tiles(width, stride=None, chroms=None, exclude=None, max_n_frac=None)` | Every chromosome tiled from 0 in steps of `stride` (default `width`); whole windows only. |
 | `gsample_random(n, width, chroms=None, exclude=None, seed=60427)` | `n` windows drawn uniformly with `gintervals_random`. |
-| `gsample_matched(intervals, n_per=1, match="gc", bins=20, chroms=None, exclude=None, seed=60427)` | `n_per` background windows per input window, of the same width, not overlapping the input, with the same distribution of G+C fraction. |
+| `gsample_matched(intervals, n_per=1, match="gc", bins=20, chroms=None, exclude=None, seed=60427, max_n_frac=0.1)` | `n_per` background windows per input window, of the same width, not overlapping the input, with the same distribution of G+C fraction. |
 
 `exclude` takes intervals or the name of an intervals set (assembly gaps, a blacklist): a window that overlaps it is not returned. `max_n_frac` drops tiles in which more than that fraction of the bases is N; the sequence of every tile is read for it.
 
-`gsample_matched` cuts the G+C fraction of the input into `bins` quantile bins, draws uniform candidates ten times the number still needed, and lets every bin take candidates until it holds `n_per` times its number of input windows. The two distributions then agree bin by bin.
+`gsample_matched` cuts the G+C fraction of the input into `bins` quantile bins, draws uniform candidates ten times the number still needed, and lets every bin take candidates until it holds `n_per` times its number of input windows. The two distributions then agree bin by bin. The draws are with replacement, so two background windows may overlap. A candidate in which more than `max_n_frac` of the bases is N is never taken (`max_n_frac=None`: no limit).
 
 Cost on hg38 (sequence in the page cache; a first read from a file server is several times slower):
 
@@ -142,6 +142,46 @@ x, y, meta = ds[0]            # y[32] (B, 2, 6144) float32, y[1] (B, 1, 196608) 
 
 A flipped window (or a row of strand -1) has its sequence reverse complemented, the bins of every track reversed and `cage_plus` and `cage_minus` swapped. The 32 bp bins stay on the bin grid whatever the shift; the 1 bp labels move with the sequence.
 
+### Given samples, one call
+
+A training loop with its own sampler places the windows itself and still reads them as the dataset does:
+
+```python
+table = ds.windows([17, 4, 92])     # the windows of these samples of this epoch
+x, y, meta = ds.read(table)         # the same as ds.read([17, 4, 92])
+```
+
+`ds.windows(indices)` gives the windows the dataset reads for those samples, with the crop, the `shift` and the `flip` drawn for each; `strand` is the orientation that is read. A sample index numbers the windows of an epoch, from 0 to `ds.n_windows - 1`, before shuffling and over all the ranks, so every rank and every worker draws the same window for it. `ds.read` takes those indexes, or a table of windows, and returns a batch of any size as `ds[i]` gives it: `(x, y, meta)`, and the contact maps as a fourth item in a dataset with `contacts=`. Both take `epoch=` to give or read the samples of another epoch than the current one, without `set_epoch`. `ds[i]` returns the same `x`, `y` and contact maps as `ds.read` of the sample indexes of batch `i`; its `meta` is that of `read` without the `shift` and `flip` columns.
+
+A table of windows read by another dataset of the same geometry (other tracks, other targets, another genome's sequence) reads those very windows: the crop, shift and flip are the table's and nothing is drawn again.
+
+```python
+table = atac.windows(range(64))
+x, cage, _ = cage_tracks.read(table)      # the same windows, another set of tracks
+```
+
+### Another genome's sequence
+
+`seq=` reads the bases from a second genome and leaves everything else in the open database:
+
+```python
+ds = ml.WindowDataset(windows, tracks=tracks, width=524288, signal_width=196608, binsize=32,
+                      seq="/path/to/designed.fa")
+```
+
+`seq` is a FASTA with its `.fai` index (`samtools faidx`), as `gsetroot` takes one, or the root of another database. The intervals, the windows, the crops, shifts and flips, the tracks and the targets stay the open database's; only `x` comes from the other genome, which must give every chromosome that is read the same name and the same size, else the dataset is refused. Two datasets that differ only in `seq` therefore read the same windows of two genomes, and the table of one read by the other gives the pair:
+
+```python
+mm10 = ml.WindowDataset(windows, tracks=tracks, width=2048, binsize=32, reverse_complement=True)
+designed = ml.WindowDataset(windows, tracks=tracks, width=2048, binsize=32, reverse_complement=True,
+                            seq="/path/to/designed.fa")
+table = mm10.windows(indices)
+x_mm10, y, meta = mm10.read(table)
+x_designed, _, _ = designed.read(table)     # the same windows, the same targets, other bases
+```
+
+`gextract_windows(..., seq=)` and `gseq_onehot(..., seq=)` read one call that way, and `ds.spec` records the path, so `from_spec` rebuilds the dataset over the same genome.
+
 ## PyTorch
 
 ```python
@@ -182,7 +222,7 @@ ds = ml.WindowDataset(windows, tracks=tracks, width=2048, binsize=32, shuffle=Tr
 loader = ml.torch_loader(ds, num_workers=4)
 ```
 
-Every rank draws the same order of the epoch from `(seed, epoch)` and reads every `world_size`-th window of it, from its own `rank`. The shares are disjoint and together they are the whole epoch, so a window is read once per epoch over all the ranks, and it keeps the crop, shift and flip it would have in a dataset of one rank. The ranks' numbers of batches differ by at most one; where they must agree, as in a step that synchronizes gradients, use `drop_last=True`. Call `ds.set_epoch(e)` in every rank before each pass.
+Every rank draws the same order of the epoch from `(seed, epoch)` and reads every `world_size`-th window of it, from its own `rank`. The shares are disjoint and together they are the whole epoch, so a window is read once per epoch over all the ranks, and it keeps the crop, shift and flip it would have in a dataset of one rank. The ranks' numbers of batches differ by at most one. Where they must agree, as in a step that synchronizes gradients, use `drop_last=True`: as with torch's `DistributedSampler(drop_last=True)`, the last `n % world_size` windows of the epoch's order are then left out, every rank reads `n // world_size` windows, in whole batches only, and all ranks have the same number of batches. Call `ds.set_epoch(e)` in every rank before each pass.
 
 ## Throughput
 
@@ -234,6 +274,30 @@ The directory needs a `metadata.json` with `format` `"npy-dir-v1"`, `track_names
 
 `ds.spec` records the absolute path of the directory (or of each), and `from_spec` reads the same files; pass `targets=` to `from_spec` to read a copy elsewhere. The files are mapped, not loaded, so a cache of any size costs no memory of its own, and forked `torch_loader` workers share the mapping.
 
+## Contact maps as targets
+
+A model that predicts the contact map of its input window (Hi-C or Micro-C, as the pair head of AlphaGenome, or Akita and Orca) takes its targets from a 2D track. `pm.gextract_2d_to_npy(expr, binsize, band, path)` writes, for each chromosome, the cells of a square grid of `binsize` bp within `band` bins of the diagonal, an `(n_bins, band)` array per chromosome plus a `metadata.json`:
+
+```python
+for r in range(1, 5):
+    pm.gvtrack_create(f"es{r}", f"hic.ES.gc_es{r}", func="area")    # the contacts in a cell
+pm.gextract_2d_to_npy("es1 + es2 + es3 + es4", 2048, 512, "run/contacts")
+```
+
+Row `i`, column `d` of `<chrom>.npy` is the cell of bins `i` and `i + d` (the first coordinate in bin `i`, the second `d` bins after it: column 0 is the diagonal, the upper triangle), with the value `pm.gextract(expr, pm.gintervals_2d(chrom, 0, size, chrom, 0, size), iterator=(binsize, binsize), band=(1 - band * binsize, binsize))` gives the cell, NaN included; the cells past the end of the chromosome are NaN. For 2D tracks and 2D virtual tracks without shifts any band that holds the cell gives that value: on chr1, chr2, chr4 and chr19 of mm10 the export of the expression above equals, cell by cell, R misha's `gextract` of it in 25 Mb blocks along the diagonal with `band = c(-1.1e6, 1.1e6)`. The values are stored raw: an observed over expected ratio, or any other normalization by distance, is left to the training code.
+
+Each chromosome is extracted in blocks of rows along the diagonal, with `max_memory_gb` (default 2) the memory of all the processes together, and with `CONFIG['multitasking']` on the blocks are shared out between up to `CONFIG['max_processes']` processes. With up to 16 processes the track files of each chromosome are read ahead of it (`PYMISHA_DISABLE_READAHEAD=1` turns this off). On mm10, with the four Hi-C tracks above at 2048 bp and a band of 512, files the file server had not served lately took about 0.8 s per Mb of chromosome in 4 processes (3.1 s without reading ahead) and 0.5 s in 32, about 36 and 25 min for the genome; from the page cache, 0.08 s in 4 processes. Memory stays within `max_memory_gb`.
+
+`contacts=` reads the maps of the windows of a `WindowDataset` from such a directory, and each batch then has a fourth item:
+
+```python
+ds = ml.WindowDataset(regions, tracks=["atac_sum"], width=1048576, signal_width=524288, binsize=32,
+                      contacts="run/contacts", samples_per_region=1, reverse_complement=True, shift_max=3)
+x, y, meta, maps = ds[0]          # maps: (batch_size, 512, 512) float32
+```
+
+The map of a window covers its sequence window, `n = width // bin_size` bins of the export (its bin size must divide `width`); entry `[a, b]` is the export's cell of bins `a` and `b` of the window, so the map is symmetric. The windows start on the export's bins: the centre of a window is moved left until the sequence window starts on a bin of the contacts and the signal window on the bin grid of the tracks (an error when no position does both: `width // 2 - signal_width // 2` must be a multiple of the greatest common divisor of the two bin sizes), and crops are drawn only at such positions. The map follows the sequence: through a crop, through a flip (both axes reversed) and through a shift, by the shift rounded to whole bins, half a bin rounding towards no move, so a shift of a few bp leaves the map in place. NaN are the cells farther from the diagonal than the export's band and the rows and columns of the bins that are partly or wholly outside the chromosome (with `pad=True`). The arrays are memory-mapped and shared by forked `torch_loader` workers; `ds.spec` records the absolute path of the directory and `from_spec` reads it again. `ds.windows` gives windows on these positions, and `ds.read` returns the maps too; a table of windows given to `ds.read` must, before its shifts, start on the export's bins. With `seq=`, `x` comes from the other genome and the maps are those of the export.
+
 ## Values on a GPU
 
 With torch installed, `pm.gextract_torch` computes track expressions with torch on a GPU (or the CPU) and returns tensors; `pm.gextract(..., device="cuda")` returns the usual DataFrame. A track is read into the device's memory at its first use and kept there, so later calls over any intervals are a gather:
@@ -261,7 +325,7 @@ missing values by default and accept `na.rm=TRUE` to skip them. These aliases
 use array broadcasting and do not implement R vector recycling.
 
 
-A track is loaded on the device whole (all chromosomes, whatever the scope) and stays there between calls: a 1 bp Dense track of hg38 takes 12 GB in float32. When a new track does not fit, the tracks kept from earlier calls are dropped first; `pm.gpu_clear()` frees them all.
+A track is loaded on the device whole (all chromosomes, whatever the scope) and stays there between calls: a 1 bp Dense track of hg38 takes 12 GB in float32. When a new track does not fit, the tracks kept from earlier calls are dropped first; `pm.gpu_clear()` frees them all. A call checks the files of a kept track as the CPU reader does, by their size, modification time and inode: the track's `track.idx` and `track.dat`, and the file of each chromosome the call reads. A track whose checked file changed is read again, whole. So a file of a chromosome rewritten in place is noticed by the first later call that reads that chromosome, not by calls over other chromosomes.
 
 The other functions that evaluate track expressions take the same `device=` and return what they return on the CPU, with the values computed and reduced on the device: `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gtrack_create` (the track is written as usual), `gextract_matrix` and `gextract_windows` (the signals). The iterator is evaluated a piece of about 16M intervals at a time, so a genome-wide call at a small bin size fits in device memory:
 
@@ -274,7 +338,7 @@ pm.gtrack_create("atac_log", "log2 of atac", "np.log2(1 + atac)", iterator=32, d
 
 What differs from the CPU: gsummary's Sum, Mean and Std dev and gcor's statistics are summed in another order, so they agree within float64 rounding; gquantiles and gcor's "spearman" are exact, where the CPU estimates them from a sample beyond `CONFIG['max_data_size']` values. For that the values are held and sorted on the device: measured with torch on the CPU, the peak is about 32 bytes per value for gquantiles (about 750 million values on a 24 GB card, less the tracks held there) and about 40 bytes per pair for gcor. Otherwise `CONFIG['max_data_size']` limits results as on the CPU (the rows of gextract, gscreen and glookup, the bins of gdist, the pairs of gcor's "spearman.exact"). `band` raises; `vars` may hold only numbers (numpy scalars and 0-d arrays keep their numpy type), and variables of the caller are not read (gpartition, gcor, glookup and gtrack_create, which have no `vars`, cannot use them on the device). Expressions can use `START` and `END`, not `CHROM`. An expression whose result numpy computes in uint64, long double or complex raises `NotImplementedError`, as does anything whose value on the CPU depends on how the iterator intervals are split into chunks: the builtin `min` or `max` of a track value, a numpy function outside the element-wise ones or a ufunc method (`np.sum`, `np.add.reduce`) given a track value (also inside a list, tuple or dict), an index into a track value (but `x[...]`, `x[:]`), a track value as an index, `in` a track value, and the truth value of a track value of one row (in `if`, `and`, `or`, `not` or a chained comparison; more rows raise numpy's error). With `vars`, an expression whose result is a 0-d array raises `NotImplementedError` (on the CPU `gsummary`, `gdist` and `gscreen` count it as one value). `gsegment` has no `device=`.
 
-With `dtype="float32"` the values are gextract's, except within float rounding for pwm, pwm.max, potts, the two-strand potts.max and potts.count; lse of a Dense track is exact, but lse of a Sparse or Array track differs more the more values a window holds (about 3e-6 relative at 3,000 values, 3e-5 at 12,800), since gextract adds them one at a time in single precision, as R misha does, and the device in double; stddev under a filter is computed in double, where gextract merges the float mean and stddev of each unmasked part, so the two differ more the larger the mean is against the spread (1e-3 relative for values near 10000 that spread over 0.1); quantile is exact where gextract samples windows of more than 10000 values, and sample and sample.pos use torch's generator. Rows where two source intervals of a distance function are equally near with different answers, and rows of nearest under a filter on a Sparse or Array track without an unmasked value, are computed by gextract's code on the CPU. On CUDA, numpy functions in expressions and divisions can differ from the CPU in the last bit of a double, min and max over a window holding both 0 and -0 can return either zero, the negation of NaN can lose the sign bit (seen only by `np.signbit` and `np.copysign`), avg and sum over many values can differ from the CPU in the last bit (the additions are in another order), and under a filter also between runs (that order is not fixed); on either device the numpy functions that are not exactly rounded (`np.exp`, `np.log`, `np.sin`, `np.tanh`, `np.power`, `**` and the like) can differ from numpy's in the last bits of a double, and on torch's CPU device so can `np.sqrt` and `** 0.5` (torch does not round them exactly there). float16 storage keeps about 3 digits, and values below about 3e-8 become 0 (below 6e-5 it keeps only multiples of 6e-8). On an L40S, 16,384 windows of 2 kb in 32 bp bins (1M bins) were 48-93x faster than gextract in one process for Dense vtracks, 8-20x for Sparse ones, 51-62x for pwm, and 4-31x for vtracks with a filter (`dev/benchmarks/results/gpu_ops/hg38_cuda.json`).
+With `dtype="float32"` the values are gextract's, except within float rounding for pwm, pwm.max, potts, the two-strand potts.max and potts.count; lse of a Dense track is exact, but lse of a Sparse or Array track differs more the more values a window holds (about 3e-6 relative at 3,000 values, 3e-5 at 12,800), since gextract adds them one at a time in single precision, as R misha does, and the device in double; stddev under a filter is computed in double, where gextract merges the float mean and stddev of each unmasked part, so the two differ more the larger the mean is against the spread (1e-3 relative for values near 10000 that spread over 0.1); quantile is exact where gextract samples windows of more than `CONFIG['max_data_size']` values, and sample and sample.pos use torch's generator. Rows where two source intervals of a distance function are equally near with different answers, and rows of nearest under a filter on a Sparse or Array track without an unmasked value, are computed by gextract's code on the CPU. On CUDA, numpy functions in expressions and divisions can differ from the CPU in the last bit of a double, min and max over a window holding both 0 and -0 can return either zero, the negation of NaN can lose the sign bit (seen only by `np.signbit` and `np.copysign`), avg and sum over many values can differ from the CPU in the last bit (the additions are in another order), and under a filter also between runs (that order is not fixed); on either device the numpy functions that are not exactly rounded (`np.exp`, `np.log`, `np.sin`, `np.tanh`, `np.power`, `**` and the like) can differ from numpy's in the last bits of a double, and on torch's CPU device so can `np.sqrt` and `** 0.5` (torch does not round them exactly there). float16 storage keeps about 3 digits, and values below about 3e-8 become 0 (below 6e-5 it keeps only multiples of 6e-8). On an L40S, 16,384 windows of 2 kb in 32 bp bins (1M bins) were 48-93x faster than gextract in one process for Dense vtracks, 8-20x for Sparse ones, 51-62x for pwm, and 4-31x for vtracks with a filter (`dev/benchmarks/results/gpu_ops/hg38_cuda.json`).
 
 `pm.GpuWindows` keeps the genome and binned targets on the device and gathers training batches there, with reverse complement and shift jitter:
 
@@ -351,7 +415,7 @@ pm.gvtrack_create("ctcf_fine", model, head="CTCF_ES", stride=8_192)     # overla
 - `stride=` sets the step between windows for one virtual track: a multiple of `bin_size`, no larger than the output span. It defaults to the model's `stride`, else the whole output span. When windows overlap, a bin takes the window whose centre is nearest.
 - On a bin-size iterator (or none: a model alone iterates its `bin_size`) the output spans start at `offset` (`offset=` of the virtual track, else the model's `offset`, else 0: the chromosome start) and step by `stride`, as whole-genome inference places them, so a bin has the same value whatever the scope. `offset` is a multiple of `bin_size` smaller than the stride; the bins before it have no value. On an intervals iterator each interval gets one window centred on it, or several stepping by `stride` when it is longer.
 - `func` reduces the output bins as it reduces a track's values (`sum` over a peak, `avg` over the centre bins), on the values as `score` returned them: `avg` of a log head is the mean of the logs.
-- A query that needs more than 20,000,000 output bins of one head is refused, except in `gtrack_create` and `gscreen`, which then run in pieces. A genome-wide `gextract` of a 32 bp model (97 million bins on hg38) is over the limit: write tracks (below) and read those.
+- A query that needs more than 20,000,000 output bins of one head runs in pieces, with the values of one run (`gsummary`'s Sum, Mean and Std dev to float64 rounding); it is refused with `device=`, in `gtrack_smooth`, for a virtual track with a filter, and for iterator intervals that overlap after the shifts. A genome-wide `gextract` of a 32 bp model returns 97 million rows on hg38: write tracks (below) and read those.
 - `device=` and `gextract_torch` take model virtual tracks; `score` still gets numpy codes, and a tensor it returns on the query's device is used there.
 
 ### All the output bins of given windows
@@ -373,7 +437,7 @@ A model with a `cache_key` has its outputs kept in host memory for the session, 
 
 - `cache_key` must change whenever the output for given codes would change: another checkpoint, reverse-complement averaging switched on or off, another precision, weights changed in place. Otherwise old values come back with no error. Models with equal `cache_key`, `seq_len` and `bin_size` share entries; a model without `cache_key` is not cached.
 - `pm.CONFIG["model_cache_size"]` is about the memory the cache may take, in bytes: the arrays held plus an estimate of 450 bytes per window and head. 1 GB by default. The least recently used entries go first; a lower value takes effect at the next query of a model, and 0 switches the cache off and empties it. `pm.gvtrack_cache_clear()` empties it.
-- With a `cache_key` the outputs are copied to host memory, also from a GPU. Queries run in pieces (`gtrack_create` and `gscreen` over the limit above) and `gtrack_create_from_model` neither read nor fill the cache.
+- With a `cache_key` the outputs are copied to host memory, also from a GPU. Queries run in pieces (over the limit above) and `gtrack_create_from_model` neither read nor fill the cache.
 
 ```python
 pm.CONFIG["model_cache_size"] = 8e9         # bytes
@@ -382,14 +446,32 @@ pm.gvtrack_cache_clear()
 
 ### Prediction tracks over the genome
 
-[`gtrack_create_from_model`](../api/tracks.md) writes one Dense track per head, at the model's `bin_size`, running the model once over the genome for all the heads, a chromosome at a time. The values are those `gextract` gives for a model virtual track of the head with `iterator=model.bin_size`; `gtrack_create` over such a virtual track writes one head per call and runs the model again for each.
+[`gtrack_create_from_model`](../api/tracks.md) writes one Dense track per head, at the model's `bin_size` or at `binsize=`, running the model once over the genome for all the heads, a chromosome at a time. The values are those `gextract` gives for a model virtual track of the head with `iterator=model.bin_size`; `gtrack_create` over such a virtual track writes one head per call and runs the model again for each.
 
 ```python
 pm.gtrack_create_from_model(Scorer(net, "cuda"), prefix="pred.rf524k.", description="ES predictions")
 # ['pred.rf524k.CTCF_ES', 'pred.rf524k.ATAC_ES']
 ```
 
-The track of a head is named `prefix + head + suffix`. `heads=` writes some of the heads, `stride=` and `offset=` override the model's stride and offset, and `description`, `overwrite` and `attrs` are those of `gtrack_writer`. Bins the model does not predict (a last bin cut by the chromosome end, the bins before `offset`) are NaN, and so are infinite values.
+The track of a head is named `prefix + head + suffix`. `heads=` writes some of the heads, or, as a dict, gives each its track's name (`heads={"CTCF_ES": "pred.ctcf"}`), `stride=` and `offset=` override the model's stride and offset, and `description`, `overwrite` and `attrs` are those of `gtrack_writer`. Bins the model does not predict (a last bin cut by the chromosome end, the bins before `offset`) are NaN, and so are infinite values.
+
+`binsize=` gives the tracks another bin size, any positive integer (it need not be a multiple of the model's). A track bin then holds the mean of the model's bins it overlaps, weighted by the overlap, as `gtrack_writer`'s `write` computes it from the model's bins: the mean is over the model bins with a finite value, so a track bin across `offset` or across the end of the last whole model bin of a chromosome holds the mean of the part the model predicts, and a track bin is NaN only where the model predicts none of it.
+
+```python
+pm.gtrack_create_from_model(Scorer(net, "cuda"), prefix="pred20.rf524k.", binsize=20)   # 20 bp tracks of a 32 bp model
+```
+
+`intervals=` (1D intervals, or the name of an intervals set) scores only part of the genome: the windows whose output spans the track bins that overlap the intervals. Those bins hold the values they have in a run over the whole genome, and every other bin is NaN.
+
+```python
+pm.gtrack_create_from_model(Scorer(net, "cuda"), heads={"CTCF_ES": "pred.ctcf_peaks"}, intervals="peaks.ctcf")
+```
+
+With ranks, each must be given the same intervals (a checksum of them is recorded with the run), and the chromosomes are split by the number of windows to score.
+
+`seq=` scores the sequence of a second genome, a FASTA with its `.fai` index or another database root, over the open database's chromosomes: the windows, the bins and the tracks written are the open database's, and the other genome must give every chromosome the same name and the same size. With ranks it is one of the arguments they must agree on, by the path it is given as.
+
+Around the model, pymisha reads each window's sequence as base codes, places the output on the bins and writes the files. With a model that returns at once, one process scoring an eighth of hg38 (2,064 windows of 524,288 bp, the sequence in the page cache) spent 1.2 ms per window on this, 0.19 ms of it reading the codes.
 
 On several GPUs, give a list of models, the same model loaded once on each device:
 
@@ -401,7 +483,7 @@ pm.gtrack_create_from_model(models, prefix="pred.rf524k.")
 - The models take chromosomes off one queue, largest first, each model on a thread of its own, and another thread writes the tracks while the next chromosomes are scored. Every chromosome is planned and batched on its own, so a model is given the same windows in the same batches however many models run.
 - The models must be distinct objects and agree on `seq_len`, `bin_size`, `batch_size`, `stride`, `offset`, the number of output bins and `track_names`.
 - The threads run under the calling thread's torch grad and inference modes. Other thread-local torch state, such as `torch.autocast` or the current CUDA device, is not carried over: a model that needs it sets it in its `score`. A single model runs in the calling thread.
-- Memory grows with the largest chromosome. While a chromosome is scored, its windows are planned at once (more of them at a smaller stride) and the model's output for all of them is held as the model returns it, in device memory when `score` returns tensors on a GPU. It then becomes one float32 array in host memory of the chromosome's bins for the heads written: 4 bytes per bin and head, 31 MB per head for chr1 of hg38 at 32 bp. Each model can have up to two such arrays waiting to be written, and the writer holds one more.
+- Memory grows with the largest chromosome. While a chromosome is scored, its windows are planned at once (more of them at a smaller stride) and the model's output for all of them is held as the model returns it, in device memory when `score` returns tensors on a GPU. It then becomes one float32 array in host memory of the chromosome's bins for the heads written: 4 bytes per bin and head, 31 MB per head for chr1 of hg38 at 32 bp. Each model can have up to two such arrays waiting to be written, and the writer holds one more. With `binsize=` the writing thread also averages each chromosome onto the track's bins, one track at a time, which takes about 80 bytes per model bin and per track bin of the chromosome (1.6 GB for chr1 of hg38 from 32 bp to 20 bp, 20 GB to 1 bp).
 - If any model fails, the others stop after the chromosome they are on, the error is raised and no track is created; a track that `overwrite=True` would replace stays as it was. An interrupt (Ctrl-C) is raised once the current write ends, and no track is created unless the tracks were already being published. With several models, each finishes the chromosome it is on in the background, and a new call with any of them is refused until it has.
 
 On several nodes, start the processes with a launcher (`torchrun`, a Slurm array) and give each its `rank`, the same `world_size` and the same `staging` directory on a shared filesystem. Each process (which may hold a list of models) scores its share of the chromosomes into the directory and creates no track; once all have returned, one call publishes the tracks:
@@ -412,7 +494,18 @@ pm.gtrack_create_from_model(model, prefix="pred_", rank=rank, world_size=world_s
 pm.gtrack_create_from_model_finish("/shared/pred_run")       # once, after all of them
 ```
 
-A process that fails or is killed is run again alone. The finish call refuses to publish until every process has finished with the same arguments (`offset` among them), and creates all the tracks or none.
+A process that fails or is killed is run again alone. The finish call refuses to publish until every process has finished with the same arguments (`offset`, `binsize` and `intervals` among them), and creates all the tracks or none.
+
+`gtrack_writer` runs in processes the same way, for predictions that your own code makes: open it in each process with `rank`, `world_size` and `staging`, write the chromosomes that process chose, and publish with `gtrack_writer_finish` once all have ended their block. Which process writes which chromosome is up to the caller. A chromosome is written whole by one process: the finish call refuses two processes that wrote the same one, and a chromosome no process wrote is NaN. With `staging`, `attrs` is read when the process opens the writer.
+
+```python
+with pm.gtrack_writer(names, binsize=32, rank=rank, world_size=world_size,
+                      staging="/shared/pred_run") as w:          # in each process
+    for chrom in chroms[rank::world_size]:                      # any split the caller chooses
+        starts, preds = predict(chrom)
+        w.write(chrom, starts, starts + 32, preds)
+pm.gtrack_writer_finish("/shared/pred_run")                    # once, after all of them
+```
 
 ## Edited sequences for model interpretation
 
@@ -443,7 +536,7 @@ x = pm.gseq_extract_edited(window.iloc[[0, 0, 0]], ed, onehot=True, device="cuda
 The same functions (all but `gseq_edit_ism`) take intervals in place of `row, start, end`: one edit per interval, so `gseq_edit_shuffle(spans, k=2)`, `gseq_edit_implant(spans, seqs)` (each sequence as long as its interval), `gseq_edit_insert(spans, seqs)` (before each start) and `gseq_edit_transplant(spans, source)`. The result names the chromosome of each edit in a `chrom` column instead of a row, and keeps the other columns of the intervals (a `strand` column is kept and not read: sequences are written on the plus strand). With `row=` the edits name output rows, as `gseq_extract_edited` needs. `gintervals_repeat` makes the repeated windows and records in `window` which window each row copies:
 
 ```python
-lib = pm.gintervals_repeat(peaks, 20)                                  # 20 rows per peak
+lib = pm.gintervals_repeat(peaks_2kb, 20)                              # 20 rows per peak, windows of one length
 spans = lib.assign(start=lib.start + 100, end=lib.start + 120)         # the span to shuffle in each row
 ed = pm.gseq_edit_shuffle(spans, row=lib.index, seed=60427)            # ed["window"]: the peak of each row
 x = pm.gseq_extract_edited(lib, ed, onehot=True, device="cuda")
@@ -453,11 +546,11 @@ x = pm.gseq_extract_edited(lib, ed, onehot=True, device="cuda")
 
 ```python
 ko = pm.gseq_edit_shuffle(sites, k=2, seed=60427)
-pm.gvtrack_create("pred", model, head="atac")
-pm.gvtrack_create("pred_ko", model, head="atac", edits=ko)
-pm.gextract(["atac", "pred", "pred_ko", "pred_ko - pred"], peaks, iterator=peaks)
+pm.gvtrack_create("pred", model, head="ATAC_ES")
+pm.gvtrack_create("pred_ko", model, head="ATAC_ES", edits=ko)
+pm.gextract(["atac_sum", "pred", "pred_ko", "pred_ko - pred"], peaks, iterator=peaks)
 
-pm.gvtrack_create("pred_lib", model, head="atac", edits=ed)           # the library above
+pm.gvtrack_create("pred_lib", model, head="ATAC_ES", edits=ed)           # the library above
 pm.gextract(["pred", "pred_lib", "pred_lib - pred"], lib, iterator=lib)
 ```
 
@@ -523,7 +616,7 @@ x = pm.gsynth_sample(model, intervals=windows, mask_copy=sites, bin_merge=cell,
                      n_samples=3, seed=60427, device="cuda")      # (3 * len(windows), L) codes
 ```
 
-Positions whose track value is outside the model's breaks (or NaN) have no bin and are drawn uniformly, also with such a `bin_merge`, so train with breaks over the whole range. Without `device`, `pm.gsynth_sample(model, intervals=pm.gintervals_diff(windows, sites))` returns one string per gap, of its length, each starting with `k` uniform bases. On the device the draws come from torch's generator: a seed gives the same sequences on one device, but not those of the C++ sampler. The model's expressions are evaluated with torch where `gextract_torch` supports them, otherwise by `gextract` on the CPU (`kmer.frac` vtracks, for example). On the CPU, sampling 600 windows of 1 kb 3 times took 0.07 s with the C++ sampler and 0.15 s with torch.
+Positions whose track value is outside the model's breaks (or NaN) have no bin and are drawn from the model's base composition, also with such a `bin_merge`, so train with breaks over the whole range. Without `device`, `pm.gsynth_sample(model, intervals=pm.gintervals_diff(windows, sites))` returns one string per gap, of its length, each starting with `k` bases drawn from that composition. On the device the draws come from torch's generator: a seed gives the same sequences on one device, but not those of the C++ sampler. The model's expressions are evaluated with torch where `gextract_torch` supports them, otherwise by `gextract` on the CPU (`kmer.frac` vtracks, for example). On the CPU, sampling 600 windows of 1 kb 3 times took 0.07 s with the C++ sampler and 0.15 s with torch.
 
 **An insertion scan**: a spacer of L bp inserted at x, the window clipped at its far left so that everything right of x stays in place:
 

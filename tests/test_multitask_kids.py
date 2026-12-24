@@ -11,6 +11,7 @@ the parent's RUSAGE_CHILDREN once they are reaped.
 import os
 import re
 import resource
+import warnings
 from pathlib import Path
 
 import _pymisha
@@ -78,9 +79,7 @@ def _vtracks(db):
 
 def _run(call, multitask, **cfg):
     """call() with multitasking on (min_scope4process 0, up to 8 kids) or off, and whether it forked.
-    max_data_size is one a small host can map: the default, sized from the RAM, makes gquantiles'
-    kids' blocks of a sparse track (whose bins cannot be estimated) more than half the RAM of a
-    16 GB host, which then runs the call in one process."""
+    max_data_size is one a small host can map the kids' results for."""
     saved = dict(pm.CONFIG)
     cfg = {"max_data_size": 10_000_000, "max_processes": 8, "min_scope4process": 0, **cfg}
     pm.CONFIG.update({"multitasking": multitask, "progress": False, **cfg})
@@ -140,11 +139,10 @@ def test_gextract_dataframe_iterator_and_join(db):
 def test_unsorted_scope(db):
     _vtracks(db)
     scope = _scope_with_gaps().iloc[::-1].reset_index(drop=True)
-    # cut into ranges along the scope as given
+    # the scope is scanned in genome order: cut into ranges, and by chromosome (a sparse iterator)
     single, multi = _both(lambda: pm.gextract(["dense", "v_kmer"], scope, iterator=10))
     pdt.assert_frame_equal(single, multi)
-    # by chromosome: a sparse iterator reads the scope a chromosome at a time, so one process does
-    single, multi = _both(lambda: pm.gextract("sparse", scope), forks=False)
+    single, multi = _both(lambda: pm.gextract("sparse", scope))
     pdt.assert_frame_equal(single, multi)
 
 
@@ -167,7 +165,89 @@ def test_an_expression_a_kid_evaluates(db, expr):
     pdt.assert_frame_equal(single, multi)
 
 
-@pytest.mark.parametrize("expr", ["np.log2(dense + 2)", "dense ** 2", "START + dense", "(dense > 0) + 1", "abs(dense)"])
+# np.where of a boolean condition, np.isnan, np.isinf, np.isfinite, np.nan_to_num, ~ of booleans,
+# np.nan and np.inf, which a kid evaluates in C++ as numpy does (dense / 0 gives NaN and both
+# infinities). np.where of two integers gives numpy's int64, whose zero has no sign.
+FILL_EXPRS = [
+    "np.where(np.isnan(dense), 0, dense)",
+    "np.where(np.isnan(v_filt), 0.0, v_filt)",
+    "numpy.where(~np.isnan(sparse), sparse, -1.5)",
+    "np.nan_to_num(dense / 0)",
+    "np.nan_to_num(v_shift / 0, nan=-1, posinf=7.5, neginf=-np.inf)",
+    "np.where(np.isinf(dense / 0), 1, 2) * 3 - np.where(np.isfinite(dense), 1, 0)",
+    "np.where(dense > 0, 1, 0) * -1",
+    "1 / -np.where(dense > 0, 0, 1)",
+    "np.where(np.isnan(dense), np.where(np.isnan(sparse), np.nan, sparse), dense) + v_kmer",
+    "np.where(dense > 0, v_kmer > 1, sparse != sparse)",
+    "np.where(v_kmer > 1, np.inf, -0.0) * dense",
+    ["np.where(np.isnan(v_df), 0, v_df)", "np.nan_to_num(v_sparse)", "dense"],
+]
+
+
+def _assert_same_bits(single, multi):
+    """The frames are equal, their numbers to the bit (the sign of a zero, a NaN's bits)"""
+    pdt.assert_frame_equal(single, multi)
+    for col in single.columns:
+        if single[col].dtype == np.float64:
+            np.testing.assert_array_equal(single[col].to_numpy().view(np.int64),
+                                          multi[col].to_numpy().view(np.int64), err_msg=col)
+
+
+@pytest.mark.parametrize("expr", FILL_EXPRS)
+def test_a_kid_fills_missing_values_as_numpy(db, expr):
+    _vtracks(db)
+    single, multi = _both(lambda: pm.gextract(expr, pm.gintervals_all(), iterator=10))
+    _assert_same_bits(single, multi)
+
+
+def test_a_kid_writes_the_file_of_one_process(db, tmp_path):
+    _vtracks(db)
+    exprs = ["np.where(np.isnan(dense), 0, dense)", "np.nan_to_num(v_shift / 0, nan=-1)", "~np.isnan(sparse)"]
+    files = []
+    for multitask in (False, True):
+        out = tmp_path / f"fill_{int(multitask)}.parquet"
+        _, forked = _run(lambda out=out: pm.gextract(exprs, pm.gintervals_all(), iterator=10, file=str(out)),
+                         multitask)
+        assert forked == multitask
+        files.append(out.read_bytes())
+    assert files[0] == files[1]
+
+
+def test_the_check_of_expressions_comes_before_the_kids(db, monkeypatch):
+    """An expression a kid could evaluate in C++ is refused all the same when the check of
+    expressions refuses it: every function checks it before it forks."""
+    from pymisha import _safe_eval
+
+    _vtracks(db)
+    scope, expr = pm.gintervals_all(), "np.nan_to_num(v_filt)"
+    calls = [
+        lambda: pm.gextract(expr, scope, iterator=10),
+        lambda: pm.gscreen(f"{expr} > 0", scope, iterator=10),
+        lambda: pm.gsummary(expr, scope, iterator=10),
+        lambda: pm.gquantiles(expr, [0.5], scope, iterator=10),
+        lambda: pm.gdist(expr, [-1, 0, 1], intervals=scope, iterator=10),
+        lambda: pm.gcor(expr, "dense", intervals=scope, iterator=10),
+        lambda: pm.gtrack_create("refused", "", expr, iterator=10),
+    ]
+    assert _run(calls[0], True)[1]      # forks
+    monkeypatch.setattr(_safe_eval, "_DENIED_ATTR_NAMES", _safe_eval._DENIED_ATTR_NAMES | {"nan_to_num"})
+    for memo in ("_COMPILED", "_SCAN_VALID"):
+        monkeypatch.setattr(_safe_eval, memo, {})
+    for call in calls:
+        for multitask in (False, True):
+            with pytest.raises(ValueError, match="^Unsafe expression .*'nan_to_num' is not allowed"):
+                _run(call, multitask)
+    assert not pm.gtrack_exists("refused")
+
+
+@pytest.mark.parametrize("expr", [
+    "np.log2(dense + 2)", "dense ** 2", "START + dense", "(dense > 0) + 1", "abs(dense)",
+    # a condition of numbers, a boolean and a number, integers beyond 2^53 (numpy's int64 are not a
+    # double's there), arguments a kid does not take, isnan of booleans
+    "np.where(dense, 1, 0)", "np.where(dense > 0, dense > 1, 0)", "np.where(dense > 0, 9007199254740993, dense)",
+    "np.where(dense > 0, 3, 5) * 4503599627370496", "np.nan_to_num(dense, copy=True)",
+    "np.nan_to_num(dense, nan=dense)", "np.isnan(dense > 0)", "np.isnan(dense, where=True)",
+])
 def test_an_expression_only_python_evaluates_runs_in_one_process(db, expr):
     # a kid's scan does not call into Python
     _vtracks(db)
@@ -176,16 +256,24 @@ def test_an_expression_only_python_evaluates_runs_in_one_process(db, expr):
 
 
 @pytest.mark.parametrize(("expr", "iterator"), [("dense", 10), ("dense", None), ("v_filt", 10), ("v_kmer", 10),
-                                                 ("sparse", None), ("v_df", 7)])
+                                                 ("sparse", None), ("v_df", 7),
+                                                 ("np.where(np.isnan(dense), 0, dense)", 10),
+                                                 ("np.nan_to_num(v_df / 0, posinf=2)", 7)])
 def test_gsummary(db, expr, iterator):
     _vtracks(db)
     single, multi = _both(lambda: pm.gsummary(expr, pm.gintervals_all(), iterator=iterator))
     # counts, min and max as one process; the sums merged in kid order, as R misha
     np.testing.assert_array_equal(single.iloc[:4].to_numpy(), multi.iloc[:4].to_numpy())
-    np.testing.assert_allclose(single.iloc[4:].to_numpy(), multi.iloc[4:].to_numpy(), rtol=1e-12)
+    np.testing.assert_allclose(single.iloc[4:6].to_numpy(), multi.iloc[4:6].to_numpy(), rtol=1e-12)
+    # one process adds the squared deviations of the standard deviation one at a time, a relative
+    # error of up to N times a double's epsilon (2e-11 for the 289,000 values of the filled dense
+    # track), which the kids' shorter sums do not reach
+    np.testing.assert_allclose(single.iloc[6], multi.iloc[6], rtol=1e-10)
 
 
-@pytest.mark.parametrize(("expr", "iterator"), [("dense", 10), ("v_filt", 10), ("v_kmer", 10), ("sparse", None)])
+@pytest.mark.parametrize(("expr", "iterator"), [("dense", 10), ("v_filt", 10), ("v_kmer", 10), ("sparse", None),
+                                                 ("np.where(np.isnan(v_filt), -1, v_filt)", 10),
+                                                 ("np.nan_to_num(sparse)", None)])
 def test_gquantiles(db, expr, iterator):
     _vtracks(db)
     p = [0, 0.1, 0.5, 0.77, 0.99, 1]
@@ -196,26 +284,74 @@ def test_gquantiles(db, expr, iterator):
     np.testing.assert_array_equal(np.random.get_state()[1], state)
 
 
-def test_gquantiles_sampled(db):
-    # A kid samples max_data_size / kids values: the quantiles are estimates, the same for the same
-    # numpy seed
-    p = [0.1, 0.5, 0.9]
+@pytest.mark.parametrize("multitask", [False, True])
+def test_gquantiles_sampled(db, multitask):
+    # More values than max_data_size: the quantiles are estimates, the same for the same numpy seed,
+    # except those among the 100,000 lowest and highest values, which are exact, as in R
+    p = [0, 0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 0.999, 1]
 
     def call():
         np.random.seed(5)
         with pytest.warns(RuntimeWarning, match="approximate"):
-            return pm.gquantiles("dense", p, pm.gintervals_all(), iterator=10)
+            return pm.gquantiles("dense", p, pm.gintervals_all(), iterator=1)
 
-    exact, _ = _run(lambda: pm.gquantiles("dense", p, pm.gintervals_all(), iterator=10), False)
-    a, forked = _run(call, True, max_data_size=20_000)
-    b, _ = _run(call, True, max_data_size=20_000)
-    assert forked
+    exact, _ = _run(lambda: pm.gquantiles("dense", p, pm.gintervals_all(), iterator=1), False)
+    a, forked = _run(call, multitask, max_data_size=20_000)
+    b, _ = _run(call, multitask, max_data_size=20_000)
+    assert forked == multitask
     pdt.assert_series_equal(a, b)
+    n = np.isfinite(pm.gextract("dense", pm.gintervals_all(), iterator=1)["dense"]).sum()
+    ranks = np.array(p) * (n - 1)
+    edge = (ranks < 99_999) | (ranks > n - 100_000)
+    assert 4 <= edge.sum() < len(p)
+    np.testing.assert_array_equal(a[edge], exact[edge])
+    assert (a[~edge] != exact[~edge]).any()
     np.testing.assert_allclose(a.to_numpy(), exact.to_numpy(), atol=0.1)
+    assert a.is_monotonic_increasing
+
+
+@pytest.mark.parametrize(("expr", "iterator"), [("dense", 1), ("dense", None), ("v_filt", 1)])
+def test_gquantiles_is_exact_up_to_max_data_size(db, expr, iterator):
+    # the kids' values together fit the limit, though a kid has more than its share of it
+    _vtracks(db)
+    p = np.linspace(0, 1, 101)
+    values = pm.gextract(expr, pm.gintervals_all(), iterator=iterator)[expr]
+    n = int(np.isfinite(values).sum())
+    exact, _ = _run(lambda: pm.gquantiles(expr, p, pm.gintervals_all(), iterator=iterator), False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        multi, forked = _run(lambda: pm.gquantiles(expr, p, pm.gintervals_all(), iterator=iterator), True,
+                             max_data_size=n)
+    assert forked
+    pdt.assert_series_equal(multi, exact)
+
+
+def test_gquantiles_of_more_values_than_fit_in_the_ram(db):
+    # CONFIG['max_mem_usage'] at its floor (16 MB, 2M values) for 2.9M values: each kid hands over
+    # its share of it
+    p = [0, 0.5, 1]
+
+    # dense's own values, which are fewer, fit
+    small, _ = _run(lambda: pm.gquantiles("dense", p, pm.gintervals_all(), iterator=1), False)
+    for limit in (10_000_000, None):
+        res, forked = _run(lambda: pm.gquantiles("dense", p, pm.gintervals_all(), iterator=1), True,
+                           max_data_size=limit, max_mem_usage=1)
+        assert forked
+        pdt.assert_series_equal(res, small)
+
+    exact, _ = _run(lambda: pm.gquantiles("np.nan_to_num(dense)", p, pm.gintervals_all(), iterator=1), False)
+    with pytest.warns(RuntimeWarning, match="approximate"):
+        res, forked = _run(lambda: pm.gquantiles("np.nan_to_num(dense)", p, pm.gintervals_all(), iterator=1), True,
+                           max_mem_usage=1)
+    assert forked
+    np.testing.assert_allclose(res, exact, atol=0.05)
 
 
 @pytest.mark.parametrize(("expr", "iterator"), [("dense > -100", 10), ("dense > 0.2", 10), ("v_filt <= 0", 10),
-                                                 ("sparse > 0", None), ("(v_kmer > 1) & (dense < 1)", 10)])
+                                                 ("sparse > 0", None), ("(v_kmer > 1) & (dense < 1)", 10),
+                                                 ("np.where(np.isnan(dense), 0, dense) > 0.2", 10),
+                                                 ("~np.isnan(sparse)", None),
+                                                 ("np.where(dense > 0, v_kmer > 1, np.isnan(v_filt))", 10)])
 def test_gscreen(db, expr, iterator):
     # "dense > -100" holds wherever dense has a value, in runs that cross the cuts between kids,
     # which one process merges
@@ -224,7 +360,7 @@ def test_gscreen(db, expr, iterator):
     pdt.assert_frame_equal(single, multi)
 
 
-@pytest.mark.parametrize("expr", ["dense * 2", "v_kmer + 0"])
+@pytest.mark.parametrize("expr", ["dense * 2", "v_kmer + 0", "np.where(dense > 0, 1, 0)", "np.nan_to_num(dense)"])
 def test_gscreen_of_numbers_is_an_error_in_the_kids_too(db, expr):
     # a kid read a number as true where nonzero, as one process did; R misha's error in both
     _vtracks(db)
@@ -253,6 +389,31 @@ def test_gdist_glookup_gintervals_quantiles_gcor(db):
         else:
             np.testing.assert_array_equal(single, multi)
     single, multi = _both(lambda: pm.gcor("dense", "v_filt", "dense", "sparse", intervals=scope, iterator=10))
+    np.testing.assert_allclose(single, multi, rtol=1e-12)
+
+
+def test_gdist_glookup_gintervals_quantiles_gcor_of_filled_values(db):
+    _vtracks(db)
+    scope = pm.gintervals_all()
+    breaks = [-3, -1, 0, 0.5, 1, 3]
+    filled = "np.where(np.isnan(dense), 0, dense)"
+    calls = [
+        lambda: pm.gdist(filled, breaks, intervals=scope, iterator=10),
+        lambda: pm.gdist(filled, breaks, "np.nan_to_num(v_kmer)", [0, 1, 2, 5], intervals=scope, iterator=10),
+        lambda: pm.glookup(np.arange(5.0), filled, breaks, intervals=scope, iterator=10),
+        lambda: pm.gintervals_quantiles("np.nan_to_num(dense)", [0.2, 0.5], _scope_with_gaps(), iterator=50),
+        lambda: pm.gintervals_summary(filled, _scope_with_gaps(),
+                                      iterator=_random_intervals(np.random.default_rng(60427), 40, 100, 3000, 3500)),
+        lambda: pm.gcor(filled, "np.nan_to_num(v_filt)", intervals=scope, iterator=10, method="spearman.exact"),
+    ]
+    for call in calls:
+        single, multi = _both(call)
+        if isinstance(single, pd.DataFrame):
+            pdt.assert_frame_equal(single, multi)
+        else:
+            np.testing.assert_array_equal(single, multi)
+    single, multi = _both(lambda: pm.gcor(filled, "v_filt", "dense", "np.nan_to_num(sparse)", intervals=scope,
+                                          iterator=10))
     np.testing.assert_allclose(single, multi, rtol=1e-12)
 
 
@@ -316,7 +477,10 @@ def _track_both(make, forks=True):
 
 # As R misha's gtrack.create: the kids take whole chromosomes and write their files
 @pytest.mark.parametrize(("expr", "iterator"), [("dense * 2", 10), ("dense", None), ("sparse", None), ("v_filt", 50),
-                                                 ("v_kmer", 25), ("dense + v_df", 10), ("dense > 0", 10)])
+                                                 ("v_kmer", 25), ("dense + v_df", 10), ("dense > 0", 10),
+                                                 ("np.where(np.isnan(dense), 0, dense)", 10),
+                                                 ("np.nan_to_num(sparse / 0, posinf=1)", None),
+                                                 ("np.where(dense > 0, v_kmer > 1, ~np.isnan(v_filt))", 10)])
 def test_gtrack_create_writes_the_files_of_one_process(db, expr, iterator):
     _vtracks(db)
     single, multi = _create_both(expr, iterator)
@@ -340,6 +504,7 @@ def test_gtrack_create_of_an_expression_only_python_evaluates_runs_in_one_proces
 @pytest.mark.parametrize(("expr", "iterator", "kw"), [
     ("dense", None, {}), ("dense", 10, {"alg": "MEAN", "smooth_nans": True}),
     ("v_filt", 20, {"weight_thr": 0.5}), ("dense * 2 + v_avg", 10, {"alg": "MEAN"}),
+    ("np.where(np.isnan(dense), 0, dense)", 10, {"alg": "MEAN"}), ("np.nan_to_num(v_filt)", 20, {}),
 ])
 def test_gtrack_smooth_writes_the_files_of_one_process(db, expr, iterator, kw):
     _vtracks(db)

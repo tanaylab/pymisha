@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 import pymisha as pm
-from pymisha import _pymisha
+from pymisha import _pymisha, summary
 
 ALL = pm.gintervals_all
 BREAKS = [0, 0.1, 0.2, 0.3, 0.5, 1]
@@ -86,7 +86,9 @@ def test_python_path_no_iterator_interval_in_scope():
 
 # ---------------------------------------------------------------- max_data_size limits results only
 
-def test_python_path_max_data_size_limits_results_not_intermediates():
+def test_python_path_max_data_size_limits_results_not_intermediates(monkeypatch):
+    # fewer of the lowest and highest values, among which a quantile is exact, than the scope has
+    monkeypatch.setattr(summary, "_QUANTILE_EDGE_DATA_SIZE", 100)
     with _config(max_data_size=None):
         s_ref = pm.gsummary("dense_track", ALL(), iterator=50)
         q_ref = pm.gquantiles("dense_track", [0.1, 0.5, 0.9], ALL(), iterator=50)
@@ -96,7 +98,7 @@ def test_python_path_max_data_size_limits_results_not_intermediates():
         z = {"zz": 0}
         s = pm.gsummary("dense_track + zz", ALL(), iterator=50, vars=z)
         np.testing.assert_allclose(s.to_numpy(), s_ref.to_numpy(), rtol=1e-12)
-        # more values than the limit: both paths estimate the quantiles from a sample
+        # more values than the limit: the quantiles are estimated from a sample
         with pytest.warns(RuntimeWarning, match="approximate"):
             q = pm.gquantiles("dense_track + zz", [0.1, 0.5, 0.9], ALL(), iterator=50, vars=z)
         q = np.asarray(q, dtype=float)

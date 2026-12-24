@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 import pymisha as pm
-from pymisha import _shared
+from pymisha import _shared, summary
 
 SEED = 60427
 
@@ -339,10 +339,13 @@ def test_every_random_draw_follows_numpys_seed(monkeypatch):
         # the 2D sample vtrack
         iv2 = pm.gintervals_2d("chr1", 0, 500000, "chr1", 0, 500000)
         _check_seed_reproduces(lambda: pm.gextract("rs_2d", iv2, iterator=(50000, 50000)))
-        # sampled quantiles, in C++ and in Python (a vtrack expression)
+        # sampled quantiles, in C++ (of 1,000,000 bp: those among the 100,000 lowest or highest values are
+        # exact) and in Python (an expression with a variable)
         monkeypatch.setitem(_shared.CONFIG, "max_data_size", 50)
-        _check_seed_reproduces(lambda: pm.gquantiles("dense_track", [0.3, 0.5, 0.9], iv))
-        _check_seed_reproduces(lambda: pm.gquantiles("rs_avg * 2", [0.3, 0.5, 0.9], iv, iterator=100))
+        _check_seed_reproduces(lambda: pm.gquantiles("dense_track", [0.3, 0.5, 0.7], pm.gintervals_all(), iterator=1))
+        monkeypatch.setattr(summary, "_QUANTILE_EDGE_DATA_SIZE", 10)
+        _check_seed_reproduces(lambda: pm.gquantiles("rs_avg * two", [0.3, 0.5, 0.9], iv, iterator=100,
+                                                     vars={"two": 2}))
     finally:
         for name in created:
             pm.gvtrack_rm(name)

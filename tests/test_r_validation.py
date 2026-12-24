@@ -211,3 +211,57 @@ def test_misspelled_key_inside_params():  # test-vtrack-params-validation.R:27
 def test_neighbor_count_rejects_unknown_arguments():  # test-vtrack-params-validation.R:147
     with pytest.raises(ValueError, match="'neighbor.count'"):
         pm.gvtrack_create("v", pm.gintervals("chr1", 0, 100), "neighbor.count", 10, foo=1)
+
+
+@pytest.mark.parametrize("func", ["pwm", "pwm.max", "pwm.max.pos", "pwm.count", "pwm.edit_distance"])
+@pytest.mark.parametrize("pssm", [
+    np.full((4, 3), 0.3),                                              # read as a 3 bp motif, transposed
+    pd.DataFrame(np.full((4, 3), 0.3), columns=list("ACG")),           # the same
+    pd.DataFrame(np.full((3, 4), 0.25), columns=list("ACGU")),
+    pd.DataFrame(np.full((3, 4), 0.25)),
+    np.full((3, 5), 0.2),
+    np.full(4, 0.25),
+], ids=["4x3", "ACG", "ACGU", "unnamed", "3x5", "1d"])
+def test_pwm_vtrack_needs_the_four_columns(func, pssm):
+    # as gseq_pwm and R's gvtrack.create
+    kwargs = {"score_thresh": -5} if func in ("pwm.count", "pwm.edit_distance") else {}
+    with pytest.raises(ValueError, match="columns"):
+        pm.gvtrack_create("v_pssm_columns", None, func, pssm=pssm, **kwargs)
+    assert "v_pssm_columns" not in pm.gvtrack_ls()
+
+
+def _values_source(**columns):
+    iv = pd.DataFrame({"chrom": "chr1", "start": [100, 500], "end": [200, 600]})
+    return iv.assign(**columns)
+
+
+@pytest.mark.parametrize("column", [["a", "b"], ["1", "2"], [True, False], pd.Categorical(["a", "b"]),
+                                    pd.to_datetime(["2020-01-01", "2021-01-01"])],
+                         ids=["str", "digits", "bool", "category", "date"])
+def test_vtrack_source_without_a_numeric_column_has_no_values(column):
+    # as R's gvtrack.create: "invalid function avg used with intervals"; it was read as NaN or numbers
+    src = _values_source(x=column)
+    for func in ("avg", "sum", "max"):
+        with pytest.raises(ValueError, match=f"invalid function {func} used with intervals .* numeric value column"):
+            pm.gvtrack_create("v_src", src, func)
+    pm.gvtrack_create("v_src", src)  # intervals, so the distance
+    pm.gvtrack_create("v_ref", src[["chrom", "start", "end"]], "distance")
+    res = pm.gextract(["v_src", "v_ref"], pm.gintervals("chr1", 0, 2000), iterator=500)
+    np.testing.assert_array_equal(res["v_src"], res["v_ref"])
+
+
+@pytest.mark.parametrize("before", [{"name": ["a", "b"]}, {"flag": [True, False]}, {"strand": [1, -1]},
+                                    {"intervalID": [7, 8]}, {}],
+                         ids=["name", "flag", "strand", "intervalID", "nothing"])
+@pytest.mark.parametrize("func", [None, "avg"])
+def test_vtrack_source_takes_its_first_numeric_column(before, func):
+    src = _values_source(**before, score=[5.0, 6.0], more=[8, 9])
+    pm.gvtrack_create("v_src", src, **({} if func is None else {"func": func}))
+    res = pm.gextract("v_src", pm.gintervals("chr1", 0, 1000), iterator=500)
+    assert res["v_src"].tolist() == [5, 6]
+
+
+def test_vtrack_source_object_column_of_numbers():
+    pm.gvtrack_create("v_src", _values_source(score=pd.Series([5, None], dtype=object)), "avg")
+    res = pm.gextract("v_src", pm.gintervals("chr1", 0, 1000), iterator=500)
+    np.testing.assert_array_equal(res["v_src"], [5, np.nan])

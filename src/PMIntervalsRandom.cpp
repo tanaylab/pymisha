@@ -289,6 +289,8 @@ PyObject *pm_intervals_random(PyObject *self, PyObject *args)
 
         const int64_t size = (int64_t)size_in;
         const int64_t n = (int64_t)n_in;
+        g_pymisha->set_record_bytes("gintervals_random", 58, "intervals");   // measured at 2M to 9M
+        g_pymisha->verify_memory(n);
         const int64_t dfe = (int64_t)dist_from_edge;
 
         const GenomeChromKey &chromkey = g_pmdb->chromkey();

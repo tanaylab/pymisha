@@ -158,7 +158,7 @@ def test_overlay_is_thread_local():
 
 def test_overlay_removed_on_error():
     pm.gvtrack_create("m", _model(), head="gc")
-    with pytest.raises(ValueError, match="Unsafe expression|not defined|unknown"):
+    with pytest.raises(ValueError, match="Track no_such_name does not exist"):
         pm.gextract("m + no_such_name", _SCOPE, iterator=32)
     assert getattr(_shared._VT_OVERLAY, "entries", None) is None
     assert _shared._VTRACKS["m"]["kind"] == "model"
@@ -212,6 +212,15 @@ def test_overlapping_intervals():
             one = pm.gextract(["gc", "idx"], iv.iloc[[i]], iterator=iv.iloc[[i]])
             np.testing.assert_allclose(df[["gc", "idx"]].to_numpy()[i], one[["gc", "idx"]].to_numpy()[0],
                                        rtol=1e-6, equal_nan=True, err_msg=func)
+
+
+def test_keep_order():
+    pm.gvtrack_create("m", _model(), head="gc")
+    scope = _SCOPE.iloc[[2, 0, 1]].reset_index(drop=True)
+    df = pm.gextract(["m", "gc_track"], scope, iterator=64)
+    kept = pm.gextract(["m", "gc_track"], scope, iterator=64, keep_order=True)
+    assert df["intervalID"].iloc[0] != 1
+    pd.testing.assert_frame_equal(kept, df.sort_values("intervalID", kind="stable").reset_index(drop=True))
 
 
 def test_overlapping_intervals_unsupported_func():
@@ -290,9 +299,11 @@ def test_gscreen_gsummary_gquantiles_gdist():
 
 
 def test_refuses_over_limit(monkeypatch):
+    # a filter: the query cannot run in pieces
     monkeypatch.setattr(_model_vt, "MAX_BINS", 100)
     m = _model()
     pm.gvtrack_create("m", m, head="gc")
+    pm.gvtrack_filter("m", pd.DataFrame({"chrom": ["chr1"], "start": [2000], "end": [3000]}))
     with pytest.raises(ValueError, match="output bins.*track"):
         pm.gextract("m", _SCOPE, iterator=32)
     assert m.windows == 1      # only the call that reads the model's geometry

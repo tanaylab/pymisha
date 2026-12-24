@@ -9,7 +9,8 @@ from typing import Any, NamedTuple
 import numpy as _numpy
 import pandas as _pandas
 
-from ._shared import _check_strand_column, _checkroot, _pymisha, _str2strand_values
+from . import _seq_source
+from ._shared import _check_memory, _check_strand_column, _checkroot, _pymisha, _str2strand_values
 from .expr import _caller_namespace
 from .extract import _gextract_matrix, _maybe_load_intervals_set
 
@@ -204,6 +205,7 @@ def gseq_onehot(
     dtype: Any = _numpy.uint8,
     *,
     mask: _pandas.DataFrame | None = None,
+    seq: str | Any = None,
 ) -> _numpy.ndarray:
     """One-hot encode genomic intervals or DNA strings.
 
@@ -245,6 +247,13 @@ def gseq_onehot(
         model must not see. On a strand -1 row the masked bases are the same
         genome positions, reverse complemented with the rest. Only for
         intervals.
+    seq : str or path-like, optional
+        Read the bases from another genome: a FASTA file with its ``.fai``
+        index, as :func:`gsetroot` takes one, or the root of another
+        database. The intervals are still the open database's coordinates,
+        and the other genome must give every chromosome they name the same
+        name and the same size, else the call is refused. Only for
+        intervals.
 
     Returns
     -------
@@ -275,10 +284,12 @@ def gseq_onehot(
     dt = _onehot_dtype(dtype)
 
     if isinstance(x, (list, tuple, _numpy.ndarray, _pandas.Series)):
-        if mask is not None:
-            raise ValueError("mask needs x given as intervals of the genome")
+        for name, value in (("mask", mask), ("seq", seq)):
+            if value is not None:
+                raise ValueError(f"{name} needs x given as intervals of the genome")
         seqs = list(x)
         width = len(seqs[0]) if seqs else 0
+        _check_memory("gseq_onehot", len(seqs) * 4 * width, dt.itemsize, "values", False)
         out = _numpy.empty((len(seqs), 4, width), dtype=dt)
         if seqs:
             _pymisha.pm_seq_onehot_strings(seqs, False, out)
@@ -293,9 +304,11 @@ def gseq_onehot(
     if width <= 0 or ((ends - starts) != width).any():
         raise ValueError("All intervals must have the same positive width")
     names, codes = _chrom_codes(iv["chrom"])
+    root = "" if seq is None else _seq_source.root_for(seq, names, _chrom_sizes(names))
+    _check_memory("gseq_onehot", len(iv) * 4 * width, dt.itemsize, "values", False)
     out = _numpy.empty((len(iv), 4, width), dtype=dt)  # every element is written
     minus = _minus_strand(iv)
-    _pymisha.pm_seq_onehot(names, codes, starts, minus.astype(_numpy.uint8), out, bool(pad))
+    _pymisha.pm_seq_onehot(names, codes, starts, minus.astype(_numpy.uint8), out, bool(pad), root)
     if mask is not None:
         _mask_onehot(out, _numpy.asarray(names, dtype=object)[codes], starts, ends, minus, mask)
     return out
@@ -378,6 +391,7 @@ def gextract_windows(
     signal_dtype: Any = _numpy.float32,
     vars: dict[str, Any] | None = None,
     device: Any = None,
+    seq: str | Any = None,
 ) -> ExtractedWindows:
     """Extract fixed-width windows as arrays for machine learning.
 
@@ -415,6 +429,10 @@ def gextract_windows(
     With ``use_strand=True`` and a ``strand`` column, the rows with strand -1
     (or "-") are reverse complemented: their one-hot encoding is that of the
     reverse complement, and their signals are reversed along the length axis.
+    With an even *width* the base ``mid`` is then one position earlier than in
+    the + strand rows: at index ``width // 2 - 1`` (plus *jitter*) instead of
+    ``width // 2``, as in R misha. With an odd width it is the middle base of
+    both.
 
     The arrays hold the same values, at the same ``[n, c, p]`` and
     ``[n, t, b]``, as R misha's ``gextract.windows``.
@@ -470,6 +488,13 @@ def gextract_windows(
         Compute ``y`` with torch on this device, as ``gextract_matrix(..., device=)``;
         ``x`` and the result are numpy arrays all the same, and ``vars`` may hold numbers
         only. Default None: the CPU path.
+    seq : str or path-like, optional
+        Read ``x`` from another genome: a FASTA file with its ``.fai`` index,
+        as :func:`gsetroot` takes one, or the root of another database. The
+        loci, the windows, the tracks and ``y`` stay those of the open
+        database, and the other genome must give every chromosome that is
+        read the same name and the same size, else the call is refused (for
+        example a designed genome built on the assembly the database holds).
 
     Returns
     -------
@@ -519,6 +544,8 @@ def gextract_windows(
     for name, v in (("use_strand", use_strand), ("sequence", sequence)):
         if not isinstance(v, (bool, _numpy.bool_)):
             raise ValueError(f"{name} must be True or False")
+    if seq is not None and not sequence:
+        raise ValueError("seq names the genome the sequence is read from, but sequence is False")
 
     exprs: list[str] = []
     track_names: list[str] = []
@@ -572,7 +599,8 @@ def gextract_windows(
     if (ends <= starts).any():
         raise ValueError("Interval start must be lesser than end")
     names, codes = _chrom_codes(iv["chrom"]) if n0 else ([], _numpy.zeros(0, dtype=_numpy.int32))
-    chrom_lens = _chrom_sizes(names)[codes] if n0 else _numpy.zeros(0, dtype=_numpy.int64)
+    chrom_sizes = _chrom_sizes(names) if n0 else _numpy.zeros(0, dtype=_numpy.int64)
+    chrom_lens = chrom_sizes[codes] if n0 else _numpy.zeros(0, dtype=_numpy.int64)
     minus = _minus_strand(iv) if use_strand else _numpy.zeros(n0, dtype=bool)
 
     mids = starts + (ends - starts) // 2
@@ -592,6 +620,9 @@ def gextract_windows(
         reason[_pandas.isna(reason) & hit] = "excluded"
 
     keep = _numpy.flatnonzero(_pandas.isna(reason))
+    # the arrays of the result; the counts filter copies the signals of the windows it keeps
+    _check_memory("gextract_windows", len(keep), (4 * seq_len * dt.itemsize if sequence else 0)
+                  + (signal_len // binsize) * len(exprs) * sdt.itemsize * (1 if ct is None else 2), "windows", False)
     y = None
     if exprs:
         num_bins = signal_len // binsize
@@ -631,7 +662,9 @@ def gextract_windows(
     if sequence:
         x = _numpy.empty((len(keep), 4, seq_len), dtype=dt)
         if len(keep):
-            _pymisha.pm_seq_onehot(names, codes[keep], seq_start[keep], minus[keep].astype(_numpy.uint8), x, False)
+            root = "" if seq is None else _seq_source.root_for(seq, names, chrom_sizes)
+            _pymisha.pm_seq_onehot(names, codes[keep], seq_start[keep], minus[keep].astype(_numpy.uint8), x,
+                                   False, root)
 
     out = _pandas.DataFrame(
         {

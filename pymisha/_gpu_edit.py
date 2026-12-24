@@ -159,7 +159,9 @@ def _genome_mask(r, mask: pd.DataFrame):
     from .windows import _mask_coords
 
     starts, ends = _mask_coords(mask)
-    bad = sorted(set(mask["chrom"].astype(str)) - set(r.cid))
+    # (by the database's names and aliases, also those of its chrom_aliases.tsv)
+    names = mask["chrom"].astype(str)
+    bad = sorted(set(names[r.chrom_ids(names) < 0]))
     if bad:
         raise ValueError(f"mask intervals on chromosomes that are not in the genome: {', '.join(bad[:5])}")
     return r.intervals(mask.assign(start=starts, end=ends))
@@ -636,15 +638,16 @@ def gseq_edit_implant(  # type: ignore[misc]
         other columns are copied to the result; one named like a column of an edits table
         (``row``, ``op``, ``seq``, ``k``, ``seed``, ``chrom_src``, ``start_src``, ``end_src``,
         ``strand_src``) is an error.
-    row : int or array-like of int
-        Output row of each edit: the 0-based row of the windows given to
-        :func:`gseq_extract_edited`, or of the iterator intervals of a query. The first
-        argument when it is not a DataFrame; by keyword together with ``intervals``.
     start : int or array-like of int
         Without ``intervals``: the first replaced position, a chromosome coordinate for genome
         windows, an offset for sequences given as strings.
     seqs : str or list of str
         The sequences; one string is used for every edit.
+    row : int or array-like of int
+        Output row of each edit: the 0-based row of the windows given to
+        :func:`gseq_extract_edited`, or of the iterator intervals of a query. In the form
+        without ``intervals`` it is the first positional argument; together with ``intervals``
+        it can only be given by keyword.
 
     Returns
     -------
@@ -713,13 +716,13 @@ def gseq_edit_insert(  # type: ignore[misc]
         Intervals (``chrom``, ``start``, ``end``), one insertion before the start of each.
         Their other columns are copied to the result; one named like a column of an edits
         table (see :func:`gseq_edit_implant`) is an error.
-    row : int or array-like of int
-        Output row of each edit. The first argument when it is not a DataFrame; by keyword
-        together with ``intervals``.
     pos : int or array-like of int
         Without ``intervals``: the inserted sequence goes before this position.
     seqs : str or list of str
         The sequences; one string is used for every edit.
+    row : int or array-like of int
+        Output row of each edit. The first positional argument in the form without
+        ``intervals``; together with ``intervals`` it can only be given by keyword.
 
     Returns
     -------
@@ -774,11 +777,11 @@ def gseq_edit_delete(intervals: Any = None, start: Any = None, end: Any = None, 
         The deleted intervals (``chrom``, ``start``, ``end``). Their other columns (``strand``
         included, which is not interpreted) are copied to the result; one named like a column
         of an edits table (see :func:`gseq_edit_implant`) is an error.
-    row : int or array-like of int
-        Output row of each edit. The first argument when it is not a DataFrame; by keyword
-        together with ``intervals``.
     start, end : int or array-like of int
         Without ``intervals``: the deleted span, ``end`` exclusive.
+    row : int or array-like of int
+        Output row of each edit. The first positional argument in the form without
+        ``intervals``; together with ``intervals`` it can only be given by keyword.
 
     Returns
     -------
@@ -835,14 +838,14 @@ def gseq_edit_transplant(  # type: ignore[misc]
         The replaced intervals (``chrom``, ``start``, ``end``). Their other columns are copied
         to the result (a ``strand`` column too: only the strand of ``source`` is interpreted);
         one named like a column of an edits table (see :func:`gseq_edit_implant`) is an error.
-    row : int or array-like of int
-        Output row of each edit. The first argument when it is not a DataFrame; by keyword
-        together with ``intervals``.
     start, end : int or array-like of int
         Without ``intervals``: the replaced span, ``end`` exclusive.
     source : DataFrame
         Intervals to copy (``chrom``, ``start``, ``end``), one per edit or one for all. With a
         ``strand`` column, -1 or "-" copies the reverse complement.
+    row : int or array-like of int
+        Output row of each edit. The first positional argument in the form without
+        ``intervals``; together with ``intervals`` it can only be given by keyword.
 
     Returns
     -------
@@ -909,11 +912,11 @@ def gseq_edit_revcomp(intervals: Any = None, start: Any = None, end: Any = None,
         The intervals (``chrom``, ``start``, ``end``). Their other columns (``strand``
         included, which is not interpreted) are copied to the result; one named like a column
         of an edits table (see :func:`gseq_edit_implant`) is an error.
-    row : int or array-like of int
-        Output row of each edit. The first argument when it is not a DataFrame; by keyword
-        together with ``intervals``.
     start, end : int or array-like of int
         Without ``intervals``: the span, ``end`` exclusive.
+    row : int or array-like of int
+        Output row of each edit. The first positional argument in the form without
+        ``intervals``; together with ``intervals`` it can only be given by keyword.
 
     Returns
     -------
@@ -963,9 +966,6 @@ def gseq_edit_shuffle(intervals: Any = None, start: Any = None, end: Any = None,
         The shuffled intervals (``chrom``, ``start``, ``end``), inside their chromosomes. Their
         other columns (``strand`` included, which is not interpreted) are copied to the result;
         one named like a column of an edits table (see :func:`gseq_edit_implant`) is an error.
-    row : int or array-like of int
-        Output row of each edit. The first argument when it is not a DataFrame; by keyword
-        together with ``intervals``.
     start, end : int or array-like of int
         Without ``intervals``: the span, ``end`` exclusive. It must lie inside the chromosome.
     k : int
@@ -973,6 +973,9 @@ def gseq_edit_shuffle(intervals: Any = None, start: Any = None, end: Any = None,
     seed : int, optional
         Seed of the draws. Edits made by one call share it; the same seed, edits and windows
         give the same sequences on one device type.
+    row : int or array-like of int
+        Output row of each edit. The first positional argument in the form without
+        ``intervals``; together with ``intervals`` it can only be given by keyword.
 
     Returns
     -------
@@ -1064,6 +1067,8 @@ def gseq_edit_ism(intervals, start: Any = None, end: Any = None, *, mask: pd.Dat
         intervals = _as_seqs(intervals)
         if not isinstance(intervals, list):
             codes = np.asarray(intervals.cpu() if hasattr(intervals, "cpu") else intervals)
+            if codes.dtype.kind not in "iu":
+                raise ValueError("sequences given as codes must be integers (A=0, C=1, G=2, T=3, other 4)")
             intervals = [""] * len(codes)
     n = len(intervals)
     w0 = _checked_int64(intervals["start"], "start") if is_df else np.zeros(n, dtype=np.int64)
@@ -1307,14 +1312,17 @@ def gseq_extract_edited(intervals, edits: pd.DataFrame | None = None, *, anchor:
     if isinstance(intervals, pd.DataFrame):
         r = _gpu.resident(device, dtype="float32", cache_dir=None, threads=16)
         r.new_call()
-        cid = r.cid
-        wnames = set(intervals["chrom"].astype(str).unique())
-        # the chromosomes read: the windows' and the transplant sources'
-        read = set(wnames)
+        wnames = list(pd.unique(intervals["chrom"].astype(str)))
+        # the chromosomes read: the windows' and the transplant sources', by the database's names
+        # and aliases (also those of its chrom_aliases.tsv)
+        read = list(wnames)
         if edits is not None and "chrom_src" in edits.columns:
-            read.update(edits["chrom_src"].dropna().astype(str).unique())
-        sq = Seqs.genome(r, [cid[x] for x in read if x in cid])
-        unknown = sorted(wnames - cid.keys())
+            seen = set(wnames)
+            read += [x for x in pd.unique(edits["chrom_src"].dropna().astype(str)) if x not in seen]
+        ids = dict(zip(read, r.chrom_ids(read).tolist(), strict=True))
+        cid = {**r.cid, **{name: i for name, i in ids.items() if i >= 0}}
+        sq = Seqs.genome(r, sorted({i for i in ids.values() if i >= 0}))
+        unknown = sorted(x for x in wnames if ids[x] < 0)
         if unknown:
             raise ValueError(f"windows on chromosomes that are not in the genome: {', '.join(unknown[:5])}")
         for col in ("start", "end"):

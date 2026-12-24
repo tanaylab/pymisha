@@ -192,6 +192,13 @@ def _parse_chain_file_python(
         chain_score = 0.0
         cur_src_pos = 0
         cur_tgt_pos = 0
+        tgt_end = 0
+        known_target = False   # the current chain's target is a chromosome of the database
+
+        def check(ok: bool, what: str) -> None:
+            """A block, or the end of a chain, must fit the chain's header."""
+            if not ok:
+                raise ValueError(f"Chain file {path}, line {lineno}: {what}")
 
         for raw_line in f:
             lineno += 1
@@ -211,6 +218,10 @@ def _parse_chain_file_python(
 
             # Chain header line
             if parts[0] == "chain":
+                check(not known_target or cur_src_pos == src_end,
+                      "new chain is defined before the previous one finished to map reference sequence")
+                check(not known_target or cur_tgt_pos == tgt_end,
+                      "new chain is defined before the previous one finished to map query sequence")
                 if len(parts) != 13:
                     raise ValueError(
                         f"Chain file {path}, line {lineno}: invalid file format"
@@ -219,12 +230,7 @@ def _parse_chain_file_python(
                 chain_score = float(parts[1])
 
                 # min_score filtering
-                if min_score is not None and chain_score < min_score:
-                    skip_chain = True
-                    in_chain = True
-                    continue
-
-                skip_chain = False
+                skip_chain = min_score is not None and chain_score < min_score
 
                 # Source (UCSC target/reference) fields
                 src_chrom = parts[2]
@@ -274,6 +280,7 @@ def _parse_chain_file_python(
                 tgt_size = int(parts[8])
 
                 # Check if target chrom exists in DB
+                known_target = tgt_chrom is not None and tgt_chrom in db_chrom_sizes
                 if tgt_chrom is None or tgt_chrom not in db_chrom_sizes:
                     skip_chain = True
                     in_chain = True
@@ -314,6 +321,7 @@ def _parse_chain_file_python(
                     raise ValueError(
                         f"Chain file {path}, line {lineno}: reference end coordinate exceeds chromosome size")
                 tgt_start = tgt_start_raw
+                tgt_end = tgt_end_raw
 
                 chain_id = int(parts[12])
                 cur_src_pos = src_start
@@ -332,8 +340,7 @@ def _parse_chain_file_python(
                     f"Chain file {path}, line {lineno}: invalid file format"
                 )
 
-            if skip_chain:
-                # Chain explicitly skipped (e.g. low score): ignore blocks.
+            if not known_target:
                 continue
 
             size = int(parts[0])
@@ -341,6 +348,8 @@ def _parse_chain_file_python(
                 raise ValueError(
                     f"Chain file {path}, line {lineno}: invalid size"
                 )
+            check(skip_chain or cur_src_pos + size <= src_end, "block exceeds chain size of the reference genome")
+            check(skip_chain or cur_tgt_pos + size <= tgt_end, "block exceeds chain size of the query genome")
 
             # Compute source coordinates (handle negative strand)
             if src_strand == 0:
@@ -358,18 +367,19 @@ def _parse_chain_file_python(
                 block_tgt_start = tgt_size - cur_tgt_pos - size
                 block_tgt_end = tgt_size - cur_tgt_pos
 
-            b_chrom.append(tgt_chrom)
-            b_start.append(block_tgt_start)
-            b_end.append(block_tgt_end)
-            # liftover reads only the target strand, as the orientation relative to the source
-            # (R misha 5.15): fold the source strand in
-            b_strand.append(tgt_strand ^ src_strand)
-            b_chromsrc.append(src_chrom)
-            b_startsrc.append(block_src_start)
-            b_endsrc.append(block_src_end)
-            b_strandsrc.append(0)
-            b_chain_id.append(chain_id)
-            b_score.append(chain_score)
+            if not skip_chain:
+                b_chrom.append(tgt_chrom)
+                b_start.append(block_tgt_start)
+                b_end.append(block_tgt_end)
+                # liftover reads only the target strand, as the orientation relative to the source
+                # (R misha 5.15): fold the source strand in
+                b_strand.append(tgt_strand ^ src_strand)
+                b_chromsrc.append(src_chrom)
+                b_startsrc.append(block_src_start)
+                b_endsrc.append(block_src_end)
+                b_strandsrc.append(0)
+                b_chain_id.append(chain_id)
+                b_score.append(chain_score)
 
             # Advance positions
             if len(parts) == 3:
@@ -384,6 +394,8 @@ def _parse_chain_file_python(
             else:
                 cur_src_pos += size
                 cur_tgt_pos += size
+                check(skip_chain or cur_src_pos == src_end, "reference chain was not fully mapped")
+                check(skip_chain or cur_tgt_pos == tgt_end, "query chain was not fully mapped")
 
     if not b_chrom:
         return None
@@ -1187,11 +1199,24 @@ def _chain_to_r(chain: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _liftover_policies(chain: Any, src_overlap_policy: str | None, tgt_overlap_policy: str | None,
+                       min_score: float | None) -> tuple[str, str]:
+    """The overlap policies of a liftover call, "error" and "auto" where they are not given. A
+    pre-loaded chain that carries its policies takes none, nor a min_score: an error, as in R."""
+    if (isinstance(chain, pd.DataFrame)
+            and "src_overlap_policy" in chain.attrs and "tgt_overlap_policy" in chain.attrs
+            and not (src_overlap_policy is None and tgt_overlap_policy is None and min_score is None)):
+        raise ValueError("When using a pre-loaded chain, overlap policies cannot be specified. Set policies "
+                         "when loading the chain with gintervals_load_chain().")
+    return ("error" if src_overlap_policy is None else src_overlap_policy,
+            "auto" if tgt_overlap_policy is None else tgt_overlap_policy)
+
+
 def _preloaded_chain(chain: pd.DataFrame, min_score: float | None) -> pd.DataFrame:
     """A pre-loaded chain as liftover uses it (R misha 5.15): an alias names the
     database's chromosome, and min_score is applied. A chain from
-    gintervals_load_chain / gintervals_as_chain carries its own min_score, which
-    replaces the argument; a row with an NA score is dropped."""
+    gintervals_load_chain / gintervals_as_chain carries its own min_score; a row
+    with an NA score is dropped."""
     attrs = dict(chain.attrs)
     if "src_overlap_policy" in attrs and "tgt_overlap_policy" in attrs:
         min_score = attrs.get("min_score")
@@ -1369,11 +1394,13 @@ def gintervals_load_chain(
         - ``chrom`` (str) -- target chromosome name (normalized).
         - ``start`` (int) -- target interval start (0-based, inclusive).
         - ``end`` (int) -- target interval end (0-based, exclusive).
-        - ``strand`` (int) -- target strand (0 = +, 1 = -).
+        - ``strand`` (int) -- orientation of the target relative to the
+          source: 1 (same direction) or -1 (reversed).
         - ``chromsrc`` (str) -- source chromosome name.
         - ``startsrc`` (int) -- source interval start.
         - ``endsrc`` (int) -- source interval end.
-        - ``strandsrc`` (int) -- source strand.
+        - ``strandsrc`` (int) -- always 1: a block on the source's reverse
+          strand is reported with the two strands combined in ``strand``.
         - ``chain_id`` (int) -- chain identifier from the chain file.
         - ``score`` (float) -- chain alignment score.
 
@@ -1384,7 +1411,8 @@ def gintervals_load_chain(
     ------
     ValueError
         If the chain file is malformed, contains inconsistent chromosome
-        sizes, has coordinates out of range, or if overlap policies are
+        sizes, has coordinates out of range or blocks that do not fill the
+        span of their chain's header, or if overlap policies are
         invalid. Also raised when ``src_overlap_policy="error"`` and source
         overlaps are detected, or ``tgt_overlap_policy="error"`` and target
         overlaps are detected.
@@ -1497,9 +1525,10 @@ def gintervals_as_chain(
         ``"best_cluster_max"``. Stored as a DataFrame attribute, and used as
         *src_overlap_policy* is.
     min_score : float, optional
-        Minimum alignment score threshold to record as a DataFrame attribute.
-        Does not filter the data; the value is stored for informational use
-        by downstream functions.
+        Minimum alignment score. It is stored as a DataFrame attribute and the
+        rows are returned unfiltered; ``gintervals_liftover`` and
+        ``gtrack_liftover`` leave out the chains of this table that score
+        below it.
 
     Returns
     -------
@@ -1941,8 +1970,8 @@ def _map_intervals_vectorized_python(
 def gintervals_liftover(
     intervals: pd.DataFrame,
     chain: str | pd.DataFrame,
-    src_overlap_policy: str = "error",
-    tgt_overlap_policy: str = "auto",
+    src_overlap_policy: str | None = None,
+    tgt_overlap_policy: str | None = None,
     min_score: float | None = None,
     include_metadata: bool = False,
     canonic: bool = False,
@@ -1958,14 +1987,21 @@ def gintervals_liftover(
     the corresponding target-genome coordinates. A single source interval may
     produce multiple target intervals when it spans chain gaps or maps through
     multiple chains. The ``intervalID`` column in the output links each result
-    row back to the originating source interval (0-based positional index).
+    row back to the originating source interval (its 1-based row).
 
     When *chain* is a file path, it is loaded with the specified overlap
     policies. When it is a pre-loaded DataFrame (from ``gintervals_load_chain``
     or ``gintervals_as_chain``), the policies stored in its attributes are
-    used and the policy arguments here are ignored; a DataFrame without them
-    takes the arguments. As in R misha, the chain's target overlaps and then
-    its source overlaps are resolved by these policies before mapping.
+    used, and giving a policy or *min_score* here is an error; a DataFrame
+    without them takes the arguments. As in R misha, the chain's source overlaps and then
+    its target overlaps are resolved by these policies before mapping.
+
+    Only the columns listed under Returns come out: a ``strand`` column and the
+    other columns of *intervals* are dropped (except *value_col*), and a source
+    interval that no chain covers has no row and gives no warning, as in
+    R misha. Join the columns back by ``intervalID``. A mapping through a
+    chain that reverses the strand turns the bases around, so the strand of
+    such a row is the opposite of the source interval's.
 
     Parameters
     ----------
@@ -1987,8 +2023,9 @@ def gintervals_liftover(
         ``"discard_intervals"``, ``"agg"``, ``"best_source_cluster"``, ``"best_cluster_union"``,
         ``"best_cluster_sum"``, ``"best_cluster_max"``.
     min_score : float, optional
-        Minimum chain alignment score, used only when *chain* is a file
-        path. Chains scoring below this threshold are excluded.
+        Minimum chain alignment score, used when *chain* is a file path or a
+        DataFrame that carries no policies. Chains scoring below this
+        threshold are excluded.
     include_metadata : bool, optional
         If ``True``, a ``score`` column is added to the output containing
         the alignment score of the chain that produced each mapping.
@@ -2007,11 +2044,13 @@ def gintervals_liftover(
         Aggregation method applied to *value_col* when multiple source
         intervals map to the same target region. One of ``"mean"``
         (default), ``"median"``, ``"sum"``, ``"min"``, ``"max"``,
-        ``"count"``, ``"first"``, ``"last"``. Ignored when *value_col* is
-        ``None``.
+        ``"count"``, ``"first"``, ``"last"``, ``"nth"``,
+        ``"max.coverage_len"``, ``"min.coverage_len"``,
+        ``"max.coverage_frac"``, ``"min.coverage_frac"`` (see
+        :func:`gtrack_liftover`). Ignored when *value_col* is ``None``.
     params : dict or int, optional
-        Additional parameters for specific aggregation methods (e.g.,
-        ``n`` for ``"nth"`` aggregation).
+        The ``n`` of ``"nth"`` aggregation (1-based), given as is or as
+        ``{"n": n}``. Required for ``"nth"`` and not allowed otherwise.
     na_rm : bool, optional
         If ``True`` (default), ``NaN`` values are removed before
         aggregation. If ``False``, any ``NaN`` in the group causes the
@@ -2025,13 +2064,16 @@ def gintervals_liftover(
     Returns
     -------
     pandas.DataFrame
-        Lifted intervals sorted by target coordinates with the columns:
+        Lifted intervals, in the order of the source intervals sorted by
+        chromosome name and start, the pieces of one source interval in the
+        order of the chain; with *canonic*, by ``intervalID``, ``chain_id``
+        and target; with *value_col*, by target coordinates. The columns:
 
         - ``chrom`` (str) -- target chromosome.
         - ``start`` (int) -- target start (0-based, inclusive).
         - ``end`` (int) -- target end (0-based, exclusive).
-        - ``intervalID`` (int) -- 0-based index of the source interval in
-          the input *intervals* DataFrame.
+        - ``intervalID`` (int) -- 1-based row of the source interval in the
+          input *intervals* DataFrame.
         - ``chain_id`` (int) -- identifier of the chain that produced the
           mapping.
         - ``score`` (float) -- chain alignment score (only when
@@ -2042,8 +2084,9 @@ def gintervals_liftover(
     Raises
     ------
     ValueError
-        If *intervals* or *chain* is ``None``, or if a file-path chain
-        cannot be loaded.
+        If *intervals* or *chain* is ``None``, if a file-path chain cannot be
+        loaded, or if a policy or *min_score* is given with a chain that
+        carries its policies.
 
     See Also
     --------
@@ -2073,6 +2116,8 @@ def gintervals_liftover(
 
     if intervals is None or chain is None:
         raise ValueError("intervals and chain are required")
+    src_overlap_policy, tgt_overlap_policy = _liftover_policies(
+        chain, src_overlap_policy, tgt_overlap_policy, min_score)
     _check_flag(include_metadata, "include_metadata", "include_metadata must be True or False")
     _check_flag(canonic, "canonic", "canonic must be True or False")
     _check_intervals_strand(intervals)
@@ -2431,6 +2476,10 @@ _TRACK_IDX_VERSION = 1
 _TRACK_IDX_FLAG_LITTLE_ENDIAN = 0x01
 _TRACK_TYPE_DENSE = 0
 _TRACK_TYPE_SPARSE = 1
+_TRACK_TYPE_ARRAY = 2
+
+# Signature of a per-chromosome file of an array track.
+_SIGNATURE_ARRAYS = -8
 
 # 2D quadtree signatures (R misha GenomeTrack.cpp).
 _SIGNATURE_RECTS_2D = -9
@@ -2484,6 +2533,31 @@ def _detect_source_track_2d(src_track_dir: str) -> bool:
         with open(idx_path, "rb") as f:
             return f.read(len(_TRACK_IDX_2D_MAGIC)) == _TRACK_IDX_2D_MAGIC
     return False
+
+
+def _check_source_track_dir(src_track_dir: str) -> None:
+    """Refuse a source track of gtrack_liftover that is not there, or, as R does, an array
+    track (by the signature of its first data file or the type in its index)."""
+    path = Path(src_track_dir)
+    if not path.is_dir():
+        raise ValueError(f"Source track directory does not exist: {src_track_dir}")
+    is_array = False
+    for f in sorted(path.iterdir()):
+        if f.name.startswith(".") or f.name in ("track.idx", "track.dat") or not f.is_file():
+            continue
+        with open(f, "rb") as fh:
+            head = fh.read(4)
+        if len(head) == 4:
+            is_array = struct.unpack("<i", head)[0] == _SIGNATURE_ARRAYS
+            break
+    else:
+        if (path / "track.idx").is_file():
+            with open(path / "track.idx", "rb") as fh:
+                head = fh.read(16)
+            is_array = (len(head) == 16 and head[:8] == _TRACK_IDX_MAGIC
+                        and struct.unpack("<I", head[12:])[0] == _TRACK_TYPE_ARRAY)
+    if is_array:
+        raise ValueError("Source track type array is currently not supported in liftover")
 
 
 def _compute_track_idx_checksum(entries: list[tuple[int, int, int, int]]) -> int:
@@ -3132,9 +3206,8 @@ def _create_empty_lifted_track(
     from .tracks import (
         _apply_create_parallel_writers_from_config,
         _atomic_track_create,
+        _changed_track_attributes,
         _df2pymisha,
-        _load_track_attributes,
-        _save_track_attributes,
         _set_created_attrs,
         _target_root,
         gtrack_create_dense,
@@ -3144,9 +3217,8 @@ def _create_empty_lifted_track(
         chrom = str(gintervals_all()["chrom"].iloc[0])
         gtrack_create_dense(track, description, pd.DataFrame({"chrom": [chrom], "start": [0], "end": [1]}),
                             [np.nan], binsize=bin_size)
-        attrs = _load_track_attributes(track)
-        attrs["created.by"] = created_by
-        _save_track_attributes(track, attrs)
+        with _changed_track_attributes(track) as attrs:
+            attrs["created.by"] = created_by
         return
 
     no_intervals = pd.DataFrame({
@@ -3165,8 +3237,8 @@ def gtrack_liftover(
     description: str,
     src_track_dir: str,
     chain: str | pd.DataFrame,
-    src_overlap_policy: str = "error",
-    tgt_overlap_policy: str = "auto",
+    src_overlap_policy: str | None = None,
+    tgt_overlap_policy: str | None = None,
     multi_target_agg: str = "mean",
     params: dict[str, Any] | int | None = None,
     na_rm: bool = True,
@@ -3177,17 +3249,136 @@ def gtrack_liftover(
 ) -> None:
     """Import a track from another assembly via coordinate liftover.
 
-    Dispatches to the C++ fast path (G1.P3.C) by default. Falls back to the
-    pure-Python implementation when ``_force_pure_python=True`` or when
-    ``PYMISHA_FORCE_PY_LIFTOVER_TRACK=1`` in the environment.
+    Reads a source track from *src_track_dir* (a directory containing
+    per-chromosome binary track files or an indexed ``track.idx``/``track.dat``
+    pair), maps its intervals through *chain* to the current target genome,
+    aggregates values when multiple source intervals land on the same target
+    region, and creates a new track of the source track's type (Dense, Sparse,
+    Rectangles or Points) in the current database. An array track is refused
+    as a source, as in R misha.
 
-    See :func:`_gtrack_liftover_python` for the full parameter docstring.
+    Source data that no chain covers is left out without a warning. On a Dense
+    track every source bin that lands in a target bin counts once in the
+    aggregation, however small the part of it that does: ``"mean"`` is the
+    plain mean of these bins, not weighted by the overlap (as in R misha).
+
+    When *chain* is a file path it is loaded with the specified overlap
+    policies. When it is a pre-loaded DataFrame the policies stored in its
+    attributes are used, and giving a policy or *min_score* here is an error;
+    a DataFrame without them takes the arguments. As in R misha, the chain's
+    source overlaps and then its target overlaps are resolved by these
+    policies before mapping.
+
+    Parameters
+    ----------
+    track : str
+        Name of the new track to create in the current database. The track
+        must not already exist.
+    description : str
+        Human-readable description stored as a track attribute.
+    src_track_dir : str
+        Path to the source track directory (``<groot>/tracks/<name>.track`` of
+        the source database). The directory may contain per-chromosome binary
+        files (or per-pair ones, of a 2D track) or an indexed pair of
+        ``track.idx`` and ``track.dat`` files.
+    chain : str or pandas.DataFrame
+        Either a path to a UCSC chain file or a pre-loaded chain DataFrame
+        as returned by ``gintervals_load_chain``.
+    src_overlap_policy : str, optional
+        Source overlap policy, used when *chain* is a file path or a
+        DataFrame that carries no policies. One of ``"error"`` (default),
+        ``"keep"``, ``"discard"`` or ``"discard_intervals"``.
+    tgt_overlap_policy : str, optional
+        Target overlap policy, used as *src_overlap_policy* is.
+        One of ``"error"``, ``"auto"`` (default), ``"auto_score"``,
+        ``"auto_longer"``, ``"auto_first"``, ``"keep"``, ``"discard"``,
+        ``"discard_intervals"``, ``"agg"``. The cluster policies (``"best_source_cluster"``,
+        ``"best_cluster_union"``, ``"best_cluster_sum"``,
+        ``"best_cluster_max"``) are refused, here or in a pre-loaded chain,
+        as in R misha: they are for ``gintervals_liftover`` only.
+    multi_target_agg : str, optional
+        Aggregation function applied when multiple source values map to
+        the same target locus. One of ``"mean"`` (default), ``"median"``,
+        ``"sum"``, ``"min"``, ``"max"``, ``"count"``, ``"first"``,
+        ``"last"``, ``"nth"``, ``"max.coverage_len"``,
+        ``"min.coverage_len"``, ``"max.coverage_frac"``,
+        ``"min.coverage_frac"``. The coverage aggregations take the value
+        of the contributor that covers the most (least) of the locus, by
+        length or by fraction of the locus; a tie goes to the higher value.
+        On a dense track ``"count"`` gives 0 in a bin that nothing lands in
+        (NaN if *min_n* is above 0), where the other aggregations give NaN.
+        For a 2D source, it merges the points that land on one target point,
+        and overlapping mapped rectangles are cut into disjoint cells whose
+        values it aggregates.
+    params : int or dict, optional
+        The ``n`` of ``"nth"`` aggregation (1-based), given as is or as
+        ``{"n": n}``. Required for ``"nth"`` and not allowed otherwise.
+    na_rm : bool, optional
+        If ``True`` (default), ``NaN`` values are removed before
+        aggregation. If ``False``, any ``NaN`` in the group causes the
+        aggregated result to be ``NaN``.
+    min_n : int, optional
+        Minimum number of non-``NaN`` values required for aggregation. If
+        fewer values are available the result is ``NaN``. ``None`` (default)
+        means no minimum.
+    min_score : float, optional
+        Minimum chain alignment score, used as the policies are. Chains
+        scoring below this value are excluded.
+
+    Returns
+    -------
+    None
+        The track is created in the current database.
+
+    Raises
+    ------
+    ValueError
+        If *track* already exists, if *src_track_dir* does not exist or holds
+        an array track, if the aggregation function is unsupported, if the
+        chain file is invalid, or if a policy or *min_score* is given with a
+        chain that carries its policies.
+    FileNotFoundError
+        If the chain file does not exist.
+    TypeError
+        If *chain* is neither a file path string nor a ``pandas.DataFrame``.
+
+    See Also
+    --------
+    gintervals_load_chain : Load a chain from a UCSC chain file.
+    gintervals_liftover : Lift intervals (without creating a track).
+    gtrack_create_sparse : Create a sparse track from intervals and values.
+
+    Notes
+    -----
+    UCSC chain format terminology is reversed from misha convention: UCSC
+    "target" (``tName``, ``tStart``, ``tEnd``) corresponds to misha "source"
+    (``chromsrc``, ``startsrc``, ``endsrc``), and UCSC "query" corresponds to
+    misha "target" (``chrom``, ``start``, ``end``).
+
+    The work is done in C++. ``PYMISHA_FORCE_PY_LIFTOVER_TRACK=1`` in the
+    environment runs a slower Python implementation instead, for comparison;
+    the underscore argument of the signature does the same and is not part of
+    the interface.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> import os
+    >>> chainfile = os.path.join(pm._GROOT, "data", "test.chain")
+    >>> pm.gtrack_liftover(  # doctest: +SKIP
+    ...     "lifted_track", "Track lifted from other assembly",
+    ...     "/path/to/source/tracks/my_track.track", chainfile,
+    ... )
     """
     # 2D source tracks route through the dedicated 2D path. Detection is by
     # quadtree file signature (R-parity: GTrackLiftover.cpp:843 dispatches on
     # GenomeTrack::RECTS / POINTS). multi_target_agg / na_rm / min_n / nth apply
     # to the 2D path too: overlapping mapped rectangles are aggregated into
     # disjoint cells before insertion (R 5.11.8).
+    src_overlap_policy, tgt_overlap_policy = _liftover_policies(
+        chain, src_overlap_policy, tgt_overlap_policy, min_score)
+    _check_source_track_dir(src_track_dir)
     if _detect_source_track_2d(src_track_dir):
         return _gtrack_liftover_2d(
             track, description, src_track_dir, chain,
@@ -3213,9 +3404,8 @@ def gtrack_liftover(
 
     # C++ path: pre-validate, build chain dict + tgt_chrom_sizes, call C++.
     from .tracks import (
+        _changed_track_attributes,
         _ensure_track_absent,
-        _load_track_attributes,
-        _save_track_attributes,
         _validate_track_name,
         gtrack_create_dense,
         gtrack_create_sparse,
@@ -3296,9 +3486,8 @@ def gtrack_liftover(
             target_df[["chrom", "start", "end"]],
             target_df["value"].to_numpy(),
         )
-    attrs = _load_track_attributes(track)
-    attrs["created.by"] = created_by
-    _save_track_attributes(track, attrs)
+    with _changed_track_attributes(track) as attrs:
+        attrs["created.by"] = created_by
     return None
 
 
@@ -3315,118 +3504,11 @@ def _gtrack_liftover_python(
     min_n: int | None = None,
     min_score: float | None = None,
 ) -> None:
-    """Import a track from another assembly via coordinate liftover.
-
-    Reads a source track from *src_track_dir* (a directory containing
-    per-chromosome binary track files or an indexed ``track.idx``/``track.dat``
-    pair), maps its intervals through *chain* to the current target genome,
-    aggregates values when multiple source intervals land on the same target
-    region, and creates a new track (sparse or dense, matching the source
-    track type) in the current database.
-
-    When *chain* is a file path it is loaded with the specified overlap
-    policies. When it is a pre-loaded DataFrame the policies stored in its
-    attributes are used and the policy arguments here are ignored; a
-    DataFrame without them takes the arguments. As in R misha, the chain's
-    target overlaps and then its source overlaps are resolved by these
-    policies before mapping.
-
-    Parameters
-    ----------
-    track : str
-        Name of the new track to create in the current database. The track
-        must not already exist.
-    description : str
-        Human-readable description stored as a track attribute.
-    src_track_dir : str
-        Path to the source track directory. The directory may contain
-        per-chromosome binary files (dense or sparse) or an indexed pair of
-        ``track.idx`` and ``track.dat`` files.
-    chain : str or pandas.DataFrame
-        Either a path to a UCSC chain file or a pre-loaded chain DataFrame
-        as returned by ``gintervals_load_chain``.
-    src_overlap_policy : str, optional
-        Source overlap policy, used when *chain* is a file path or a
-        DataFrame that carries no policies. One of ``"error"`` (default),
-        ``"keep"``, ``"discard"`` or ``"discard_intervals"``.
-    tgt_overlap_policy : str, optional
-        Target overlap policy, used as *src_overlap_policy* is.
-        One of ``"error"``, ``"auto"`` (default), ``"auto_score"``,
-        ``"auto_longer"``, ``"auto_first"``, ``"keep"``, ``"discard"``,
-        ``"discard_intervals"``, ``"agg"``. The cluster policies (``"best_source_cluster"``,
-        ``"best_cluster_union"``, ``"best_cluster_sum"``,
-        ``"best_cluster_max"``) are refused, here or in a pre-loaded chain,
-        as in R misha: they are for ``gintervals_liftover`` only.
-    multi_target_agg : str, optional
-        Aggregation function applied when multiple source values map to
-        the same target locus. One of ``"mean"`` (default), ``"median"``,
-        ``"sum"``, ``"min"``, ``"max"``, ``"count"``, ``"first"``,
-        ``"last"``, ``"nth"``, ``"max.coverage_len"``,
-        ``"min.coverage_len"``, ``"max.coverage_frac"``,
-        ``"min.coverage_frac"``. The coverage aggregations take the value
-        of the contributor that covers the most (least) of the locus, by
-        length or by fraction of the locus; a tie goes to the higher value.
-        On a dense track ``"count"`` gives 0 in a bin that nothing lands in
-        (NaN if *min_n* is above 0), where the other aggregations give NaN.
-    params : int or dict, optional
-        The ``n`` of ``"nth"`` aggregation (1-based), given as is or as
-        ``{"n": n}``. Required for ``"nth"`` and not allowed otherwise.
-    na_rm : bool, optional
-        If ``True`` (default), ``NaN`` values are removed before
-        aggregation. If ``False``, any ``NaN`` in the group causes the
-        aggregated result to be ``NaN``.
-    min_n : int, optional
-        Minimum number of non-``NaN`` values required for aggregation. If
-        fewer values are available the result is ``NaN``. ``None`` (default)
-        means no minimum.
-    min_score : float, optional
-        Minimum chain alignment score. Chains scoring below this value are
-        excluded during loading. Only used when *chain* is a file path.
-
-    Returns
-    -------
-    None
-        The function creates a new track (sparse or dense, matching the
-        source track type) in the current database as a side effect and
-        does not return a value.
-
-    Raises
-    ------
-    ValueError
-        If *track* already exists, if *src_track_dir* does not exist, if the
-        aggregation function is unsupported, or if the chain file is invalid.
-    TypeError
-        If *chain* is neither a file path string nor a ``pandas.DataFrame``.
-
-    See Also
-    --------
-    gintervals_load_chain : Load a chain from a UCSC chain file.
-    gintervals_liftover : Lift intervals (without creating a track).
-    gtrack_create_sparse : Create a sparse track from intervals and values.
-
-    Notes
-    -----
-    UCSC chain format terminology is reversed from misha convention: UCSC
-    "target" (``tName``, ``tStart``, ``tEnd``) corresponds to misha "source"
-    (``chromsrc``, ``startsrc``, ``endsrc``), and UCSC "query" corresponds to
-    misha "target" (``chrom``, ``start``, ``end``).
-
-    Examples
-    --------
-    >>> import pymisha as pm
-    >>> _ = pm.gdb_init_examples()
-    >>> import os
-    >>> chainfile = os.path.join(pm._GROOT, "data", "test.chain")
-    >>> pm.gtrack_liftover(  # doctest: +SKIP
-    ...     "lifted_track", "Track lifted from other assembly",
-    ...     "/path/to/source/tracks/my_track.track", chainfile,
-    ... )
-    """
+    """The pure-Python implementation of :func:`gtrack_liftover` for 1D tracks; the parameters are its."""
     from .tracks import (
+        _changed_track_attributes,
         _checkroot,
         _ensure_track_absent,
-        _load_track_attributes,
-        _save_track_attributes,
         _validate_track_name,
         gtrack_create_dense,
         gtrack_create_sparse,
@@ -3530,9 +3612,8 @@ def _gtrack_liftover_python(
                 binsize=bin_size,
                 func="weighted.mean",
             )
-            attrs = _load_track_attributes(track)
-            attrs["created.by"] = created_by
-            _save_track_attributes(track, attrs)
+            with _changed_track_attributes(track) as attrs:
+                attrs["created.by"] = created_by
             return
 
     # SPARSE path (also used as fallback when dense bin_size cannot be detected).
@@ -3553,9 +3634,8 @@ def _gtrack_liftover_python(
     )
 
     # Update the created.by attribute to reflect liftover (bypass readonly check).
-    attrs = _load_track_attributes(track)
-    attrs["created.by"] = created_by
-    _save_track_attributes(track, attrs)
+    with _changed_track_attributes(track) as attrs:
+        attrs["created.by"] = created_by
 
 
 # ===================================================================

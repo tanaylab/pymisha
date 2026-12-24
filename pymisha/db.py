@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import csv
 import os
 import re
 import shutil
@@ -63,6 +64,17 @@ def gdb_init(path: str, userpath: str | None = None):
     database is not slowed by it; ``gdb_init`` reads it again after it
     changes (:func:`gdb_reload` does not). Its format is described in the
     manual, under File Formats.
+
+    When the current user owns ``tracks/``, opening removes the leftovers
+    of interrupted writes in it that are older than 24 hours: ``.trash.*``
+    entries of removals whose background deletion was killed, and hidden
+    staging directories (``.<name>.tmp.<host>-<pid>.<random>``) of track
+    writers that died before renaming them into place. A staging directory
+    whose process on this host is gone is removed at once. Opening a
+    database of another user's removes nothing in it (R misha's
+    ``gsetroot`` removes the leftovers of any database it can write), and
+    :func:`gdir_cd`, :func:`gdataset_load` and :func:`gdb_reload` remove
+    no leftovers in any database.
 
     Parameters
     ----------
@@ -125,9 +137,11 @@ def gdb_init(path: str, userpath: str | None = None):
     if warning:
         warnings.warn(warning, stacklevel=2)
 
-    from pymisha._db_trash import _gdb_trash_sweep_old
+    # Leftovers of interrupted writes, removed only from a tracks/ of this user's: another
+    # user's database is opened to read it, and its leftovers are its owner's to remove.
+    from pymisha._db_trash import _gdb_trash_sweep_old, _owned_by_current_user
     tracks_dir = db_path / "tracks"
-    if tracks_dir.is_dir():
+    if tracks_dir.is_dir() and _owned_by_current_user(tracks_dir):
         _gdb_trash_sweep_old(tracks_dir, max_age_hours=24.0)
 
 
@@ -138,6 +152,8 @@ def gdb_reload():
     Re-scans the database root directories for newly created or removed
     tracks and interval sets. Call this after the database changed on disk
     during the session (e.g., tracks created by R misha or another process).
+    An error that names a track that is on disk but not listed ends with its
+    directory and the advice to call this.
     The names found are written to the ``.db.cache`` of the working database
     and of each loaded dataset, as R misha's ``gdb.reload()`` writes them.
 
@@ -147,7 +163,7 @@ def gdb_reload():
 
     Raises
     ------
-    ValueError
+    RuntimeError
         If no database is currently initialized.
 
     See Also
@@ -453,10 +469,10 @@ def _read_fai(fai: Path, fasta_size: int, shown: str | None = None) -> list[list
     return rows
 
 
-def _gsetroot_fasta(fasta: Path) -> None:
-    """Open a FASTA as the genome: a private root in the temporary directory holds
-    chrom_sizes.txt (from the .fai), an empty read-only tracks/ and seq/genome.fa linked to
-    the FASTA, which the sequence readers read through its index."""
+def _fasta_root(fasta: Path) -> Path:
+    """A private root for a FASTA in the temporary directory: chrom_sizes.txt (from the .fai),
+    an empty read-only tracks/ and seq/genome.fa linked to the FASTA, which the sequence readers
+    read through its index. The root is removed when the process that made it ends."""
     import atexit
     import shutil
     import stat
@@ -505,7 +521,13 @@ def _gsetroot_fasta(fasta: Path) -> None:
     (root / "tracks").mkdir()
     for d in (root / "tracks", root):       # nothing is written here: refused with a message first
         d.chmod(stat.S_IRUSR | stat.S_IXUSR)
-    gdb_init(str(root))
+    return root
+
+
+def _gsetroot_fasta(fasta: Path) -> None:
+    """Open a FASTA as the genome: a genome without tracks, read through the private root
+    :func:`_fasta_root` makes for it."""
+    gdb_init(str(_fasta_root(fasta)))
 
 
 def gsetroot(groot, subdir=None, rescan=False, **kwargs):
@@ -734,6 +756,7 @@ def gdb_info(groot: str | None = None):
             header=None,
             names=["chrom", "size"],
             dtype={"chrom": str, "size": "int64"},
+            quoting=csv.QUOTE_NONE,
         )
     except (OSError, ValueError):
         # ValueError covers pandas' ParserError / EmptyDataError / the dtype

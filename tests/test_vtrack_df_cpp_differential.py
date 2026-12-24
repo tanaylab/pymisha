@@ -173,7 +173,8 @@ def _direct(func, src, rows, param=0):
     for k, (c, s, e) in enumerate(zip(rows.chrom.astype(str), rows.start, rows.end, strict=True)):
         st, en, sc = by_chrom.get(c, empty)
         if func == "neighbor.count":
-            out[k] = np.sum((np.maximum(st - param, 0) < e) & (np.minimum(en + param, CHROMS[c]) > s))
+            # a source at distance exactly param counts, as distance.edge reports it
+            out[k] = np.sum((np.maximum(st - param, 0) <= e) & (np.minimum(en + param, CHROMS[c]) >= s))
             continue
         hit = (st < e) & (en > s)
         if func == "coverage":
@@ -339,3 +340,23 @@ def test_gtrack_create_takes_a_dataframe_vtrack(tmp_path):
     finally:
         pm.gvtrack_clear()
         pm.gdb_init(str(TESTDB_ROOT))
+
+
+@pytest.mark.parametrize("dist", [0, 0.5, 0.999, 1, 1.5, 50, 50.5])
+def test_neighbor_count_rounds_a_fractional_distance_down(dist):
+    """The sources at most dist away, as distance.edge measures it: 0.5 does not reach a source 1 bp
+    away, plain, with a filter and in Python (an expression with a variable) alike."""
+    src = pd.DataFrame({"chrom": "chr1", "start": [1000, 1100, 1151, 3000], "end": [1050, 1101, 1200, 3001]})
+    q = pd.DataFrame({"chrom": "chr1", "start": [1050, 1051, 1052, 1101, 1102, 1200, 1250, 1251, 2949, 2950],
+                      "end": [1051, 1052, 1060, 1102, 1150, 1201, 1251, 1252, 2950, 2999]})
+    gap = np.maximum(src["start"].to_numpy() - q["end"].to_numpy()[:, None],
+                     q["start"].to_numpy()[:, None] - src["end"].to_numpy())
+    expected = (np.maximum(gap, 0) <= dist).sum(1).astype(float)
+    pm.gvtrack_create("nc", src, func="neighbor.count", params=dist)
+    pm.gvtrack_create("nc_filt", src, func="neighbor.count", params=dist)
+    pm.gvtrack_filter("nc_filt", pm.gintervals("chr1", 5000, 6000))     # masks no query
+    out = pm.gextract(["nc", "nc_filt"], q, iterator=q, keep_order=True)
+    np.testing.assert_array_equal(out["nc"], expected)
+    np.testing.assert_array_equal(out["nc_filt"], expected)
+    out = pm.gextract("nc_filt + x", q, iterator=q, vars={"x": 0}, colnames=["v"], keep_order=True)
+    np.testing.assert_array_equal(out["v"], expected)

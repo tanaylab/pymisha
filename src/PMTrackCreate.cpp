@@ -10,11 +10,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <queue>
 #include <set>
 #include <string>
 #include <system_error>
@@ -38,6 +41,7 @@
 #include "PMTrackExpressionIterator.h"
 #include "PMMultitask.h"
 #include "IndexedTrackWriter.h"
+#include "TrackImport.h"
 #include "TrackIndex.h"
 
 using namespace std;
@@ -61,11 +65,24 @@ namespace pymisha_track_create {
 namespace {
 
 struct TrackRec {
-    int chromid;
     int64_t start;
     int64_t end;
+    int chromid;
     float value;
 };
+
+static bool less_rec(const TrackRec &a, const TrackRec &b)
+{
+    if (a.chromid != b.chromid) return a.chromid < b.chromid;
+    if (a.start != b.start) return a.start < b.start;
+    return a.end < b.end;
+}
+
+static bool is_strictly_sorted(const vector<TrackRec> &recs)
+{
+    return adjacent_find(recs.begin(), recs.end(),
+                         [](const TrackRec &a, const TrackRec &b) { return !less_rec(a, b); }) == recs.end();
+}
 
 static bool file_exists(const string &path)
 {
@@ -253,16 +270,10 @@ static void parse_track_data(PyObject *py_df, vector<TrackRec> &out)
         out.push_back(rec);
     }
 
-    auto less_rec = [](const TrackRec &a, const TrackRec &b) {
-        if (a.chromid != b.chromid) return a.chromid < b.chromid;
-        if (a.start != b.start) return a.start < b.start;
-        return a.end < b.end;
-    };
     // Records from gextract or giterator_intervals come sorted and distinct: no sort then, as
     // misha. Equal intervals still go through the sort, whose order of them is the order their
     // values are summed in.
-    if (adjacent_find(out.begin(), out.end(),
-                      [&less_rec](const TrackRec &a, const TrackRec &b) { return !less_rec(a, b); }) != out.end())
+    if (!is_strictly_sorted(out))
         sort(out.begin(), out.end(), less_rec);
 }
 
@@ -284,7 +295,8 @@ static long parse_iterator_policy_local(PyObject *py_iterator, long default_poli
             if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '.'))
                 verror("Invalid interval name %s. Only alphanumeric characters and _ are allowed in the name.", name);
         }
-        verror("Invalid iterator: %s is neither a name of a track nor a name of an intervals set", name);
+        verror("%s", with_unlisted_hint(std::string("Invalid iterator: ") + name +
+                                        " is neither a name of a track nor a name of an intervals set", {name}).c_str());
     }
 
     if (PyLong_Check(py_iterator)) {
@@ -585,6 +597,560 @@ static float reduce_bin(DenseAggFunc func, vector<Contribution> &contribs, doubl
     return std::numeric_limits<float>::quiet_NaN();  // unreachable
 }
 
+namespace {
+
+// Turns the records of a chromosome, sorted by start (then by end), into the bins of a dense track as they
+// arrive, and passes the bins to write a batch at a time. Records may overlap: a bin is reduced from the
+// records in their order, and defval weighs the bases that no record with a value covers. Held are the
+// records that reach into the next bin and, for the functions other than the weighted mean, the
+// contributions to the current one.
+class DenseBinner {
+public:
+    typedef std::function<void(const float *bins, size_t num_bins)> Write;
+
+    DenseBinner(unsigned binsize, double defval, DenseAggFunc func, Write write) :
+        m_binsize(binsize), m_defval(defval), m_func(func), m_write(std::move(write))
+    {
+        m_batch.reserve(BATCH_SIZE);
+        if (func != DenseAggFunc::WMEAN)
+            m_contribs.reserve(64);
+    }
+
+    void begin_chrom(uint64_t chrom_size)
+    {
+        m_chrom_size = chrom_size;
+        m_carried.clear();
+        begin_bin(0);
+    }
+
+    void add(int64_t start, int64_t end, float value)
+    {
+        while ((uint64_t)start >= m_end) {
+            if (m_end >= m_chrom_size)   // the record starts past the chromosome end
+                return;
+            next_bin();
+        }
+        contribute(start, end, value);
+        if ((uint64_t)end > m_end)
+            m_carried.push_back(Carried{ end, value });
+    }
+
+    void end_chrom()
+    {
+        while (m_start < m_chrom_size)
+            next_bin();
+        flush();
+    }
+
+private:
+    static constexpr size_t BATCH_SIZE = 10000;
+
+    // A record that ends past the current bin
+    struct Carried {
+        int64_t end;
+        float   value;
+    };
+
+    const uint64_t       m_binsize;
+    const double         m_defval;
+    const DenseAggFunc   m_func;
+    Write                m_write;
+    uint64_t             m_chrom_size{0};
+    vector<float>        m_batch;
+    vector<Carried>      m_carried;
+
+    // The current bin
+    uint64_t             m_start{0};
+    uint64_t             m_end{0};
+    // Its bases under at least one record with a value. Records may overlap, so this is the length of their
+    // union, not the sum of their overlaps.
+    uint64_t             m_covered{0};
+    uint64_t             m_covered_end{0};
+    double               m_sum{0};      // weighted mean
+    uint64_t             m_weight{0};
+    vector<Contribution> m_contribs;    // the other functions
+
+    void begin_bin(uint64_t start)
+    {
+        m_start = start;
+        m_end = std::min(start + m_binsize, m_chrom_size);
+        m_covered = 0;
+        m_covered_end = start;
+        m_sum = 0;
+        m_weight = 0;
+        m_contribs.clear();
+    }
+
+    void contribute(int64_t start, int64_t end, float value)
+    {
+        if (std::isnan(value))
+            return;
+
+        uint64_t ov_start = std::max(m_start, (uint64_t)start);
+        uint64_t ov_end = std::min(m_end, (uint64_t)end);
+        uint64_t ov = ov_end - ov_start;
+
+        if (m_func == DenseAggFunc::WMEAN) {
+            m_sum += (double)value * (double)ov;
+            m_weight += ov;
+        } else
+            m_contribs.push_back({ (double)value, (double)ov });
+        // ov_start does not decrease along the sorted records
+        if (ov_end > m_covered_end) {
+            m_covered += ov_end - std::max(ov_start, m_covered_end);
+            m_covered_end = ov_end;
+        }
+    }
+
+    void next_bin()
+    {
+        uint64_t width = m_end - m_start;
+        uint64_t uncovered = std::isnan(m_defval) ? 0 : width - m_covered;
+
+        if (m_func == DenseAggFunc::WMEAN) {
+            if (uncovered) {
+                m_sum += m_defval * (double)uncovered;
+                m_weight += uncovered;
+            }
+            m_batch.push_back(m_weight ? (float)(m_sum / (double)m_weight) : std::numeric_limits<float>::quiet_NaN());
+        } else {
+            // the count is of the records alone
+            if (uncovered && m_func != DenseAggFunc::COUNT)
+                m_contribs.push_back({ m_defval, (double)uncovered });
+            m_batch.push_back(reduce_bin(m_func, m_contribs, (double)width));
+        }
+        if (m_batch.size() >= BATCH_SIZE)
+            flush();
+
+        begin_bin(m_start + m_binsize);
+        if (m_start >= m_chrom_size)
+            return;
+
+        size_t num_carried = 0;
+        for (const Carried &rec : m_carried) {
+            if ((uint64_t)rec.end > m_start) {
+                contribute(m_start, rec.end, rec.value);
+                m_carried[num_carried++] = rec;
+            }
+        }
+        m_carried.resize(num_carried);
+    }
+
+    void flush()
+    {
+        if (!m_batch.empty())
+            m_write(m_batch.data(), m_batch.size());
+        m_batch.clear();
+    }
+};
+
+// Writes the records of an import into a track directory, a dense track of binsize bp bins or a sparse one
+// (binsize 0). The chromosomes come in any order, each once. The directory is created with the first of them.
+class ImportedTrack : public RecordSink {
+public:
+    ImportedTrack(const string &track_dir, unsigned binsize, double defval, DenseAggFunc func) :
+        m_track_dir(track_dir), m_chromkey(g_pmdb->chromkey()), m_num_chroms((uint32_t)m_chromkey.get_num_chroms()),
+        m_binsize(binsize), m_written(m_num_chroms, false),
+        m_binner(binsize, defval, func, [this](const float *bins, size_t n) { write_bins(bins, n); }) {}
+
+    void add(int chromid, int64_t start, int64_t end, float value) override
+    {
+        if (chromid != m_chromid) {
+            end_chrom();
+            begin_chrom(chromid);
+        }
+        if (m_binsize)
+            m_binner.add(start, end, value);
+        else if (m_indexed) {
+            m_indexed->stream_bytes(&start, sizeof(start));
+            m_indexed->stream_bytes(&end, sizeof(end));
+            m_indexed->stream_bytes(&value, sizeof(value));
+        } else
+            m_sparse.write_next_interval(GInterval(chromid, start, end), value);
+    }
+
+    // After the last record: writes the chromosomes that had none
+    void finish()
+    {
+        end_chrom();
+        open();
+        if (m_binsize) {
+            for (uint32_t chromid = 0; chromid < m_num_chroms; ++chromid) {
+                if (!m_written[chromid]) {
+                    begin_chrom((int)chromid);
+                    end_chrom();
+                    check_interrupt();
+                }
+            }
+        } else if (m_indexed) {
+            for (uint32_t chromid = 0; chromid < m_num_chroms; ++chromid) {
+                if (!m_written[chromid])
+                    m_indexed->append_chrom((int)chromid, nullptr, 0);
+            }
+        } else
+            create_empty_sparse_files_parallel(m_track_dir, m_chromkey, m_num_chroms, m_written);
+        if (m_indexed)
+            m_indexed->finish();
+    }
+
+private:
+    const string                   m_track_dir;
+    const GenomeChromKey          &m_chromkey;
+    const uint32_t                 m_num_chroms;
+    const unsigned                 m_binsize;
+    bool                           m_opened{false};
+    int                            m_chromid{-1};
+    vector<bool>                   m_written;
+    DenseBinner                    m_binner;
+    GenomeTrackFixedBin            m_dense;
+    GenomeTrackSparse              m_sparse;
+    unique_ptr<IndexedTrackWriter> m_indexed;    // on an indexed database
+    vector<uint64_t>               m_offsets;    // of each chromosome of a dense track in track.dat
+
+    void open()
+    {
+        if (m_opened)
+            return;
+        m_opened = true;
+        ensure_track_dir(m_track_dir);
+        if (!db_is_indexed())
+            return;
+        m_indexed.reset(new IndexedTrackWriter(m_track_dir, m_binsize ? MishaTrackType::DENSE : MishaTrackType::SPARSE,
+                                               m_num_chroms));
+        uint64_t offset = 0;
+        for (uint32_t chromid = 0; m_binsize && chromid < m_num_chroms; ++chromid) {
+            m_offsets.push_back(offset);
+            offset += sizeof(m_binsize) + (m_chromkey.get_chrom_size(chromid) + m_binsize - 1) / m_binsize * sizeof(float);
+        }
+    }
+
+    void begin_chrom(int chromid)
+    {
+        open();
+        m_chromid = chromid;
+        m_written[chromid] = true;
+
+        const string path = m_track_dir + "/" + GenomeTrack::get_1d_filename(m_chromkey, chromid);
+        if (m_binsize) {
+            if (m_indexed) {
+                m_indexed->begin_chrom_at(chromid, m_offsets[chromid]);
+                m_indexed->stream_bytes(&m_binsize, sizeof(m_binsize));
+            } else
+                m_dense.init_write(path.c_str(), m_binsize, chromid);
+            m_binner.begin_chrom(m_chromkey.get_chrom_size(chromid));
+        } else if (m_indexed) {
+            const int32_t sig = GenomeTrack::FORMAT_SIGNATURES[GenomeTrack::SPARSE];
+            m_indexed->begin_chrom(chromid);
+            m_indexed->stream_bytes(&sig, sizeof(sig));
+        } else
+            m_sparse.init_write(path.c_str(), chromid);
+    }
+
+    void end_chrom()
+    {
+        if (m_chromid < 0)
+            return;
+        m_chromid = -1;
+        if (m_binsize)
+            m_binner.end_chrom();
+        if (m_indexed)
+            m_indexed->end_chrom();
+        else if (m_binsize)
+            m_dense.flush_writes();   // raised here, not lost when the file is closed
+        else
+            m_sparse.flush_writes();
+    }
+
+    void write_bins(const float *bins, size_t num_bins)
+    {
+        if (m_indexed)
+            m_indexed->stream_bytes(bins, num_bins * sizeof(float));
+        else
+            m_dense.write_next_bins(bins, num_bins);
+    }
+};
+
+// Sorts any number of records by chromosome, start and end; equal intervals keep the order they were added
+// in. The records are sorted BUFFER_RECORDS at a time; past the first buffer, the sorted runs are kept in a
+// temporary file of tmpdir (24 bytes per record) and merged.
+class RecordSorter {
+public:
+    explicit RecordSorter(const string &tmpdir) : m_tmpdir(tmpdir) {}
+    ~RecordSorter() { if (m_fp) fclose(m_fp); }
+
+    RecordSorter(const RecordSorter &) = delete;
+    RecordSorter &operator=(const RecordSorter &) = delete;
+
+    void add(const TrackRec &rec)
+    {
+        if (m_recs.size() == BUFFER_RECORDS)
+            write_run();
+        m_recs.push_back(rec);
+    }
+
+    // Calls f with each record, in order
+    template <class F> void for_each(F f)
+    {
+        if (!m_fp) {
+            sort_buffer();
+            for (const TrackRec &rec : m_recs)
+                f(rec);
+            return;
+        }
+        if (!m_recs.empty())
+            write_run();
+        if (fflush(m_fp))
+            fail("write");
+
+        // the buffers of all the runs together take about as much as the one they were sorted in
+        const size_t run_buffer = std::max(BUFFER_RECORDS / m_runs.size(), (size_t)1024);
+        vector<TrackRec>().swap(m_recs);
+
+        auto after = [this](size_t a, size_t b) {
+            const TrackRec &ra = m_runs[a].front(), &rb = m_runs[b].front();
+            return less_rec(rb, ra) || (!less_rec(ra, rb) && a > b);
+        };
+        std::priority_queue<size_t, vector<size_t>, decltype(after)> heads(after);
+
+        for (size_t irun = 0; irun < m_runs.size(); ++irun) {
+            fill(m_runs[irun], run_buffer);
+            heads.push(irun);
+        }
+        while (!heads.empty()) {
+            size_t irun = heads.top();
+            Run &run = m_runs[irun];
+
+            heads.pop();
+            f(run.front());
+            if (++run.pos == run.recs.size())
+                fill(run, run_buffer);
+            if (run.pos < run.recs.size())
+                heads.push(irun);
+        }
+    }
+
+private:
+    static constexpr size_t BUFFER_RECORDS = (size_t)1 << 21;   // 48 MB, and as much again to sort them
+
+    struct Run {
+        off_t            offset;       // of its first record that was not read yet
+        size_t           num_left;     // records that were not read yet
+        vector<TrackRec> recs;
+        size_t           pos{0};
+
+        Run(off_t _offset, size_t num_recs) : offset(_offset), num_left(num_recs) {}
+        const TrackRec &front() const { return recs[pos]; }
+    };
+
+    const string     m_tmpdir;
+    vector<TrackRec> m_recs;
+    vector<Run>      m_runs;
+    FILE            *m_fp{nullptr};
+
+    [[noreturn]] void fail(const char *action)
+    {
+        TGLError("Failed to %s a temporary file in %s: %s", action, m_tmpdir.c_str(), strerror(errno));
+    }
+
+    void sort_buffer()
+    {
+        if (!is_strictly_sorted(m_recs))
+            std::stable_sort(m_recs.begin(), m_recs.end(), less_rec);
+    }
+
+    void write_run()
+    {
+        if (!m_fp) {
+            string path = m_tmpdir + "/pymisha-import-XXXXXX";
+            int fd = mkstemp(&path[0]);
+
+            if (fd < 0)
+                fail("create");
+            unlink(path.c_str());   // the file goes when it is closed, however the process ends
+            m_fp = fdopen(fd, "w+b");
+            if (!m_fp) {
+                ::close(fd);
+                fail("create");
+            }
+        }
+        sort_buffer();
+        m_runs.emplace_back(ftello(m_fp), m_recs.size());
+        if (fwrite(m_recs.data(), sizeof(TrackRec), m_recs.size(), m_fp) != m_recs.size())
+            fail("write");
+        m_recs.clear();
+        check_interrupt();
+    }
+
+    void fill(Run &run, size_t num_recs)
+    {
+        run.recs.resize(std::min(num_recs, run.num_left));
+        run.pos = 0;
+        if (run.recs.empty())
+            return;
+        if (fseeko(m_fp, run.offset, SEEK_SET))
+            fail("read");
+        if (fread(run.recs.data(), sizeof(TrackRec), run.recs.size(), m_fp) != run.recs.size())
+            fail("read");
+        run.offset += (off_t)(run.recs.size() * sizeof(TrackRec));
+        run.num_left -= run.recs.size();
+        check_interrupt();
+    }
+};
+
+// Adds the records of a batch, (chrom ids, starts, ends, values): arrays of one length of int64, int64, int64
+// and float64
+void add_batch(PyObject *py_batch, RecordSorter &sorter)
+{
+    PyObject *py_cols[4];
+
+    if (!PyArg_ParseTuple(py_batch, "OOOO", py_cols, py_cols + 1, py_cols + 2, py_cols + 3))
+        throw_py_error();
+
+    PMPY cols[4];
+    for (int i = 0; i < 4; ++i) {
+        cols[i].assign(PyArray_FROMANY(py_cols[i], i < 3 ? NPY_INT64 : NPY_FLOAT64, 1, 1, NPY_ARRAY_CARRAY_RO), true);
+        if (!cols[i])
+            throw_py_error();
+        if (PMLEN(cols[i]) != PMLEN(cols[0]))
+            verror("Columns of an import batch differ in length");
+    }
+
+    const int64_t *chromids = (const int64_t *)PyArray_DATA((PyArrayObject *)*cols[0]);
+    const int64_t *starts = (const int64_t *)PyArray_DATA((PyArrayObject *)*cols[1]);
+    const int64_t *ends = (const int64_t *)PyArray_DATA((PyArrayObject *)*cols[2]);
+    const double *values = (const double *)PyArray_DATA((PyArrayObject *)*cols[3]);
+
+    for (size_t i = 0; i < PMLEN(cols[0]); ++i)
+        sorter.add(TrackRec{ starts[i], ends[i], (int)chromids[i], (float)values[i] });
+}
+
+// The records of a Python iterator of batches (add_batch), in any order, written sorted. In a sparse track
+// they must not overlap.
+void import_batches(PyObject *batches, const string &tmpdir, bool sparse, ImportedTrack &out)
+{
+    RecordSorter sorter(tmpdir);
+    PMPY iter(PyObject_GetIter(batches), true);
+
+    if (!iter)
+        throw_py_error();
+    while (1) {
+        PMPY batch(PyIter_Next(iter), true);
+
+        if (!batch) {
+            if (PyErr_Occurred())
+                throw_py_error();
+            break;
+        }
+        add_batch(batch, sorter);
+        check_interrupt();
+    }
+
+    int last_chromid = -1;
+    int64_t last_end = 0;
+
+    sorter.for_each([&](const TrackRec &rec) {
+        if (sparse && rec.chromid == last_chromid && rec.start < last_end) {
+            PyErr_SetString(PyExc_ValueError, "Sparse intervals must be sorted and non-overlapping per chromosome");
+            throw_py_error();
+        }
+        last_chromid = rec.chromid;
+        last_end = rec.end;
+        out.add(rec.chromid, rec.start, rec.end, rec.value);
+    });
+}
+
+}  // namespace
+
+/*
+ * pm_import_track(track, format, source, name, binsize, defval, func, tmpdir) -> dict | None
+ *
+ * Creates a track from the records of a file as they are read: a dense one of binsize bp bins, or a sparse
+ * one (binsize 0). The memory does not depend on the number of records.
+ *
+ * format, source:
+ *   "wig":     a Python binary file object of WIG / bedGraph text
+ *   "bigwig":  the path of a bigWig file
+ *   "records": a Python iterator of batches of records in any order, each a tuple of arrays: chrom ids,
+ *              starts, ends (int64) and values (float64). The records must be intervals within their
+ *              chromosome.
+ * name is what messages call the file, tmpdir the directory for the temporary file that sorts more than
+ * 2 million "records".
+ *
+ * Returns None for "records". For the others, a dict of what the file held, with the keys of pm_parse_bigwig
+ * from "unknown" to "first_clipped" (for "wig", first_clipped starts with the line of the record), and
+ *   - "not_wig": why the text is not a WIG / bedGraph file ("" if it is)
+ *   - "error": why its records break the rules ("" if they do not)
+ *   - "bad_record": the first record that is not an interval, (chrom, start, end), or None
+ * If one of these is set, or if the database has none of the chromosomes the file names, no complete track
+ * was written: the caller raises the error and discards the directory, if there is one.
+ */
+PyObject *pm_import_track(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(true);
+
+        const char *track, *format, *name, *func_str, *tmpdir;
+        PyObject *source;
+        unsigned binsize;
+        double defval;
+
+        if (!PyArg_ParseTuple(args, "ssOsIdss", &track, &format, &source, &name, &binsize, &defval, &func_str, &tmpdir))
+            return_err();
+
+        string track_name(track);
+        check_new_track_name(track_name);
+
+        string track_dir = track_name_to_dir(track_name);
+        if (file_exists(track_dir))
+            verror("Track directory already exists: %s", track_dir.c_str());
+
+        ImportedTrack out(track_dir, binsize, defval, parse_dense_agg_func(func_str));
+
+        if (!strcmp(format, "records")) {
+            import_batches(source, tmpdir, !binsize, out);
+            out.finish();
+            return_none();
+        }
+
+        const GenomeChromKey &chromkey = g_pmdb->chromkey();
+        ImportReport report;
+
+        if (!strcmp(format, "bigwig")) {
+            const char *path = PyUnicode_AsUTF8(source);
+            if (!path)
+                return_err();
+            read_bigwig(path, chromkey, out, report);
+        } else if (!strcmp(format, "wig"))
+            read_wig(source, name, chromkey, out, report);
+        else
+            verror("Unknown import format %s", format);
+
+        if (!report.failed() && !report.no_chrom_matched())
+            out.finish();
+
+        PMPY result(PyDict_New(), true);
+        PMPY not_wig(PyUnicode_DecodeUTF8(report.not_wig.data(), report.not_wig.size(), "backslashreplace"), true);
+        PMPY error(PyUnicode_DecodeUTF8(report.error.data(), report.error.size(), "backslashreplace"), true);
+        PMPY bad_record;
+        if (report.bad_chromid >= 0)
+            bad_record.assign(Py_BuildValue("(sLL)", chromkey.id2chrom(report.bad_chromid).c_str(),
+                                            (long long)report.bad_start, (long long)report.bad_end), true);
+        else
+            bad_record.assign(Py_None);
+        if (!result || !not_wig || !error || !bad_record || !report_to_dict(result, report) ||
+            PyDict_SetItemString(result, "not_wig", not_wig) || PyDict_SetItemString(result, "error", error) ||
+            PyDict_SetItemString(result, "bad_record", bad_record))
+            return_err();
+        return_py(result);
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return_err();
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return_err();
+    }
+}
+
 PyObject *pm_track_create_dense(PyObject *self, PyObject *args)
 {
     try {
@@ -595,18 +1161,14 @@ PyObject *pm_track_create_dense(PyObject *self, PyObject *args)
         unsigned binsize = 0;
         double defval = std::numeric_limits<double>::quiet_NaN();
         const char *func_str = nullptr;
-        // Accepted for the callers of gtrack.import's arithmetic, which is now gtrack.create_dense's:
-        // misha >= 5.17.0's import multiplies a record's value by its overlap in double too
-        int float_products = 0;
 
-        if (!PyArg_ParseTuple(args, "sOIds|p", &track, &py_data, &binsize, &defval, &func_str, &float_products))
+        if (!PyArg_ParseTuple(args, "sOIds", &track, &py_data, &binsize, &defval, &func_str))
             verror("Invalid arguments to pm_track_create_dense");
 
         if (binsize == 0)
             verror("binsize must be positive");
 
         const DenseAggFunc func = parse_dense_agg_func(func_str);
-        const bool is_wmean = (func == DenseAggFunc::WMEAN);
 
         string track_name(track);
         check_new_track_name(track_name);
@@ -635,17 +1197,15 @@ PyObject *pm_track_create_dense(PyObject *self, PyObject *args)
             writer.reset(new IndexedTrackWriter(track_dir, MishaTrackType::DENSE, num_chroms));
         }
 
-        // Per-bin contribution buffer reused across bins (only allocated
-        // when we leave the streaming weighted.mean fast path).
-        vector<Contribution> contribs;
-        if (!is_wmean)
-            contribs.reserve(64);
-        vector<size_t> active;
+        GenomeTrackFixedBin gtrack;
+        DenseBinner binner(binsize, defval, func, [&](const float *bins, size_t num_bins) {
+            if (indexed_db)
+                writer->stream_bytes(bins, num_bins * sizeof(float));
+            else
+                gtrack.write_next_bins(bins, num_bins);
+        });
 
         for (int chromid = 0; chromid < (int)num_chroms; ++chromid) {
-            uint64_t chrom_size = chromkey.get_chrom_size(chromid);
-
-            GenomeTrackFixedBin gtrack;
             if (indexed_db) {
                 writer->begin_chrom(chromid);
                 writer->stream_bytes(&binsize, sizeof(binsize));
@@ -656,112 +1216,16 @@ PyObject *pm_track_create_dense(PyObject *self, PyObject *args)
 
             while (data_idx < recs.size() && recs[data_idx].chromid < chromid)
                 ++data_idx;
-            size_t chrom_begin = data_idx;
-            while (data_idx < recs.size() && recs[data_idx].chromid == chromid)
-                ++data_idx;
-            size_t chrom_end = data_idx;
-
-            // The first interval that has not reached a bin yet, and the intervals that overlap the
-            // current bin, in sorted order. An interval stays in active for every bin it overlaps, so
-            // a long interval does not make the bins after it rescan the short intervals it spans.
-            size_t next_idx = chrom_begin;
-            active.clear();
-            vector<float> batch;
-            batch.reserve(10000);
-
-            auto flush_batch = [&]() {
-                if (batch.empty()) return;
-                if (indexed_db) {
-                    writer->stream_bytes(batch.data(), batch.size() * sizeof(float));
-                } else {
-                    gtrack.write_next_bins(batch.data(), batch.size());
-                }
-                batch.clear();
-            };
-
-            for (uint64_t start = 0; start < chrom_size; start += binsize) {
-                uint64_t end = std::min(start + (uint64_t)binsize, chrom_size);
-
-                // Drop the intervals that ended before this bin, and add those that start in it
-                size_t num_active = 0;
-                for (size_t idx : active) {
-                    if ((uint64_t)recs[idx].end > start)
-                        active[num_active++] = idx;
-                }
-                active.resize(num_active);
-                while (next_idx < chrom_end && (uint64_t)recs[next_idx].start < end)
-                    active.push_back(next_idx++);
-
-                uint64_t width = end - start;
-                // Bases of the bin under at least one interval with a value. Intervals may overlap,
-                // so this is the length of their union, not the sum of their overlaps; defval
-                // weighs the rest of the bin.
-                uint64_t covered = 0;
-                uint64_t covered_end = start;
-                auto add_covered = [&](uint64_t ov_start, uint64_t ov_end) {
-                    // ov_start does not decrease along the sorted intervals
-                    if (ov_end > covered_end) {
-                        covered += ov_end - std::max(ov_start, covered_end);
-                        covered_end = ov_end;
-                    }
-                };
-                float out;
-
-                if (is_wmean) {
-                    // Historical streaming-sum fast path. Byte-identical
-                    // to pre-5.6.32 output.
-                    double sum = 0;
-                    uint64_t weight = 0;
-                    for (size_t j : active) {
-                        uint64_t ov_start = std::max(start, (uint64_t)recs[j].start);
-                        uint64_t ov_end = std::min(end, (uint64_t)recs[j].end);
-                        if (ov_end > ov_start && !std::isnan((double)recs[j].value)) {
-                            uint64_t ov = ov_end - ov_start;
-                            sum += (double)recs[j].value * (double)ov;
-                            weight += ov;
-                            add_covered(ov_start, ov_end);
-                        }
-                    }
-                    if (covered < width && !std::isnan(defval)) {
-                        uint64_t unc = width - covered;
-                        sum += defval * (double)unc;
-                        weight += unc;
-                    }
-                    out = weight ? (float)(sum / (double)weight)
-                                 : std::numeric_limits<float>::quiet_NaN();
-                } else {
-                    contribs.clear();
-                    for (size_t j : active) {
-                        uint64_t ov_start = std::max(start, (uint64_t)recs[j].start);
-                        uint64_t ov_end = std::min(end, (uint64_t)recs[j].end);
-                        if (ov_end > ov_start && !std::isnan((double)recs[j].value)) {
-                            uint64_t ov = ov_end - ov_start;
-                            contribs.push_back({(double)recs[j].value, (double)ov});
-                            add_covered(ov_start, ov_end);
-                        }
-                    }
-                    // Synthetic uncovered contribution at defval, except for COUNT
-                    // (which reports only real interval count).
-                    if (covered < width && !std::isnan(defval) && func != DenseAggFunc::COUNT) {
-                        uint64_t unc = width - covered;
-                        contribs.push_back({defval, (double)unc});
-                    }
-                    out = reduce_bin(func, contribs, (double)width);
-                }
-
-                batch.push_back(out);
-                if (batch.size() >= 10000)
-                    flush_batch();
-            }
-
-            flush_batch();
+            binner.begin_chrom(chromkey.get_chrom_size(chromid));
+            for (; data_idx < recs.size() && recs[data_idx].chromid == chromid; ++data_idx)
+                binner.add(recs[data_idx].start, recs[data_idx].end, recs[data_idx].value);
+            binner.end_chrom();
 
             if (indexed_db)
                 writer->end_chrom();
             else
-                // gtrack is per-iteration here, so its file is closed by the
-                // destructor below - where a deferred ENOSPC/EDQUOT has nobody
-                // to report to. Flush while it still can.
+                // Raised here: a deferred ENOSPC/EDQUOT has nobody to report to
+                // when the file is closed.
                 gtrack.flush_writes();
         }
 
@@ -1099,7 +1563,7 @@ PyObject *pm_modify(PyObject *self, PyObject *args)
 
         string track_name(track);
         if (!g_pmdb->track_exists(track_name))
-            verror("Track '%s' does not exist", track);
+            verror("%s", with_unlisted_hint(std::string("Track '") + track + "' does not exist", {track_name}).c_str());
 
         string track_dir = track_name_to_dir(track_name);
 

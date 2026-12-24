@@ -278,15 +278,17 @@ def test_glookup_vtrack_bins_values_on_breaks_as_the_track(include_lowest, force
 
 
 def test_glookup_vtrack_expressions_share_one_iterator():
-    """All the expressions are evaluated over one iterator: a virtual track on a sparse
-    track next to a dense track uses the dense track's bins."""
+    """All the expressions are evaluated over one iterator, which a virtual track on a sparse
+    track next to a dense track cannot give: R's error without one."""
     scope = pm.gintervals("1", 0, 100000)
     breaks = [-1, 0, 0.1, 0.2, 2]
     table = np.arange(16.0).reshape(4, 4)
     pm.gvtrack_create("glookup_vs", "sparse_track", func="avg")
     try:
         expected = pm.glookup(table, "sparse_track", breaks, "dense_track", breaks, intervals=scope, iterator=50)
-        got = pm.glookup(table, "glookup_vs", breaks, "dense_track", breaks, intervals=scope)
+        got = pm.glookup(table, "glookup_vs", breaks, "dense_track", breaks, intervals=scope, iterator="dense_track")
+        with pytest.raises(ValueError, match="track expressions contain tracks in different formats"):
+            pm.glookup(table, "glookup_vs", breaks, "dense_track", breaks, intervals=scope)
     finally:
         pm.gvtrack_rm("glookup_vs")
     pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True), check_dtype=False)

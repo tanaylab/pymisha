@@ -1331,7 +1331,6 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 	m_mmap_data = nullptr;
 	m_mmap_num_bins = 0;
 	m_cur_bin = 0;
-	m_ra_last = ReadAhead::Last();
 
 	// Check for indexed format FIRST.
 	// E.1.4: get_track_index() already caches loaded indexes and returns
@@ -1406,6 +1405,7 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 		if (!strcmp(mode, "rb")) {
 			m_mmap = cached_mmap(filename);
 			m_mmap_path = filename;
+			m_ra_last = ReadAhead::Last();
 			if (m_mmap && m_mmap->size() > sizeof(m_bin_size) && (m_mmap->size() - sizeof(m_bin_size)) % sizeof(float) == 0) {
 				memcpy(&m_bin_size, m_mmap->data(), sizeof(m_bin_size));
 				if (m_bin_size > 0) {
@@ -1452,6 +1452,7 @@ void GenomeTrackFixedBin::init_read_once(const char *filename, const char *mode,
 		if (!m_mmap || m_mmap_path != file_path) {
 			m_mmap = cached_mmap(file_path);
 			m_mmap_path = file_path;
+			m_ra_last = ReadAhead::Last();
 		}
 
 		if (m_mmap) {

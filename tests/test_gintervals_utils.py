@@ -628,6 +628,20 @@ class TestGintervalsRandom:
         result2 = pm.gintervals_random(100, 50, dist_from_edge=0)
         pd.testing.assert_frame_equal(result1, result2)
 
+    def test_seed_argument(self):
+        """seed= gives the same intervals on a small genome too, whatever numpy's global generator
+        holds, and does not move it."""
+        mask = pm.gintervals("1", 0, 100_000)
+        for kw in ({}, {"mask": mask}):
+            np.random.seed(1)
+            state = np.random.get_state()[1].copy()
+            a = pm.gintervals_random(100, 50, dist_from_edge=0, seed=60427, **kw)
+            np.testing.assert_array_equal(np.random.get_state()[1], state)
+            np.random.seed(2)
+            b = pm.gintervals_random(100, 50, dist_from_edge=0, seed=60427, **kw)
+            pd.testing.assert_frame_equal(a, b)
+            assert not a.equals(pm.gintervals_random(100, 50, dist_from_edge=0, seed=60428, **kw))
+
     def test_invalid_size_raises(self):
         with pytest.raises((ValueError, Exception)):
             pm.gintervals_random(-100, 50)

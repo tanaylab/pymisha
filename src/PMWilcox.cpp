@@ -51,6 +51,7 @@ private:
     std::vector<double> m_queue;
 
     unsigned          m_binsize;
+    int64_t           m_scope_start;
     int64_t           m_start_coord;
     int64_t           m_center_coord;
     double            m_maxz;
@@ -63,20 +64,21 @@ private:
 public:
     SlidingWilcox(bool one_tailed, What2find what2find,
                   unsigned winsize_in_coord1, unsigned winsize_in_coord2,
-                  unsigned binsize, int32_t chromid,
+                  unsigned binsize, int32_t chromid, int64_t scope_start,
                   std::vector<IntervalPval> &res_intervals, double maxz);
 
-    ~SlidingWilcox();
-
     void set_next_sample(double v);
+
+    // To be called after the last sample: tests the windows centered at the last bins of the scope
+    void finish(int64_t scope_end);
 };
 
 SlidingWilcox::SlidingWilcox(bool one_tailed, What2find what2find,
                              unsigned winsize_in_coord1, unsigned winsize_in_coord2,
-                             unsigned binsize, int32_t chromid,
+                             unsigned binsize, int32_t chromid, int64_t scope_start,
                              std::vector<IntervalPval> &res_intervals, double maxz) :
     m_what2find(what2find), m_num_read_samples(0), m_binsize(binsize),
-    m_start_coord(-1), m_center_coord(0), m_maxz(maxz), m_minpval(0),
+    m_scope_start(scope_start), m_start_coord(-1), m_center_coord(0), m_maxz(maxz), m_minpval(0),
     m_chromid(chromid), m_intervals(res_intervals), m_wilcox(one_tailed)
 {
     unsigned winsize_in_coord[NUM_WINS];
@@ -99,13 +101,18 @@ SlidingWilcox::SlidingWilcox(bool one_tailed, What2find what2find,
     m_tail[SMALL] = (m_winsize_aside[LARGE] + m_winsize_aside[SMALL] + 1) % m_winsize[LARGE];
 
     m_start_coord = -1;
-    m_center_coord = -1 * int64_t(m_binsize * m_winsize_aside[LARGE]);
+    // the first sample is of the bin that holds the scope's start, which may begin before it
+    m_center_coord = scope_start / m_binsize * m_binsize - (int64_t)m_binsize * m_winsize_aside[LARGE];
 }
 
-SlidingWilcox::~SlidingWilcox()
+void SlidingWilcox::finish(int64_t scope_end)
 {
     for (unsigned i = 0; i <= m_winsize_aside[LARGE]; i++)
         set_next_sample(std::numeric_limits<double>::quiet_NaN());
+
+    // the small window of a center near the scope's end goes beyond it (only the last hit can: two would overlap)
+    if (!m_intervals.empty() && m_intervals.back().chromid == m_chromid)
+        m_intervals.back().end = std::min(m_intervals.back().end, scope_end);
 }
 
 void SlidingWilcox::set_next_sample(double v)
@@ -139,7 +146,7 @@ void SlidingWilcox::set_next_sample(double v)
 
     if (std::isnan(m_queue[m_center]) || z > m_maxz) {
         if (m_start_coord != -1) {
-            int64_t start = std::max((int64_t)0, m_start_coord - m_winsize_aside[SMALL] * m_binsize);
+            int64_t start = std::max(m_scope_start, m_start_coord - m_winsize_aside[SMALL] * m_binsize);
             int64_t end = m_center_coord + m_winsize_aside[SMALL] * m_binsize;
 
             if (m_intervals.empty() || m_intervals.back().chromid != m_chromid || m_intervals.back().end < start)
@@ -252,6 +259,9 @@ PyObject *pm_wilcox(PyObject *self, PyObject *args)
 
         unsigned bin_size = (unsigned)fbi->get_bin_size();
 
+        // computed from the types, not measured (a scan gives few intervals): the vector while it
+        // grows, or it and the columns, with a str object per row, and their copies in the data frame
+        g_pymisha->set_record_bytes("gwilcox", 170, "intervals", true, true);
         std::vector<IntervalPval> res_intervals;
         std::unique_ptr<SlidingWilcox> wilcox;
         GInterval last_interval(-1, -1, -1);
@@ -260,10 +270,11 @@ PyObject *pm_wilcox(PyObject *self, PyObject *args)
             const GInterval &cur_interval = scanner.last_interval();
 
             if (last_interval.chromid != cur_interval.chromid || last_interval.end != cur_interval.start) {
-                wilcox.reset();
+                if (wilcox)
+                    wilcox->finish(last_interval.end);
                 wilcox = std::make_unique<SlidingWilcox>(onetailed != 0, w2f,
                                            (unsigned)winsize1, (unsigned)winsize2,
-                                           bin_size, cur_interval.chromid,
+                                           bin_size, cur_interval.chromid, cur_interval.start,
                                            res_intervals, maxz);
             }
             wilcox->set_next_sample(scanner.vdouble(0));
@@ -272,7 +283,8 @@ PyObject *pm_wilcox(PyObject *self, PyObject *args)
 
             check_interrupt();
         }
-        wilcox.reset();
+        if (wilcox)
+            wilcox->finish(last_interval.end);
 
         if (res_intervals.empty()) {
             Py_INCREF(Py_None);
@@ -389,6 +401,7 @@ PyObject *pm_segment(PyObject *self, PyObject *args)
         unsigned bin_size = (unsigned)fbi->get_bin_size();
         unsigned winsize = std::max((unsigned)(minsegment / bin_size + 0.5), 1u);
 
+        g_pymisha->set_record_bytes("gsegment", 126, "intervals", true, true);  // the columns of gscreen's
         std::vector<GInterval> segments;
         std::vector<Winval> window;
         std::vector<double> segment_tail;

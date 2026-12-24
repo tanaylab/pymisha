@@ -45,7 +45,7 @@ public:
                         const std::vector<GInterval2D> &intervals,
                         const quadtree::DiagonalBand *band);
 
-    // Extended var spec: (track_name, func_name, sshift1, eshift1, sshift2, eshift2).
+    // Extended var spec: (track_name, func_name, sshift1, eshift1, sshift2, eshift2, param).
     // The shift fields default to zero (no shift) for backward compatibility.
     struct VarSpec {
         std::string name;
@@ -54,6 +54,7 @@ public:
         int64_t     eshift1{0};
         int64_t     sshift2{0};
         int64_t     eshift2{0};
+        double      param{0};       // the percentile of "quantile"
     };
 
     // Run with a polymorphic iterator policy and a list of VarSpec entries.
@@ -74,6 +75,18 @@ public:
              const std::vector<VarSpec> &vars,
              const std::vector<GInterval2D> &scope,
              const quadtree::DiagonalBand *band);
+
+    // run() a part at a time: begin() takes run()'s arguments (what policy points to, the
+    // chromosome key, must outlive the scan), then each next_rows() replaces the emitted
+    // intervals and the values with those of the next rows, max_rows at most, and returns
+    // their number: 0 at the end. Rows are evaluated in batches of the evaluation buffer, as
+    // by run(), when max_rows is a multiple of its size. python_arrays: keep the values in
+    // numpy arrays.
+    void begin(const PMTrackExpression2DIteratorPolicy &policy,
+               const std::vector<VarSpec> &vars,
+               const std::vector<GInterval2D> &scope,
+               const quadtree::DiagonalBand *band);
+    size_t next_rows(size_t max_rows, bool python_arrays);
 
     // Access the result array for var i. Valid until the next run/run_single_var call.
     const double *values_for_var(unsigned i) const;
@@ -100,6 +113,14 @@ private:
     size_t                  m_emitted{0};
     std::vector<GInterval2D> m_emitted_intervals;
     std::vector<int64_t>     m_emitted_scope_idx;
+    quadtree::DiagonalBand  m_band;
+    bool                    m_use_band{false};
+    size_t                  m_vars_size{0};     // the size of the values' arrays
+    // The track whose objects are iterated when a variable reads it too (null: none), and by row
+    // what PMTrackExpression2DIterator::last_value gives
+    const std::string      *m_value_track{nullptr};
+    std::vector<float>      m_vals;
+    std::vector<uint8_t>    m_single;
 };
 
 #endif /* PMTRACKEXPRESSION2DSCANNER_H_ */

@@ -1,5 +1,6 @@
 """gtrack_writer: Dense tracks written one chromosome at a time, all of them or none."""
 import os
+import threading
 
 import numpy as np
 import pandas as pd
@@ -155,6 +156,60 @@ def test_error_in_the_block_leaves_nothing(db):
         raise _Boom
     assert not pm.gtrack_exists("x1")
     assert not pm.gtrack_exists("x2")
+    assert _hidden(db) == []
+
+
+def _in_fork(fn):
+    """What fn() does in a forked process: "returned", or the type and message of what it raised."""
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read)
+        try:
+            fn()
+            out = "returned"
+        except BaseException as exc:
+            out = f"{type(exc).__name__}: {exc}"
+        os.write(write, out.encode())
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read) as f:
+        out = f.read()
+    os.waitpid(pid, 0)
+    return out
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_another_process_can_neither_write_nor_end_the_block(db):
+    # What a forked process writes is not recorded in the writer, which would publish its
+    # chromosomes as NaN, and a block that ends there would publish or roll back the tracks of
+    # the process that created the writer. Its threads write as usual.
+    starts = np.arange(0, 1000, 10)
+    block = pm.gtrack_writer(["f.a", "f.b"], binsize=10)
+    w = block.__enter__()
+    w.write("chr2", [0], [330], [[2.0, 3.0]])
+    refused = "RuntimeError: the writer was created in another process"
+    assert _in_fork(lambda: w.write("chr1", starts, starts + 10, np.ones((100, 2)))).startswith(refused)
+    assert _in_fork(lambda: block.__exit__(None, None, None)).startswith(refused)
+
+    def end_with_an_error():
+        try:
+            raise _Boom("in the child")
+        except _Boom as exc:
+            if not block.__exit__(type(exc), exc, exc.__traceback__):
+                raise
+    assert _in_fork(end_with_an_error) == "_Boom: in the child"
+    assert not pm.gtrack_exists("f.a")
+    assert len(_hidden(db)) == 2    # the staging of both tracks
+
+    thread = threading.Thread(target=w.write, args=("chr1", starts, starts + 10, np.ones((100, 2))))
+    thread.start()
+    thread.join()
+    block.__exit__(None, None, None)
+    for track, value in (("f.a", 2.0), ("f.b", 3.0)):
+        assert (_values(track, "chr1", 10) == 1).all()
+        assert (_values(track, "chr2", 10) == value).all()
     assert _hidden(db) == []
 
 
@@ -385,3 +440,72 @@ def test_writer_rejects_fractional_bins_and_positions(db):
         with pytest.raises(ValueError, match="whole numbers"), pm.gtrack_writer("invalid", 10) as w:
             w.write("chr1", [start], [end], [1])
     assert not pm.gtrack_exists("invalid")
+
+
+@pytest.fixture
+def per_chromosome_db(tmp_path):
+    fastas = []
+    for chrom, size in SIZES.items():
+        fasta = tmp_path / f"{chrom}.fasta"
+        fasta.write_text(f">{chrom}\n{'A' * size}\n")
+        fastas.append(str(fasta))
+    pm.gdb_create(str(tmp_path / "db"), fastas, db_format="per-chromosome")
+    pm.gdb_init(str(tmp_path / "db"))
+
+
+def _chrom_file_modes(tracks):
+    return {(t, c): os.stat(os.path.join(pm._pymisha.pm_track_path(t), c)).st_mode & 0o7777
+            for t in tracks for c in SIZES}
+
+
+@pytest.mark.parametrize("configured", [0o007, 0o022, 0o077])
+@pytest.mark.parametrize("foreign", [0o000, 0o002, 0o027, 0o077, 0o777])
+def test_chromosome_files_take_the_configured_mode_whatever_the_umask(per_chromosome_db, monkeypatch, configured,
+                                                                      foreign):
+    """Another thread sets the process umask to foreign just before each chromosome file is
+    created, the file of a chromosome written and that of one left NaN alike."""
+    from pymisha import tracks as tracks_mod
+
+    create = tracks_mod._TrackWriter._open
+
+    def racing(self, path, flags):
+        os.umask(foreign)
+        return create(self, path, flags)
+
+    monkeypatch.setattr(tracks_mod._TrackWriter, "_open", racing)
+    old = os.umask(0o022)
+    try:
+        with pm.gwith_config(permissions_umask=configured), pm.gtrack_writer(["m.a", "m.b"], binsize=10) as w:
+            w.write("chr1", [0], [10], [[1, 2]])
+    finally:
+        os.umask(old)
+    assert set(_chrom_file_modes(["m.a", "m.b"]).values()) == {0o666 & ~configured}
+
+
+def test_mode_is_set_only_on_a_file_created_without_it(per_chromosome_db, monkeypatch):
+    """Under the configured umask no file's mode is set again (a round trip to a file server
+    each); a file created under a narrower umask gets its mode."""
+    calls = []
+    fchmod = os.fchmod
+
+    def counted(fd, mode):
+        calls.append(mode)
+        fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", counted)
+    old = os.umask(0o007)
+    try:
+        with pm.gwith_config(permissions_umask=0o007), pm.gtrack_writer(["s.a", "s.b"], binsize=10) as w:
+            w.write("chr1", [0], [10], [[1, 2]])
+        assert calls == []
+        os.umask(0o002)     # removes no bit of 0o660: the file is created with it
+        with pm.gwith_config(permissions_umask=0o007), pm.gtrack_writer(["t.a", "t.b"], binsize=10) as w:
+            w.write("chr1", [0], [10], [[1, 2]])
+        assert calls == []
+        os.umask(0o077)     # the files of chr1 are written under it, those of chr2 (NaN) under 0o007
+        with pm.gwith_config(permissions_umask=0o007), pm.gtrack_writer(["u.a", "u.b"], binsize=10) as w:
+            w.write("chr1", [0], [10], [[1, 2]])
+        assert calls == [0o660, 0o660]
+    finally:
+        os.umask(old)
+    assert set(_chrom_file_modes(["s.a", "s.b", "t.a", "t.b", "u.a", "u.b"]).values()) == {0o660}

@@ -1,6 +1,9 @@
+import pickle
+
 import pandas as pd
 import pytest
 
+import pymisha as pm
 from pymisha import CartesianGridSpec, FixedRectPolicy, IntervalsPolicy, TrackRectsPolicy
 from pymisha._iterator_policy import parse_iterator_policy
 
@@ -183,3 +186,18 @@ def test_parse_cartesian_grid_spec_requires_2d():
     )
     with pytest.raises(ValueError, match="2D"):
         parse_iterator_policy(spec, intervals_is_2d=False)
+
+
+@pytest.mark.parametrize("policy,plain", [(pm.FixedRectPolicy(50000, 100000), (50000, 100000)),
+                                          (pm.TrackRectsPolicy("rects_track"), "rects_track")])
+def test_policies_are_taken_as_iterators(policy, plain):
+    """The exported classes were refused by every function."""
+    scope = pm.gintervals_2d_all()
+    assert policy == plain and pickle.loads(pickle.dumps(policy)) == policy
+    assert type(pickle.loads(pickle.dumps(policy))) is type(policy)
+    for call in (lambda it: pm.gextract("rects_track", scope, iterator=it),
+                 lambda it: pm.giterator_intervals("rects_track", scope, iterator=it),
+                 lambda it: pm.gsummary("rects_track", scope, iterator=it),
+                 lambda it: pm.gscreen("rects_track > 0", scope, iterator=it)):
+        got, want = call(policy), call(plain)
+        assert got is not None and len(got) and got.equals(want)

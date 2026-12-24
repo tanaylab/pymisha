@@ -244,7 +244,7 @@ def test_unsigned_and_long_double_scalars(ev, expr):
         assert str(exc) in str(caught.value)
 
 
-@pytest.mark.parametrize("expr", ["(START > 1000) * u", "START + ld", "np.where(dense_track > 0.17, -1, u)",
+@pytest.mark.parametrize("expr", ["np.isnan(dense_track) * u", "START + ld", "np.where(dense_track > 0.17, -1, u)",
                                   f"{U16} + u"])
 def test_uint64_and_long_double_results_refused(ev, expr):
     if expr == "np.where(dense_track > 0.17, -1, u)":

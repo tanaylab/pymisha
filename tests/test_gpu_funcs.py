@@ -517,6 +517,24 @@ def test_gextract_matrix_and_windows(db):
     pd.testing.assert_frame_equal(cpu.intervals, dev.intervals)
 
 
+def test_gextract_matrix_pad(db):
+    length = int(pm.gintervals_all().set_index("chrom").loc["chr2", "end"])
+    iv = pd.DataFrame({"chrom": ["chr2", "chr1", "chr2", "chr1"], "start": [length - 45, -30, 2017, -200],
+                       "end": [length + 55, 70, 2117, -100]})
+    for it in (1, 10, 20):
+        cpu, dev = _both(pm.gextract_matrix, ["dense_track", "vmax", "gpu_sparse"], iv, iterator=it, pad=True)
+        np.testing.assert_array_equal(cpu, dev)
+        assert np.isnan(cpu[3]).all() and not np.isnan(cpu[0, :, 0]).all()
+
+
+def test_gextract_keep_order(db):
+    scope = _scopes()["messy"]
+    cpu, dev = _both(pm.gextract, ["dense_track", "vmax"], scope, iterator=50, keep_order=True)
+    pd.testing.assert_frame_equal(cpu, dev)
+    pd.testing.assert_frame_equal(cpu, pm.gextract(["dense_track", "vmax"], scope, iterator=50)
+                                  .sort_values("intervalID", kind="stable").reset_index(drop=True))
+
+
 def test_vars(db):
     sc = pm.gintervals("chr1", 0, 50000)
     for v in ({"k": 2}, {"k": np.float32(0.5)}, {"k": True}):

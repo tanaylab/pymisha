@@ -427,6 +427,7 @@ PyObject *pm_gintervals_pwm_hits(PyObject *self, PyObject *args)
             return x.chromid != y.chromid ? x.chromid < y.chromid : x.start < y.start;
         });
 
+        g_pymisha->set_record_bytes("gintervals_pwm_hits", 182, "hits");     // measured at 8M to 24M
         std::vector<int64_t> ids, starts, ends;
         std::vector<int> strands;
         std::vector<double> scores;
@@ -444,6 +445,7 @@ PyObject *pm_gintervals_pwm_hits(PyObject *self, PyObject *args)
                 strands.push_back(h.strand);
                 scores.push_back(h.score);
             }
+            g_pymisha->verify_memory(ids.size());
         }
         return hits_dict({{"interval_idx", ids}, {"start", starts}, {"end", ends}}, strands, scores);
     } catch (TGLException &e) {

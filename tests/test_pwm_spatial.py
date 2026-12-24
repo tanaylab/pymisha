@@ -59,7 +59,7 @@ class TestPwmSpatialBasic:
             pssm=pssm, bidirect=True, extend=True, prior=0.01,
             spat_factor=spat_factors, spat_bin=spat_bin,
         )
-        scores = pm.gextract("pwm_spatial", test_interval, iterator=-1)
+        scores = pm.gextract("pwm_spatial", test_interval, iterator=test_interval)
 
         assert scores["pwm_spatial"].dtype == np.float64
         assert not np.isnan(scores["pwm_spatial"].iloc[0])
@@ -75,7 +75,7 @@ class TestPwmSpatialBasic:
             pssm=pssm, bidirect=True, extend=True, prior=0.01,
             spat_factor=[0.5, 1.0, 2.0, 1.0, 0.5], spat_bin=20,
         )
-        scores = pm.gextract("pwm_max_spatial", test_interval, iterator=-1)
+        scores = pm.gextract("pwm_max_spatial", test_interval, iterator=test_interval)
 
         assert not np.isnan(scores["pwm_max_spatial"].iloc[0])
 
@@ -89,7 +89,7 @@ class TestPwmSpatialBasic:
             pssm=pssm, bidirect=True, extend=True, prior=0.01,
             spat_factor=[0.5, 1.0, 2.0, 1.0, 0.5], spat_bin=20,
         )
-        scores = pm.gextract("pwm_maxpos_spatial", test_interval, iterator=-1)
+        scores = pm.gextract("pwm_maxpos_spatial", test_interval, iterator=test_interval)
 
         assert abs(scores["pwm_maxpos_spatial"].iloc[0]) > 0
 
@@ -118,7 +118,7 @@ class TestPwmSpatialBackwardCompat:
         )
 
         scores = pm.gextract(
-            ["pwm_old", "pwm_new"], test_interval, iterator=-1,
+            ["pwm_old", "pwm_new"], test_interval, iterator=test_interval,
         )
         np.testing.assert_allclose(
             scores["pwm_old"].values,
@@ -152,7 +152,7 @@ class TestPwmSpatialUniformWeights:
         )
 
         scores = pm.gextract(
-            ["pwm_nospatial", "pwm_uniform"], test_interval, iterator=-1,
+            ["pwm_nospatial", "pwm_uniform"], test_interval, iterator=test_interval,
         )
         np.testing.assert_allclose(
             scores["pwm_nospatial"].values,
@@ -552,7 +552,7 @@ class TestPwmSpatialBidirectional:
 
         scores = pm.gextract(
             ["pwm_spatial_bidi", "pwm_spatial_fwd"],
-            test_interval, iterator=-1,
+            test_interval, iterator=test_interval,
         )
         assert scores["pwm_spatial_bidi"].iloc[0] >= scores["pwm_spatial_fwd"].iloc[0]
 
@@ -589,7 +589,7 @@ class TestPwmSpatialIteratorShifts:
         pm.gvtrack_iterator("pwm_spat_large", sshift=-50, eshift=50)
 
         scores = pm.gextract(
-            ["pwm_spat_small", "pwm_spat_large"], base, iterator=-1,
+            ["pwm_spat_small", "pwm_spat_large"], base, iterator=base,
         )
         assert not np.isnan(scores["pwm_spat_small"].iloc[0])
         assert not np.isnan(scores["pwm_spat_large"].iloc[0])
@@ -676,13 +676,13 @@ class TestPwmCountSpatialBidirectSliding:
         ivs = pm.gintervals(["1"] * n, starts, ends)
 
         # Sliding result
-        result_slide = pm.gextract("pwm_count_spat_slide", ivs, iterator=-1)
+        result_slide = pm.gextract("pwm_count_spat_slide", ivs, iterator=ivs)
 
         # Per-interval reference (no sliding possible with single-interval extraction)
         per_interval_vals = []
         for idx in range(len(ivs)):
             single = ivs.iloc[[idx]].reset_index(drop=True)
-            res = pm.gextract("pwm_count_spat_slide", single, iterator=-1)
+            res = pm.gextract("pwm_count_spat_slide", single, iterator=single)
             per_interval_vals.append(res["pwm_count_spat_slide"].iloc[0])
 
         np.testing.assert_allclose(

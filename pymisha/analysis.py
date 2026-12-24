@@ -9,7 +9,7 @@ from typing import Any
 import numpy as _numpy
 import pandas as pd
 
-from . import _vt_edits
+from . import _shared, _vt_edits
 from ._shared import (
     CONFIG,
     _check_breaks,
@@ -61,7 +61,8 @@ def gsegment(
     maxpval : float, optional
         Maximal P-value that separates two adjacent segments. Default 0.05.
     onetailed : bool, optional
-        If True, Wilcoxon test is one-tailed. Default True.
+        If True, Wilcoxon test is one-tailed. If False, it is two-tailed:
+        the one-tailed P-value must be at most ``maxpval / 2``. Default True.
     intervals : DataFrame, optional
         Genomic scope. Defaults to all genome intervals.
     iterator : int, optional
@@ -74,6 +75,12 @@ def gsegment(
     DataFrame or None
         Intervals where each row represents a segment (chrom, start, end).
         Returns None if intervals_set_out is provided, or if input is empty.
+
+    Notes
+    -----
+    The P-value is that of the normal approximation of the rank sum, without
+    a correction for ties or for continuity, as in R misha and
+    :func:`gwilcox`: with many tied values it is too large.
 
     See Also
     --------
@@ -91,6 +98,7 @@ def gsegment(
 
     _checkroot()
     _check_flag(onetailed, "onetailed")
+    _shared._check_bin_size(iterator)
 
     if intervals is None:
         from .intervals import gintervals_all
@@ -101,7 +109,7 @@ def gsegment(
     if intervals is None or (hasattr(intervals, '__len__') and len(intervals) == 0):
         return None
 
-    maxz = _pval_to_zscore(maxpval)
+    maxz = _pval_to_zscore(maxpval if onetailed else maxpval / 2.0)
 
     result = _pymisha.pm_segment(
         str(expr),
@@ -160,8 +168,20 @@ def gwilcox(expr: str, winsize1: int, winsize2: int, maxpval: float = 0.05, onet
     -------
     DataFrame or None
         Intervals with ``pval`` column where P-value is below ``maxpval``.
+        The coordinates are those of the chromosome wherever the scope
+        starts, and an interval does not extend beyond the scope. (R misha
+        up to 5.24 counts them from the start of the scope interval.)
         Returns None if no significant regions found, input is empty, or
         intervals_set_out is provided.
+
+    Notes
+    -----
+    The P-value is that of the normal approximation of the rank sum, without
+    a correction for ties or for continuity, as in R misha. With many tied
+    values (such as the zeros of a sparse signal) the variance is
+    overestimated and the P-value is too large, and with few bins in the
+    small window the approximation is rough: check a borderline interval with
+    an exact test.
 
     See Also
     --------
@@ -179,6 +199,7 @@ def gwilcox(expr: str, winsize1: int, winsize2: int, maxpval: float = 0.05, onet
 
     _checkroot()
     _check_flag(onetailed, "onetailed")
+    _shared._check_bin_size(iterator)
 
     if intervals is None:
         from .intervals import gintervals_all
@@ -253,10 +274,8 @@ def _unify_overlaps_per_chrom(df: pd.DataFrame | None) -> dict[str, list[tuple[i
 
 
 def _intervals_per_chrom(df: pd.DataFrame | None) -> dict[str, list[tuple[int, int]]]:
-    """Group non-overlapping intervals by chrom -> sorted list of (start, end).
-
-    Used for domain intervals which must not overlap.
-    """
+    """Group the domain intervals by chrom -> sorted list of (start, end). Overlapping ones are
+    an error, as in R: a contact in both would belong to one of them only."""
     result: dict[str, list[tuple[int, int]]] = {}
     if df is None or len(df) == 0:
         return result
@@ -265,6 +284,10 @@ def _intervals_per_chrom(df: pd.DataFrame | None) -> dict[str, list[tuple[int, i
         ends = group["end"].values
         order = starts.argsort()
         intervals = [(int(starts[i]), int(ends[i])) for i in order]
+        for a, b in zip(intervals, intervals[1:], strict=False):
+            if a[1] > b[0]:
+                raise ValueError(f"Domain intervals: Intervals ({chrom}, {a[0]}, {a[1]}) and "
+                                 f"({chrom}, {b[0]}, {b[1]}) overlap")
         result[str(chrom)] = intervals
     return result
 
@@ -367,9 +390,8 @@ def _resolve_cis_decay_track(expr: str) -> str:
     sufficient for the common compound cases (e.g., ``"track + 0"``,
     ``"track * scaling"``).
     """
-    from . import _shared
     from .expr import _parse_expr_vars
-    from .tracks import gtrack_info
+    from .tracks import _track_core_info
 
     expr_str = str(expr).strip()
     if not expr_str:
@@ -378,17 +400,27 @@ def _resolve_cis_decay_track(expr: str) -> str:
     # Fast path: bare track name.
     track_names = _track_names_set()
     if expr_str in track_names:
-        info = gtrack_info(expr_str)
+        info = _track_core_info(expr_str, brief=True)
         if info.get("dimensions") != 2:
             raise ValueError(f"Track '{expr_str}' is not a 2D track")
         return expr_str
 
     # Compound expression: extract referenced track names and require
-    # exactly one 2D track.
+    # exactly one 2D track. The expression is validated as the functions that
+    # evaluate it validate it, with the variables of the caller it uses.
+    from ._safe_eval import UnsafeExpressionError
+    from .expr import _caller_namespace, _resolve_user_vars
+    from .summary import _validate_expr_security
+
     vtrack_names = set(_shared._VTRACKS.keys())
     new_expr, used_tracks, used_vtracks, _ = _parse_expr_vars(
         expr_str, track_names, vtrack_names
     )
+    try:
+        _validate_expr_security(expr_str, track_names, vtrack_names,
+                                _resolve_user_vars(new_expr, _caller_namespace()))
+    except UnsafeExpressionError as exc:
+        raise _shared._unsafe_expression_error(expr, exc) from exc
     if used_vtracks:
         raise NotImplementedError(
             "gcis_decay does not yet support vtrack-referencing expressions "
@@ -396,14 +428,14 @@ def _resolve_cis_decay_track(expr: str) -> str:
         )
 
     two_d_tracks = [
-        t for t in used_tracks if gtrack_info(t).get("dimensions") == 2
+        t for t in used_tracks if _track_core_info(t, brief=True).get("dimensions") == 2
     ]
     if len(two_d_tracks) == 1:
         return two_d_tracks[0]
     if len(two_d_tracks) == 0:
-        raise ValueError(
-            f"gcis_decay: expression '{expr_str}' references no 2D track"
-        )
+        raise ValueError(_shared._with_unlisted_hint(
+            f"gcis_decay: expression '{expr_str}' references no 2D track", _shared._expr_identifiers(expr_str)
+        ))
     raise NotImplementedError(
         "gcis_decay with compound 2D expressions referencing more than one "
         f"2D track ({sorted(two_d_tracks)}) is not yet implemented. The R "
@@ -441,7 +473,8 @@ def gcis_decay(
         A 2D track expression. Plain track names are fastest; compound
         expressions that reference exactly one 2D track (e.g.,
         ``"track + 0"``) are also accepted - their value is ignored and
-        the referenced track's contact coordinates are used.
+        the referenced track's contact coordinates are used. A compound
+        expression is validated as :func:`gextract` validates it.
     breaks : array_like
         Strictly increasing break points defining distance bins.
         Example: ``breaks=[x1, x2, x3]`` creates bins ``(x1, x2]`` and
@@ -451,7 +484,7 @@ def gcis_decay(
         fully within the unified source intervals are counted.
         Overlapping source intervals are allowed and will be merged.
     domain : DataFrame
-        Domain intervals (chrom, start, end). Must be non-overlapping.
+        Domain intervals (chrom, start, end). Overlapping ones are an error.
         Used to classify contacts as intra- or inter-domain.
     intervals : DataFrame, optional
         Genomic scope: 2D intervals, as in R, whose intra-chromosomal ones
@@ -554,7 +587,8 @@ def gcis_decay(
 
     def _cis_contacts() -> Any:
         """(chrom, start1, end1, start2, end2) of the cis contacts, per chromosome."""
-        from .extract import _is_2d_intervals, gextract
+        from .extract import _is_2d_intervals, _scan_2d_parts, gextract
+        from .intervals import _chrom_id_map
 
         if isinstance(intervals, pd.DataFrame) and _is_2d_intervals(intervals):
             scope = intervals.copy()
@@ -562,6 +596,18 @@ def gcis_decay(
             scope["chrom2"] = _normalize_chroms(_chrom_names(scope["chrom2"], "chrom2").tolist())
             scope = scope[scope["chrom1"] == scope["chrom2"]]
             if len(scope) == 0:
+                return
+            rows = _scan_2d_parts([track_for_iter], scope, iterator, band=band, values=False)
+            if rows is not None:
+                chroms = _numpy.array(list(_chrom_id_map()), dtype=object)
+                for part in rows:
+                    ids = part["_chrom1"]
+                    ends = _numpy.r_[_numpy.flatnonzero(ids[1:] != ids[:-1]) + 1, len(ids)]
+                    first = 0
+                    for end in ends:
+                        yield (str(chroms[ids[first]]), *(part[c][first:end]
+                                                          for c in ("_start1", "_end1", "_start2", "_end2")))
+                        first = end
                 return
             res = gextract(track_for_iter, scope, iterator=iterator, band=band, colnames=["_v"])
             if res is None:

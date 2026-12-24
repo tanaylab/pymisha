@@ -16,7 +16,7 @@ from typing import Any
 import numpy as _numpy
 import pandas as _pandas
 
-from . import _shared
+from . import _seq_source, _shared
 from ._shared import CONFIG, _checkroot, gwith_config
 from .windows import (
     _chrom_codes,
@@ -146,8 +146,9 @@ def gsplit_chroms(
         With *folds*: the 0-based number of the validation and of the test
         fold (default: test is fold 0, validation is fold 1).
     folds : int, optional
-        Number of folds, at least 2. The chromosomes are assigned largest
-        first, each to the fold with the smallest total length so far.
+        Number of folds, at least 3: one is held out for validation and one
+        for test, so 2 leave nothing to train on. The chromosomes are assigned
+        largest first, each to the fold with the smallest total length so far.
         *seed* orders chromosomes of equal length and numbers the folds, so
         another seed holds out other chromosomes.
     seed : int, default 60427
@@ -195,7 +196,7 @@ def gsplit_chroms(
         return tuple(sorted(group, key=rank.__getitem__))
 
     if folds is not None:
-        k = _whole(folds, "folds", 2)
+        k = _whole(folds, "folds", 3)  # test, validation and at least one to train on
         if k > len(names):
             raise ValueError(f"folds ({k}) is more than the number of chromosomes ({len(names)})")
         test_i = _whole(0 if test is None else test, "test (a fold number)", 0)
@@ -332,13 +333,7 @@ def _random_intervals(width: int, n: int, names: list[str], mask: Any, seed: int
     """gintervals_random anywhere on the chromosomes, the same for the same seed on any genome."""
     from .intervals import gintervals_random
 
-    # on a small genome gintervals_random draws from numpy's global generator and ignores seed
-    state = _numpy.random.get_state()
-    _numpy.random.seed(seed % 2**32)
-    try:
-        return gintervals_random(width, n, dist_from_edge=0, chromosomes=names, mask=mask, seed=seed)
-    finally:
-        _numpy.random.set_state(state)
+    return gintervals_random(width, n, dist_from_edge=0, chromosomes=names, mask=mask, seed=seed)
 
 
 def _mask(exclude: Any, more: _pandas.DataFrame | None = None) -> _pandas.DataFrame | None:
@@ -411,6 +406,7 @@ def gsample_matched(
     chroms: list[str] | None = None,
     exclude: _pandas.DataFrame | str | None = None,
     seed: int = 60427,
+    max_n_frac: float | None = 0.1,
 ) -> _pandas.DataFrame:
     """Draw background windows whose GC content is distributed like that of given windows.
 
@@ -423,8 +419,11 @@ def gsample_matched(
     *intervals* is cut into *bins* quantile bins. Candidates are drawn
     uniformly with :func:`gintervals_random`, ten times the number still
     needed at a time (at least 1,000), and each bin takes candidates until it holds *n_per*
-    times its number of input windows. So the two distributions agree bin by
-    bin, and within a bin the background follows the genome. Candidates
+    times its number of input windows. The draws are with replacement, as in
+    :func:`gsample_random`: two background windows may overlap or, rarely, be
+    the same window. The two distributions agree bin by
+    bin, and within a bin the background follows the genome. Candidates in
+    which more than *max_n_frac* of the bases is N are skipped. Candidates
     without any A, C, G or T base, or with a G+C fraction outside the range
     of the input, are never taken, and an input window without any A, C, G
     or T base gets no background window.
@@ -448,6 +447,11 @@ def gsample_matched(
         window overlaps, besides *intervals* themselves.
     seed : int, default 60427
         The same seed gives the same windows.
+    max_n_frac : float or None, default 0.1
+        Take no background window in which more than this fraction of the
+        bases is not A, C, G or T (as in :func:`gsample_tiles`): its G+C
+        fraction would rest on the few bases left. None sets no limit.
+        *intervals* themselves are not filtered.
 
     Returns
     -------
@@ -473,6 +477,8 @@ def gsample_matched(
     _checkroot()
     if match != "gc":
         raise ValueError('match must be "gc"')
+    if max_n_frac is not None and not 0 <= max_n_frac <= 1:
+        raise ValueError("max_n_frac must be between 0 and 1")
     n_per = _whole(n_per, "n_per", 1)
     bins = _whole(bins, "bins", 1)
     iv = _load_1d(intervals)
@@ -519,8 +525,10 @@ def gsample_matched(
                 raise
             break
         cand = cand.iloc[rng.permutation(len(cand))].reset_index(drop=True)
-        _, cand_gc = _base_fractions(cand)
+        n_frac, cand_gc = _base_fractions(cand)
         b = bin_of(cand_gc)
+        if max_n_frac is not None:
+            b[n_frac > max_n_frac] = -1
         # the first need[b] candidates of each bin
         order = _numpy.argsort(b, kind="stable")
         sorted_b = b[order]
@@ -557,6 +565,10 @@ class _Spec(dict):
 
 _Signals = _numpy.ndarray | dict[int, _numpy.ndarray] | None
 """A batch's signals: one array, or one array per bin size when *binsize* names the tracks."""
+
+_Batch = (tuple[_numpy.ndarray, _Signals, _pandas.DataFrame]
+          | tuple[_numpy.ndarray, _Signals, _pandas.DataFrame, _numpy.ndarray])
+"""What a dataset reads: sequences, signals, windows and, with *contacts*, contact maps."""
 
 
 def _select(y: _Signals, rows: _numpy.ndarray) -> _Signals:
@@ -708,6 +720,54 @@ class _TargetDir:
     columns: _numpy.ndarray         # the column of each track of the bin size (_targets_columns)
 
 
+# ---------------------------------------------------------- contact maps written by gextract_2d_to_npy
+
+
+@dataclasses.dataclass
+class _ContactDir:
+    """The directory of banded contact maps a dataset reads (gextract_2d_to_npy)."""
+
+    path: str
+    chroms: dict[str, str]          # _targets_chroms
+    sizes: dict[str, int]           # the chromosome sizes metadata.json gives, by the export's names
+    bin_size: int
+    band: int
+
+
+def _contacts_dir(path: str) -> _ContactDir:
+    """The banded maps of a directory :func:`gextract_2d_to_npy` wrote, from its ``metadata.json``."""
+    manifest = os.path.join(path, "metadata.json")
+    try:
+        with open(manifest) as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"{manifest} is missing: contacts takes a directory written by gextract_2d_to_npy"
+        ) from None
+    if not isinstance(meta, dict) or meta.get("format") != "npy-band-v1":
+        raise ValueError(f"{manifest} does not describe a gextract_2d_to_npy directory "
+                         f"(format {meta.get('format') if isinstance(meta, dict) else None!r})")
+    size, band = meta.get("bin_size"), meta.get("band")
+    if not isinstance(size, int) or not isinstance(band, int) or size <= 0 or band <= 0:
+        raise ValueError(f"{manifest} gives no positive bin size and band")
+    return _ContactDir(path, _targets_chroms(path, meta),
+                       {str(c): int(n) for c, n in (meta.get("chrom_sizes") or {}).items()}, size, band)
+
+
+def _contact_grid(grid: int, size: int, flank: int) -> tuple[int, int]:
+    """The step and phase of the windows of a dataset with contacts: the signal window (the
+    sequence window without tracks) starts at a position ``phase`` modulo ``step``, which is on
+    the bin grid *grid* and *flank* bp after a multiple of the contacts' bin size *size*, where
+    the sequence window starts."""
+    step = _math.lcm(grid, size)
+    for phase in range(0, step, grid):
+        if (phase - flank) % size == 0:
+            return step, phase
+    raise ValueError(f"The sequence window cannot start on the {size} bp bins of the contacts while the signal "
+                     f"window starts on the {grid} bp bin grid: width // 2 - signal_width // 2 ({flank}) must be "
+                     f"a multiple of {_math.gcd(grid, size)}")
+
+
 # --------------------------------------------------------------------------- virtual tracks in a spec
 
 
@@ -745,6 +805,11 @@ def _vtrack_spec(name: str) -> dict[str, Any] | None:
         return None
 
 
+# JSON writes a matrix without rows as [], which has no columns: the number of columns of the
+# matrices that can be empty, the couplings of a potts model without any
+_EMPTY_MATRIX_COLUMNS = {"J": 16, "pairs": 2}
+
+
 def _create_vtrack(name: str, definition: dict[str, Any] | None) -> None:
     """Create the virtual track a spec records, and check that it has the recorded definition.
     A definition of None means the spec could not hold it, so the virtual track must already
@@ -780,6 +845,8 @@ def _create_vtrack(name: str, definition: dict[str, Any] | None) -> None:
             rest[key] = _pandas.DataFrame(value)
         elif isinstance(value, list) and value and isinstance(value[0], list):
             rest[key] = _numpy.array(value)   # a matrix: a pssm, the couplings of a potts model
+        elif isinstance(value, list) and not value and key in _EMPTY_MATRIX_COLUMNS:
+            rest[key] = _numpy.zeros((0, _EMPTY_MATRIX_COLUMNS[key]))
     # gvtrack_create turns the 1-based spat_min and spat_max into the first and last anchor of
     # the motif (vtracks._convert_spat_range); give it the positions it was given
     if rest.get("spat_min") is not None:
@@ -817,7 +884,9 @@ class WindowDataset:
     one-hot sequences ``(B, 4, width)`` uint8, ``y`` the signals
     ``(B, T, signal_width // binsize)`` float32 (None without *tracks*, a
     dict of one such array per bin size when *binsize* names the tracks) and
-    ``meta`` a DataFrame with one row per window. By default the arrays match
+    ``meta`` a DataFrame with one row per window. With *contacts*, ``ds[i]``
+    returns ``(x, y, meta, contacts)``, with the contact maps of the
+    windows ``(B, n, n)`` float32. By default the arrays match
     :func:`gextract_windows` for the windows in ``meta``, and are
     C-contiguous, so ``torch.from_numpy`` takes them without a copy. The
     dataset is a plain Python object with ``__len__`` and ``__getitem__``:
@@ -834,6 +903,13 @@ class WindowDataset:
     which is faster for calls of this size and required inside worker
     processes.
 
+    Samples can also be read one by one. :meth:`windows` gives the windows
+    the dataset reads for given samples of the current epoch, with the shift
+    and the flip drawn for each, and :meth:`read` reads any samples, or a
+    table of windows another dataset of the same geometry gave, in one call.
+    A training loop with its own sampler places the windows itself that way,
+    and still reads them as the dataset does.
+
     By default windows use the bin grid. A window is centred on its
     interval as in :func:`gextract_windows`
     (``mid = start + (end - start) // 2``); with *tracks*, the centre is
@@ -844,7 +920,8 @@ class WindowDataset:
     the bins of a track made with the same bin size. An interval that is
     already a window on the grid (as :func:`gsample_tiles` gives with a
     *width* and *stride* that are multiples of *binsize*) is not moved.
-    Batch metadata describes the actual reads. The intervals attribute
+    With *contacts*, the sequence window also starts on a bin of the
+    contacts (see *contacts*). Batch metadata describes the actual reads. The intervals attribute
     holds fixed windows before augmentation or the retained crop regions.
 
     Windows that run past a chromosome end are left out when the dataset is
@@ -863,7 +940,10 @@ class WindowDataset:
     disjoint and together they are the whole epoch, so a window is read once
     per epoch over all the ranks. A window keeps the crop, shift and flip it
     would have in a dataset of one rank. The ranks' numbers of batches differ
-    by at most one; use ``drop_last=True`` where they must agree.
+    by at most one. With ``drop_last=True`` they are equal, as with torch's
+    ``DistributedSampler(drop_last=True)``: the last ``n % world_size``
+    windows of the epoch's order are left out, every rank reads
+    ``n // world_size`` windows, and only whole batches of them.
 
     Parameters
     ----------
@@ -896,7 +976,9 @@ class WindowDataset:
         Seed of the shuffle, crops and augmentation.
     drop_last : bool, default False
         If True, a last batch with fewer than *batch_size* windows is left
-        out.
+        out, and with several ranks also the last ``n % world_size`` windows
+        of the epoch's order, so that every rank has the same number of
+        batches.
     prefetch : int, optional
         Batches extracted per call. Default: as many as give about 512
         windows and at most 64 MB of one-hot sequence per call, at least 1
@@ -944,7 +1026,8 @@ class WindowDataset:
         swap the tracks of each pair of *strand_pairs*. When ``width -
         signal_width`` is odd the signal is one base off centre, on the
         other side after a flip. Batch strand gives the resulting
-        orientation as 1 or -1.
+        orientation as 1 or -1. A flipped contact map is reversed along
+        both axes.
     strand_pairs : list of pairs, optional
         Tracks (names or their 0-based positions in *tracks*) that hold the
         two strands of one signal, as in :class:`GpuWindows`'s ``batches``. The two
@@ -958,10 +1041,40 @@ class WindowDataset:
         tracks read at one bin size must either all or none be named here,
         and a shifted window starts on the bin grid only where the bin size
         is 1 or divides the shift.
+    seq : str or path-like, optional
+        Read ``x`` from another genome: a FASTA file with its ``.fai`` index,
+        as :func:`gsetroot` takes one, or the root of another database (a
+        designed genome built on the assembly the database holds, for
+        example). The intervals, the windows, the tracks and the targets stay
+        those of the open database, and the other genome must give every
+        chromosome of the intervals the same name and the same size, else the
+        dataset is refused. Crops, shifts and flips are drawn as they would
+        be, so two datasets that differ only in *seq* read the same windows
+        of two genomes.
     rank : int, default 0
         The rank of this process, from 0 to ``world_size - 1``.
     world_size : int, default 1
         Number of ranks reading the dataset, each its own share of the epoch.
+    contacts : str or path, optional
+        A directory :func:`gextract_2d_to_npy` wrote: each batch also has
+        the contact map of each window's sequence window, ``(B, n, n)``
+        float32 with ``n = width // bin_size`` (the export's bin size, which
+        must divide *width*), read from the memory-mapped arrays. Entry
+        ``[a, b]`` is the cell of bins ``a`` and ``b`` of the window, from
+        the export's cell ``(min, max)`` of their bins on the chromosome, so
+        the map is symmetric. The windows start on the export's bins: the
+        centre of a window is moved left, as for the bin grid of the
+        signals, until both the sequence window starts on a bin of the
+        contacts and the signal window on the bin grid of the tracks (an
+        error when no position does), and crops are drawn at such
+        positions. The map follows the sequence through crops, shifts and
+        flips: a shift moves it by the shift rounded to whole bins (half a
+        bin rounds towards no move), so a shift shorter than half a bin
+        leaves it in place, and a flipped window has its map reversed along
+        both axes. NaN are the cells the export does not hold (farther from
+        the diagonal than its band) and the rows and columns of bins that are
+        partly or wholly outside the chromosome. Every chromosome of the
+        intervals must be in the export, with this database's size.
 
     Attributes
     ----------
@@ -970,21 +1083,33 @@ class WindowDataset:
         sequence window, ``strand`` if given, ``signal_start`` and
         ``signal_end`` with tracks, the other columns of the input,
         ``index`` (the 0-based row of the input) and, for a dict, ``set``.
+        The ``signal_start`` and ``signal_end`` columns of the input are
+        not kept in either mode.
     dropped : DataFrame
         ``index`` and ``reason`` of the rows left out.
     targets : str, list of str or None
         The absolute path of the directory the signals are read from, or
         the list of them, as *targets* was given; None without targets.
+    seq : str or None
+        The absolute path of the genome the sequence is read from, as *seq*
+        was given; None when it is the open database's.
+    n_windows : int
+        The number of samples in an epoch, over all the ranks: the sample
+        indexes of :meth:`windows` and :meth:`read` run from 0 to
+        ``n_windows - 1``.
+    contacts : str or None
+        The absolute path of the directory the contact maps are read from;
+        None without contacts.
     spec : dict
         Tracks, the definition of every virtual track they use, the targets,
-        widths, bin size, batch settings, the split and the pymisha version,
+        the contacts, widths, bin size, batch settings, the split and the pymisha version,
         with ``to_json(path=None)``. ``n_windows`` counts the whole epoch,
         over all the ranks. Save it with the model and rebuild the dataset
         with :meth:`from_spec`.
 
     See Also
     --------
-    torch_loader, gextract_windows, gsample_tiles, gsample_matched, gextract_to_npy
+    torch_loader, gextract_windows, gsample_tiles, gsample_matched, gextract_to_npy, gextract_2d_to_npy
 
     Examples
     --------
@@ -1012,6 +1137,17 @@ class WindowDataset:
     ...                           batch_size=32, targets=out)
     >>> np.array_equal(cached[0][1], y, equal_nan=True)
     True
+
+    The contact map of each window, from an export of a 2D track in 500 bp cells:
+
+    >>> pm.gvtrack_create("rects_area", "rects_track", func="area")
+    >>> cells = pm.gextract_2d_to_npy("rects_area", 500, 8, os.path.join(tempfile.mkdtemp(), "contacts"))
+    >>> with_maps = ml.WindowDataset(tiles, {"dense": "dense_track"}, width=2000, binsize=50,
+    ...                              batch_size=32, contacts=cells)
+    >>> x, y, meta, maps = with_maps[0]
+    >>> maps.shape
+    (32, 4, 4)
+    >>> pm.gvtrack_clear()
     """
 
     def __init__(
@@ -1035,8 +1171,10 @@ class WindowDataset:
         reverse_complement: bool = False,
         strand_pairs: list | None = None,
         shift_tracks: list[str] | None = None,
+        seq: str | os.PathLike[str] | None = None,
         rank: int = 0,
         world_size: int = 1,
+        contacts: str | os.PathLike[str] | None = None,
     ) -> None:
         if intervals is None or width is None:
             raise ValueError("Usage: WindowDataset(intervals, tracks, width=..., binsize=..., ...)")
@@ -1062,6 +1200,7 @@ class WindowDataset:
                 raise ValueError(f"{name} must be True or False")
         self.pad = bool(pad)
         self.reverse_complement = bool(reverse_complement)
+        self.seq = _seq_source.record(seq)
         self.shift_max = _whole(shift_max, "shift_max", 0)
         self.samples_per_region = None if samples_per_region is None else _whole(
             samples_per_region, "samples_per_region", 1
@@ -1123,6 +1262,16 @@ class WindowDataset:
             if by_size:
                 raise ValueError(f"No track is read at the bin size of the targets at {', '.join(by_size.values())}")
 
+        self.contacts: str | None = None
+        self._contact_dir: _ContactDir | None = None
+        self._contact_arrays: dict[str, _numpy.ndarray] = {}
+        if contacts is not None:
+            self.contacts = os.path.abspath(os.fspath(contacts))
+            self._contact_dir = _contacts_dir(self.contacts)
+            if self.width % self._contact_dir.bin_size:
+                raise ValueError(f"The bin size of the contacts ({self._contact_dir.bin_size}) does not divide "
+                                 f"width ({self.width})")
+
         set_labels = None
         if isinstance(intervals, dict):
             if not intervals:
@@ -1142,6 +1291,8 @@ class WindowDataset:
             raise ValueError("Interval start must be lesser than end")
         names, codes = _chrom_codes(iv["chrom"])
         sizes = _chrom_sizes(names)
+        if self.seq is not None:
+            _seq_source.check(_seq_source.source(self.seq), names, sizes)
         chrom_lens = sizes[codes]
         _minus_strand(iv)  # checks the strand column
         for bin_size, target in self._target_dirs.items():
@@ -1159,8 +1310,27 @@ class WindowDataset:
                 if held is not None:
                     raise ValueError(f"The targets hold {held}, but this database's {name} is {int(size)} bp. "
                                      "They come from another genome.")
+        if self._contact_dir is not None:
+            cd = self._contact_dir
+            missing = [c for c in names if c not in cd.chroms]
+            if missing:
+                raise ValueError(f"The contacts at {cd.path} have no array for {', '.join(missing)}. "
+                                 "Keep the windows of the chromosomes they hold.")
+            for name, size in zip(names, sizes, strict=True):
+                written = cd.sizes.get(cd.chroms[name])
+                rows = self._contact_array(name).shape[0]
+                if (written is not None and written != int(size)) or rows != -(-int(size) // cd.bin_size):
+                    raise ValueError(f"The contacts hold {rows} bins of {cd.bin_size} bp of {name}, but this "
+                                     f"database's {name} is {int(size)} bp. They come from another genome.")
 
         self._grid = _math.lcm(*[size for size, _, _ in self._groups]) if self._groups else 1
+        # the signal windows (the sequence windows without tracks) start at _phase modulo _step:
+        # on the bin grid, and with contacts also where the sequence window starts on their bins
+        self._step, self._phase = self._grid, 0
+        if self._contact_dir is not None:
+            span = (self.signal_width or self.width) if self.samples_per_region is not None else self.signal_width
+            self._step, self._phase = _contact_grid(self._grid, self._contact_dir.bin_size,
+                                                    self.width // 2 - span // 2)
         if self.samples_per_region is not None:
             # Limit target starts so the surrounding sequence also fits.
             span = self.signal_width or self.width
@@ -1169,18 +1339,20 @@ class WindowDataset:
             if not self.pad:
                 lo = _numpy.maximum(lo, max(0, flank))
                 hi = _numpy.minimum(hi, chrom_lens - max(span, self.width - flank))
-            first = -(-lo // self._grid) * self._grid
-            count = (hi - first) // self._grid + 1
+            first = lo + (self._phase - lo) % self._step
+            count = (hi - first) // self._step + 1
             keep = _numpy.flatnonzero(count > 0)
             if not len(keep):
-                raise ValueError("No region contains a valid crop")
+                on_bins = "" if self._contact_dir is None else (
+                    f" whose sequence window starts on the {self._contact_dir.bin_size} bp bins of the contacts")
+                raise ValueError("No region contains a valid crop" + on_bins)
             self._counts = count[keep]
             mids = first + span // 2
             seq_start, seq_end = starts, ends
         else:
             mids = starts + (ends - starts) // 2
-            if self.tracks is not None:  # the signal window starts on the bin grid
-                mids -= (mids - self.signal_width // 2) % self._grid
+            if self.tracks is not None or self._contact_dir is not None:  # the signal window starts on the grid
+                mids -= (mids - self.signal_width // 2 - self._phase) % self._step
             seq_start = mids - self.width // 2
             sig_start = mids - self.signal_width // 2
             seq_end = seq_start + self.width
@@ -1189,7 +1361,9 @@ class WindowDataset:
                 lo, hi = _numpy.minimum(lo, sig_start), _numpy.maximum(hi, sig_start + self.signal_width)
             keep = _numpy.arange(len(iv)) if self.pad else _numpy.flatnonzero((lo >= 0) & (hi <= chrom_lens))
             if not len(keep):
-                raise ValueError("No window lies within its chromosome")
+                moved = "" if self._contact_dir is None else (
+                    f" once moved to start on the {self._contact_dir.bin_size} bp bins of the contacts")
+                raise ValueError("No window lies within its chromosome" + moved)
 
         table = _pandas.DataFrame(
             {
@@ -1203,8 +1377,11 @@ class WindowDataset:
         if self.tracks is not None and self.samples_per_region is None:
             table["signal_start"] = mids[keep] - self.signal_width // 2
             table["signal_end"] = table["signal_start"] + self.signal_width
+        # signal_start and signal_end of the input (such as another dataset's intervals) are not
+        # carried over: they would describe other windows, in crop mode and without tracks too
+        own = ("chrom", "start", "end", "strand", "index", "set", "signal_start", "signal_end")
         for col in iv.columns:
-            if col not in ("chrom", "start", "end", "strand", "index", "set") and col not in table.columns:
+            if col not in own and col not in table.columns:
                 table[col] = iv[col].to_numpy()[keep]
         table["index"] = keep
         if set_labels is not None:
@@ -1238,8 +1415,22 @@ class WindowDataset:
                                "Restore it or create a new WindowDataset.")
 
     def __getstate__(self) -> dict[str, Any]:
-        """The arrays of the targets are left out: each process maps the files itself."""
-        return {**self.__dict__, "_target_arrays": {}}
+        """The arrays of the targets and contacts are left out: each process maps the files itself."""
+        return {**self.__dict__, "_target_arrays": {}, "_contact_arrays": {}}
+
+    def _contact_array(self, chrom: str) -> _numpy.ndarray:
+        """The memory-mapped banded array of a chromosome in the contacts."""
+        arr = self._contact_arrays.get(chrom)
+        if arr is None:
+            cd = self._contact_dir
+            assert cd is not None
+            path = os.path.join(cd.path, f"{cd.chroms[chrom]}.npy")
+            arr = _numpy.load(path, mmap_mode="r")
+            if arr.ndim != 2 or arr.shape[1] != cd.band:
+                raise ValueError(f"{path} holds an array of shape {arr.shape}, not one row per bin with the "
+                                 f"{cd.band} columns of the band metadata.json gives")
+            self._contact_arrays[chrom] = arr
+        return arr
 
     def _array(self, size: int, chrom: str) -> _numpy.ndarray:
         """The memory-mapped array of a chromosome in the targets of bin size *size*."""
@@ -1255,8 +1446,16 @@ class WindowDataset:
         return arr
 
     def __len__(self) -> int:
+        if self.drop_last:      # every rank reads n // world_size windows (_order)
+            return self._n // self.world_size // self.batch_size
         n = self._n // self.world_size + (self.rank < self._n % self.world_size)
-        return n // self.batch_size if self.drop_last else -(-n // self.batch_size)
+        return -(-n // self.batch_size)
+
+    @property
+    def n_windows(self) -> int:
+        """The number of samples in an epoch, over all the ranks: :meth:`windows` and :meth:`read`
+        take the sample indexes 0 to ``n_windows - 1``. The ``n_windows`` of :attr:`spec`."""
+        return self._n
 
     def set_epoch(self, epoch: int) -> None:
         """Choose the epoch for crops, augmentation and shuffling.
@@ -1280,13 +1479,16 @@ class WindowDataset:
     def spec(self) -> _Spec:
         from . import __version__
 
-        keys = ("samples_per_region", "pad", "shift_max", "reverse_complement", "strand_pairs", "shift_tracks")
+        keys = ("samples_per_region", "pad", "shift_max", "reverse_complement", "strand_pairs",
+                "shift_tracks", "seq")
         options: dict[str, Any] = {key: getattr(self, key) for key in keys if getattr(self, key)}
         if self.world_size > 1:
             options["rank"], options["world_size"] = self.rank, self.world_size
         spec = _Spec(tracks=self.tracks)
         if self.targets is not None:
             spec["targets"] = self.targets
+        if self.contacts is not None:
+            spec["contacts"] = self.contacts
         vtracks = self._vtracks()
         if vtracks:
             spec["vtracks"] = vtracks
@@ -1298,7 +1500,7 @@ class WindowDataset:
             shuffle=self.shuffle,
             seed=self.seed,
             drop_last=self.drop_last,
-            n_windows=self._n,
+            n_windows=self.n_windows,
             **options,
             split=None if self.split is None else self.split.to_dict(),
             pymisha_version=__version__,
@@ -1317,7 +1519,7 @@ class WindowDataset:
         windows, so the intervals are given here; *overrides* replace any
         argument of :class:`WindowDataset`, for example to read the
         validation windows in another batch size. A spec of a dataset that
-        reads *targets* reads the same directories, and the spec of one of
+        reads *targets* (or *contacts*) reads the same directories, and the spec of one of
         several ranks rebuilds that rank's share (pass ``rank=`` for
         another's).
 
@@ -1374,7 +1576,7 @@ class WindowDataset:
             key: spec[key] for key in
             ("tracks", "targets", "width", "binsize", "signal_width", "batch_size", "shuffle", "seed",
              "drop_last", "samples_per_region", "pad", "shift_max", "reverse_complement", "strand_pairs",
-             "shift_tracks", "rank", "world_size")
+             "shift_tracks", "seq", "rank", "world_size", "contacts")
             if spec.get(key) is not None
         }
         if spec.get("split") is not None:
@@ -1384,24 +1586,34 @@ class WindowDataset:
 
     def _order(self) -> _numpy.ndarray:
         """The windows of the epoch, in the order they are read; with ``world_size`` ranks, every
-        ``world_size``-th window of the same order, from this rank's position in it."""
+        ``world_size``-th window of the same order, from this rank's position in it. With
+        ``drop_last`` the last ``n % world_size`` windows of the order are left out, so that every
+        rank reads the same number of windows."""
         n = self._n
         order = (_numpy.random.default_rng([self.seed, self.epoch]).permutation(n) if self.shuffle
                  else _numpy.arange(n))
-        return order[self.rank::self.world_size] if self.world_size > 1 else order
+        if self.world_size == 1:
+            return order
+        if self.drop_last:
+            order = order[:n - n % self.world_size]
+        return order[self.rank::self.world_size]
 
-    def _plan(self, indices: _numpy.ndarray) -> tuple[_pandas.DataFrame, _numpy.ndarray, _numpy.ndarray,
-                                                       _numpy.ndarray]:
+    def _draw(self, indices: _numpy.ndarray, epoch: int | None = None
+              ) -> tuple[_pandas.DataFrame, _numpy.ndarray, _numpy.ndarray, _numpy.ndarray, _numpy.ndarray]:
+        """The windows of the samples *indices* in *epoch* (default the current one): the table,
+        the row of :attr:`intervals` each sample comes from, the middle of each signal window, and
+        the shift and the flip drawn for each (the columns :meth:`windows` adds)."""
         rows = indices % len(self.intervals) if self.samples_per_region else indices
         meta = self.intervals.iloc[rows].reset_index(drop=True)
         mids = self._mids[rows]
         shifts = _numpy.zeros(len(rows), dtype=_numpy.int64)
+        flips = _numpy.zeros(len(rows), dtype=bool)
         if self.samples_per_region or self.shift_max or self.reverse_complement:
-            flips = _numpy.zeros(len(rows), dtype=bool)
             for i, (index, row) in enumerate(zip(indices, rows, strict=True)):
-                rng = _numpy.random.default_rng([self.seed, self.epoch, int(index), 1])
+                rng = _numpy.random.default_rng([self.seed, self.epoch if epoch is None else epoch,
+                                                 int(index), 1])
                 if self.samples_per_region:
-                    mids[i] += self._grid * rng.integers(self._counts[row])
+                    mids[i] += self._step * rng.integers(self._counts[row])
                 if self.shift_max:
                     shifts[i] = rng.integers(-self.shift_max, self.shift_max + 1)
                 if self.reverse_complement:
@@ -1423,6 +1635,11 @@ class WindowDataset:
                 meta["signal_end"] = meta["signal_start"] + self.signal_width
             if self.reverse_complement:
                 meta["strand"] = _numpy.where(_minus_strand(meta) ^ flips, -1, 1)
+        return meta, rows, mids, shifts, flips
+
+    def _plan(self, indices: _numpy.ndarray) -> tuple[_pandas.DataFrame, _numpy.ndarray, _numpy.ndarray,
+                                                       _numpy.ndarray]:
+        meta, rows, mids, shifts, _ = self._draw(indices)
         order = _numpy.lexsort((mids, self._codes[rows]))
         return meta, order, self._lengths[rows[order]], shifts[order]
 
@@ -1495,16 +1712,57 @@ class WindowDataset:
         y[minus] = y[minus, :, ::-1]
         return y
 
+    def _contact_maps(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray,
+                      shifts: _numpy.ndarray) -> _numpy.ndarray:
+        """The contact map of each window, ``(len(loci), n, n)``: the n bins of the contacts from
+        the start of the window without its shift (on their grid) moved by the shift rounded to
+        whole bins, half a bin towards no move. A cell the band does not hold, or of a bin not
+        whole in the chromosome, is NaN, and a window of strand -1 has its map reversed."""
+        cd = self._contact_dir
+        assert cd is not None
+        size = cd.bin_size
+        n = self.width // size
+        w = min(n, cd.band)
+        moved = _numpy.abs(shifts) // size + (2 * (_numpy.abs(shifts) % size) > size)
+        first = (loci["start"].to_numpy() - shifts) // size + _numpy.sign(shifts) * moved
+        whole = lengths // size     # the bins the chromosome covers whole
+        chroms = loci["chrom"].to_numpy()
+        band = _numpy.full((len(loci), n, w), _numpy.nan, dtype=_numpy.float32)
+        valid = _numpy.zeros((len(loci), 2), dtype=_numpy.int64)    # the window's bins in the chromosome
+        for chrom in _pandas.unique(chroms):
+            arr = self._contact_array(str(chrom))
+            for row in _numpy.flatnonzero(chroms == chrom):
+                f = int(first[row])
+                lo, hi = max(0, -f), min(n, int(min(whole[row], arr.shape[0])) - f)
+                if hi > lo:
+                    band[row, lo:hi] = arr[f + lo:f + hi, :w]
+                    valid[row] = lo, hi
+        # cell (a, a + d) of the window is band[a, d], and so is cell (a + d, a); the diagonal d of
+        # an n x n map is every (n + 1)-th value of the flat map from d (from d * n below the diagonal)
+        maps = _numpy.full((len(loci), n, n), _numpy.nan, dtype=_numpy.float32)
+        flat = maps.reshape(len(loci), n * n)
+        for d in range(w):
+            flat[:, d::n + 1][:, :n - d] = band[:, :n - d, d]
+            flat[:, d * n::n + 1][:, :n - d] = band[:, :n - d, d]
+        for k, (lo, hi) in enumerate(valid.tolist()):
+            maps[k, :lo] = maps[k, hi:] = _numpy.nan
+            maps[k, :, :lo] = maps[k, :, hi:] = _numpy.nan
+        minus = _minus_strand(loci)
+        maps[minus] = maps[minus, ::-1, ::-1]
+        return maps
+
     def _extract(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray,
                  shifts: _numpy.ndarray) -> tuple[_numpy.ndarray, _Signals]:
         y: _Signals
         with gwith_config(multitasking=False, progress=False):
             if self.targets is not None or self.pad or self.shift_max or len(self._groups) > 1:
-                x, y = gseq_onehot(loci, pad=self.pad), self._signals(loci, lengths, shifts)
+                x, y = (gseq_onehot(loci, pad=self.pad, seq=self.seq),
+                        self._signals(loci, lengths, shifts))
             else:
                 w = gextract_windows(
                     loci, self.tracks, width=self.width, binsize=self._grid,
                     signal_width=self.signal_width if self.tracks is not None else None, vars={},
+                    seq=self.seq,
                 )
                 if len(w.intervals) != len(loci):
                     raise RuntimeError("gextract_windows dropped windows of the dataset")
@@ -1526,7 +1784,251 @@ class WindowDataset:
             return []
         return list(y.items()) if isinstance(y, dict) else [(self._groups[0][0], y)]
 
-    def __getitem__(self, i: int) -> tuple[_numpy.ndarray, _Signals, _pandas.DataFrame]:
+    def _indices(self, indices: Any) -> _numpy.ndarray:
+        """*indices* as the sample numbers of an epoch, checked."""
+        arr = _numpy.asarray(indices)
+        if arr.ndim == 0:
+            arr = arr.reshape(1)
+        if arr.ndim != 1:
+            raise ValueError("indices must be a sample index or a sequence of them")
+        if arr.dtype.kind not in "iuf" or (arr.dtype.kind == "f" and (arr != _numpy.round(arr)).any()):
+            raise ValueError("indices must be whole numbers")
+        out = arr.astype(_numpy.int64)
+        bad = out[(out < 0) | (out >= self._n)]
+        if len(bad):
+            raise ValueError(f"sample index {int(bad[0])} is outside the {self._n} windows of an epoch "
+                             "(they are counted from 0, over all the ranks)")
+        return out
+
+    def windows(self, indices: Any, *, epoch: int | None = None) -> _pandas.DataFrame:
+        """The windows this dataset reads for the samples *indices* of an epoch.
+
+        A sample index numbers the windows of an epoch, from 0 to the number
+        of windows - 1, before any shuffling and over all the ranks, as the
+        crops and augmentation are drawn from it (see :meth:`set_epoch`). The
+        rows are returned in the order the indexes were given, and
+        :meth:`read` reads exactly these windows.
+
+        Parameters
+        ----------
+        indices : int or sequence of int
+            The samples, each from 0 to :attr:`n_windows` - 1.
+        epoch : int, optional
+            The epoch whose draws to give. Default: the current epoch
+            (:meth:`set_epoch`), which this argument does not change.
+
+        Returns
+        -------
+        DataFrame
+            One row per index, with ``chrom``, ``start`` and ``end`` of the
+            sequence window (the shift included), ``strand`` where the
+            dataset has one, ``signal_start`` and ``signal_end`` with tracks,
+            the other columns of the intervals, ``index`` (the 0-based row of
+            the input), ``set`` for a dict of intervals, and the draws of
+            this epoch: ``shift``, the shift of the sequence window, and
+            ``flip``, whether *reverse_complement* flipped the window
+            (``strand`` already gives the orientation that is read).
+
+        See Also
+        --------
+        read : Read these windows, or any sample indexes.
+
+        Examples
+        --------
+        >>> import pymisha as pm
+        >>> from pymisha import ml
+        >>> _ = pm.gdb_init_examples()
+        >>> tiles = pm.gsample_tiles(2000, chroms=["chr1"])
+        >>> ds = ml.WindowDataset(tiles, {"dense": "dense_track"}, width=2000, binsize=50,
+        ...                       shift_max=50, reverse_complement=True)
+        >>> w = ds.windows([0, 1])
+        >>> list(w.columns)
+        ['chrom', 'start', 'end', 'signal_start', 'signal_end', 'index', 'strand', 'shift', 'flip']
+        """
+        if epoch is not None:
+            epoch = _whole(epoch, "epoch", 0)
+        meta, _, _, shifts, flips = self._draw(self._indices(indices), epoch)
+        return meta.assign(shift=shifts, flip=flips)
+
+    def _check_windows(self, windows: _pandas.DataFrame) -> _pandas.DataFrame:
+        """A table of windows given to :meth:`read`, checked against the dataset's geometry."""
+        loci = _load_1d(windows, "windows").reset_index(drop=True)
+        starts, ends = _whole_coords(loci)
+        wrong = _numpy.flatnonzero(ends - starts != self.width)
+        if len(wrong):
+            i = int(wrong[0])
+            raise ValueError(f"the window in row {i} is {int(ends[i] - starts[i])} bp long; every window "
+                             f"must be the dataset's width ({self.width} bp)")
+        shifts = _numpy.zeros(len(loci), dtype=_numpy.int64)
+        if "shift" in loci.columns:
+            values = _pandas.to_numeric(loci["shift"], errors="coerce").to_numpy(dtype=_numpy.float64)
+            if not _numpy.isfinite(values).all() or (values != _numpy.round(values)).any():
+                raise ValueError("the shift column of windows must hold whole numbers")
+            shifts = values.astype(_numpy.int64)
+        if self.tracks is not None:
+            missing = [c for c in ("signal_start", "signal_end") if c not in loci.columns]
+            if missing:
+                raise ValueError(f"windows must have {' and '.join(missing)}: this dataset reads tracks, "
+                                 "so every window needs its signal window (ds.windows gives it)")
+            sig = loci[["signal_start", "signal_end"]].rename(
+                columns={"signal_start": "start", "signal_end": "end"})
+            sig_start, sig_end = _whole_coords(sig)
+            wrong = _numpy.flatnonzero(sig_end - sig_start != self.signal_width)
+            if len(wrong):
+                i = int(wrong[0])
+                raise ValueError(f"the signal window in row {i} is {int(sig_end[i] - sig_start[i])} bp long; "
+                                 f"every one must be the dataset's signal_width ({self.signal_width} bp)")
+            want = starts - shifts + self.width // 2 - self.signal_width // 2
+            wrong = _numpy.flatnonzero(sig_start != want)
+            if len(wrong):
+                i = int(wrong[0])
+                raise ValueError(f"the signal window in row {i} starts at {int(sig_start[i])}, but this "
+                                 f"dataset centres it on the sequence window: signal_start must be "
+                                 f"{int(want[i])} (start - shift + width // 2 - signal_width // 2)")
+        self._check_bins(loci, starts - shifts)
+        return loci
+
+    def _check_bins(self, loci: _pandas.DataFrame, starts: _numpy.ndarray) -> None:
+        """Refuse a table of windows (:meth:`read`) that the targets or the contacts cannot be read
+        for: a chromosome they do not hold, or a window that does not start on their bins, whose
+        values would be those of other positions. *starts* are the starts of the sequence windows
+        without their shift."""
+        held: list[tuple[str, str, dict[str, str], int, _numpy.ndarray, str]] = [
+            ("targets", self._target_dirs[size].path, self._target_dirs[size].chroms, size,
+             loci["signal_start"].to_numpy(dtype=_numpy.int64), "signal window")
+            for size, _, _ in self._groups if self._target_dirs]
+        if self._contact_dir is not None:
+            cd = self._contact_dir
+            held.append(("contacts", cd.path, cd.chroms, cd.bin_size, starts, "sequence window"))
+        chroms = loci["chrom"].astype(str)
+        for what, path, names, size, at, window in held:
+            missing = [c for c in chroms.unique() if c not in names]
+            if missing:
+                raise ValueError(f"The {what} at {path} have no array for {', '.join(missing)}, which windows names")
+            off = _numpy.flatnonzero(at % size)
+            if len(off):
+                i = int(off[0])
+                raise ValueError(f"the {window} in row {i} starts at {int(at[i])} (without its shift), which is not "
+                                 f"on the {size} bp bins of the {what} this dataset reads; give the windows of a "
+                                 f"dataset made with the same {what}")
+
+    def _check_on_chrom(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray) -> None:
+        """Refuse, naming the row, a window of :meth:`read` whose sequence or signal window runs past
+        either end of its chromosome, which only a dataset with *pad* reads."""
+        lo = loci["start"].to_numpy(dtype=_numpy.int64)
+        hi = loci["end"].to_numpy(dtype=_numpy.int64)
+        if self.tracks is not None:
+            sig = loci["signal_start"].to_numpy(dtype=_numpy.int64)
+            lo, hi = _numpy.minimum(lo, sig), _numpy.maximum(hi, sig + self.signal_width)
+        off = _numpy.flatnonzero((lo < 0) | (hi > lengths))
+        if len(off):
+            i = int(off[0])
+            raise ValueError(f"read: the window in row {i} ({loci['chrom'].iloc[i]}:{int(lo[i])}-{int(hi[i])}) "
+                             f"runs past the end of its chromosome ({int(lengths[i])} bp); only a dataset "
+                             "with pad=True reads such windows")
+
+    def _empty(self) -> _Batch:
+        """What :meth:`read` returns for no windows."""
+        x = _numpy.empty((0, 4, self.width), dtype=_numpy.uint8)
+        y: _Signals = None
+        if self.tracks is not None:
+            arrays = {size: _numpy.empty((0, len(tracks), self.signal_width // size), dtype=_numpy.float32)
+                      for size, tracks, _ in self._groups}
+            y = arrays if isinstance(self.binsize, dict) else arrays[self._groups[0][0]]
+        meta = self.windows(_numpy.zeros(0, dtype=_numpy.int64))
+        if self._contact_dir is None:
+            return x, y, meta
+        n = self.width // self._contact_dir.bin_size
+        return x, y, meta, _numpy.empty((0, n, n), dtype=_numpy.float32)
+
+    def read(self, windows: Any, *, epoch: int | None = None) -> _Batch:
+        """Read any samples of the dataset, or any windows of another one.
+
+        ``ds.read(indices)`` reads the samples *indices* of the current epoch,
+        or of *epoch* (:meth:`windows`), in the order given and however many
+        there are;
+        ``ds.read(ds.windows(indices))`` reads the same windows, and a table
+        of windows from another dataset of the same geometry reads those,
+        with this dataset's tracks, sequence and contacts. The crop, shift and
+        flip are the ones the table holds, so nothing is drawn again.
+
+        ``ds[i]`` returns the same ``x``, ``y`` and contact maps as
+        ``ds.read`` of the sample indexes of batch ``i``; its ``meta`` is that
+        of ``read`` without the ``shift`` and ``flip`` columns.
+
+        Parameters
+        ----------
+        windows : sequence of int or DataFrame
+            Sample indexes of the current epoch, or a table of windows as
+            :meth:`windows` returns: ``chrom``, ``start``, ``end``, with
+            ``signal_start`` and ``signal_end`` when the dataset reads
+            tracks, ``strand`` for the orientation to read, and ``shift``,
+            which moves the window of the *shift_tracks* with the sequence.
+            Every window must be *width* long and its signal window
+            *signal_width* long, centred on it as this dataset centres it,
+            and, without *pad*, every window must lie within its chromosome.
+            With *targets* or *contacts*, its chromosomes must be in them,
+            and every window, before its shift, must start on their bins, as
+            the windows of a dataset made with them do.
+        epoch : int, optional
+            With sample indexes, the epoch whose draws to read. Default: the
+            current epoch, which this argument does not change. A table
+            holds its draws, so it takes no epoch.
+
+        Returns
+        -------
+        tuple
+            ``(x, y, meta)`` as one batch of :class:`WindowDataset`: ``x``
+            the one-hot sequences ``(N, 4, width)``, ``y`` the signals (None
+            without tracks, a dict of one array per bin size when *binsize*
+            names the tracks) and ``meta`` the windows read. With *contacts*,
+            ``(x, y, meta, contacts)``: the contact maps of the windows are
+            the fourth item, as in ``ds[i]``.
+
+        See Also
+        --------
+        windows : The windows of given samples, without reading them.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> import pymisha as pm
+        >>> from pymisha import ml
+        >>> _ = pm.gdb_init_examples()
+        >>> tiles = pm.gsample_tiles(2000, chroms=["chr1"])
+        >>> ds = ml.WindowDataset(tiles, {"dense": "dense_track"}, width=2000, binsize=50,
+        ...                       batch_size=32)
+        >>> x, y, meta = ds.read([3, 0, 1])
+        >>> x.shape, y.shape, meta["index"].tolist()
+        ((3, 4, 2000), (3, 1, 40), [3, 0, 1])
+        >>> bx, by, _ = ds[0]
+        >>> np.array_equal(x[1], bx[0]) and np.array_equal(y[1], by[0])
+        True
+        """
+        self._check_db()
+        table = isinstance(windows, (_pandas.DataFrame, str))
+        if table and epoch is not None:
+            raise ValueError("read: epoch is for sample indexes; a table of windows holds its own draws")
+        loci = self._check_windows(windows) if table else self.windows(windows, epoch=epoch)
+        if not len(loci):
+            return self._empty()
+        names, codes = _chrom_codes(loci["chrom"])
+        lengths = _chrom_sizes(names)[codes]
+        shifts = (_pandas.to_numeric(loci["shift"]).to_numpy(dtype=_numpy.int64) if "shift" in loci.columns
+                  else _numpy.zeros(len(loci), dtype=_numpy.int64))
+        if not self.pad:
+            self._check_on_chrom(loci, lengths)
+        key = loci["signal_start" if self.tracks is not None else "start"].to_numpy(dtype=_numpy.int64)
+        order = _numpy.lexsort((key, codes))
+        x, y = self._extract(loci.iloc[order], lengths[order], shifts[order])
+        back = _numpy.empty(len(loci), dtype=_numpy.int64)
+        back[order] = _numpy.arange(len(loci))
+        if self._contact_dir is None:
+            return x[back], _select(y, back), loci
+        maps = self._contact_maps(loci.iloc[order], lengths[order], shifts[order])
+        return x[back], _select(y, back), loci, maps[back]
+
+    def __getitem__(self, i: int) -> _Batch:
         db_generation = _shared._DB_GEN
         reads_tracks = self.tracks is not None and self.targets is None
         track_generations = (_shared._VTRACK_GEN, _shared._TRACK_GEN) if reads_tracks else (0, 0)
@@ -1545,6 +2047,7 @@ class WindowDataset:
             rows = self._order()[first * b:last * b]
             windows, order, lengths, shifts = self._plan(rows)
             x, y = self._extract(windows.iloc[order], lengths, shifts)
+            maps = None if self._contact_dir is None else self._contact_maps(windows.iloc[order], lengths, shifts)
             back = _numpy.empty(len(rows), dtype=_numpy.int64)
             back[order] = _numpy.arange(len(rows))
             self._check_db()
@@ -1556,10 +2059,13 @@ class WindowDataset:
             for k in range(last - first):
                 sel = back[k * b:(k + 1) * b]
                 meta = windows.iloc[k * b:(k + 1) * b].reset_index(drop=True)
-                batches.append((x[sel], _select(y, sel), meta))
+                batches.append((x[sel], _select(y, sel), meta) + (() if maps is None else (maps[sel],)))
             self._cache = (key, batches)
         # In-place augmentation must not mutate a prefetched batch.
-        bx, by, metadata = self._cache[1][i - key[1] * self.prefetch]
+        batch: tuple[Any, ...] = self._cache[1][i - key[1] * self.prefetch]
+        bx, by, metadata = batch[:3]
+        if len(batch) == 4:
+            return bx.copy(), _copy(by), metadata.copy(), batch[3].copy()
         return bx.copy(), _copy(by), metadata.copy()
 
     def __iter__(self):
@@ -1580,6 +2086,9 @@ def _touch_tracks(ds: WindowDataset) -> None:
     are known before worker processes are forked. With targets, the arrays are mapped instead,
     so that the forked workers inherit the mappings."""
     ds._check_db()
+    if ds.contacts is not None:
+        for chrom in _pandas.unique(ds.intervals["chrom"].to_numpy()):
+            ds._contact_array(str(chrom))
     if ds.tracks is None:
         return
     if ds.targets is not None:
@@ -1629,7 +2138,8 @@ def torch_loader(ds: WindowDataset, num_workers: int = 0, **kwargs: Any) -> Any:
     The loader is made with ``batch_size=None`` (the dataset already returns
     batches), so one item of the loader is ``(x, y, meta)`` with ``x`` and
     ``y`` as tensors (``y`` a dict of tensors when the dataset's *binsize*
-    names the tracks) and ``meta`` the DataFrame of the batch. Worker
+    names the tracks) and ``meta`` the DataFrame of the batch, and with the
+    dataset's *contacts* a fourth item, the maps as a tensor. Worker
     processes are forked: they inherit the open database and the virtual
     tracks, and each sets ``CONFIG['multitasking']`` and
     ``CONFIG['progress']`` off. Before the loader is made, one window of

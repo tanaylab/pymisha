@@ -5,6 +5,7 @@
 
 #include "GenomeTrackSparse.h"
 #include "TrackIndex.h"
+#include "pymisha.h"
 
 const int GenomeTrackSparse::RECORD_SIZE = 2 * sizeof(int64_t) + sizeof(float);
 
@@ -131,6 +132,8 @@ void GenomeTrackSparse::read_file_into_mem()
     if (m_loaded)
         return;
 
+    if (g_pymisha && (size_t)m_num_records > m_intervals.capacity())
+        g_pymisha->hold_memory((m_num_records - m_intervals.capacity()) * (sizeof(GInterval) + sizeof(float)));
     m_intervals.resize(m_num_records);
     m_vals.resize(m_num_records);
 

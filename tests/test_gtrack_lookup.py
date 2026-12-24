@@ -352,3 +352,39 @@ class TestGtrackLookupRParity:
         finally:
             with contextlib.suppress(Exception):
                 pm.gtrack_rm(trackname, force=True)
+
+
+class TestTrackType:
+    """The type follows the iterator, as R's gtrack.lookup; the files are its bytes."""
+
+    @pytest.mark.parametrize("expr,iterator,want", [
+        ("dense_track", None, ("dense", 50)),
+        ("dense_track", "dense_track", ("dense", 50)),
+        ("vt_lookup", None, ("dense", 50)),
+        ("dense_track", 100, ("dense", 100)),
+        ("sparse_track", "dense_track", ("dense", 50)),
+        ("sparse_track", None, ("sparse", None)),
+        ("dense_track", "sparse_track", ("sparse", None)),
+    ])
+    def test_type(self, expr, iterator, want):
+        table, breaks, name = np.array([1.0, 2.0, 3.0]), [0, 0.05, 0.1, 0.2], "test_lookup_type"
+        pm.gvtrack_create("vt_lookup", "dense_track", "avg")
+        try:
+            pm.gtrack_lookup(name, "", table, expr, breaks, iterator=iterator)
+            info = pm.gtrack_info(name)
+            assert (info["type"], info.get("bin_size")) == want
+            track = pm.gextract(name, pm.gintervals_all(), iterator=iterator)
+            ref = pm.glookup(table, expr, breaks, intervals=pm.gintervals_all(), iterator=iterator)
+            np.testing.assert_array_equal(track[name], ref["value"].astype(np.float32))
+        finally:
+            pm.gvtrack_rm("vt_lookup")
+            if pm.gtrack_exists(name):
+                pm.gtrack_rm(name, force=True)
+
+
+@pytest.mark.parametrize("iterator", [-1, -1.0, np.int64(-1), -1.5, -7, 0, 0.5, np.nan, np.inf, True, "no_such_track"])
+def test_an_invalid_iterator_is_refused(iterator):
+    """As R's gtrack.lookup. -1 made an empty Sparse track."""
+    with pytest.raises((pm.error, ValueError), match="must be positive|finite|Invalid"):
+        pm.gtrack_lookup("test_lookup_bad", "", np.array([1.0, 2.0]), "dense_track", [0, 0.1, 0.2], iterator=iterator)
+    assert not pm.gtrack_exists("test_lookup_bad")

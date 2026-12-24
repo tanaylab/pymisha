@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from ._shared import _check_result_size, _checked_int64, _checkroot, _pymisha
+from ._shared import _check_memory, _check_result_size, _checked_int64, _checkroot, _pymisha
 from .intervals import _normalize_chroms, gintervals_all, gintervals_load
 
 
@@ -139,6 +139,7 @@ def gpileup(
     upper = triangle == "upper"
     cells = side * (side + 1) // 2 if upper else side * side
     _check_result_size(cells * (1 if reduce == "sum" else len(center)), "gpileup", "cells")
+    _check_memory("gpileup", cells * (1 if reduce == "sum" else len(center)) * len(groups), 16, "cells", False)
     if workers > 1 and len(canonical) > 1:
         import multiprocessing
         from concurrent.futures import ProcessPoolExecutor

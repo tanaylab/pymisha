@@ -122,6 +122,17 @@ def gdir_cd(dir: str) -> None:
         raise
 
 
+def _mode_bits(mode: int | str) -> int:
+    """The permission bits of a *mode* argument."""
+    try:
+        bits = int(mode, 8) if isinstance(mode, str) else operator.index(mode)
+    except (TypeError, ValueError):
+        raise ValueError(f"mode must be an integer or a string of octal digits, not {mode!r}") from None
+    if not 0 <= bits <= 0o7777:
+        raise ValueError(f"mode {mode!r} is not a permission mode (0 to 0o7777)")
+    return bits
+
+
 @_with_umask()   # database writes carry misha's permissions
 def gdir_create(dir: str, show_warnings: bool = True, mode: int | str = 0o777) -> None:
     """
@@ -152,6 +163,8 @@ def gdir_create(dir: str, show_warnings: bool = True, mode: int | str = 0o777) -
     ------
     FileNotFoundError
         If the parent directory does not exist.
+    FileExistsError
+        If the directory exists already (R misha warns).
     ValueError
         If the target is inside a ``.track`` directory or the name ends
         with ``.track``, or *mode* is not a permission mode.
@@ -171,12 +184,7 @@ def gdir_create(dir: str, show_warnings: bool = True, mode: int | str = 0o777) -
     _checkroot()
     _shared._check_writable("create directories")
     assert _shared._GWD is not None
-    try:
-        mode_bits = int(mode, 8) if isinstance(mode, str) else operator.index(mode)
-    except (TypeError, ValueError):
-        raise ValueError(f"mode must be an integer or a string of octal digits, not {mode!r}") from None
-    if not 0 <= mode_bits <= 0o7777:
-        raise ValueError(f"mode {mode!r} is not a permission mode (0 to 0o7777)")
+    mode_bits = _mode_bits(mode)
 
     base = Path(_shared._GWD).resolve()
     target, tracks_root = _resolve_within_tracks(base, dir)
@@ -286,7 +294,7 @@ def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:
 
 
 @_with_umask()   # database writes carry misha's permissions
-def gtrack_create_dirs(track: str, mode: str = "0777") -> None:
+def gtrack_create_dirs(track: str, mode: int | str = "0777") -> None:
     """
     Create the directory hierarchy needed for a dotted track name.
 
@@ -299,8 +307,9 @@ def gtrack_create_dirs(track: str, mode: str = "0777") -> None:
     ----------
     track : str
         Track name with dot-separated namespace.
-    mode : str, default "0777"
-        Directory permissions (currently passed to os.mkdir).
+    mode : int or str, default "0777"
+        Permissions of the directories it creates, as in
+        :func:`gdir_create`. A directory that exists keeps its own.
 
     Returns
     -------
@@ -321,6 +330,7 @@ def gtrack_create_dirs(track: str, mode: str = "0777") -> None:
     _shared._check_writable("create directories")
     assert _shared._GWD is not None
     validate_dotted_name(track, "track name")
+    mode_bits = _mode_bits(mode)
 
     parts = track.split(".")
     if len(parts) <= 1:
@@ -337,7 +347,7 @@ def gtrack_create_dirs(track: str, mode: str = "0777") -> None:
         _, tracks_root = _resolve_within_tracks(base, current.relative_to(base))
         _check_not_inside_track(str(current.relative_to(tracks_root)))
         if not current.exists():
-            current.mkdir()
+            current.mkdir(mode=mode_bits)
 
 
 def _check_not_inside_track(relpath: str) -> None:

@@ -4,7 +4,10 @@
 // nine numpy arrays. Target chromosomes are resolved against the current
 // database's GenomeChromKey: unknown targets are skipped silently. Optional
 // `min_score` filtering drops chains below the threshold during the stream so
-// that skipped blocks are never materialized.
+// that skipped blocks are never materialized. The blocks of a chain must fill
+// the span of its header, as R checks: of a chain below min_score this is checked
+// only when another chain follows, a chain on an unknown target is not checked, nor
+// is the last chain of a file that ends before its last block.
 //
 // Overlap-policy handling (handle_src_overlaps / handle_tgt_overlaps) is NOT
 // done here - it stays in the Python wrapper `gintervals_load_chain` until
@@ -104,6 +107,7 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
     double chain_score = 0.0;
     int64_t cur_src_pos = 0;
     int64_t cur_tgt_pos = 0;
+    bool known_target = false;   // the current chain's target is a chromosome of the database
 
     char *line = nullptr;
     size_t cap = 0;
@@ -111,6 +115,12 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
     long lineno = 0;
 
     auto cleanup_line = [&] { if (line) { free(line); line = nullptr; } };
+    // A block, or the end of a chain, that does not fit the chain's header
+    auto header_mismatch = [&](const char *what) {
+        PyErr_Format(PyExc_ValueError, "Chain file %s, line %ld: %s", path, lineno, what);
+        cleanup_line();
+        fclose(fp);
+    };
 
     try {
         while ((nread = getline(&line, &cap, fp)) != -1) {
@@ -137,6 +147,14 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
             }
 
             if (!strcmp(toks[0], "chain")) {
+                if (known_target && cur_src_pos != src_end) {
+                    header_mismatch("new chain is defined before the previous one finished to map reference sequence");
+                    return nullptr;
+                }
+                if (known_target && cur_tgt_pos != tgt_end) {
+                    header_mismatch("new chain is defined before the previous one finished to map query sequence");
+                    return nullptr;
+                }
                 if (ntok != 13) {
                     PyErr_Format(PyExc_ValueError,
                         "Chain file %s, line %ld: invalid file format", path, lineno);
@@ -155,12 +173,7 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
                     return nullptr;
                 }
 
-                if (!std::isnan(min_score) && chain_score < min_score) {
-                    skip_chain = true;
-                    in_chain = true;
-                    continue;
-                }
-                skip_chain = false;
+                skip_chain = !std::isnan(min_score) && chain_score < min_score;
 
                 src_chrom = toks[2];
 
@@ -237,7 +250,8 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
                     return nullptr;
                 }
 
-                if (tgt_chromid < 0) {
+                known_target = tgt_chromid >= 0;
+                if (!known_target) {
                     skip_chain = true;
                     in_chain = true;
                     cur_src_pos = src_start;
@@ -334,8 +348,13 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
                 return nullptr;
             }
 
-            if (skip_chain) {
-                continue;
+            if (!skip_chain && cur_src_pos + size > src_end) {
+                header_mismatch("block exceeds chain size of the reference genome");
+                return nullptr;
+            }
+            if (!skip_chain && cur_tgt_pos + size > tgt_end) {
+                header_mismatch("block exceeds chain size of the query genome");
+                return nullptr;
             }
 
             int64_t block_src_start, block_src_end;
@@ -356,18 +375,20 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
                 block_tgt_end = tgt_size - cur_tgt_pos;
             }
 
-            b_chrom.push_back(tgt_chrom);
-            b_start.push_back(block_tgt_start);
-            b_end.push_back(block_tgt_end);
-            // Liftover reads only the target strand, as the orientation of the target relative to the
-            // source (R misha 5.15): fold the source strand in
-            b_strand.push_back(tgt_strand ^ src_strand);
-            b_chromsrc.push_back(src_chrom);
-            b_startsrc.push_back(block_src_start);
-            b_endsrc.push_back(block_src_end);
-            b_strandsrc.push_back(0);
-            b_chain_id.push_back(chain_id);
-            b_score.push_back(chain_score);
+            if (!skip_chain) {
+                b_chrom.push_back(tgt_chrom);
+                b_start.push_back(block_tgt_start);
+                b_end.push_back(block_tgt_end);
+                // Liftover reads only the target strand, as the orientation of the target relative to the
+                // source (R misha 5.15): fold the source strand in
+                b_strand.push_back(tgt_strand ^ src_strand);
+                b_chromsrc.push_back(src_chrom);
+                b_startsrc.push_back(block_src_start);
+                b_endsrc.push_back(block_src_end);
+                b_strandsrc.push_back(0);
+                b_chain_id.push_back(chain_id);
+                b_score.push_back(chain_score);
+            }
 
             if (ntok == 3) {
                 int64_t dt = strtoll(toks[1], &endp, 10);
@@ -391,6 +412,14 @@ PyObject *pm_parse_chain_file(PyObject *self, PyObject *args)
             } else {
                 cur_src_pos += size;
                 cur_tgt_pos += size;
+                if (!skip_chain && cur_src_pos != src_end) {
+                    header_mismatch("reference chain was not fully mapped");
+                    return nullptr;
+                }
+                if (!skip_chain && cur_tgt_pos != tgt_end) {
+                    header_mismatch("query chain was not fully mapped");
+                    return nullptr;
+                }
             }
         }
         if (ferror(fp)) {

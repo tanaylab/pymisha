@@ -839,17 +839,30 @@ class TestGsynthMultiDimStress:
 class TestGsynthBinMergeAdvanced:
     """bin_merge edge cases and advanced merging scenarios."""
 
-    def test_bin_map_target_range_maps_to_nearest(self):
-        """Target range that spans a bin boundary maps to the enclosing bin."""
-        breaks = np.linspace(0, 1, 11).tolist()  # 10 bins: [0,0.1), [0.1,0.2), ...
-        # (0.123, 0.456) maps to the bin enclosing 0.123, i.e. bin 1 (0.1, 0.2)
-        bm = pm.gsynth_bin_map(
-            breaks,
-            [{"from": (0.5, 1.0), "to": (0.123, 0.456)}],
-        )
-        # Bins 5..9 should all map to the same target
-        target = int(bm[5])
-        assert all(int(bm[i]) == target for i in range(5, 10))
+    @pytest.mark.parametrize("to", [(0.123, 0.456), (0.1, 0.3), (0.12, 0.18), (0.2, 0.1), (5, 6), (0.1, 0.2, 0.3)])
+    def test_bin_map_refuses_a_target_that_is_not_a_bin(self, to):
+        with pytest.raises(ValueError, match="'to' must be|does not match any bin"):
+            pm.gsynth_bin_map(np.linspace(0, 1, 11), [{"from": (0.5, 1.0), "to": to}])
+
+    def test_bin_map_target_as_r(self):
+        """The target range is compared with the breaks within 1e-10, as R does."""
+        breaks = np.linspace(0, 1, 11)  # breaks[3] is 0.30000000000000004
+        assert pm.gsynth_bin_map(breaks, [{"from": 0.8, "to": (0.2, 0.3)}]).tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 2, 2]
+        assert pm.gsynth_bin_map([0, 1, np.inf], [{"from": (0, 1), "to": (1, np.inf)}]).tolist() == [1, 1]
+
+    def test_bin_map_target_value(self):
+        """A single value names the bin that holds it, the last bin closed."""
+        breaks = [0, 0.5, 1]
+        for value, target in ((0, 0), (0.49, 0), (0.5, 1), (1, 1)):
+            assert pm.gsynth_bin_map(breaks, [{"from": 0, "to": value}]).tolist() == [target] * 2
+        for value in (-0.1, 1.1, np.nan):
+            with pytest.raises(ValueError, match="outside the breaks"):
+                pm.gsynth_bin_map(breaks, [{"from": 0, "to": value}])
+
+    @pytest.mark.parametrize("spec", [{"to": (0, 0.5)}, {"from": (0, 0.5)}, {"from": None, "to": (0, 0.5)}, (0, 0.5)])
+    def test_bin_map_needs_from_and_to(self, spec):
+        with pytest.raises(ValueError, match="'from' and 'to'"):
+            pm.gsynth_bin_map([0, 0.5, 1], [spec])
 
     def test_train_with_bin_merge_per_dim(self):
         """bin_merge during training affects each dimension independently."""
@@ -3055,6 +3068,16 @@ class TestGsynthDirichletPrior:
                 intervals=pm.gintervals("1", 0, 50000), prior=bad
             )
 
+    @pytest.mark.parametrize("bad", [np.nan, -0.1, np.inf])
+    def test_prior_explicit_bad_values_raise(self, bad):
+        with pytest.raises(ValueError, match="non-negative and finite"):
+            pm.gsynth_train(intervals=pm.gintervals("1", 0, 50000), prior=np.array([[bad, 0.3, 0.3, 0.4]]))
+
+    def test_explicit_prior_with_a_row_of_zeros(self):
+        """As R: "Every row of prior matrix must sum to > 0"."""
+        with pytest.raises(ValueError, match=r"must sum to more than 0: row 0 \(0-based\)"):
+            pm.gsynth_train(intervals=pm.gintervals("1", 0, 50000), prior=np.zeros((1, 4)))
+
     def test_prior_round_trips_through_save_load(self, tmp_path):
         model = pm.gsynth_train(intervals=pm.gintervals("1", 0, 50000))
         path = tmp_path / "model.gsm"
@@ -3127,3 +3150,43 @@ def test_gsynth_train_default_iterator_counts_every_position():
     model = pm.gsynth_train(intervals=iv, k=5)
     # both strands, minus the k-mer context at each end and any N
     assert model.total_kmers > 0.9 * 2 * 10000
+
+
+class TestSampleFallbackIsTheMarginal:
+    """The bases the chain cannot place from a context follow the model's marginal.
+
+    The first k bases of an interval have no context, so an interval shorter than k is
+    drawn entirely from the fallback distribution. The brute force is the model's own
+    k-mer counts, summed per base.
+    """
+
+    @staticmethod
+    def _marginal(model):
+        total = np.zeros(4)
+        for per_bin in model.model_data["counts"]:
+            total += np.asarray(per_bin, dtype=float).sum(axis=0)
+        return total / total.sum()
+
+    def test_first_bases_follow_the_marginal(self):
+        model = pm.gsynth_train(k=4)
+        marginal = self._marginal(model)
+        # the test genome is not uniform, so a uniform draw would be visible
+        assert np.abs(marginal - 0.25).max() > 0.01
+
+        chroms = pm.gintervals_all()
+        chrom, size = str(chroms["chrom"].iloc[0]), int(chroms["end"].iloc[0])
+        rng = np.random.default_rng(60427)
+        starts = rng.integers(0, size - 3, size=3000)
+        intervals = pd.DataFrame({"chrom": chrom, "start": starts, "end": starts + 3})
+        seqs = pm.gsynth_sample(model, output_format="vector", intervals=intervals, seed=60427,
+                                preserve_n=False)
+
+        bases = np.array(list("".join(seqs).upper()))
+        counts = np.array([(bases == b).sum() for b in "ACGT"], dtype=float)
+        assert counts.sum() == 3 * len(intervals)
+        got = counts / counts.sum()
+        # three standard deviations of the binomial count of each base
+        sd = np.sqrt(marginal * (1 - marginal) / counts.sum())
+        assert (np.abs(got - marginal) < 4 * sd).all(), (got, marginal)
+        # and farther from uniform than from the marginal
+        assert np.abs(got - 0.25).sum() > np.abs(got - marginal).sum()

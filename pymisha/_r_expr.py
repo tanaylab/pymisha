@@ -28,16 +28,15 @@ class _Translate(ast.NodeTransformer):
             if len(args) != 3 or node.keywords:
                 raise ValueError("ifelse takes a condition and two values")
             test, yes, no = args
-            # Comparisons turn NaN into True or False. Check both operands before that loss.
-            if any(isinstance(n, (ast.BoolOp, ast.BitAnd, ast.BitOr, ast.Invert)) for n in ast.walk(test)):
-                raise ValueError("ifelse requires a numeric test or a single comparison")
-            missing: ast.expr
-            if isinstance(test, ast.Compare):
-                if len(test.ops) != 1:
-                    raise ValueError("ifelse requires a single comparison")
-                missing = ast.BinOp(_np("isnan", test.left), ast.BitOr(), _np("isnan", test.comparators[0]))
-            else:
-                missing = _np("isnan", test)
+            for n in ast.walk(test):    # Python's, which arrays do not take and R does not have
+                if isinstance(n, ast.BoolOp):
+                    raise ValueError("ifelse takes & and |, not 'and' and 'or', in its test")
+                if isinstance(n, ast.Compare) and len(n.ops) != 1:
+                    raise ValueError("ifelse takes no chained comparison in its test: a < b & b < c, not a < b < c")
+            # np.where takes its third argument where the test is missing: that is looked for first.
+            # A comparison, and &, | and ~ of comparisons, is NaN there (_logic)
+            missing = _np("isnan", test)
+            if not isinstance(test, ast.Compare):
                 test = ast.Compare(test, [ast.NotEq()], [ast.Constant(0)])
             return _np("where", missing, ast.Attribute(ast.Name("np", ast.Load()), "nan", ast.Load()),
                        _np("where", test, yes, no))

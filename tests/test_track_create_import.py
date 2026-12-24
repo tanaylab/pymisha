@@ -650,3 +650,28 @@ def test_gtrack_create_rejects_bad_chrom_or_end_like_r(tmp_path, create, chrom, 
         assert not pm.gtrack_exists("bad_create")
     finally:
         pm.gdb_init(str(TEST_DB))
+
+
+def test_ftp_size_error_names_its_variable(monkeypatch, tmp_path):
+    from pymisha import tracks
+
+    class FTP:
+        def connect(self, *args, **kwargs): ...
+        def login(self, *args): ...
+        def quit(self): ...
+        def nlst(self, path):
+            return ["/d/a.wig"]
+        def size(self, name):
+            return 1000
+        def retrbinary(self, cmd, write):
+            write(b"x")
+
+    monkeypatch.setattr(tracks.ftplib, "FTP", FTP)
+    url = "ftp://host.example/d/*.wig"
+    assert len(tracks._download_ftp_matches(url, str(tmp_path))) == 1
+    monkeypatch.setenv("PYMISHA_MAX_FTP_FILE_BYTES", "999")
+    with pytest.raises(ValueError, match="too large.*PYMISHA_MAX_FTP_FILE_BYTES"):
+        tracks._download_ftp_matches(url, str(tmp_path))
+    monkeypatch.setenv("PYMISHA_MAX_FTP_FILE_BYTES", "1GB")
+    with pytest.raises(ValueError, match="PYMISHA_MAX_FTP_FILE_BYTES must be a number of bytes, not '1GB'"):
+        tracks._download_ftp_matches(url, str(tmp_path))

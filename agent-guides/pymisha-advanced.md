@@ -69,18 +69,18 @@ it = pm.giterator_cartesian_grid(
     min_band_idx=1, max_band_idx=len(sites))    # cis-only, off-diagonal
 ```
 
-`min_band_idx` / `max_band_idx` restrict to a diagonal band - `1, len(sites)` is "off-diagonal cis only", `1, 1` is "near-diagonal", `0, 0` is "diagonal only". Give both as integers or neither (`None` or `np.inf` for one of them is an error). **Constraint:** band-index filtering requires `intervals2=None`. For an explicit pair of two different intervals sets (`sites_x` × `sites_y`), pass `intervals2=sites_y` and omit `min_band_idx` / `max_band_idx` - the band filter is unavailable in that mode.
+`min_band_idx` / `max_band_idx` restrict the pairs by `idx1 - idx2`, the difference of the two sites' indices - `1, len(sites)` is "off-diagonal cis only", `1, 1` is "adjacent sites", `0, 0` is "each site with itself". Give both as integers or neither (`None` or `np.inf` for one of them is an error). With `idx1 > idx2` the first axis holds the later site, so these pairs lie below the diagonal (`start1 > start2`). **Constraint:** band-index filtering requires `intervals2=None`. For an explicit pair of two different intervals sets (`sites_x` × `sites_y`), pass `intervals2=sites_y` and omit `min_band_idx` / `max_band_idx` - the band filter is unavailable in that mode.
 
 **Aggregate contacts in the 2D window per pair.**
 
 ```python
 pm.gvtrack_create("obs", src="hic.es.score", func="area")
 
-pair_mat = pm.gextract("obs", intervals=it, iterator=it,
-                       band=(-100_000_000, -1000))   # exclude near-diagonal trivial contacts
+pair_mat = pm.gextract("obs", intervals=pm.gintervals_2d_all(), iterator=it,
+                       band=(1000, 100_000_000))   # exclude near-diagonal trivial contacts
 ```
 
-`band=(-1e8, -1e3)` keeps only contacts at least 1kb off-diagonal. The `band=` arg is a 2D-specific feature of `gextract` / `gscreen` / `gdist`.
+`band=(d1, d2)` keeps the contacts with `d1 <= x - y < d2` (`x` on the first axis): `(1000, 1e8)` keeps those at least 1kb below the diagonal, where the grid above puts its pairs. A negative band, `(-1e8, -1000)`, is the triangle above the diagonal and would drop nearly all of them. The scope is `gintervals_2d_all()`: the grid as `intervals=` too is an error when two sites are closer than the window. The `band=` arg is a 2D-specific feature of `gextract` / `gscreen` / `gdist`.
 
 **Per-axis distance binning** (asymmetric feature pile-up). Use the explicit-pair iterator (two different intervals sets, no band filter):
 
@@ -102,6 +102,8 @@ pm.gvtrack_iterator("dx", dim=1)
 pm.gvtrack_create("dy", src=centers(sites_y), func="distance")
 pm.gvtrack_iterator("dy", dim=2)
 
+dist_breaks = grid                          # one bin per grid step
+obs_breaks = [0, 1, 2, 5, 10, 20, 50, 100]  # obs per pair-bin; values above the last are not counted
 h = pm.gdist("dx", dist_breaks,
              "dy", dist_breaks,
              "obs", obs_breaks,
@@ -114,6 +116,17 @@ mat = np.apply_along_axis(lambda w: np.sum(w * mids) / max(np.sum(w), 1),
                           axis=2, arr=h)
 ```
 
+**A region, or many windows, as matrices (`gextract_matrix`).** For a heatmap of a region or a stack of equal-size windows (loops, pile-ups), take the cells as an array instead of pivoting gextract rows:
+
+```python
+pm.gvtrack_create("obs", src="hic.es.obs", func="area")
+region = pm.gintervals_2d("chr1", 100_000, 300_000, "chr1", 100_000, 300_000)
+m = pm.gextract_matrix("obs", region, iterator=(5000, 5000))[0]   # (40, 40): m[i, j] is bin i of axis 1, bin j of axis 2
+stack = pm.gextract_matrix("obs", it, iterator=(200, 200))        # (N, 10, 10): each window of the pairs above, all of one size
+```
+
+Values are gextract's with `iterator=(w, h)`, cell by cell; cells start at each window's corner, so windows off the `(w, h)` grid work too. `band=` as in gextract; cells outside the band are NaN. A cell without data: 0 for `area`, `exists`, `size`, NaN for `weighted.sum`, `avg`, `min`, `max` and the bare track. Both triangles come from the track (imported contacts are stored both ways, so a square region on the diagonal is symmetric). Windows may be cis or trans, rectangular, unsorted or overlapping. Element-wise expressions only. Width and height must be multiples of `w` and `h`: for a whole chromosome, round its end down. hg38 Micro-C chr21, one process: a 20 Mb x 20 Mb region at 5 kb (16M cells) in 6 s and 0.8 GB (3.3 GB for gextract and a pivot); 5,000 windows of 41 x 41 cells in 8 s (68 s for one gextract per window).
+
 **Materialize a 2D track from a contacts text file.**
 
 ```python
@@ -125,15 +138,27 @@ pm.gtrack_2d_import_contacts("hic.cell_a", "Cell A Hi-C contacts",
 
 For pre-scored rectangle outputs (shaman `.score` files), `contacts=` accepts a list of file paths.
 
-`contacts=` also takes 4DN `.pairs` files (plain, gzipped or bgzipped, as pairtools and the 4DN portal write them), read directly: each line is one contact of value 1 at (pos1 - 1, pos2 - 1), and `min_mapq=30` keeps the lines whose `mapq1` and `mapq2` are both at least 30.
+`contacts=` also takes 4DN `.pairs` files (plain, gzipped or bgzipped, as pairtools and the 4DN portal write them), read directly: each line is one contact of value 1 at (pos1 - 1, pos2 - 1), and `min_mapq=30` keeps the lines whose `mapq1` and `mapq2` are both at least 30. With `fends=` as well, each read is assigned to a restriction fragment end (the rule of the old `sampair2adj.pl`) and the contact lies at the two fends; this needs the `strand1` and `strand2` columns.
 
-**`gtrack_2d_create` for sparse rectangles from Python.**
+**Banded export of a contact map (`gextract_2d_to_npy`).** For model targets, or any per-bin work near the diagonal of every chromosome, write the cis map once instead of `gextract`-ing blocks by hand:
+
+```python
+pm.gvtrack_create("obs", src="hic.es.obs", func="area")              # contacts per cell
+pm.gextract_2d_to_npy("obs", 2048, 512, "run/contacts")              # <chrom>.npy (n_bins, 512) float32 + metadata.json
+a = np.load("run/contacts/chr1.npy", mmap_mode="r")                  # a[i, d]: bins i and i + d, d = 0 the diagonal
+```
+
+Values are gextract's for `iterator=(2048, 2048)` with `band=(1 - 512 * 2048, 2048)`, the band that holds columns 0 to 511 whole (for tracks and unshifted 2D vtracks, the same as any band holding the cell); only the upper triangle (`start2 >= start1`) is stored, NaN past the chromosome end. Raw values, no distance normalization. With up to 16 processes the track files of each chromosome are read ahead of it (off with `PYMISHA_DISABLE_READAHEAD=1`); no `gtrack_prefetch` needed. mm10, four Hi-C tracks, cold: about 36 min for the genome in 4 processes, 25 min in 32.
+
+**`gtrack_2d_create` for sparse rectangles from Python.** `rects` is a frame of 2D intervals with an `obs` column, e.g. `pair_mat` above when no two sites are closer than the window (its rectangles must not overlap):
 
 ```python
 rects_with_value = rects.assign(value=rects["obs"])
 pm.gtrack_2d_create("hic.derived", "Per-rectangle scores",
                     intervals=rects_with_value, values=rects_with_value["value"])
 ```
+
+**Raw contacts of a region.** `pm.gextract("hic.es.score", pm.gintervals_2d("chr21", 30_000_000, 31_000_000, "chr21", 30_000_000, 31_000_000))` returns the track's objects in the block (the track is its own iterator), reading only the parts of the track that hold them. Many intervals far apart on one chromosome pair go in one call: 2,000 random 100 kb squares of chr19 of an hg38 Hi-C track (100 million points) take 0.2 s. `gextract(..., file=)`, `gquantiles`, `gsummary` and `gcis_decay` of a bare 2D track (or a vtrack of one) stream whole chromosome pairs: 9 s and 0.3 GB for `gcis_decay` of that pair.
 
 **Avoid:**
 - 2D iterator without `min_band_idx` / `max_band_idx` when you only care about cis - the implicit "everything" scope is much slower.
@@ -143,83 +168,89 @@ pm.gtrack_2d_create("hic.derived", "Per-rectangle scores",
 
 ## 3. Insulation, directionality index, domain borders
 
-**Goal.** From a 2D contact track, build 1D per-bin scores capturing local TAD structure - *insulation* (low across a TAD border, high inside) and *directionality index* (asymmetry between upstream and downstream contact counts) - then call borders from local minima.
+**Goal.** From a 2D track of contact counts (as `gtrack_2d_import_contacts` writes, not a track of scores), build 1D per-bin scores of local TAD structure - *insulation* (low at a TAD border, high inside) and the *directionality index* (whether a bin contacts more upstream or downstream) - then call borders and domains.
 
-**Insulation via paired 2D vtracks.** Define a square 2D window on the diagonal:
+**Insulation track.** `gtrack_2d_gen_insu_track` writes a Dense track with one value per bin of `res` bp: `log2(ins / (big + 10))`, where `ins` sums the contacts across the bin (one end up to `scale` bp before the bin's end, the other up to `scale` bp after its start) and `big` the contacts of the square `[start - scale, end + scale)` around it, both without the contacts within `min_diag_d` of the diagonal. It reads each chromosome's contacts once, the chromosomes in parallel. Bins with no contact across them are NaN. `ignore_below` is that of the lab's Hi-C scripts (see its docstring).
+
+```python
+pm.gtrack_2d_gen_insu_track("hic.es.obs", 100_000, 1000, min_diag_d=1000,
+                            new_track="hic.es.ins_100k")
+# replicates: their contacts are summed into the same windows
+pm.gtrack_2d_gen_insu_track(["hic.es.rep1", "hic.es.rep2"], 100_000, 1000,
+                            new_track="hic.es.pool_ins_100k")
+```
+
+**Borders and domains.** Take the threshold from the track's own distribution: borders are the bins below it, domains the bins above it or without a value. Both are `gscreen` calls, so adjacent bins merge and each valley comes back as one interval; pass the bin size of the insulation track as `iterator`.
+
+```python
+threshold = pm.gquantiles("hic.es.ins_100k", percentiles=0.1).iloc[0]
+valleys = pm.gtrack_2d_get_insu_borders("hic.es.ins_100k", threshold, iterator=1000)
+domains = pm.gtrack_2d_get_insu_doms("hic.es.ins_100k", threshold, iterator=1000)
+```
+
+**One border per valley.** A valley below the threshold spans several bins; keep the bins that are the minimum of their neighborhood:
 
 ```python
 W = 100_000
-pm.gvtrack_create("obs_ins", src="hic.es.score", func="weighted.sum")
-pm.gvtrack_iterator_2d("obs_ins",
-                       sshift1=-W, eshift1=W,
-                       sshift2=-W, eshift2=W)
-
-ins = pm.gextract("obs_ins",
-                  intervals=pm.gintervals_all(),
-                  iterator=20_000)            # 20kb diagonal iterator
+pm.gvtrack_create("ins_min", src="hic.es.ins_100k", func="min", sshift=-W, eshift=W)
+borders = pm.gscreen("hic.es.ins_100k == ins_min & hic.es.ins_100k < threshold",
+                     iterator=1000)
 ```
 
-The engine sweeps the diagonal when you pass an integer `iterator` against a 2D track.
+`threshold` is read from the caller's variables, as any name of an expression that is not a track. The bins at the ends of a chromosome have few contacts across them, so their insulation is low too: leave out the borders there.
 
-**Directionality index** - same shape, two asymmetric windows:
+**Multi-scale insulation.** TAD sizes vary; one track per scale:
 
 ```python
-pm.gvtrack_create("obs_up", src="hic.es.score", func="weighted.sum")
-pm.gvtrack_iterator_2d("obs_up",
-                       sshift1=-W, eshift1=0,
-                       sshift2=0,  eshift2=W)
-pm.gvtrack_create("obs_dn", src="hic.es.score", func="weighted.sum")
-pm.gvtrack_iterator_2d("obs_dn",
-                       sshift1=0,  eshift1=W,
-                       sshift2=-W, eshift2=0)
-
-di = pm.gextract("(obs_up - obs_dn) / (obs_up + obs_dn + 1)",
-                 intervals=pm.gintervals_all(), iterator=20_000,
-                 colnames=["di"])
+for scale in (50_000, 100_000, 200_000, 500_000):
+    name = f"hic.es.ins_{scale // 1000}k"
+    if not pm.gtrack_exists(name):
+        pm.gtrack_2d_gen_insu_track("hic.es.obs", scale, 1000, new_track=name)
 ```
 
-**Persist as a track.**
+**Directionality index.** Count the contacts of each bin with the `W` bp before it and with the `W` bp after it. A 2D track takes a 2D iterator: one square on the diagonal per bin, `[s, e) x [s, e)`, and 2D `weighted.sum` vtracks shifted from it (an integer `iterator=` over a 2D track is an error). `weighted.sum` sums the counts of a contacts track; `area` would count each contacted position once.
 
 ```python
-pm.gtrack_create("hic.es.ins_1e5",
-                 description="Insulation, 100kb window, 20kb diagonal",
-                 expr="obs_ins",
-                 iterator=20_000)
+def contact_counts(track, W, res, min_diag=1_000):
+    """Per bin of size res: the contacts with the W upstream of it ("up") and with the W
+    downstream of it ("dn"); the contacts closer than min_diag to the diagonal left out."""
+    windows = {                        # sshift1, eshift1, sshift2, eshift2 from [s, e) x [s, e)
+        "up": (-W, -res, 0, 0),
+        "dn": (0, 0, res, W),
+    }
+    for name, (s1, e1, s2, e2) in windows.items():
+        pm.gvtrack_create(name, src=track, func="weighted.sum")
+        pm.gvtrack_iterator_2d(name, sshift1=s1, eshift1=e1, sshift2=s2, eshift2=e2)
+    bins = pm.giterator_intervals(intervals=pm.gintervals_all(), iterator=res)
+    diag = pm.gintervals_2d(bins["chrom"], bins["start"], bins["end"],
+                            bins["chrom"], bins["start"], bins["end"])
+
+    def counts(band):
+        return pm.gextract(list(windows), intervals=pm.gintervals_2d_all(), iterator=diag, band=band)
+
+    # one triangle (x <= y: the track holds each cis contact twice, as (x, y) and (y, x)),
+    # minus the band next to the diagonal
+    far, near = counts((-2 * W, 1)), counts((-min_diag, 1))
+    prof = far[["chrom1", "start1", "end1"]].set_axis(["chrom", "start", "end"], axis=1)
+    for name in windows:
+        prof[name] = far[name].fillna(0).to_numpy() - near[name].fillna(0).to_numpy()
+    return prof
+
+W, res = 100_000, 20_000
+prof = contact_counts("hic.es.obs", W, res)
+prof["di"] = (prof["dn"] - prof["up"]) / (prof["dn"] + prof["up"] + 1)   # > 0: leans downstream
+pm.gtrack_create_dense("hic.es.di_100k", "Directionality index, 100kb",
+                       prof[["chrom", "start", "end"]], prof["di"], res)
 ```
 
-**Call borders from local-min of insulation.**
-
-```python
-pm.gvtrack_create("ins_min",
-                  src="hic.es.ins_1e5",
-                  func="min",
-                  sshift=-W, eshift=W)
-
-borders = pm.gscreen("hic.es.ins_1e5 == ins_min & hic.es.ins_1e5 < threshold",
-                     intervals=pm.gintervals_all(),
-                     iterator=20_000)
-```
-
-Pick `threshold` with `pm.gquantiles("hic.es.ins_1e5", percentiles=0.1, ...)`.
-
-**Multi-scale insulation.** Loop the same recipe over a list of window sizes:
-
-```python
-for W in (50_000, 100_000, 200_000, 500_000):
-    track_nm = f"hic.es.ins_{W:g}"
-    if pm.gtrack_exists(track_nm):
-        continue
-    pm.gvtrack_create("obs_ins", src="hic.es.score", func="weighted.sum")
-    pm.gvtrack_iterator_2d("obs_ins",
-                           sshift1=-W, eshift1=W,
-                           sshift2=-W, eshift2=W)
-    pm.gtrack_create(track_nm, f"Insulation, {W}bp window",
-                     expr="obs_ins", iterator=20_000)
-```
+The near-diagonal band is taken off with a second extract because a band that ends at 0 or below also shrinks each diagonal square to its part inside the band before the shifts apply, which moves the edges of the windows (by `min_diag` + 1 bp for one that ends at `-min_diag`); a band that ends at 1 leaves the square as it is.
 
 **Avoid:**
-- A single hardcoded `W = 1e5` window - TAD sizes vary; multi-scale is the lab norm.
-- Picking `func="sum"` over `"weighted.sum"` - for 2D contact tracks where rectangles vary in width, `weighted.sum` is correct.
+- An integer `iterator=` (or a 1D scope) with a 2D vtrack - a 2D track needs a 2D iterator such as the diagonal squares above.
+- A sum over one square window around each bin as "insulation" - it measures coverage, not insulation; `gtrack_2d_gen_insu_track` divides the contacts across the bin by those around it.
+- A score track (shaman scores) as the source - the ratios need contact counts.
+- One band for the triangle and the near-diagonal together (`band=(-2 * W, -min_diag)`) - it moves the edges of the windows by `min_diag` + 1 bp (see above).
+- A single hardcoded scale - TAD sizes vary; multi-scale is the lab norm.
 - Computing DI without normalizing by `(up + dn + 1)` - raw difference scales with chromosome-arm coverage.
 - Calling borders directly from `ins < threshold` without the local-min constraint - every bin in a deep valley qualifies, inflating border counts.
 
@@ -273,7 +304,7 @@ For ephemeral analyses, the two-vtrack-plus-expression form above is fine; for t
 
 **`score_thresh` is mandatory for `pwm.count`** (and for `gseq_pwm(mode="count")`), with no default. A PWM score is a log-likelihood, so its usable range depends entirely on the PSSM, the `prior` and any spatial weights - a threshold of 0 counts nothing for any realistic matrix, and a threshold far below the matrix's minimum counts every window. Calibrate first: run the same scan with `pwm.max` (or `gseq_pwm(mode="max")`) over the intervals you care about, look at the score range, and pick a threshold inside it.
 
-**Edit-distance knobs.** `direction="above"` (default) finds the minimum edits to *raise* the score across `score_thresh` - "how close is this site to becoming a hit". `direction="below"` finds the minimum edits to *disrupt* an existing hit - "how robust is this site". `max_edits` caps the total budget (exhaustive search for `max_edits <= 2`, greedy heuristic for `max_edits >= 3`). `max_indels` allows insertions / deletions in addition to substitutions. `score_min` / `score_max` clip the per-window score range before the edit search to keep the optimization bounded. With `bidirect=True`, an edit's effect is evaluated against both strands and the better orientation is kept.
+**Edit-distance knobs.** `direction="above"` (default) finds the minimum edits to *raise* the score across `score_thresh` - "how close is this site to becoming a hit". `direction="below"` finds the minimum edits to *disrupt* an existing hit - "how robust is this site"; with `bidirect=True` both readings of a window must end up below the threshold and one substitution changes both, so the search runs over the two readings at once (and gseq_pwm_edits reports the window as its forward reading). `max_edits` caps the total budget (exhaustive search for `max_edits <= 2`, greedy heuristic for `max_edits >= 3`). `max_indels` allows insertions / deletions in addition to substitutions. `score_min` / `score_max` clip the per-window score range before the edit search to keep the optimization bounded. With `bidirect=True`, an edit's effect is evaluated against both strands and the better orientation is kept.
 
 The iterator-bin width and the **PSSM width** interact. With `iterator=20` and a 12bp PSSM, every 20bp bin contains 9 candidate windows (offsets 0..8 within the bin). With `iterator=1`, each bin contains a single window.
 
@@ -310,7 +341,7 @@ pm.gvtrack_create("ctcf_rev", src=None, func="pwm.max",
 
 **Position semantics (`pwm.max.pos`, `pwm.edit_distance.pos`).** All `*.pos` values are **1-based** bp offsets *relative to the iterator interval* (after any `gvtrack_iterator()` `sshift` / `eshift` shifts), pointing at the first base of the best window **in forward-strand orientation** - on either strand and under either `bidirect` setting. `pos = 1` means the best window starts at the very first base of the (possibly shifted) iterator interval; the motif occupies `pos .. pos + nrow(pssm) - 1` in forward coordinates in every case. The sign convention above only applies under `bidirect=True`, where it says *which strand won*, not which end you are pointed at; under `bidirect=False` the value is always positive regardless of `strand`. Note the consequence of the LSE/max split above: the window `pwm.max.pos` points at is **not** guaranteed to be the window that produced the `pwm.max` score - `*.pos` is the argmax of the per-position max, `pwm.max` is the max of the per-position LSE, and they diverge whenever the reverse strand contributes enough at a neighbouring position to flip which window wins the LSE. Do not treat `pwm.max` as "the score at `pwm.max.pos`".
 
-Ties break by scan order, which is strand-dependent: `strand=1` (and `bidirect=True`) keeps the most 5' tied anchor and the forward strand wins a tie at the same coordinate, but `bidirect=False, strand=-1` scans a reverse-complemented buffer and so keeps the most 3' tied anchor in forward coordinates.
+Ties break by scan order, which is strand-dependent: `strand=1` (and `bidirect=True`) keeps the most 5' tied anchor and the forward strand wins a tie at the same coordinate, but `bidirect=False, strand=-1` scans a reverse-complemented buffer and so keeps the most 3' tied anchor in forward coordinates. Only windows whose computed (single-precision) scores are equal tie, such as windows of the same bases; two different windows with equal scores in exact arithmetic can differ in the last bits, and then the larger computed score wins wherever it lies.
 
 > **Version caveat.** That uniform convention holds from pymisha 0.12.0. Earlier builds returned a position one less than the 1-based forward start for `strand=-1`, reverse-complemented target coordinates from `pwm.edit_distance.pos`, and a mirrored position from `pwm.edit_distance.lse.pos`. Reading positions off an older build: verify the offset on a planted motif before building spans from it.
 
@@ -372,6 +403,8 @@ with pm.gtrack_writer(["pred.atac", "pred.rna"], binsize=32, overwrite=True,
     for chrom, starts, preds in predict_by_chrom():      # preds: (n_bins, 2)
         w.write(chrom, starts, starts + 32, preds)
 ```
+
+Across processes or nodes (a Slurm array, `torchrun`), give each process `rank=`, `world_size=` and the same `staging=` directory and let it write the chromosomes it chooses, each chromosome by one process only; then call `pm.gtrack_writer_finish(staging)` once. It refuses to publish until every rank has ended its block with the same arguments, refuses a chromosome written by two ranks, and creates all the tracks or none. A failed or killed rank is run again alone. `gtrack_create_from_model` takes the same three arguments, with `gtrack_create_from_model_finish`.
 
 **BED-style read intervals (Python DataFrame) → pileup track in one call.** `gtrack_create_dense(..., func="coverage")`: bin value = `sum(value_i * overlap_i / binsize)` = average per-base signal in the bin. With `values=np.ones(len(reads))`, this is a ChIP-seq-style pileup in a single call:
 
@@ -446,6 +479,32 @@ pm.gtrack_export_bedgraph("epi.k27me3.es",
                           name="K27me3 ES (peaks only)")         # track header line
 ```
 
+Many tracks to bigWig: pass the list and a directory (or a list of paths, needed for expressions). `workers=` exports that many at a time, each in a forked process; one call per track in a loop runs them one after another. The files are the ones single calls write; a track that fails does not stop the others, and the call then raises a `RuntimeError` naming each failed track.
+
+```python
+pm.gtrack_export_bigwig(pm.gtrack_ls("^pred\\."), "bigwigs/", workers=8)   # bigwigs/<track>.bw
+```
+
+**Export a 2D contact track to cooler (`.cool` / `.mcool`).** For HiGlass, cooltools, or a collaborator's cooler pipeline; needs h5py (`pip install "pymisha[cool]"`):
+
+```python
+pm.gtrack_2d_export_cool("hic.es", "hic_es.cool", 10_000)                 # one bin size
+pm.gtrack_2d_export_cool(["hic.es.rep1", "hic.es.rep2"], "hic_es.mcool",  # tracks summed
+                         [1000, 2000, 5000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000])
+```
+
+A pixel is the sum of the point values in it (a `weighted.sum`), whole genome, cis and trans, upper triangle only: each contact of a `gtrack_2d_import_contacts` track counts once. Counts are int32 when every value is a whole number, float64 otherwise. `func=` gives the pixels another 2D virtual track function: `"area"` (the number of contacts, whatever their values), `"avg"`, `"min"`, `"max"`, `"exists"`. A `.mcool` name gets HiGlass's `resolutions/<binsize>` layout; every bin size must be a multiple of the smallest. Balancing weights are not computed: run `cooler balance` on the result.
+
+**Import a contact matrix from cooler.** One rectangle per non-zero pixel, cis and trans, both triangles; a 2D rectangles track, not points:
+
+```python
+pm.gtrack_2d_import_cool("hic.es_10k", "ES Hi-C, 10 kb", "hic_es.mcool", binsize=10_000)            # counts
+pm.gtrack_2d_import_cool("hic.es_10k_bal", "ES Hi-C, 10 kb, balanced", "hic_es.mcool", binsize=10_000,
+                         balance=True)                # count x weight x weight; the weights are cooler balance's
+```
+
+`avg` over a pixel is its count. `weighted.sum` weights by area: divide it by `binsize ** 2` for the sum of the counts. Chromosomes the database does not have are an error unless `skip_unknown_chroms=True`. `gpileup` and `gtrack_2d_export_cool` need points: when the read pairs are available, import the `.pairs` file with `gtrack_2d_import_contacts` instead.
+
 **Persist provenance at import.** Pass `attrs={"source": ..., "date": ...}` to `gtrack_import` (or `pm.gtrack_attr_set` post-import) so the track survives someone trying to reproduce your analysis a year later.
 
 **Copy a track between databases.** `pm.gtrack_copy(src, dest=None, db=None, overwrite=False)` copies a track from the *active* trackdb to `db` (another trackdb on disk), preserving indexed-format files, attributes, and metadata. `dest=None` keeps the same name in the destination; pass a list of `src` names with `dest` as a namespace prefix to copy many at once. Useful for staging tracks from a personal trackdb to a shared one, or for promoting a derived track from a project-local trackdb (attached via `gdataset_load`) into the main `<GROOT>`. Distinct from `gsetroot` (which only switches which DB is *active*) and `gdataset_load` (which *attaches* a secondary DB read-only).
@@ -486,7 +545,7 @@ for x, y, meta in loader: ...
 | `pm.gsplit_chroms(val, test, folds, seed, chroms)` | `ChromSplit(train, val, test, folds)` | Default chromosomes: no underscore in the name (`_random`, `_alt`, `_fix`, `chrUn_`), not `Un*`, not `chrM`/`MT`. With `folds=k`, `val`/`test` are fold numbers (default 1 and 0). |
 | `pm.gsample_tiles(width, stride, chroms, exclude, max_n_frac)` | intervals | Whole windows from 0; `max_n_frac` reads every tile's sequence (hg38: 16,607 tiles of 524 kb in about 40 s, 1.43M tiles of 2 kb in 14 s). |
 | `pm.gsample_random(n, width, chroms, exclude, seed)` | intervals | `gintervals_random` up to the chromosome ends, seeded on any genome. |
-| `pm.gsample_matched(intervals, n_per, match="gc", bins, chroms, exclude, seed)` | intervals + `gc` | Equal-width input; background does not overlap the input. hg38, 10,000 windows of 2 kb: 1.5 s. |
+| `pm.gsample_matched(intervals, n_per, match="gc", bins, chroms, exclude, seed, max_n_frac=0.1)` | intervals + `gc` | Equal-width input; background does not overlap the input, is drawn with replacement, and is at most `max_n_frac` N. hg38, 10,000 windows of 2 kb: 1.5 s. |
 | `ml.WindowDataset(intervals, tracks, width, binsize, signal_width, batch_size, shuffle, seed, drop_last, prefetch, split, *, targets, samples_per_region, pad, shift_max, reverse_complement, strand_pairs, shift_tracks, rank, world_size)` | `ds[i] -> (x, y, meta)` | `ds.intervals`, `ds.dropped`, `ds.spec`, `len(ds)` batches. `ml.WindowDataset.from_spec(spec, intervals, **overrides)` rebuilds one from a saved spec. |
 | `ml.torch_loader(ds, num_workers, **kw)` | `torch.utils.data.DataLoader` | Tensors for `x`, `y`; `meta` stays a DataFrame. |
 
@@ -496,7 +555,7 @@ Things to know:
 - **Off-chromosome windows are dropped at construction** (`ds.dropped`), not per batch, so every batch but the last is full.
 - **Augmentation is the dataset's**: `samples_per_region` (random crops of each region each epoch), `shift_max` (the sequence moves, the signal stays), `reverse_complement` (half the windows flipped), `pad` (keep chromosome overhangs: zero bases, NaN bins). The draws are f(seed, epoch, window), the same in every worker; call `set_epoch`. Variants are not applied. Strand -1 rows are reverse complemented as in `gextract_windows`, and with every flip the two tracks of each `strand_pairs` pair are swapped.
 - **A bin size per track**: `binsize={"atac": 32, "cage": 1}` reads each track at its own bin size and `y` is then a dict of one array per bin size (`y[32]`, `y[1]`); `shift_tracks` names the tracks whose signal window moves with the sequence shift, for labels that follow the bases.
-- **Several ranks**: `rank=`/`world_size=` give each process of a data-parallel run a disjoint share of each epoch, the whole epoch between them; `drop_last=True` where the ranks must have the same number of batches.
+- **Several ranks**: `rank=`/`world_size=` give each process of a data-parallel run a disjoint share of each epoch, the whole epoch between them (batch counts differ by at most one). `drop_last=True` gives every rank the same number of batches: each reads `n // world_size` windows, the last `n % world_size` of the epoch's order left out, as `DistributedSampler(drop_last=True)` does.
 - **Multitasking is turned off around each extraction** by the dataset itself (and restored), so it is safe in any fork pool; `torch_loader` workers also set it off.
 - **Order with workers**: batches are the same for any `num_workers`, their order is not (batches of one `prefetch` group stay in one worker). `num_workers=0` gives the plain order.
 - **`set_epoch` before iterating; no `persistent_workers=True`** (workers are forked per pass and would keep the old epoch).
@@ -504,6 +563,7 @@ Things to know:
 - **Cold files dominate the first epoch on NFS**: each batch asks the kernel for all its pages at once (about 2 ms per window and track in one process, 13 ms without), but an epoch over many windows is faster after `pm.gtrack_prefetch(tracks)` (or `pm.gtrack_prefetch(tracks, pm.gintervals(split.train))`), or from a local `pm.gdb_subset`. hg38, 5 tracks of 400 MB not read lately, 16,384 windows, 16 workers: epoch 17 s, or 4 s prefetch + 2 s epoch.
 - hg38, 2 kb, 5 tracks, batch 64, warm: `torch_loader` gave 6,064 windows/s with no workers, 13,424 with 4 and 25,670 with 16, on a shared node (`dev/benchmarks/results/ml_hg38.json`).
 - Genome-wide tiles with many tracks: write the targets once with `pm.gextract_to_npy` and pass the directory as `targets=`; `tracks` then names its columns, and for a float32 export of the same expressions the batches equal those read from the tracks (bins the chromosome covers in part are NaN). The `.npy` directory only, not a `.zarr` group. With several bin sizes (`binsize` dict), pass one export per bin size (`targets=["run/t32", "run/t1"]`, `tracks` required); `shift_tracks` come from targets only at bin size 1.
+- Contact maps (Hi-C) as targets: `contacts="run/contacts"` (a `gextract_2d_to_npy` directory) adds a 4th item, `x, y, meta, maps = ds[i]`, the `(B, n, n)` float32 map of each sequence window (`n = width // bin_size`, which must divide `width`). Windows are moved so the sequence window starts on the contact bins and the signal window on the track grid (error if both cannot hold); flips reverse both axes; a shift moves the map by the shift rounded to whole bins (half a bin or less: no move). NaN beyond the export's band and for bins partly or wholly off the chromosome.
 - `ds.spec` holds each virtual track's `gvtrack_info` definition (a model or function source: name only, with no definition), so `from_spec` needs no code to recreate them; specs from 0.36 and earlier still load, without virtual tracks.
 
 ## 6b. Values and batches on a GPU (torch)
@@ -522,7 +582,7 @@ Things to know:
 - `GpuWindows` windows: one width, a multiple of `binsize`, starting on the bin grid (targets are precomputed genome-wide at `binsize`). The shift moves the sequence only.
 - `.batches(..., mask=held_out)` reads the bases inside those intervals as N in every batch (also after shift and rc); targets are not masked. `gseq_onehot(mask=)` and `gseq_extract(mask=)` do the same on the CPU.
 - One genome copy per device: `GpuWindows(seq="uint8")`, `gseq_extract_edited` and pwm vtracks of `gextract_torch` share it; `seq="2bit"` keeps its own (shared among 2bit GpuWindows).
-- quantile is exact here; gextract samples windows of more than 10000 values, so the two can differ there.
+- quantile is exact here; gextract samples windows of more than `CONFIG['max_data_size']` values, so the two can differ there.
 
 ## 6c. Edited sequences for model interpretation (torch)
 
@@ -615,11 +675,11 @@ Where the windows go:
 Things to know:
 
 - **N is 4**, as in `gseq_extract_edited`, so one `score` serves both. `np.eye(4)[codes]` fails on it; `np.eye(5)[codes][..., :4]` gives N an all-zero column.
-- **Size.** A query that needs more than 20,000,000 output bins of one head is refused, except in `gtrack_create` and `gscreen`, which then run in pieces. Not in pieces (refused instead): with `device=`, a virtual track with a filter, iterator intervals that overlap after the shifts, and one iterator interval (or one bin of the iterator) that alone needs more than the cap. Genome-wide `gextract` of a 32 bp model at its bin size (about 97 million bins on hg38) is over the cap: write a track with `gtrack_create` once and read that when the values are read many times or shared.
+- **Size.** A query that needs more than 20,000,000 output bins of one head runs in pieces of at most that many, with the values of one run: `gextract` (also with `file=`), `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gtrack_create` and the functions built on `gextract` (`gintervals_summary`, `gintervals_quantiles`, `gbins_summary`, `gbins_quantiles`, `gpartition`, `gsample`, `gcor`, `glookup`, `gtrack_lookup`, `gintervals_mapply`, `gextract_matrix`, `gextract_to_npy`). In pieces, `gsummary`'s Sum, Mean and Std dev agree with one run to float64 rounding; `gquantiles` is exact while the values (not NaN) number at most `CONFIG['max_data_size']`, beyond that a sample with a warning. Refused over the cap instead: `device=`, `gtrack_smooth`, a virtual track with a filter, iterator intervals that overlap after the shifts, and one iterator interval (or one bin of the iterator) that alone needs more than the cap. `gextract` without `file=` holds its whole result: for a genome-wide 32 bp model (about 97 million bins on hg38) read many times or shared, write a track with `gtrack_create` once and read that.
 - **Overlapping iterator intervals** (after the shifts) are evaluated in Python in one process; a model's `func` is then one of avg, mean, sum, min, max, nearest, stddev, std, first, last, exists and size, and a model takes no filter there (a function source does).
 - **Statistics over rows in an expression** (`np.mean(START)`, `np.max(m)`) are over the batch of rows evaluated at once, not the query (A14f); a query in pieces starts new batches at each piece.
 - **`device=`** and `gextract_torch` take model sources. Codes still reach `score` as numpy; a torch tensor that `score` returns on the query's device is used there without a copy.
-- **The cache of model outputs.** A model with a `cache_key` attribute has its outputs kept in host memory for the session, per window and head, by the window's base codes. A later query scores only windows whose sequence was not scored before for the heads it reads: another `func`, shifts or iterator, or one more `edits=` table over the same loci, costs forward passes only for what is new. Only the heads a query reads are stored, so the first query of another head scores the windows again. With a `cache_key` the outputs go to host memory (and with `device=` back to the device), so a model that returns CUDA tensors keeps them on the device only without one. Give every wrapped network one: `cache_key = (checkpoint_path, rc_average, precision)`. It must change whenever the output for given codes would change, including weights changed in place (fine-tuning the same object); otherwise stale values come back with no error. Models with equal `cache_key`, `seq_len` and `bin_size` share entries. A model without `cache_key` is not cached. `pm.CONFIG["model_cache_size"]` is approximately the memory it may take, in bytes: the arrays held plus an estimate of 450 bytes per window and head for keys and bookkeeping (default 1 GB; a whole number, `1e9` is accepted; least recently used first out; a lower value applies from the next query of a model; 0 switches it off and empties it). `pm.gvtrack_cache_clear()` empties it. Runs in pieces (`gtrack_create`, `gscreen` over the bin cap) neither read nor fill it.
+- **The cache of model outputs.** A model with a `cache_key` attribute has its outputs kept in host memory for the session, per window and head, by the window's base codes. A later query scores only windows whose sequence was not scored before for the heads it reads: another `func`, shifts or iterator, or one more `edits=` table over the same loci, costs forward passes only for what is new. Only the heads a query reads are stored, so the first query of another head scores the windows again. With a `cache_key` the outputs go to host memory (and with `device=` back to the device), so a model that returns CUDA tensors keeps them on the device only without one. Give every wrapped network one: `cache_key = (checkpoint_path, rc_average, precision)`. It must change whenever the output for given codes would change, including weights changed in place (fine-tuning the same object); otherwise stale values come back with no error. Models with equal `cache_key`, `seq_len` and `bin_size` share entries. A model without `cache_key` is not cached. `pm.CONFIG["model_cache_size"]` is approximately the memory it may take, in bytes: the arrays held plus an estimate of 450 bytes per window and head for keys and bookkeeping (default 1 GB; a whole number, `1e9` is accepted; least recently used first out; a lower value applies from the next query of a model; 0 switches it off and empties it). `pm.gvtrack_cache_clear()` empties it. Queries run in pieces (over the bin cap) neither read nor fill it.
 - **Function sources**: `f(intervals)` gets `chrom`, `start`, `end` (after the shifts) and returns one float per row, in row order (1D array, Series or one-column DataFrame); `func` must be omitted or `"avg"`. It may be called several times per query on subsets of the rows, so a row's value must not depend on the other rows.
 
 `gextract_variants` with a model source:
@@ -640,7 +700,7 @@ ko = pm.gseq_edit_shuffle(sites, k=2, seed=60427)         # intervals in, a tabl
 pm.gvtrack_create("pred",    model, func="sum", head="ATAC_ES")
 pm.gvtrack_create("pred_ko", model, func="sum", head="ATAC_ES", edits=ko)
 pm.gvtrack_create("ctcf_ko", None, "pwm.max", pssm=ctcf, edits=ko)
-res = pm.gextract(["atac", "pred", "pred_ko", "pred_ko - pred", "ctcf_ko"], peaks, iterator=peaks)
+res = pm.gextract(["atac.es", "pred", "pred_ko", "pred_ko - pred", "ctcf_ko"], peaks, iterator=peaks)
 ```
 
 The table comes from the `gseq_edit_*` functions (§6c), joined with `pd.concat`. Called with intervals (`gseq_edit_implant(sites, seqs)`, `gseq_edit_insert(sites, seqs)`, `gseq_edit_delete(sites)`, `gseq_edit_transplant(sites, source)`, `gseq_edit_revcomp(sites)`, `gseq_edit_shuffle(sites, k=2)`) they return a table with `chrom`: edits of the genome.
@@ -690,16 +750,17 @@ The hand-rolled equivalent is one `func="sum"` vtrack per `.meth` and `.cov`, th
 
 **New genome bootstrap.** Three layers, from low-level to convenience:
 
-- `pm.gdb_create(groot, fasta, genes_file=None, annots_file=None, annots_names=None)` - write directory structure, index chromosomes from a FASTA, optionally seed annotation tracks from files you provide.
+- `pm.gdb_create(groot, fasta, db_format="indexed")` - write directory structure and index chromosomes from a FASTA. It creates no annotation: `genes_file=`, `annots_file=` and `annots_names=` are accepted, as in R, but ignored without a warning. Add gene sets with `gdb_install_intervals`, or from a file of your own with `gintervals_import_genes` + `gintervals_save`.
 - `pm.gdb_install_intervals(groot, source, sets=..., prefix=..., ...)` - install / refresh annotation interval sets into an existing groot from an upstream source. Only `ucsc`, `ucsc-hub` (UCSC GenArk hub) and `ncbi` recipes provide annotations: `local` and `s3` recipes raise `ValueError`, `manual` raises `NotImplementedError`. `sets=` is a whitelist (default `("genes", "rmsk", "cgi", "cytoband")`); `prefix` lets you namespace alternative versions.
 - `pm.gdb_build_genome(name, path=..., registry=..., sets=..., ...)` - top-level convenience: builds an assembly end-to-end from a registry entry (sequence from `ucsc`, `ucsc-hub`, `ncbi`, `s3`, `manual` or `local`), then runs `gdb_install_intervals` when `sets=` is given. The bundled registry builds hg19, hg38, mm9, mm10, mm39, rn6, rn7, dm6, ce11, sacCer3 and danRer11 from UCSC's whole-genome `<asm>.fa.gz`, keeping every contig (`_random`, `chrUn_`, alt) under its UCSC name. For hg19/hg38/mm9/mm10/mm39, `pm.gdb_create_genome(name)` downloads a prebuilt database instead and is faster.
 
-**Cold track files on a file server.** Scans ask the kernel ahead (`WILLNEED`) for the pages each buffer reads of Dense tracks, `sum`/`avg` vtracks of them (intervals or fixed-bin iterator) and the sequence (`gseq_extract`, `gseq_onehot`, `gextract_windows`): about 2 ms per interval and track cold on NFS instead of 13 to 17 ms, about 0.5 µs per interval and track when cached; scans along a chromosome are left to the kernel; `PYMISHA_DISABLE_READAHEAD=1` turns it off. `pm.gtrack_prefetch(tracks, intervals=None, threads=32)` reads whole files of tracks (Dense, Sparse, Array, 2D; per-chromosome or indexed) into the machine's page cache with parallel reads (about 1 s per 400 MB) and returns the bytes read; it holds no data. With `intervals`: Dense tracks in the overlapped bins (4 MB blocks), Sparse/Array in the touched chromosomes, 2D in the pairs of 2D intervals or every pair of 1D intervals' chromosomes. Use it before a scan along whole chromosomes or work that reads more than a few hundred intervals per track, on tracks not read lately (hg38, 5 x 400 MB: single-process `gextract` of the genome 83 s cold vs 5 s + 1 s; with multitasking 12 s vs 5 s + 0.7 s). The cache is per machine: run it on the node that does the work.
+**Cold track files on a file server.** Scans ask the kernel ahead (`WILLNEED`) for the pages each buffer reads of Dense tracks, `sum`/`avg` vtracks of them (intervals or fixed-bin iterator) and the sequence (`gseq_extract`, `gseq_onehot`, `gextract_windows`): about 2 ms per interval and track cold on NFS instead of 13 to 17 ms, about 0.5 µs per interval and track when cached; scans along a chromosome are left to the kernel; 2D tracks are read ahead a 160 KB chunk of the file at a time, further along when all of a region is scanned; `PYMISHA_DISABLE_READAHEAD=1` turns it off. `pm.gtrack_prefetch(tracks, intervals=None, threads=32)` reads whole files of tracks (Dense, Sparse, Array, 2D; per-chromosome or indexed) into the machine's page cache with parallel reads (about 1 s per 400 MB) and returns the bytes read; it holds no data. With `intervals`: Dense tracks in the overlapped bins (4 MB blocks), Sparse/Array in the touched chromosomes, 2D in the pairs of 2D intervals or every pair of 1D intervals' chromosomes. Use it before a scan along whole chromosomes or work that reads more than a few hundred intervals per track, on tracks not read lately (hg38, 5 x 400 MB: single-process `gextract` of the genome 83 s cold vs 5 s + 1 s; with multitasking 12 s vs 5 s + 0.7 s). The cache is per machine: run it on the node that does the work.
 
 **Shipping part of a database.** `pm.gdb_subset(path, tracks=..., intervals=..., chroms=..., link=False)` writes a self-contained database (same format as the current one) with the chosen tracks, interval sets and chromosomes, sequence included, and returns its path. Use it to rsync a slice to a node that cannot see the lab file server, e.g. `pm.gdb_subset("/scratch/hg38_slice", tracks=["atac.*", "tn5bias"], chroms=["chr21", "chr22"])`, then `pm.gdb_init("/scratch/hg38_slice")` there. `tracks` / `intervals` take names or shell-style patterns. With `chroms`, Dense, Sparse and Array tracks are cut to the kept chromosomes; a 2D track raises `ValueError` (keep all chromosomes to copy one). `path` must not exist or be empty.
 
-- `pm.gdb_install_intervals(..., naming="tgdb")` stores the sets under the Tanay lab database names (`intervs.global.tss`, `.exon`, `.utr3`, `.utr5`, `.rmsk`, `.rmsk_line` and the other classes, `.cgi`, `.cytoband`); only the names change, not the columns. In both namings the RepeatMasker sets are named as in R misha: `<prefix>rmsk` and one `<prefix>rmsk_<class>` per class of the file, the class in lower case and a trailing `?` written as `_qmark` (`rmsk_line`, `rmsk_dna_qmark`), with the columns `strand` (1 / -1), `name`, `class` and `family` (missing when the class has no family) after the coordinates. `sets=(..., "blacklist")` adds the ENCODE blacklist (not in the default sets) as `<prefix>blacklist`, or `ENCODE.blacklist` with `naming="tgdb"`: from `blacklist=<BED path or URL>`, else downloaded from Boyle-Lab/Blacklist for `ucsc` recipes of hg19, hg38, mm10, dm3, dm6, ce10, ce11.
+- `pm.gdb_install_intervals(..., naming="tgdb")` stores the sets under the Tanay lab database names (`intervs.global.tss`, `.exon`, `.utr3`, `.utr5`, `.rmsk`, `.rmsk_line` and the other classes, `.cgi`, `.cytoband`); only the names change, not the columns. As in R misha, `cgi` has `name`, `length`, `cpgNum`, `perCpg`, `perGc` and `obsExp` after the coordinates, and `cytoband` has `name` (the band) and `stain`. In both namings the RepeatMasker sets are named as in R misha: `<prefix>rmsk` and one `<prefix>rmsk_<class>` per class of the file, the class in lower case and a trailing `?` written as `_qmark` (`rmsk_line`, `rmsk_dna_qmark`), with the columns `strand` (1 / -1), `name`, `class` and `family` (missing when the class has no family) after the coordinates. `sets=(..., "blacklist")` adds the ENCODE blacklist (not in the default sets) as `<prefix>blacklist`, or `ENCODE.blacklist` with `naming="tgdb"`: from `blacklist=<BED path or URL>`, else downloaded from Boyle-Lab/Blacklist for `ucsc` recipes of hg19, hg38, mm10, dm3, dm6, ce10, ce11.
 - `pm.gdb_install_gc_track(groot, track="seq.G_or_C")` (or `gdb_build_genome(..., gc_track=True)`) - builds the per-base G-or-C track from the sequence, no download. It is Sparse like the lab's: a 1 bp interval of value 1 at each G or C, so use the `sum` virtual track function for the G+C count of a window. About 25 GB for hg38.
+- `pm.gdb_install_redb(groot, re_seq, mapab_track=None, redb_dir=None, *, overwrite=False)` - the restriction fragments of one enzyme, given by its palindromic site (`"GATC"`): the lab's old redb text files in `<groot>/seq/redb` (`GATC.fends` is the `fends=` of `gtrack_2d_import_contacts`) and the tracks `redb.<RE>_{flen,gc,map}` and `redb.fe<RE>_{flen,gc,map}`. Without `mapab_track` there are no `_map` files and tracks. Fend ids follow the chromosome order of the database: never combine a `.fends` file with fend contact files made with another one.
 - `pm.gdb_init_genome("hg38")` - `gdb_init` by genome name, the counterpart of misha.ext's `gset_genome`. Reads the same YAML (`genome:` mapping of name to path) from `params_yaml=`, else `./.misha.yaml`, else `~/.misha.yaml`, else `$MISHA_GENOMES`; then `local` entries of the genome registry. An unknown name raises `KeyError` listing the known names.
 
 Registry / discovery helpers: `pm.gdb_list_genomes(registry)` shows what's available; `pm.gdb_genome_info("hg38")` returns the registry entry (the recipe dict: `source`, its `assembly` / `accession` / `name` / `path`, and `_layer`, the registry file it came from). The default registry chain points at canonical UCSC / NCBI sources; override with a project-local YAML registry for custom assemblies.

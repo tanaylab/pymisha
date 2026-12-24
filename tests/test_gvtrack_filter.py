@@ -17,7 +17,7 @@ def _weighted_avg_over_segments(expr, segments):
     weighted_sum = 0.0
     for start, end in segments:
         interval = pd.DataFrame({"chrom": ["chr1"], "start": [start], "end": [end]})
-        val = _single_value(pm.gextract(expr, interval, iterator=-1))
+        val = _single_value(pm.gextract(expr, interval, iterator=interval))
         seg_len = end - start
         total_len += seg_len
         weighted_sum += val * seg_len
@@ -56,11 +56,11 @@ def test_gvtrack_filter_full_mask_returns_nan():
     )
 
     masked_query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    val = _single_value(pm.gextract("vt_filter_nan", masked_query, iterator=-1))
+    val = _single_value(pm.gextract("vt_filter_nan", masked_query, iterator=masked_query))
     assert np.isnan(val)
 
     unmasked_query = pd.DataFrame({"chrom": ["chr1"], "start": [300], "end": [400]})
-    val2 = _single_value(pm.gextract("vt_filter_nan", unmasked_query, iterator=-1))
+    val2 = _single_value(pm.gextract("vt_filter_nan", unmasked_query, iterator=unmasked_query))
     assert not np.isnan(val2)
 
 
@@ -80,7 +80,7 @@ def test_gvtrack_filter_avg_partial_mask_weighted_by_unmasked_length():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [100]})
-    filtered_val = _single_value(pm.gextract("vt_filter_avg", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_filter_avg", query, iterator=query))
 
     expected = _weighted_avg_over_segments("vt_filter_avg_ref", [(0, 20), (40, 60), (80, 100)])
     np.testing.assert_allclose(filtered_val, expected, rtol=1e-8, atol=1e-8)
@@ -96,12 +96,12 @@ def test_gvtrack_filter_max_pos_abs_now_supported():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [100]})
-    result = pm.gextract("vt_filter_mpa", query, iterator=-1)
+    result = pm.gextract("vt_filter_mpa", query, iterator=query)
     # the position of the max over the unmasked [10, 100)
     val = float(result["vt_filter_mpa"].iloc[0])
     pm.gvtrack_create("vt_mpa_ref", "dense_track", func="max.pos.abs")
     rest = pd.DataFrame({"chrom": ["chr1"], "start": [10], "end": [100]})
-    want = float(pm.gextract("vt_mpa_ref", rest, iterator=-1)["vt_mpa_ref"].iloc[0])
+    want = float(pm.gextract("vt_mpa_ref", rest, iterator=rest)["vt_mpa_ref"].iloc[0])
     assert np.isfinite(want) and val == want
 
 
@@ -120,7 +120,7 @@ def test_gvtrack_filter_stddev_full_mask_returns_nan():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    val = _single_value(pm.gextract("vt_std_masked", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_std_masked", query, iterator=query))
     assert np.isnan(val)
 
 
@@ -134,7 +134,7 @@ def test_gvtrack_filter_stddev_unmasked_region_has_value():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [300], "end": [500]})
-    val = _single_value(pm.gextract("vt_std_ok", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_std_ok", query, iterator=query))
     assert not np.isnan(val)
     assert val >= 0.0  # stddev is non-negative
 
@@ -147,7 +147,7 @@ def test_gvtrack_filter_stddev_partial_mask_matches_manual():
     pm.gvtrack_filter("vt_std_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_std_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_std_filt", query, iterator=query))
 
     # Manual: extract raw bin values from unmasked segments and compute stddev
     pm.gvtrack_clear()
@@ -175,7 +175,7 @@ def test_gvtrack_filter_quantile_full_mask_returns_nan():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    val = _single_value(pm.gextract("vt_q_masked", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_q_masked", query, iterator=query))
     assert np.isnan(val)
 
 
@@ -189,7 +189,7 @@ def test_gvtrack_filter_quantile_unmasked_region_has_value():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [300], "end": [500]})
-    val = _single_value(pm.gextract("vt_q_ok", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_q_ok", query, iterator=query))
     assert not np.isnan(val)
 
 
@@ -201,7 +201,7 @@ def test_gvtrack_filter_quantile_partial_mask_matches_manual():
     pm.gvtrack_filter("vt_q_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_q_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_q_filt", query, iterator=query))
 
     # Manual: extract raw bin values from unmasked segments and compute median
     pm.gvtrack_clear()
@@ -229,7 +229,7 @@ def test_gvtrack_filter_nearest_full_mask_returns_nan():
     )
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    val = _single_value(pm.gextract("vt_near_masked", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_near_masked", query, iterator=query))
     assert np.isnan(val)
 
 
@@ -244,7 +244,7 @@ def test_gvtrack_filter_nearest_unmasked_region_has_value():
 
     # Use a larger unmasked region to ensure sparse track has data
     query = pd.DataFrame({"chrom": ["chr1"], "start": [300], "end": [5000]})
-    val = _single_value(pm.gextract("vt_near_ok", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_near_ok", query, iterator=query))
     assert not np.isnan(val)
 
 
@@ -259,11 +259,11 @@ def test_gvtrack_filter_nearest_partial_mask_uses_first_unmasked():
 
     # Query [100, 600) with mask at [200, 400) gives first unmasked segment [100, 200)
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_near_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_near_filt", query, iterator=query))
 
     # Reference: compute on first unmasked segment only
     first_seg = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    ref_val = _single_value(pm.gextract("vt_near_ref", first_seg, iterator=-1))
+    ref_val = _single_value(pm.gextract("vt_near_ref", first_seg, iterator=first_seg))
 
     np.testing.assert_allclose(filtered_val, ref_val, rtol=1e-8)
 
@@ -292,18 +292,18 @@ def test_gvtrack_filter_exists_and_size_match_unmasked_segments():
     pm.gvtrack_filter("vt_exists_filt", filter=mask)
     pm.gvtrack_filter("vt_size_filt", filter=mask)
 
-    filtered_exists = _single_value(pm.gextract("vt_exists_filt", query, iterator=-1))
-    filtered_size = _single_value(pm.gextract("vt_size_filt", query, iterator=-1))
+    filtered_exists = _single_value(pm.gextract("vt_exists_filt", query, iterator=query))
+    filtered_size = _single_value(pm.gextract("vt_size_filt", query, iterator=query))
 
     seg1 = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
     seg2 = pd.DataFrame({"chrom": ["chr1"], "start": [400], "end": [500]})
     expected_exists = max(
-        _single_value(pm.gextract("vt_exists_ref", seg1, iterator=-1)),
-        _single_value(pm.gextract("vt_exists_ref", seg2, iterator=-1)),
+        _single_value(pm.gextract("vt_exists_ref", seg1, iterator=seg1)),
+        _single_value(pm.gextract("vt_exists_ref", seg2, iterator=seg2)),
     )
     expected_size = (
-        _single_value(pm.gextract("vt_size_ref", seg1, iterator=-1))
-        + _single_value(pm.gextract("vt_size_ref", seg2, iterator=-1))
+        _single_value(pm.gextract("vt_size_ref", seg1, iterator=seg1))
+        + _single_value(pm.gextract("vt_size_ref", seg2, iterator=seg2))
     )
 
     np.testing.assert_allclose(filtered_exists, expected_exists, rtol=1e-8)
@@ -323,13 +323,13 @@ def test_gvtrack_filter_first_and_last_use_boundary_unmasked_segments():
     pm.gvtrack_filter("vt_first_filt", filter=mask)
     pm.gvtrack_filter("vt_last_filt", filter=mask)
 
-    filtered_first = _single_value(pm.gextract("vt_first_filt", query, iterator=-1))
-    filtered_last = _single_value(pm.gextract("vt_last_filt", query, iterator=-1))
+    filtered_first = _single_value(pm.gextract("vt_first_filt", query, iterator=query))
+    filtered_last = _single_value(pm.gextract("vt_last_filt", query, iterator=query))
 
     first_seg = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
     last_seg = pd.DataFrame({"chrom": ["chr1"], "start": [400], "end": [500]})
-    expected_first = _single_value(pm.gextract("vt_first_ref", first_seg, iterator=-1))
-    expected_last = _single_value(pm.gextract("vt_last_ref", last_seg, iterator=-1))
+    expected_first = _single_value(pm.gextract("vt_first_ref", first_seg, iterator=first_seg))
+    expected_last = _single_value(pm.gextract("vt_last_ref", last_seg, iterator=last_seg))
 
     np.testing.assert_allclose(filtered_first, expected_first, rtol=1e-8)
     np.testing.assert_allclose(filtered_last, expected_last, rtol=1e-8)
@@ -343,7 +343,7 @@ def test_gvtrack_filter_sample_excludes_masked_values():
 
     pm.gvtrack_create("vt_sample_filt", src, func="sample")
     pm.gvtrack_filter("vt_sample_filt", filter=mask)
-    sampled = _single_value(pm.gextract("vt_sample_filt", query, iterator=-1))
+    sampled = _single_value(pm.gextract("vt_sample_filt", query, iterator=query))
 
     assert sampled in {10.0, 20.0, 30.0, 40.0}
     assert sampled not in {888.0, 999.0}
@@ -404,17 +404,17 @@ def test_gvtrack_filter_coverage_vtrack():
 
     # Completely masked interval
     masked_q = pd.DataFrame({"chrom": ["chr1"], "start": [2000], "end": [3000]})
-    val_masked = _single_value(pm.gextract("vt_cov", masked_q, iterator=-1))
+    val_masked = _single_value(pm.gextract("vt_cov", masked_q, iterator=masked_q))
     assert np.isnan(val_masked)
 
     # Unmasked interval
     unmasked_q = pd.DataFrame({"chrom": ["chr1"], "start": [10000], "end": [15000]})
-    val_unmasked = _single_value(pm.gextract("vt_cov", unmasked_q, iterator=-1))
+    val_unmasked = _single_value(pm.gextract("vt_cov", unmasked_q, iterator=unmasked_q))
     assert not np.isnan(val_unmasked)
 
     # Partially masked interval should give valid coverage in [0, 1]
     partial_q = pd.DataFrame({"chrom": ["chr1"], "start": [500], "end": [6000]})
-    val_partial = _single_value(pm.gextract("vt_cov", partial_q, iterator=-1))
+    val_partial = _single_value(pm.gextract("vt_cov", partial_q, iterator=partial_q))
     assert not np.isnan(val_partial)
     assert 0.0 <= val_partial <= 1.0
 
@@ -429,7 +429,7 @@ def test_gvtrack_filter_multiple_track_functions_mask():
         name = f"vt_func_{func}"
         pm.gvtrack_create(name, "dense_track", func=func)
         pm.gvtrack_filter(name, filter=mask)
-        val = _single_value(pm.gextract(name, masked_q, iterator=-1))
+        val = _single_value(pm.gextract(name, masked_q, iterator=masked_q))
         assert np.isnan(val), f"{func} should return NaN for fully masked interval"
 
 
@@ -444,13 +444,13 @@ def test_gvtrack_filter_edge_cases():
     pm.gvtrack_filter("vt_edge", filter=None)
 
     q = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [2000]})
-    val = _single_value(pm.gextract("vt_edge", q, iterator=-1))
+    val = _single_value(pm.gextract("vt_edge", q, iterator=q))
     assert not np.isnan(val), "After clearing filter, should get a value"
 
     # Mask on chr2 should not affect chr1 query
     mask_chr2 = pd.DataFrame({"chrom": ["chr2"], "start": [1000], "end": [2000]})
     pm.gvtrack_filter("vt_edge", filter=mask_chr2)
-    val_chr1 = _single_value(pm.gextract("vt_edge", q, iterator=-1))
+    val_chr1 = _single_value(pm.gextract("vt_edge", q, iterator=q))
     assert not np.isnan(val_chr1), "Mask on chr2 should not affect chr1"
 
     # Multiple disjoint masks on chr1
@@ -461,7 +461,7 @@ def test_gvtrack_filter_edge_cases():
     })
     pm.gvtrack_filter("vt_edge", filter=mask_multi)
     q_inside = pd.DataFrame({"chrom": ["chr1"], "start": [1500], "end": [1600]})
-    val_inside = _single_value(pm.gextract("vt_edge", q_inside, iterator=-1))
+    val_inside = _single_value(pm.gextract("vt_edge", q_inside, iterator=q_inside))
     assert np.isnan(val_inside), "Query fully inside a disjoint mask should be NaN"
 
 
@@ -474,12 +474,12 @@ def test_gvtrack_filter_partially_masked_interval():
 
     # Query [1000, 4000) has middle 1000bp masked; should return value
     q_partial = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [4000]})
-    val = _single_value(pm.gextract("vt_partial", q_partial, iterator=-1))
+    val = _single_value(pm.gextract("vt_partial", q_partial, iterator=q_partial))
     assert not np.isnan(val)
 
     # Query [2000, 3000) fully masked
     q_full = pd.DataFrame({"chrom": ["chr1"], "start": [2000], "end": [3000]})
-    val_full = _single_value(pm.gextract("vt_partial", q_full, iterator=-1))
+    val_full = _single_value(pm.gextract("vt_partial", q_full, iterator=q_full))
     assert np.isnan(val_full)
 
 
@@ -496,7 +496,7 @@ def test_gvtrack_filter_overlapping_mask_intervals():
 
     # Query in merged region [1200, 1800) should be NaN
     q = pd.DataFrame({"chrom": ["chr1"], "start": [1200], "end": [1800]})
-    val = _single_value(pm.gextract("vt_overlap", q, iterator=-1))
+    val = _single_value(pm.gextract("vt_overlap", q, iterator=q))
     assert np.isnan(val)
 
 
@@ -535,8 +535,8 @@ def test_gvtrack_filter_updates_when_changed():
     q1 = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [2000]})
     q2 = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [4000]})
 
-    val1_masked = _single_value(pm.gextract("vt_update", q1, iterator=-1))
-    val1_unmasked = _single_value(pm.gextract("vt_update", q2, iterator=-1))
+    val1_masked = _single_value(pm.gextract("vt_update", q1, iterator=q1))
+    val1_unmasked = _single_value(pm.gextract("vt_update", q2, iterator=q2))
     assert np.isnan(val1_masked)
     assert not np.isnan(val1_unmasked)
 
@@ -544,8 +544,8 @@ def test_gvtrack_filter_updates_when_changed():
     mask2 = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [4000]})
     pm.gvtrack_filter("vt_update", filter=mask2)
 
-    val2_was_masked = _single_value(pm.gextract("vt_update", q1, iterator=-1))
-    val2_now_masked = _single_value(pm.gextract("vt_update", q2, iterator=-1))
+    val2_was_masked = _single_value(pm.gextract("vt_update", q1, iterator=q1))
+    val2_now_masked = _single_value(pm.gextract("vt_update", q2, iterator=q2))
     assert not np.isnan(val2_was_masked)
     assert np.isnan(val2_now_masked)
 
@@ -561,7 +561,7 @@ def test_gvtrack_filter_with_iterator_modifiers():
 
     # Query [1500, 1600) with shifts becomes [1400, 1700), still inside mask
     q = pd.DataFrame({"chrom": ["chr1"], "start": [1500], "end": [1600]})
-    val = _single_value(pm.gextract("vt_itmod", q, iterator=-1))
+    val = _single_value(pm.gextract("vt_itmod", q, iterator=q))
     assert np.isnan(val)
 
 
@@ -580,7 +580,7 @@ def test_gvtrack_filter_coverage_calculation():
 
     # First get unfiltered coverage
     q = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [4000]})
-    _single_value(pm.gextract("vt_cov_calc", q, iterator=-1))
+    _single_value(pm.gextract("vt_cov_calc", q, iterator=q))
 
     # Now with filter
     mask = pd.DataFrame({
@@ -589,7 +589,7 @@ def test_gvtrack_filter_coverage_calculation():
         "end": [2000, 3000],
     })
     pm.gvtrack_filter("vt_cov_calc", filter=mask)
-    val_filtered = _single_value(pm.gextract("vt_cov_calc", q, iterator=-1))
+    val_filtered = _single_value(pm.gextract("vt_cov_calc", q, iterator=q))
     assert not np.isnan(val_filtered)
 
 
@@ -608,14 +608,14 @@ def test_gvtrack_filter_multiple_chromosomes():
     # Both chromosomes should be masked
     q_chr1 = pd.DataFrame({"chrom": ["chr1"], "start": [1500], "end": [1600]})
     q_chr2 = pd.DataFrame({"chrom": ["chr2"], "start": [1500], "end": [1600]})
-    val_chr1 = _single_value(pm.gextract("vt_multichrom", q_chr1, iterator=-1))
-    val_chr2 = _single_value(pm.gextract("vt_multichrom", q_chr2, iterator=-1))
+    val_chr1 = _single_value(pm.gextract("vt_multichrom", q_chr1, iterator=q_chr1))
+    val_chr2 = _single_value(pm.gextract("vt_multichrom", q_chr2, iterator=q_chr2))
     assert np.isnan(val_chr1)
     assert np.isnan(val_chr2)
 
     # Unmasked region on chr1
     q_unmask = pd.DataFrame({"chrom": ["chr1"], "start": [5000], "end": [5100]})
-    val_unmask = _single_value(pm.gextract("vt_multichrom", q_unmask, iterator=-1))
+    val_unmask = _single_value(pm.gextract("vt_multichrom", q_unmask, iterator=q_unmask))
     assert not np.isnan(val_unmask)
 
 
@@ -628,17 +628,17 @@ def test_gvtrack_filter_exact_boundary_conditions():
 
     # Query exactly matching mask -> NaN
     q_exact = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [2000]})
-    val_exact = _single_value(pm.gextract("vt_boundary", q_exact, iterator=-1))
+    val_exact = _single_value(pm.gextract("vt_boundary", q_exact, iterator=q_exact))
     assert np.isnan(val_exact)
 
     # Query just before mask [900, 1000) -> value
     q_before = pd.DataFrame({"chrom": ["chr1"], "start": [900], "end": [1000]})
-    val_before = _single_value(pm.gextract("vt_boundary", q_before, iterator=-1))
+    val_before = _single_value(pm.gextract("vt_boundary", q_before, iterator=q_before))
     assert not np.isnan(val_before)
 
     # Query just after mask [2000, 2100) -> value
     q_after = pd.DataFrame({"chrom": ["chr1"], "start": [2000], "end": [2100]})
-    val_after = _single_value(pm.gextract("vt_boundary", q_after, iterator=-1))
+    val_after = _single_value(pm.gextract("vt_boundary", q_after, iterator=q_after))
     assert not np.isnan(val_after)
 
     # Spanning mask boundary (start inside, end outside) with binned iterator
@@ -659,12 +659,12 @@ def test_gvtrack_filter_very_small_intervals():
 
     # Query containing single bp mask - mostly unmasked
     q_contain = pd.DataFrame({"chrom": ["chr1"], "start": [900], "end": [1100]})
-    val_contain = _single_value(pm.gextract("vt_small", q_contain, iterator=-1))
+    val_contain = _single_value(pm.gextract("vt_small", q_contain, iterator=q_contain))
     assert not np.isnan(val_contain)
 
     # Query exactly the single bp -> NaN
     q_exact = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [1001]})
-    val_exact = _single_value(pm.gextract("vt_small", q_exact, iterator=-1))
+    val_exact = _single_value(pm.gextract("vt_small", q_exact, iterator=q_exact))
     assert np.isnan(val_exact)
 
 
@@ -677,12 +677,12 @@ def test_gvtrack_filter_large_contiguous_mask():
 
     # Query fully inside large mask -> NaN
     q_inside = pd.DataFrame({"chrom": ["chr1"], "start": [10000], "end": [20000]})
-    val_inside = _single_value(pm.gextract("vt_large", q_inside, iterator=-1))
+    val_inside = _single_value(pm.gextract("vt_large", q_inside, iterator=q_inside))
     assert np.isnan(val_inside)
 
     # Query outside mask -> value
     q_outside = pd.DataFrame({"chrom": ["chr1"], "start": [150000], "end": [160000]})
-    val_outside = _single_value(pm.gextract("vt_large", q_outside, iterator=-1))
+    val_outside = _single_value(pm.gextract("vt_large", q_outside, iterator=q_outside))
     assert not np.isnan(val_outside)
 
 
@@ -702,8 +702,8 @@ def test_gvtrack_filter_multiple_vtracks_sharing_filter():
 
     # Both mask the same region
     q = pd.DataFrame({"chrom": ["chr1"], "start": [1500], "end": [1600]})
-    val1 = _single_value(pm.gextract("vt_shared1", q, iterator=-1))
-    val2 = _single_value(pm.gextract("vt_shared2", q, iterator=-1))
+    val1 = _single_value(pm.gextract("vt_shared1", q, iterator=q))
+    val2 = _single_value(pm.gextract("vt_shared2", q, iterator=q))
     assert np.isnan(val1)
     assert np.isnan(val2)
 
@@ -725,7 +725,7 @@ def test_gvtrack_filter_dense_intervals_as_mask():
 
     # Query in a gap between masks [1060, 1090) -> not masked
     q_gap = pd.DataFrame({"chrom": ["chr1"], "start": [1060], "end": [1090]})
-    val_gap = _single_value(pm.gextract("vt_dense_mask", q_gap, iterator=-1))
+    val_gap = _single_value(pm.gextract("vt_dense_mask", q_gap, iterator=q_gap))
     assert not np.isnan(val_gap)
 
     # Query overlapping masks with binned iterator
@@ -749,8 +749,8 @@ def test_gvtrack_filter_preserves_vtrack_type():
 
     # Unmasked queries should still work with correct column names
     q = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [4000]})
-    r1 = pm.gextract("vt_type1", q, iterator=-1)
-    r2 = pm.gextract("vt_type2", q, iterator=-1)
+    r1 = pm.gextract("vt_type1", q, iterator=q)
+    r2 = pm.gextract("vt_type2", q, iterator=q)
 
     assert "vt_type1" in r1.columns
     assert "vt_type2" in r2.columns
@@ -792,7 +792,7 @@ def test_gvtrack_filter_coverage_basic_behavior():
 
     # Coverage on unmasked region containing source intervals
     q = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [4000]})
-    val = _single_value(pm.gextract("vt_cov2", q, iterator=-1))
+    val = _single_value(pm.gextract("vt_cov2", q, iterator=q))
     assert not np.isnan(val)
 
 
@@ -804,15 +804,15 @@ def test_gvtrack_filter_sum_complement_extraction():
     pm.gvtrack_filter("vt_sum_comp", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [6000]})
-    filtered_val = _single_value(pm.gextract("vt_sum_comp", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_sum_comp", query, iterator=query))
 
     # Manual: extract complement parts
     pm.gvtrack_clear()
     pm.gvtrack_create("vt_sum_ref", "dense_track", func="sum")
     seg1 = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [2000]})
     seg2 = pd.DataFrame({"chrom": ["chr1"], "start": [4000], "end": [6000]})
-    v1 = _single_value(pm.gextract("vt_sum_ref", seg1, iterator=-1))
-    v2 = _single_value(pm.gextract("vt_sum_ref", seg2, iterator=-1))
+    v1 = _single_value(pm.gextract("vt_sum_ref", seg1, iterator=seg1))
+    v2 = _single_value(pm.gextract("vt_sum_ref", seg2, iterator=seg2))
 
     if not np.isnan(v1) and not np.isnan(v2):
         expected_sum = v1 + v2
@@ -830,22 +830,22 @@ def test_gvtrack_filter_min_max_complement_extraction():
     # Test MIN
     pm.gvtrack_create("vt_min_comp", "dense_track", func="min")
     pm.gvtrack_filter("vt_min_comp", filter=mask)
-    filtered_min = _single_value(pm.gextract("vt_min_comp", query, iterator=-1))
+    filtered_min = _single_value(pm.gextract("vt_min_comp", query, iterator=query))
 
     pm.gvtrack_filter("vt_min_comp", filter=None)
-    v1 = _single_value(pm.gextract("vt_min_comp", seg1, iterator=-1))
-    v2 = _single_value(pm.gextract("vt_min_comp", seg2, iterator=-1))
+    v1 = _single_value(pm.gextract("vt_min_comp", seg1, iterator=seg1))
+    v2 = _single_value(pm.gextract("vt_min_comp", seg2, iterator=seg2))
     if not np.isnan(v1) and not np.isnan(v2):
         np.testing.assert_allclose(filtered_min, min(v1, v2), rtol=1e-3)
 
     # Test MAX
     pm.gvtrack_create("vt_max_comp", "dense_track", func="max")
     pm.gvtrack_filter("vt_max_comp", filter=mask)
-    filtered_max = _single_value(pm.gextract("vt_max_comp", query, iterator=-1))
+    filtered_max = _single_value(pm.gextract("vt_max_comp", query, iterator=query))
 
     pm.gvtrack_filter("vt_max_comp", filter=None)
-    v3 = _single_value(pm.gextract("vt_max_comp", seg1, iterator=-1))
-    v4 = _single_value(pm.gextract("vt_max_comp", seg2, iterator=-1))
+    v3 = _single_value(pm.gextract("vt_max_comp", seg1, iterator=seg1))
+    v4 = _single_value(pm.gextract("vt_max_comp", seg2, iterator=seg2))
     if not np.isnan(v3) and not np.isnan(v4):
         np.testing.assert_allclose(filtered_max, max(v3, v4), rtol=1e-3)
 
@@ -869,7 +869,7 @@ def test_gvtrack_filter_coverage_complement_calculation():
 
     # Query [1000, 8000) -> effective: [1000,3000) U [5000,8000) = 5000bp
     query = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [8000]})
-    val = _single_value(pm.gextract("vt_cov_compl", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_cov_compl", query, iterator=query))
 
     # Manual:
     # Source [1500,2500) overlaps [1000,3000): 1000bp covered
@@ -917,8 +917,8 @@ def test_gvtrack_filter_neighbor_count():
     pm.gvtrack_filter("vt_nc_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [600]})
-    unfiltered = _single_value(pm.gextract("vt_nc_ref", query, iterator=-1))
-    filtered = _single_value(pm.gextract("vt_nc_filt", query, iterator=-1))
+    unfiltered = _single_value(pm.gextract("vt_nc_ref", query, iterator=query))
+    filtered = _single_value(pm.gextract("vt_nc_filt", query, iterator=query))
 
     assert unfiltered == 2.0
     assert filtered == 1.0
@@ -932,7 +932,7 @@ def test_gvtrack_filter_lse_matches_manual_logsumexp():
     pm.gvtrack_filter("vt_lse_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered = _single_value(pm.gextract("vt_lse_filt", query, iterator=-1))
+    filtered = _single_value(pm.gextract("vt_lse_filt", query, iterator=query))
 
     seg1 = pm.gextract(
         "dense_track",
@@ -1116,7 +1116,7 @@ def test_gvtrack_filter_pwm_single_interval_iterator():
     pm.gvtrack_filter("vt_pwm_single", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [6000]})
-    result = pm.gextract("vt_pwm_single", query, iterator=-1)
+    result = pm.gextract("vt_pwm_single", query, iterator=query)
     assert not np.isnan(result["vt_pwm_single"].iloc[0])
 
 
@@ -1129,13 +1129,13 @@ def test_gvtrack_filter_kmer_count_single_interval_iterator():
     pm.gvtrack_filter("vt_kmer_single", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [6000]})
-    filtered_val = _single_value(pm.gextract("vt_kmer_single", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_kmer_single", query, iterator=query))
     assert not np.isnan(filtered_val)
 
     # Compare with unfiltered: filtered should be <= unfiltered
     pm.gvtrack_create("vt_kmer_nofilter", None, func="kmer.count",
                       params={"kmer": "ACGT", "extend": True, "strand": 1})
-    unfiltered_val = _single_value(pm.gextract("vt_kmer_nofilter", query, iterator=-1))
+    unfiltered_val = _single_value(pm.gextract("vt_kmer_nofilter", query, iterator=query))
     assert filtered_val <= unfiltered_val
 
 
@@ -1164,10 +1164,10 @@ def test_gvtrack_filter_no_state_leak_between_vtracks():
     })
 
     # Extract both together (list of expressions)
-    result_both = pm.gextract(["vt_filtered", "vt_unfiltered"], query, iterator=-1)
+    result_both = pm.gextract(["vt_filtered", "vt_unfiltered"], query, iterator=query)
 
     # Extract unfiltered alone (baseline)
-    result_alone = pm.gextract("vt_unfiltered", query, iterator=-1)
+    result_alone = pm.gextract("vt_unfiltered", query, iterator=query)
 
     # Unfiltered values must be identical whether extracted alone or with filtered vtrack
     np.testing.assert_array_equal(
@@ -1197,12 +1197,12 @@ def test_gvtrack_filter_via_gvtrack_create():
 
     # Masked interval -> NaN
     q_masked = pd.DataFrame({"chrom": ["chr1"], "start": [1000], "end": [2000]})
-    val_masked = _single_value(pm.gextract("vt_create_filter", q_masked, iterator=-1))
+    val_masked = _single_value(pm.gextract("vt_create_filter", q_masked, iterator=q_masked))
     assert np.isnan(val_masked)
 
     # Unmasked interval -> value
     q_ok = pd.DataFrame({"chrom": ["chr1"], "start": [5000], "end": [6000]})
-    val_ok = _single_value(pm.gextract("vt_create_filter", q_ok, iterator=-1))
+    val_ok = _single_value(pm.gextract("vt_create_filter", q_ok, iterator=q_ok))
     assert not np.isnan(val_ok)
 
 
@@ -1220,7 +1220,7 @@ def test_gvtrack_filter_max_pos_abs_full_mask_returns_nan():
         filter=pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]}),
     )
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    val = _single_value(pm.gextract("vt_mpa_masked", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_mpa_masked", query, iterator=query))
     assert np.isnan(val)
 
 
@@ -1233,7 +1233,7 @@ def test_gvtrack_filter_min_pos_abs_full_mask_returns_nan():
         filter=pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]}),
     )
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [200]})
-    val = _single_value(pm.gextract("vt_mnpa_masked", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_mnpa_masked", query, iterator=query))
     assert np.isnan(val)
 
 
@@ -1245,7 +1245,7 @@ def test_gvtrack_filter_max_pos_abs_partial_mask_matches_manual():
     pm.gvtrack_filter("vt_mpa_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_mpa_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_mpa_filt", query, iterator=query))
 
     # Manual: extract raw bin values from unmasked segments and find argmax
     seg1 = pm.gextract(
@@ -1274,7 +1274,7 @@ def test_gvtrack_filter_min_pos_abs_partial_mask_matches_manual():
     pm.gvtrack_filter("vt_mnpa_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_mnpa_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_mnpa_filt", query, iterator=query))
 
     # Manual: extract raw bin values from unmasked segments and find argmin
     seg1 = pm.gextract(
@@ -1303,13 +1303,13 @@ def test_gvtrack_filter_max_pos_relative_partial_mask():
     pm.gvtrack_filter("vt_mpr_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_mpr_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_mpr_filt", query, iterator=query))
 
     # Manual: get abs position, then subtract interval start
     pm.gvtrack_clear()
     pm.gvtrack_create("vt_mpa_ref", "dense_track", func="max.pos.abs")
     pm.gvtrack_filter("vt_mpa_ref", filter=mask)
-    abs_val = _single_value(pm.gextract("vt_mpa_ref", query, iterator=-1))
+    abs_val = _single_value(pm.gextract("vt_mpa_ref", query, iterator=query))
 
     # relative = abs - start
     expected_rel = abs_val - 100.0  # interval start is 100
@@ -1324,13 +1324,13 @@ def test_gvtrack_filter_min_pos_relative_partial_mask():
     pm.gvtrack_filter("vt_mnpr_filt", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [100], "end": [600]})
-    filtered_val = _single_value(pm.gextract("vt_mnpr_filt", query, iterator=-1))
+    filtered_val = _single_value(pm.gextract("vt_mnpr_filt", query, iterator=query))
 
     # Manual: get abs position, then subtract interval start
     pm.gvtrack_clear()
     pm.gvtrack_create("vt_mnpa_ref", "dense_track", func="min.pos.abs")
     pm.gvtrack_filter("vt_mnpa_ref", filter=mask)
-    abs_val = _single_value(pm.gextract("vt_mnpa_ref", query, iterator=-1))
+    abs_val = _single_value(pm.gextract("vt_mnpa_ref", query, iterator=query))
 
     # relative = abs - start
     expected_rel = abs_val - 100.0  # interval start is 100
@@ -1353,7 +1353,7 @@ def test_gvtrack_filter_max_pos_abs_excludes_masked_region_extremum():
     pm.gvtrack_filter("vt_mpa_excl", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [50], "end": [700]})
-    val = _single_value(pm.gextract("vt_mpa_excl", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_mpa_excl", query, iterator=query))
     # With mask, max among unmasked is 10.0 at start=100
     np.testing.assert_allclose(val, 100.0, rtol=1e-8)
 
@@ -1373,7 +1373,7 @@ def test_gvtrack_filter_min_pos_abs_excludes_masked_region_extremum():
     pm.gvtrack_filter("vt_mnpa_excl", filter=mask)
 
     query = pd.DataFrame({"chrom": ["chr1"], "start": [50], "end": [700]})
-    val = _single_value(pm.gextract("vt_mnpa_excl", query, iterator=-1))
+    val = _single_value(pm.gextract("vt_mnpa_excl", query, iterator=query))
     # With mask, min among unmasked is 10.0 at start=100
     np.testing.assert_allclose(val, 100.0, rtol=1e-8)
 
@@ -1388,12 +1388,12 @@ def test_gvtrack_filter_max_pos_with_iterator_shifts():
 
     # Query [2500, 2600) with shifts becomes [2400, 2700), fully inside mask
     q_masked = pd.DataFrame({"chrom": ["chr1"], "start": [2500], "end": [2600]})
-    val = _single_value(pm.gextract("vt_mpa_shift", q_masked, iterator=-1))
+    val = _single_value(pm.gextract("vt_mpa_shift", q_masked, iterator=q_masked))
     assert np.isnan(val)
 
     # Query [5000, 5100) with shifts becomes [4900, 5200), outside mask
     q_unmasked = pd.DataFrame({"chrom": ["chr1"], "start": [5000], "end": [5100]})
-    val2 = _single_value(pm.gextract("vt_mpa_shift", q_unmasked, iterator=-1))
+    val2 = _single_value(pm.gextract("vt_mpa_shift", q_unmasked, iterator=q_unmasked))
     assert not np.isnan(val2)
 
 
@@ -1412,7 +1412,7 @@ def test_gvtrack_filter_max_pos_relative_matches_abs_minus_start():
         "start": [0, 500],
         "end": [600, 1000],
     })
-    result = pm.gextract(["vt_mpa_multi", "vt_mpr_multi"], query, iterator=-1)
+    result = pm.gextract(["vt_mpa_multi", "vt_mpr_multi"], query, iterator=query)
 
     abs_vals = result["vt_mpa_multi"].values
     rel_vals = result["vt_mpr_multi"].values

@@ -526,6 +526,15 @@ def test_public_arguments(dev):
     assert pm.gseq_edit_ism(np.array(ref), 5, 9).equals(pm.gseq_edit_ism(ref, 5, 9))
 
 
+@pytest.mark.parametrize("codes", [np.array([[0.9, 1.9, 2.2, 3.7]]), np.array([[0.0, 1.0]]), np.array([[True, False]])])
+def test_ism_refuses_codes_that_are_not_integers(codes):
+    # truncated before: 0.9 read as A
+    with pytest.raises(ValueError, match="codes must be integers"):
+        pm.gseq_edit_ism(codes)
+    with pytest.raises(ValueError, match="codes must be integers"):
+        pm.gseq_edit_ism(torch.as_tensor(codes))
+
+
 @pytest.mark.parametrize("dev", DEVICES)
 def test_edit_across_the_anchor(dev):
     """A deletion across the window's right end with anchor="right": only the deleted bases left

@@ -26,12 +26,27 @@ PRELUDE = textwrap.dedent("""
     I1 = pm.gintervals(["chr1"], [0], [5000])
     inside = threading.Event(); release = threading.Event()
 
+    class Blocker:
+        __array_ufunc__ = None      # numpy leaves x + BLOCKER to __radd__ (NEP 13)
+
+        def __radd__(self, x):
+            inside.set()
+            release.wait(30)
+            return x
+
+    BLOCKER = Blocker()
+
+    def hold():
+        pm.gintervals_quantiles("dense_track + BLOCKER", 0.5, I1)
+
     def blocker(x):
         inside.set()
         release.wait(30)
         return x
 
-    def hold():
+    def hold_fn():
+        # a function of the caller in the expression, which CONFIG['validate_expressions'] False lets run
+        pm.CONFIG["validate_expressions"] = False
         pm.gintervals_quantiles("blocker(dense_track)", 0.5, I1)
 
     def child_sum(mt=False):
@@ -48,11 +63,12 @@ def _run(body, timeout=60):
     return r.stdout
 
 
+@pytest.mark.parametrize("hold", ["hold", "hold_fn"])
 @pytest.mark.parametrize("mt", [False, True])
-def test_fork_while_another_thread_is_in_a_call(mt):
+def test_fork_while_another_thread_is_in_a_call(mt, hold):
     out = _run(f"""
         ref = child_sum()
-        th = threading.Thread(target=hold); th.start()
+        th = threading.Thread(target={hold}); th.start()
         assert inside.wait(20)
         pid = os.fork()
         if pid == 0:
@@ -75,11 +91,12 @@ def test_fork_while_another_thread_is_in_a_call(mt):
     assert "child 0" in out
 
 
-def test_multiprocessing_fork_pool_while_another_thread_is_in_a_call():
-    out = _run("""
+@pytest.mark.parametrize("hold", ["hold", "hold_fn"])
+def test_multiprocessing_fork_pool_while_another_thread_is_in_a_call(hold):
+    out = _run(f"""
         import multiprocessing as mp
         ref = child_sum()
-        th = threading.Thread(target=hold); th.start()
+        th = threading.Thread(target={hold}); th.start()
         assert inside.wait(20)
         pool = mp.get_context("fork").Pool(1)
         try:
@@ -104,10 +121,11 @@ def test_at_fork_hook_calling_pymisha_in_multitasking_kids():
     assert "same True" in out
 
 
-def test_ctrl_c_while_waiting_for_another_threads_call():
-    out = _run("""
+@pytest.mark.parametrize("hold", ["hold", "hold_fn"])
+def test_ctrl_c_while_waiting_for_another_threads_call(hold):
+    out = _run(f"""
         import signal
-        th = threading.Thread(target=hold); th.start()
+        th = threading.Thread(target={hold}); th.start()
         assert inside.wait(20)
         threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
         t0 = time.time()
@@ -275,13 +293,21 @@ def test_signal_handler_calling_pymisha_while_calls_run():
         ALL = pm.gintervals_all()
         ref = float(pm.gsummary("sparse_track", I1)["Sum"])
         hits = []
-        signal.signal(signal.SIGALRM, lambda s, f: hits.append(float(pm.gsummary("sparse_track", I1)["Sum"])))
-        signal.setitimer(signal.ITIMER_REAL, 0.002, 0.002)
+        def handler(s, f):
+            hits.append(float(pm.gsummary("sparse_track", I1)["Sum"]))
+            # set again here: on a busy machine the call takes longer than an interval, and handlers
+            # that start inside one another never end
+            if armed:
+                signal.setitimer(signal.ITIMER_REAL, 0.002)
+        armed = True
+        signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, 0.002)
         vals = set()
         t0 = time.time()
         while time.time() - t0 < 3:
             vals.add(float(pm.gsummary("np.sin(dense_track) + dense_track", ALL, iterator=5)["Sum"]))
             vals.add(float(pm.gintervals_quantiles("np.sin(dense_track)", 0.5, I1).iloc[0, -1]))
+        armed = False
         signal.setitimer(signal.ITIMER_REAL, 0)
         print("hits", len(hits) > 0, all(x == ref for x in hits), len(vals))
     """)

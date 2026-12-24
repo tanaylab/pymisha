@@ -232,45 +232,82 @@ class TestExons:
 
 
 class TestUTR:
-    def test_utr3_plus_strand(self, simple_genes_file):
-        """UTR3 for + strand: start=lastExonEnd-1, end=txEnd."""
-        result = pm.gintervals_import_genes(simple_genes_file)
-        utr3 = result["utr3"]
-        # gene1: + strand, lastExonEnd=1900, txEnd=2000
-        g1_utr3 = utr3[utr3["chrom"] == "chr1"]
-        assert len(g1_utr3) == 1
-        assert g1_utr3.iloc[0]["start"] == 1899.0
-        assert g1_utr3.iloc[0]["end"] == 2000.0
+    """The UTRs are the parts of the exons outside cdsStart..cdsEnd."""
 
-    def test_utr3_minus_strand(self, simple_genes_file):
-        """UTR3 for - strand: start=txStart, end=firstExonStart+1."""
-        result = pm.gintervals_import_genes(simple_genes_file)
-        utr3 = result["utr3"]
-        # gene2: - strand, txStart=5000, firstExonStart=5200
-        g2_utr3 = utr3[utr3["chrom"] == "chr2"]
-        assert len(g2_utr3) == 1
-        assert g2_utr3.iloc[0]["start"] == 5000.0
-        assert g2_utr3.iloc[0]["end"] == 5201.0
+    # three exons, the coding region from the middle of the 2nd exon to the
+    # middle of the 3rd
+    TX = (1000, 5000, 2200, 4500, [1000, 2000, 4000], [1500, 3000, 5000])
 
-    def test_utr5_plus_strand(self, simple_genes_file):
-        """UTR5 for + strand: start=txStart, end=firstExonStart+1."""
-        result = pm.gintervals_import_genes(simple_genes_file)
-        utr5 = result["utr5"]
-        # gene1: + strand, txStart=1000, firstExonStart=1100
-        g1_utr5 = utr5[utr5["chrom"] == "chr1"]
-        assert len(g1_utr5) == 1
-        assert g1_utr5.iloc[0]["start"] == 1000.0
-        assert g1_utr5.iloc[0]["end"] == 1101.0
+    @staticmethod
+    def _import(tmp_path, *lines, **kwargs):
+        p = tmp_path / "utr_genes.txt"
+        p.write_text("\n".join(lines) + "\n")
+        return pm.gintervals_import_genes(str(p), **kwargs)
 
-    def test_utr5_minus_strand(self, simple_genes_file):
-        """UTR5 for - strand: start=lastExonEnd-1, end=txEnd."""
-        result = pm.gintervals_import_genes(simple_genes_file)
-        utr5 = result["utr5"]
-        # gene2: - strand, lastExonEnd=7800, txEnd=8000
-        g2_utr5 = utr5[utr5["chrom"] == "chr2"]
-        assert len(g2_utr5) == 1
-        assert g2_utr5.iloc[0]["start"] == 7799.0
-        assert g2_utr5.iloc[0]["end"] == 8000.0
+    @staticmethod
+    def _rows(df):
+        return df[["chrom", "start", "end", "strand"]].values.tolist()
+
+    def test_plus_strand(self, tmp_path):
+        res = self._import(tmp_path, _make_gene_line("g", "chr1", "+", *self.TX))
+        assert self._rows(res["utr5"]) == [["chr1", 1000, 1500, 1], ["chr1", 2000, 2200, 1]]
+        assert self._rows(res["utr3"]) == [["chr1", 4500, 5000, 1]]
+
+    def test_minus_strand(self, tmp_path):
+        res = self._import(tmp_path, _make_gene_line("g", "chr1", "-", *self.TX))
+        assert self._rows(res["utr3"]) == [["chr1", 1000, 1500, -1], ["chr1", 2000, 2200, -1]]
+        assert self._rows(res["utr5"]) == [["chr1", 4500, 5000, -1]]
+
+    @pytest.mark.parametrize("cds", [1000, 5000])
+    def test_non_coding_transcript_has_none(self, tmp_path, cds):
+        """UCSC writes cdsStart == cdsEnd at the transcript start or end."""
+        res = self._import(tmp_path, _make_gene_line(
+            "g", "chr1", "+", 1000, 5000, cds, cds, [1000, 4000], [2000, 5000]))
+        assert res["utr5"] is None and res["utr3"] is None
+        assert len(res["exons"]) == 2
+
+    def test_coding_region_up_to_a_transcript_end(self, tmp_path):
+        res = self._import(tmp_path, _make_gene_line(
+            "g", "chr1", "+", 1000, 5000, 1000, 4500, [1000, 4000], [2000, 5000]))
+        assert res["utr5"] is None
+        assert self._rows(res["utr3"]) == [["chr1", 4500, 5000, 1]]
+
+    def test_coding_region_ends_with_an_exon(self, tmp_path):
+        res = self._import(tmp_path, _make_gene_line(
+            "g", "chr1", "+", 1000, 5000, 1100, 2000, [1000, 4000], [2000, 5000]))
+        assert self._rows(res["utr5"]) == [["chr1", 1000, 1100, 1]]
+        assert self._rows(res["utr3"]) == [["chr1", 4000, 5000, 1]]
+
+    def test_utrs_are_sorted_and_unified_as_the_other_sets(self, tmp_path):
+        annots = tmp_path / "utr_annots.txt"
+        annots.write_text("a\tA\nb\tB\nc\tC\n")
+        res = self._import(
+            tmp_path,
+            _make_gene_line("c", "chr2", "+", 100, 900, 200, 800, [100], [900]),
+            _make_gene_line("b", "chr1", "-", 1300, 2400, 1400, 2300, [1300], [2400]),
+            _make_gene_line("a", "chr1", "+", 1000, 2350, 1350, 2320, [1000], [2350]),
+            annots_file=str(annots), annots_names=["id", "sym"],
+        )
+        # b's 3'UTR is 1300-1400, a's is 2320-2350; b's 5'UTR is 2300-2400
+        assert self._rows(res["utr3"]) == [
+            ["chr1", 1300, 1400, -1], ["chr1", 2320, 2350, 1], ["chr2", 800, 900, 1]]
+        assert self._rows(res["utr5"]) == [
+            ["chr1", 1000, 1350, 1], ["chr1", 2300, 2400, -1], ["chr2", 100, 200, 1]]
+        assert res["utr5"]["sym"].tolist() == ["A", "B", "C"]
+
+        res = self._import(
+            tmp_path,
+            _make_gene_line("a", "chr1", "+", 1000, 2000, 1200, 1900, [1000], [2000]),
+            _make_gene_line("b", "chr1", "-", 500, 1300, 600, 1100, [500], [1300]),
+            annots_file=str(annots), annots_names=["id", "sym"],
+        )
+        assert self._rows(res["utr5"]) == [["chr1", 1000, 1300, 0]]
+        assert res["utr5"]["sym"].tolist() == ["A;B"]
+
+    @pytest.mark.parametrize("cds", [("x", "1900"), ("1100", "")])
+    def test_invalid_coding_region(self, tmp_path, cds):
+        with pytest.raises(ValueError, match="line 1: invalid cdsStart/cdsEnd value"):
+            self._import(tmp_path, _make_gene_line("g", "chr1", "+", 1000, 2000, *cds, [1000], [2000]))
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,6 @@
-"""A file that is not written completely must fail the call and leave nothing behind.
+"""A file that is not written completely must fail the call and leave nothing behind: a new
+file is removed, and one that was to replace another (attributes, track variables) leaves the
+old one as it was.
 
 Port of misha's tests/testthat/test-write-errors.R (misha PR #204). Writers used
 to close their files without looking at what fclose() returned, and the last
@@ -26,7 +28,6 @@ import _pymisha
 import numpy as np
 import pytest
 
-import __main__
 import pymisha as pm
 from pymisha import db_attrs
 
@@ -86,14 +87,6 @@ def fasta_db(tmp_path):
         pm.gdb_init(str(root))
         return root
     return make
-
-
-@pytest.fixture
-def in_main(monkeypatch):
-    """Puts a function where a track expression looks names up (R's .GlobalEnv)."""
-    def put(name, fn):
-        monkeypatch.setattr(__main__, name, fn, raising=False)
-    return put
 
 
 ONES = "START * 0 + 1"  # R's "1": a constant is not an array in pymisha
@@ -162,7 +155,12 @@ def test_failed_write_in_forked_worker_is_reported_and_not_committed(fasta_db):
         assert (pm.gextract(t, pm.gintervals_all(), iterator=1)[t] == 1).all()
 
 
-def _modify_case(write_db, in_main, nested):
+def _modify_case(write_db, nested, expr, monkeypatch):
+    """expr runs g on each evaluated part of the scan: "g(t)" (a function of the caller, which
+    CONFIG['validate_expressions'] False lets an expression call) or "t + hook" (numpy leaves the
+    addition to hook's __radd__, NEP 13)."""
+    if expr == "g(t)":
+        monkeypatch.setitem(pm.CONFIG, "validate_expressions", False)
     write_db({"chr1": 400, "chr2": 100})
     pm.gtrack_create("t", "", "START * 0", iterator=1)
     calls = [0]
@@ -178,24 +176,33 @@ def _modify_case(write_db, in_main, nested):
                 pm.gtrack_info("no_such_track")
         return x + 1
 
-    in_main("g", g)
+    class Hook:
+        __array_ufunc__ = None
+
+        def __radd__(self, x):
+            return g(x)
+
+    hook = Hook()
+    assert hook
     with pytest.raises(_pymisha.error, match="Failed to write .*/chr1: "):
-        pm.gtrack_modify("t", "g(t)", pm.gintervals_all())
+        pm.gtrack_modify("t", expr, pm.gintervals_all())
     _lift()
     assert set(pm.gextract("t", pm.gintervals_all(), iterator=1)["t"]) == {0}
 
 
-def test_call_nested_in_writer_neither_raises_nor_drops_its_write_error(write_db, in_main, monkeypatch):
+@pytest.mark.parametrize("expr", ["t + hook", "g(t)"])
+def test_call_nested_in_writer_neither_raises_nor_drops_its_write_error(write_db, monkeypatch, expr):
     # misha nests the call in gtrack.create; pymisha's gtrack_create flushes each chromosome before
     # it closes it, so it raises at once and records nothing a nested call could take. gtrack_modify
     # only records the failure (the staged file is closed when the next chromosome's is opened).
     monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 10)
-    _modify_case(write_db, in_main, nested=True)
+    _modify_case(write_db, True, expr, monkeypatch)
 
 
-def test_gtrack_modify_does_not_commit_chrom_whose_staged_file_failed(write_db, in_main, monkeypatch):
+@pytest.mark.parametrize("expr", ["t + hook", "g(t)"])
+def test_gtrack_modify_does_not_commit_chrom_whose_staged_file_failed(write_db, monkeypatch, expr):
     monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 10)
-    _modify_case(write_db, in_main, nested=False)
+    _modify_case(write_db, False, expr, monkeypatch)
 
 
 def test_failed_write_fails_intervals_set_out_and_gintervals_save(write_db):
@@ -235,6 +242,19 @@ def test_failed_write_fails_gtrack_array_import(write_db, tmp_path):
     assert pm.gtrack_array_get_colnames("arr") == cols
 
 
+def test_failed_write_of_column_names_keeps_the_old_ones(tmp_path):
+    pm.gdb_init_examples()
+    path = Path(pm.gtrack_path("array_track")) / ".colnames"
+    before, names = path.read_bytes(), pm.gtrack_array_get_colnames("array_track")
+    with file_size_limit(20), pytest.raises(OSError) as failed:
+        pm.gtrack_array_set_colnames("array_track", [f"new{i}" for i in range(len(names))])
+    assert failed.value.filename == str(path)
+    assert path.read_bytes() == before
+    assert not [p for p in path.parent.iterdir() if ".tmp." in p.name]
+    pm.gtrack_array_set_colnames("array_track", [f"new{i}" for i in range(len(names))])
+    assert pm.gtrack_array_get_colnames("array_track")[0] == "new0"
+
+
 def test_failed_gintervals_update_keeps_the_set(write_db):
     # misha drops the set: it rewrites the file in place, so a failed write had already
     # truncated the old one. pymisha writes the new set under a temporary name first, so the
@@ -244,7 +264,7 @@ def test_failed_gintervals_update_keeps_the_set(write_db):
     pm.gintervals_save(old, "sm")
     with pytest.raises(OSError, match="File too large"), file_size_limit(500):
         pm.gintervals_update("sm", pm.gintervals("chr1", np.arange(300), np.arange(1, 301)), chrom="chr1")
-    assert sorted(p.name for p in (root / "tracks").iterdir() if p.name != ".pymisha-publish.lock") == ["sm.interv"]
+    assert sorted(p.name for p in (root / "tracks").iterdir() if not p.name.endswith(".lock")) == ["sm.interv"]
     pm.gdb_reload()
     assert pm.gintervals_ls() == ["sm"]
     got = pm.gintervals_load("sm")
@@ -262,12 +282,16 @@ def test_track_variable_that_fails_to_write_midway_is_not_left_behind(write_db):
     assert "v" not in pm.gtrack_var_ls("t")
     pm.gtrack_var_set("t", "v", [1, 2, 3])
     assert pm.gtrack_var_get("t", "v") == [1, 2, 3]
+    with pytest.raises(OSError, match="File too large: '.*/vars/v'"), file_size_limit(1000):
+        pm.gtrack_var_set("t", "v", rng.random(2000))
+    assert pm.gtrack_var_get("t", "v") == [1, 2, 3]
+    assert [p.name for p in (Path(_pymisha.pm_track_path("t")) / "vars").iterdir()] == ["v"]
 
 
-# Writers misha's change covers without a test of its own: a failed write raises and removes the file.
+# A failed write raises and leaves the old file (R misha before the same change removes it).
 @pytest.mark.parametrize("what", ["track attribute", "intervals attribute",
                                   "readonly attributes (Rscript)", "readonly attributes (no Rscript)"])
-def test_failed_attribute_write_removes_the_file(write_db, monkeypatch, tmp_path, what):
+def test_failed_attribute_write_keeps_the_old_file(write_db, monkeypatch, tmp_path, what):
     root = write_db({"chr1": 100})
     pm.gtrack_create("t", "", ONES, iterator=1)
     pm.gintervals_save(pm.gintervals("chr1", 0, 10), "s")
@@ -295,7 +319,15 @@ def test_failed_attribute_write_removes_the_file(write_db, monkeypatch, tmp_path
         "readonly attributes (no Rscript)": (lambda: pm.gdb_set_readonly_attrs(ro_attrs),
                                              root / ".ro_attributes", OSError),
     }[what]
-    with pytest.raises(raised), file_size_limit(1000), warnings.catch_warnings():
+    with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # "Rscript is not available"
-        write()
-    assert not path.exists()
+        pm.gtrack_attr_set("t", "note", "old")
+        pm.gintervals_attr_set("s", "note", "old")
+        pm.gdb_set_readonly_attrs(["old"])
+        old, names = path.read_bytes(), sorted(p.name for p in path.parent.iterdir())
+        with pytest.raises(raised) as exc, file_size_limit(1000):
+            write()
+    if raised is OSError:
+        assert exc.value.filename == str(path)
+    assert path.read_bytes() == old
+    assert sorted(p.name for p in path.parent.iterdir()) == names  # no temporary file is left

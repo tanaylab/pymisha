@@ -378,7 +378,7 @@ def test_gtrack_array_create_writes_what_r_writes(db_copy, indexed):
     pm.gtrack_array_create("arr_r3", "", iv, v, ["a", "b", "c"])
     d = db_copy / "tracks" / "arr_r3.track"
     names = ["track.idx", "track.dat"] if indexed else ["chr1", "chr2", "chrX"]
-    assert sorted(p.name for p in d.iterdir()) == sorted([".attributes", ".colnames", *names])
+    assert sorted(p.name for p in d.iterdir()) == sorted([".attributes", ".attributes.lock", ".colnames", *names])
     for n in names:
         assert (d / n).read_bytes().hex() == _R_ARRAY_FILES[n], n
     got = pm.gtrack_array_extract("arr_r3")

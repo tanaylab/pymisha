@@ -6,7 +6,6 @@ serially and took ~25x longer than R misha (which forks one kid per
 expression group). See _config_no_mt / _resolve_parallel_strategy.
 """
 import contextlib
-import os
 import resource
 
 import numpy as np
@@ -40,7 +39,7 @@ def test_effective_max_procs_clamps_to_core_count(monkeypatch):
     """Worker count must not exceed the cores, mirroring C++ choose_num_kids."""
     from pymisha import extract as _extract
 
-    monkeypatch.setattr(_extract.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(_shared, "_process_cpu_count", lambda: 4)
     # max_processes far above the core count -> clamped to the cores.
     assert _extract._effective_max_procs({"max_processes": 89}) == 4
     # max_processes below the core count still wins.
@@ -48,10 +47,10 @@ def test_effective_max_procs_clamps_to_core_count(monkeypatch):
 
 
 def test_max_processes_default_tracks_core_count():
-    """Default mirrors R's gmax.processes: 70% of cores, at least 1 and at most 32
+    """Default mirrors R's gmax.processes on a whole node: 70% of cores, at least 1 and at most 32
     (misha 5.11.20 - past that the per-worker cost outweighs the parallelism). The cap
     only binds above 46 cores. R has no floor on it (pymisha's min_processes is gone)."""
-    expected = max(1, min(32, int((os.cpu_count() or 1) * 0.7)))
+    expected = _shared._default_max_processes(_shared._process_cpu_count(), _shared._detect_cores())
     assert _shared.CONFIG["max_processes"] == expected
     assert _shared.CONFIG["max_processes"] <= 32
     assert "min_processes" not in _shared.CONFIG
@@ -60,15 +59,16 @@ def test_max_processes_default_tracks_core_count():
 def test_auto_strategy_follows_r_misha():
     """R misha's .gmultitasking_strategy: "auto" picks track-parallel for at least 8
     expressions over at least 1000 intervals with an iterator of intervals (a DataFrame
-    becomes -1 after preprocessing); an explicit strategy wins."""
-    assert _resolve_parallel_strategy("auto", n_exprs=56, iterator=-1, n_intervals=17_000) == "tracks"
-    assert _resolve_parallel_strategy("auto", n_exprs=7, iterator=-1, n_intervals=17_000) == "tiles"
-    assert _resolve_parallel_strategy("auto", n_exprs=56, iterator=-1, n_intervals=999) == "tiles"
+    becomes _SCOPE_ITERATOR after preprocessing); an explicit strategy wins."""
+    scope = _shared._SCOPE_ITERATOR
+    assert _resolve_parallel_strategy("auto", n_exprs=56, iterator=scope, n_intervals=17_000) == "tracks"
+    assert _resolve_parallel_strategy("auto", n_exprs=7, iterator=scope, n_intervals=17_000) == "tiles"
+    assert _resolve_parallel_strategy("auto", n_exprs=56, iterator=scope, n_intervals=999) == "tiles"
     # a bin size or an implicit iterator scans bins: the tiles split them over all the workers
     assert _resolve_parallel_strategy("auto", n_exprs=56, iterator=100, n_intervals=17_000) == "tiles"
     assert _resolve_parallel_strategy("auto", n_exprs=56, iterator=None, n_intervals=17_000) == "tiles"
     assert _resolve_parallel_strategy("tracks", n_exprs=2, iterator=100, n_intervals=5) == "tracks"
-    assert _resolve_parallel_strategy("tiles", n_exprs=56, iterator=-1, n_intervals=17_000) == "tiles"
+    assert _resolve_parallel_strategy("tiles", n_exprs=56, iterator=scope, n_intervals=17_000) == "tiles"
 
 
 @contextlib.contextmanager

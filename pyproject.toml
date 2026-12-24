@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymisha"
-version = "0.37.0"
+version = "0.38.0"
 description = "Python interface for misha genomic databases with C++ streaming backends"
 readme = "README.md"
 license = {text = "MIT"}
@@ -25,6 +25,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: C++",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS :: MacOS X",
@@ -32,7 +34,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
-    "pandas>=2.2",
+    "pandas>=2.2.1",
     "pyyaml>=6.0",
 ]
 
@@ -45,9 +47,13 @@ dev = [
     "mypy",
     "pyreadr",
     "pyarrow",
+    "h5py>=3.0",
 ]
 figwig = [
     "figwig>=0.3.2",
+]
+cool = [
+    "h5py>=3.0",
 ]
 docs = [
     "mkdocs-material>=9.0",

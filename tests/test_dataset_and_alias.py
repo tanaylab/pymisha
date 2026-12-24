@@ -441,10 +441,8 @@ def test_dataset_load_force_later_dataset_wins(tmp_path):
         # ds2 should own the track now (later dataset wins via C++ search order)
         ds2_norm = str(Path(ds2_path).resolve())
         assert pm.gtrack_dataset("shared_ds_trk2") == ds2_norm
-        # The load result counts the collision as "shadowed" even though ds2
-        # actually wins at the C++ layer (datasets are searched last-to-first).
-        # The important assertion is that ds2's track resolves correctly above.
-        assert result["shadowed_tracks"] == 1
+        # so it is visible, not shadowed, as R counts it
+        assert (result["tracks"], result["shadowed_tracks"]) == (1, 0)
     finally:
         pm.gdataset_unload(ds1_path, validate=False)
         pm.gdataset_unload(ds2_path, validate=False)

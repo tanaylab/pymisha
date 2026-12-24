@@ -3,18 +3,39 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import functools
+import re
+import types
 import warnings
 from types import ModuleType
 
 import numpy as np
 
-from ._shared import _pymisha
-from .expr import _ALWAYS_ALLOWED_NAMES
+from . import _logic
+from ._shared import (
+    _config_validate_expressions,
+    _expr_identifiers,
+    _pymisha,
+    _unsafe_expression_error,
+    _with_unlisted_hint,
+)
+from .expr import (
+    _ALWAYS_ALLOWED_NAMES,
+    _is_dunder,
+    _memo_put,
+    _r_function_hint,
+    _scan_namespace,
+    _source_names,
+    _with_r_syntax_hint,
+)
 
 
 class UnsafeExpressionError(ValueError):
-    """Raised when an expression fails security validation."""
+    """Raised when an expression fails security validation. ``unknown_name`` is the identifier
+    the expression does not know, when that is the reason (None otherwise)."""
+
+    unknown_name: str | None = None
 
 
 _ALLOWED_NODE_TYPES = (
@@ -80,19 +101,25 @@ _DENIED_NUMPY_MODULES = ("numpy.ctypeslib", "numpy.testing", "numpy.f2py", "nump
                          "numpy.lib.npyio", "numpy.lib.format", "numpy.ma.mrecords", "numpy.ma.testutils",
                          "numpy.compat", "numpy.linalg.lapack_lite", "numpy.core.overrides",
                          "numpy._core.overrides", "numpy._utils")
-# Names of numpy modules an expression may not use, in whichever module they are found: file I/O,
-# the pytest runners, introspection, the modules above, the functions that change a process-wide
-# setting of numpy (error handling, printing, buffer size, the type table, docstrings), add_newdoc
-# (which imports a module by name), the unpickling helper, and the functions that build an array
-# over memory at a given address. Dotted names are refused as objects only.
+# Names of numpy modules an expression may not use, in whichever module they are found: file I/O and
+# printing (disp), the pytest runners, introspection, the modules above, the functions that change a
+# process-wide setting of numpy (error handling, printing, buffer size, the type table, docstrings,
+# the global random generator), add_newdoc (which imports a module by name), the unpickling helper,
+# the functions that build an array over memory at a given address, and those that call a function
+# they are given, which would call a function of the caller (apply_along_axis, apply_over_axes,
+# piecewise, vectorize, frompyfunc, fromfunction, mask_indices, chebinterpolate, the formatter of
+# array2string, the iterator of fromiter). Dotted names are refused as objects only.
 _DENIED_NUMPY_ATTRS = ("load", "save", "savez", "savez_compressed", "savetxt", "loadtxt", "genfromtxt",
                        "fromfile", "fromregex", "memmap", "DataSource", "info", "source", "lookfor",
-                       "show_config", "show_runtime", "test", "bench", "tofile", "dump",
+                       "show_config", "show_runtime", "test", "bench", "tofile", "dump", "disp",
                        "recfromtxt", "recfromcsv", "mafromtxt", "ndfromtxt", "fromtextfile", "openfile",
                        "seterr", "seterrcall", "seterrobj", "setbufsize", "set_printoptions",
                        "set_string_function", "set_numeric_ops", "set_typeDict",
                        "set_datetimeparse_function", "set_default_printstyle", "set_module",
+                       "set_legacy_print_mode", "seed", "set_state", "set_bit_generator",
                        "add_docstring", "add_newdoc", "add_newdoc_ufunc",
+                       "apply_along_axis", "apply_over_axes", "piecewise", "vectorize", "frompyfunc",
+                       "fromfunction", "fromiter", "mask_indices", "chebinterpolate", "array2string",
                        "f2py", "ctypeslib", "testing", "distutils",
                        "rec.fromfile", "core.multiarray.scalar",
                        "lib.stride_tricks.as_strided", "lib.stride_tricks.DummyArray")
@@ -123,9 +150,13 @@ def _is_denied_numpy_module(name):
 
 
 def _is_denied_numpy_object(obj):
-    """Whether ``obj``, an attribute of a numpy module, may not be named in an expression."""
+    """Whether ``obj``, an attribute of a numpy module, may not be named in an expression. A
+    private numpy module (numpy._core.umath, which np.lib.mixins names um) is refused too, also
+    under its name in numpy 1.x (numpy.core.umath)."""
     if isinstance(obj, ModuleType):
-        return not _is_numpy_name(obj.__name__) or _is_denied_numpy_module(obj.__name__)
+        return (not _is_numpy_name(obj.__name__) or _is_denied_numpy_module(obj.__name__)
+                or obj.__name__ in ("numpy.core.umath", "numpy.core.multiarray")
+                or any(part.startswith("_") for part in obj.__name__.split(".")))
     if id(obj) in _denied_numpy_objects():
         return True
     # numpy's own mutable data (np.sctypeDict, the arrays of np.polynomial): a function called
@@ -183,8 +214,10 @@ def _validate_numpy_chain(attrs):
                 raise UnsafeExpressionError(f"numpy attribute '{attr}' is not allowed in an expression")
 
 
-def _validate_attribute(node):
-    """Validate the whole attribute chain that ends at ``node`` (its outermost Attribute node)."""
+def _validate_attribute(node, allowed_names, used):
+    """Validate the whole attribute chain that ends at ``node`` (its outermost Attribute node).
+    One of a name that is not allowed is the name of a missing track with dots in it, unless it is
+    *used*: called or indexed."""
     if node.attr.startswith("_"):
         raise UnsafeExpressionError("Attributes starting with '_' are not allowed")
     attrs = []
@@ -193,6 +226,12 @@ def _validate_attribute(node):
         attrs.append(root.attr)
         root = root.value
     if not isinstance(root, ast.Name) or root.id not in _ALLOWED_ROOT_ATTRS:
+        if isinstance(root, ast.Name) and not used and (root.id not in allowed_names or
+                                                          root.id.startswith("__pmv_")):
+            name = ".".join([_source_names(root.id), *reversed(attrs)])
+            err = UnsafeExpressionError(f"Unknown identifier '{name}' in expression")
+            err.unknown_name = name
+            raise err
         raise UnsafeExpressionError(
             "Attribute access is only allowed on numpy module aliases (np/numpy)"
         )
@@ -206,10 +245,16 @@ def _validate_attribute(node):
 
 
 def _validate_call(node):
+    for kw in node.keywords:
+        # numpy 1.x's ufuncs call the error callback of extobj; ** would hide a keyword's name
+        if kw.arg is None or kw.arg == "extobj":
+            raise UnsafeExpressionError(f"Keyword '{kw.arg or '**'}' is not allowed in an expression")
     fn = node.func
     if isinstance(fn, ast.Name):
         if fn.id not in _ALLOWED_DIRECT_CALLS:
-            raise UnsafeExpressionError(f"Function '{fn.id}' is not allowed")
+            hint = _r_function_hint(fn.id)
+            raise UnsafeExpressionError(f"Function '{_source_names(fn.id)}' is not allowed"
+                                        + (f": {hint}" if hint else ""))
         return
 
     # an Attribute is validated as a node of the tree
@@ -221,10 +266,15 @@ def validate_expression_ast(expr, allowed_names):
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError as exc:
-        raise UnsafeExpressionError(f"Invalid expression syntax: {exc}") from exc
+        raise UnsafeExpressionError(f"Invalid expression syntax: {_with_r_syntax_hint(exc, expr)}") from exc
+    _validate_tree(tree, allowed_names)
 
+
+def _validate_tree(tree, allowed_names):
+    """validate_expression_ast for the parsed expression *tree*."""
     allowed_names = set(allowed_names)
     inner_attrs: set[int] = set()
+    used: set[int] = set()     # what is called or indexed: not the name of a track
 
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODE_TYPES):
@@ -233,17 +283,23 @@ def validate_expression_ast(expr, allowed_names):
             )
 
         if isinstance(node, ast.Name) and node.id not in allowed_names and node.id not in _ALWAYS_ALLOWED_NAMES:
-            raise UnsafeExpressionError(f"Unknown identifier '{node.id}' in expression")
+            err = UnsafeExpressionError(f"Unknown identifier '{node.id}' in expression")
+            err.unknown_name = node.id
+            raise err
 
         if isinstance(node, ast.Attribute):
             # ast.walk yields a chain's outermost node first: that validates the whole chain
             if isinstance(node.value, ast.Attribute):
                 inner_attrs.add(id(node.value))
             if id(node) not in inner_attrs:
-                _validate_attribute(node)
+                _validate_attribute(node, allowed_names, id(node) in used)
 
         if isinstance(node, ast.Call):
+            used.add(id(node.func))
             _validate_call(node)
+
+        if isinstance(node, ast.Subscript):
+            used.add(id(node.value))
 
         if isinstance(node, ast.BinOp) and not isinstance(node.op, _ALLOWED_BINOPS):
             raise UnsafeExpressionError(
@@ -360,8 +416,17 @@ def _reassociate_part(expr):
     return " | ".join(f"({p})" for p in out_or)
 
 
+def _translate_power(expr):
+    """*expr* with R's ``^`` (outside strings) as ``** +``: Python's ``**`` has the precedence and
+    the right associativity of R's ``^``, and the ``+`` tells _logic.rewrite which of the two it was
+    (R's is of doubles, _logic.power)."""
+    parts = re.split(r"""("[^"]*"|'[^']*')""", expr)
+    parts[::2] = [p.replace("^", "**+") for p in parts[::2]]
+    return "".join(parts)
+
+
 def _normalize_logical_precedence(expr):
-    """Reparenthesize ``&`` / ``|`` to R operator precedence.
+    """Reparenthesize ``&`` / ``|`` to R operator precedence, and translate ``^`` (_translate_power).
 
     In R, ``&`` and ``|`` bind *looser* than comparisons (and ``&`` tighter than
     ``|``), so ``track > a & track < b`` means ``(track > a) & (track < b)``.
@@ -370,6 +435,8 @@ def _normalize_logical_precedence(expr):
     operands of ``|`` then ``&`` (recursing into parentheses) to restore R
     precedence. Track expressions are R, so this is the intended semantics.
     """
+    if "^" in expr:
+        expr = _translate_power(expr)
     if "&" not in expr and "|" not in expr:
         return expr
     # R's scalar && / || are element-wise here; treat them as & / |.
@@ -379,9 +446,21 @@ def _normalize_logical_precedence(expr):
 
 # The builtins of a track expression evaluated in Python: those validate_expression_ast allows, and
 # __import__, with which numpy's C code imports what it needs on first use (np.add.outer imports
-# numpy.matrix; without __import__ numpy crashes)
+# numpy.matrix; without __import__ numpy crashes), and the functions _logic.rewrite calls
 _EVAL_BUILTINS = {"abs": abs, "min": min, "max": max, "round": round, "float": float, "int": int, "bool": bool,
-                  "__import__": __import__}
+                  "__import__": __import__, **_logic.HELPERS}
+
+
+def _eval_namespaces(local_ns):
+    """The (globals, locals) a track expression is evaluated in Python with, its names in
+    *local_ns*: _EVAL_BUILTINS as the builtins. With CONFIG['validate_expressions'] False, Python's
+    builtins, and the names of local_ns as globals too, so that a lambda or a comprehension of the
+    expression sees them as in plain Python."""
+    if _config_validate_expressions():
+        return {"__builtins__": _EVAL_BUILTINS}, local_ns
+    ns = {"__builtins__": {**vars(builtins), **_logic.HELPERS}}
+    ns.update(local_ns)
+    return ns, ns
 
 
 def _eval_values(code, local_ns, expr, n):
@@ -391,9 +470,12 @@ def _eval_values(code, local_ns, expr, n):
     Fraction vars give). An error raised by the expression is a pymisha.error."""
     try:
         with np.errstate(all="ignore"):   # no numpy warnings: NaN and inf as in C++
-            vals = eval(code, {"__builtins__": _EVAL_BUILTINS}, local_ns)  # noqa: S307 - validated
+            vals = eval(code, *_eval_namespaces(local_ns))  # noqa: S307 - validated
     except Exception as ex:
-        raise _pymisha.error(f"Error while evaluating expression '{expr}': {ex}") from ex
+        msg = f"Error while evaluating expression '{expr}': {ex}"
+        if isinstance(ex, NameError):   # (the name may be a track created after the names were listed)
+            msg = _with_unlisted_hint(msg, _expr_identifiers(expr))
+        raise _pymisha.error(msg) from ex
     if np.isscalar(vals) or (isinstance(vals, np.ndarray) and vals.ndim == 0):
         try:
             v = float(vals)
@@ -414,7 +496,99 @@ def _eval_values(code, local_ns, expr, n):
     return vals
 
 
-def compile_safe_expression(expr, allowed_names):
-    expr = _normalize_logical_precedence(expr)
-    validate_expression_ast(expr, allowed_names)
-    return compile(expr, "<string>", "eval")
+# By the Python code of an expression of the C++ scan: the names it reads (but numpy's and the
+# functions always allowed); and the pairs of a code and those of its names that were allowed when
+# _validate_tree passed it, which is a function of the two alone (expr._memo_put bounds both). A
+# refused expression is not kept. And by the code and whether it is wanted as booleans, its
+# code object, whether validated or not (_SCAN_CODE).
+_SCAN_NAMES: dict[str, frozenset[str]] = {}
+_SCAN_VALID: dict[tuple[str, frozenset[str]], bool] = {}
+_SCAN_CODE: dict[tuple[str, bool], types.CodeType] = {}
+
+
+def _compile_scan_expression(expr, expr_eval, var_names, caller_names, check_names, logical):
+    """Called by the C++ scan (PMTrackExprScanner::compile_expr): the code of *expr_eval*, the
+    Python code of track expression *expr*, as compile_safe_expression gives it (*logical*: gscreen).
+    Raises the ValueError that gextract raises for an unsafe expression ("Unsafe expression
+    '<expr>': ...") unless validate_expression_ast allows it with the names the scan defines
+    (*var_names*: its track and virtual track variables) and, when *caller_names*, the variables
+    of the user's calling frame that the scan reads (_scan_namespace), other than those named
+    __x__. With *check_names* False (a scan that is not evaluated) a name is not checked. Nothing
+    is checked with CONFIG['validate_expressions'] False. A syntax error is a SyntaxError."""
+    normalized = _normalize_logical_precedence(expr_eval)
+    if _config_validate_expressions():
+        try:
+            _validate_scan_expression(expr, normalized, var_names, caller_names, check_names)
+        except SyntaxError as exc:
+            raise _with_r_syntax_hint(exc, expr) from None
+    code = _SCAN_CODE.get((normalized, bool(logical)))
+    if code is None:
+        try:
+            code = _compile_expression(normalized, bool(logical))
+        except SyntaxError as exc:
+            raise _with_r_syntax_hint(exc, expr) from None
+        _memo_put(_SCAN_CODE, (normalized, bool(logical)), code)
+    return code
+
+
+def _validate_scan_expression(expr, expr_eval, var_names, caller_names, check_names):
+    """The validation of _compile_scan_expression."""
+    tree = None
+    names = _SCAN_NAMES.get(expr_eval)
+    if names is None:
+        tree = ast.parse(expr_eval, mode="eval")
+        names = frozenset(n.id for n in ast.walk(tree) if isinstance(n, ast.Name)) - _ALWAYS_ALLOWED_NAMES
+        _memo_put(_SCAN_NAMES, expr_eval, names)
+    allowed = names.intersection(var_names)
+    other = names - allowed
+    if other and not check_names:
+        allowed = names
+    elif other and caller_names:
+        globals_, locals_ = _scan_namespace()
+        allowed |= {n for n in other
+                    if not _is_dunder(n) and (n in globals_ or (locals_ is not None and n in locals_))}
+    if (expr_eval, allowed) in _SCAN_VALID:
+        return
+    try:
+        _validate_tree(tree or ast.parse(expr_eval, mode="eval"), allowed)
+    except UnsafeExpressionError as exc:
+        raise _unsafe_expression_error(expr, exc) from exc
+    _memo_put(_SCAN_VALID, (expr_eval, allowed), True)
+
+
+# By whether the expression was validated, whether it is wanted as booleans, the expression and the
+# allowed names: the code of an expression that passed validate_expression_ast, which is a function
+# of the last three alone, or of one compiled unvalidated (its names left empty;
+# CONFIG['validate_expressions'] False), which is never given to a call that validates.
+# expr._memo_put bounds it. A refused one is not kept.
+_COMPILED: dict[tuple[bool, bool, str, frozenset], types.CodeType] = {}
+
+
+def _compile_expression(normalized, logical=False):
+    """The code of an expression of _normalize_logical_precedence, with R's comparisons, logical
+    operators and ^ (_logic.rewrite, which says what *logical* is). It calls _logic.HELPERS."""
+    return compile(_logic.rewrite(ast.parse(normalized, mode="eval"), logical), "<string>", "eval")
+
+
+def compile_safe_expression(expr, allowed_names, always=False, logical=False):
+    """The code of track expression *expr* (_normalize_logical_precedence, _compile_expression),
+    after validate_expression_ast allows it with *allowed_names*, to evaluate in
+    _eval_namespaces. With *logical* its value is booleans, False where the expression is missing
+    (gscreen); else numbers. With CONFIG['validate_expressions'] False only a syntax error
+    is refused (UnsafeExpressionError, as validate_expression_ast refuses it), unless *always*: a
+    path that evaluates only what the validation allows (the torch path) or chooses a path by it."""
+    validate = bool(always or _config_validate_expressions())
+    key = (validate, logical, expr, frozenset(allowed_names) if validate else frozenset())
+    code = _COMPILED.get(key)
+    if code is None:
+        normalized = _normalize_logical_precedence(expr)
+        if validate:
+            validate_expression_ast(normalized, allowed_names)
+        try:
+            code = _compile_expression(normalized, logical)
+        except SyntaxError as exc:
+            if validate:
+                raise
+            raise UnsafeExpressionError(f"Invalid expression syntax: {_with_r_syntax_hint(exc, expr)}") from exc
+        _memo_put(_COMPILED, key, code)
+    return code

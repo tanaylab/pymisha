@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <cstring>
@@ -17,6 +19,7 @@
 #include "PMDb.h"
 #include "TGLException.h"
 #include "TrackIndex2D.h"
+#include "pmutils.h"
 
 // g_pmdb is declared `extern` in PMDb.h; no need to redeclare here.
 
@@ -33,7 +36,7 @@ void PMGenomeTrack2D::init(const std::string &track_name)
         TGLError("Database not initialized");
     }
     if (!g_pmdb->track_exists(track_name)) {
-        TGLError("Track does not exist: %s", track_name.c_str());
+        TGLError("%s", with_unlisted_hint("Track does not exist: " + track_name, {track_name}).c_str());
     }
 
     m_track_name = track_name;
@@ -226,6 +229,10 @@ bool PMGenomeTrack2D::parse_pair_header(const uint8_t *buf, size_t len)
     }
     m_cur_buf = buf;
     m_cur_len = len;
+    if (m_num_objs) {
+        m_pages.open(m_mmap.data(), buf - m_mmap.data(), len);
+        m_pages.ask_chunk(m_root_chunk_fpos);
+    }
     return true;
 }
 
@@ -239,8 +246,7 @@ quadtree::BatchQueryStats PMGenomeTrack2D::query_stats_batch(
         return batch;
     }
     return quadtree::query_stats_batch(
-        reinterpret_cast<const char *>(m_cur_buf), m_cur_len,
-        m_is_points, m_root_chunk_fpos,
+        view(), m_is_points, m_root_chunk_fpos,
         rects, n, band);
 }
 
@@ -253,26 +259,78 @@ quadtree::QueryObjects PMGenomeTrack2D::query_objects(
         return result;
     }
     return quadtree::query_objects(
-        reinterpret_cast<const char *>(m_cur_buf), m_cur_len,
-        m_is_points, m_root_chunk_fpos,
+        view(), m_is_points, m_root_chunk_fpos,
         qx1, qy1, qx2, qy2, band);
 }
 
-void PMGenomeTrack2D::prefetch() const
+float PMGenomeTrack2D::quantile(int64_t qx1, int64_t qy1, int64_t qx2, int64_t qy2,
+                                const quadtree::DiagonalBand *band, double percentile,
+                                StreamPercentiler<float> &sp) const
+{
+    sp.reset();
+    if (m_lookup_state == LOOKUP_FOUND && m_num_objs)
+        quadtree::for_each_object_value(
+            view(), m_is_points, m_root_chunk_fpos,
+            qx1, qy1, qx2, qy2, band, [&](float val) {
+                if (!std::isnan(val))
+                    sp.add(val, pm::pm_rnd_func);
+            });
+    bool is_estimated;
+    return sp.stream_size() ? sp.get_percentile(percentile, is_estimated) : std::numeric_limits<float>::quiet_NaN();
+}
+
+bool PMGenomeTrack2D::root_arena(quadtree::Rectangle &arena) const
+{
+    if (m_lookup_state != LOOKUP_FOUND || m_num_objs == 0)
+        return false;
+    arena = quadtree::root_arena(view(), m_root_chunk_fpos);
+    return true;
+}
+
+void PMGenomeTrack2D::query_points(int64_t qx1, int64_t qy1, int64_t qx2, int64_t qy2,
+                                   std::vector<quadtree::PointHit> &out) const
+{
+    if (m_lookup_state != LOOKUP_FOUND || m_num_objs == 0 || !m_is_points)
+        return;
+    quadtree::query_points(view(), m_root_chunk_fpos,
+                           qx1, qy1, qx2, qy2, out);
+}
+
+void PMGenomeTrack2D::prefetch(unsigned threads) const
 {
     if (m_lookup_state != LOOKUP_FOUND || !m_cur_len)
         return;
     int fd = ::open(m_cur_path.c_str(), O_RDONLY);
     if (fd < 0)
         return;     // only a hint: the mapping still reads the pages
-    std::vector<char> buf(16 << 20);
-    for (size_t done = 0; done < m_cur_len;) {
-        ssize_t n = pread(fd, buf.data(), std::min(buf.size(), m_cur_len - done), m_cur_offset + done);
-        if (n <= 0)
-            break;
-        done += n;
+    // bytes [from, to) of the pair, 16 MB a read (4 MB with several threads)
+    auto read_part = [&](size_t from, size_t to) {
+        std::vector<char> buf(std::min<size_t>(threads > 1 ? 4 << 20 : 16 << 20, to - from));
+        for (size_t done = from; done < to;) {
+            ssize_t n = pread(fd, buf.data(), std::min(buf.size(), to - done), m_cur_offset + done);
+            if (n <= 0)
+                break;
+            done += n;
+        }
+    };
+    // parts of at least 16 MB
+    threads = (unsigned)std::max<size_t>(1, std::min<size_t>(threads, m_cur_len >> 24));
+    if (threads == 1)
+        read_part(0, m_cur_len);
+    else {
+        std::vector<std::thread> readers;
+        const size_t part = (m_cur_len + threads - 1) / threads;
+        try {
+            for (size_t from = 0; from < m_cur_len; from += part)
+                readers.emplace_back(read_part, from, std::min(m_cur_len, from + part));
+        } catch (const std::system_error &) {
+            // fewer threads than asked for: the parts not started are read by the mapping
+        }
+        for (std::thread &reader : readers)
+            reader.join();
     }
     ::close(fd);
+    m_pages.close();
 }
 
 void PMGenomeTrack2D::close_pair()
@@ -283,4 +341,13 @@ void PMGenomeTrack2D::close_pair()
     m_num_objs = 0;
     m_root_chunk_fpos = 0;
     m_lookup_state = LOOKUP_NOT_ATTEMPTED;
+}
+
+void PMGenomeTrack2D::for_each_band_piece(
+    const quadtree::DiagonalBand &band,
+    const std::function<void(const quadtree::Rectangle &, float)> &f) const
+{
+    if (m_lookup_state != LOOKUP_FOUND || m_num_objs == 0)
+        return;
+    quadtree::for_each_band_piece(view(), m_is_points, m_root_chunk_fpos, band, f);
 }

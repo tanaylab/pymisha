@@ -99,4 +99,5 @@ def test_giterator_cartesian_grid(baseline_id, request):
     fn, xfail_reason = _CASES[baseline_id]
     if xfail_reason is not None:
         request.node.add_marker(pytest.mark.xfail(reason=xfail_reason, strict=True))
-    assert_matches_baseline(fn(), baseline_id)
+    band = (-20000, 30000) if fn in (_case_band, _case_band_1d, _case_min_band_idx_3) else None
+    assert_matches_baseline(fn(), baseline_id, band=band)

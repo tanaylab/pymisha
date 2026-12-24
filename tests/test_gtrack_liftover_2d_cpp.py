@@ -271,7 +271,7 @@ class TestGtrackLiftoverDispatcher2D:
             # No per-pair files - the track is empty but created.
             data_files = [
                 p for p in out_dir.iterdir()
-                if p.name not in (".attributes", "track.idx", "track.dat")
+                if p.name not in (".attributes", ".attributes.lock", "track.idx", "track.dat")
             ]
             assert len(data_files) == 0
         finally:

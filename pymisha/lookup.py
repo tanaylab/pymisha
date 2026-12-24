@@ -333,12 +333,29 @@ def _resolve_lookup_dimensions(exprs: list[str], iterator: Iterator | str) -> se
     if not used_tracks:
         return set()
 
-    from .tracks import gtrack_info
+    from .tracks import _track_core_info
 
     dims = set()
     for track in used_tracks:
-        dims.add(int(gtrack_info(track).get("dimensions", 1)))
+        dims.add(int(_track_core_info(track, brief=True).get("dimensions", 1)))
     return dims
+
+
+def _lookup_binsize(exprs: list[str], iterator: Any) -> int:
+    """The bin size of the 1D iterator of gtrack_lookup, 0 when it does not iterate bins."""
+    if iterator is None:
+        from .gsynth import _implicit_binsize
+
+        return _implicit_binsize(exprs) or 0
+    if isinstance(iterator, (int, float, _numpy.integer, _numpy.floating)):
+        return int(iterator)
+    if isinstance(iterator, str) and iterator in _track_names_set():
+        from .tracks import _track_core_info
+
+        info = _track_core_info(iterator, brief=True)
+        if info.get("type") == "dense":
+            return int(info["bin_size"])
+    return 0
 
 
 def gtrack_lookup(
@@ -355,8 +372,9 @@ def gtrack_lookup(
     Create a track from an N-dimensional lookup table.
 
     Evaluates track expressions genome-wide, looks up values in the table,
-    and creates a new track from the results. Dense or sparse output is
-    determined by the iterator type.
+    and creates a new track from the results. The type of the new track
+    (Dense, Sparse or Rectangles) follows from the iterator, as in
+    :func:`gtrack_create`.
 
     This is the track-creation counterpart of :func:`glookup`, which returns
     values in-memory without creating a track.
@@ -374,8 +392,10 @@ def gtrack_lookup(
     *args : pairs of (str, array-like)
         Alternating track expressions and break arrays defining bins.
     iterator : int or str, optional
-        Track expression iterator. Integer values create dense tracks
-        with that bin size. Intervals-based iterators create sparse tracks.
+        Track expression iterator. A bin size, or the name of a Dense track,
+        creates a Dense track with that bin size, and so does None when the
+        expressions' tracks are Dense. Iterators of intervals (a Sparse
+        track, a DataFrame, an intervals set) create a Sparse track.
     include_lowest : bool, default False
         If True, the lowest break value is included in the first bin.
     force_binning : bool, default True
@@ -469,6 +489,7 @@ def gtrack_lookup(
 
     _validate_track_name(track)
     _ensure_track_absent(track)
+    _shared._check_bin_size(iterator)
 
     dims = _resolve_lookup_dimensions(exprs, iterator)
     if 1 in dims and 2 in dims:
@@ -508,11 +529,9 @@ def gtrack_lookup(
         intervals_df = result[["chrom", "start", "end"]].copy()
     values = result["value"].to_numpy(dtype=float)
 
-    # Determine track type from iterator for 1D outputs.
-    # If iterator is a positive integer, create dense track; otherwise sparse.
-    is_dense = (
-        (not is_2d_result) and isinstance(iterator, (int, float, _numpy.integer, _numpy.floating)) and int(iterator) > 0
-    )
+    # As R: a Dense track for an iterator of bins (a bin size, a Dense track, or the bins of the
+    # expressions' Dense tracks with no iterator), a Sparse one for any other 1D iterator
+    binsize = 0 if is_2d_result else _lookup_binsize(exprs, iterator)
 
     track_dir = _track_dir_for_create(track)
     created_new = not track_dir.exists()
@@ -521,9 +540,7 @@ def gtrack_lookup(
             from .tracks import gtrack_2d_create
 
             gtrack_2d_create(track, description, intervals_df, values)
-        elif is_dense:
-            assert isinstance(iterator, (int, float, _numpy.integer, _numpy.floating))
-            binsize = int(iterator)
+        elif binsize > 0:
             gtrack_create_dense(track, description, intervals_df, values, binsize, defval=_numpy.nan)
         else:
             gtrack_create_sparse(track, description, intervals_df, values)
@@ -534,11 +551,10 @@ def gtrack_lookup(
         )
         created_by = f'gtrack.lookup("{track}", description, lookup_table, {exprs_str}, iterator={iterator!r})'
         # Bypass readonly check for internal track creation
-        from .tracks import _load_track_attributes, _save_track_attributes
+        from .tracks import _changed_track_attributes
 
-        attrs = _load_track_attributes(track)
-        attrs["created.by"] = created_by
-        _save_track_attributes(track, attrs)
+        with _changed_track_attributes(track) as attrs:
+            attrs["created.by"] = created_by
 
     except Exception:
         if created_new and track_dir.exists():

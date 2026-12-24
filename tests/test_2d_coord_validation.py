@@ -121,32 +121,26 @@ class TestGextract2dCoordValidation:
 
 
 # ──────────────────────────────────────────────────────────────────
-# Exception type: the 1D and 2D checks do not agree
+# Exception type: pymisha.error (1D) and ValueError (2D)
 # ──────────────────────────────────────────────────────────────────
 
 class TestCoordValidationExceptionType:
     """The 1D checks live in C++ and raise ``pymisha.error``; the 2D checks
-    live in Python and raise ``ValueError``. ``pymisha.error`` is a bare
-    ``Exception`` subclass (src/pymisha_init.cpp), so it is *not* a
-    ``ValueError`` and ``except ValueError`` will not catch the 1D case.
-
-    Pinned deliberately: unifying the hierarchy is an API decision, not part
-    of this fix. This test exists so the split is visible rather than
-    accidental.
-    """
+    live in Python and raise ``ValueError``. ``pymisha.error`` is a
+    ``ValueError``, so ``except ValueError`` catches both."""
 
     def test_2d_raises_value_error(self, rects_track):
         iv = _2d("1", -100_000, 200_000, "1", 0, 200_000)
         with pytest.raises(ValueError):
             pm.gextract(rects_track, intervals=iv)
 
-    def test_1d_raises_pymisha_error_not_value_error(self):
+    def test_1d_raises_pymisha_error_a_value_error(self):
         import _pymisha
 
         iv = pd.DataFrame({"chrom": ["1"], "start": [-100], "end": [1000]})
         with pytest.raises(_pymisha.error) as exc:
             pm.gextract("dense_track", intervals=iv)
-        assert not isinstance(exc.value, ValueError)
+        assert isinstance(exc.value, ValueError)
 
 
 # ──────────────────────────────────────────────────────────────────

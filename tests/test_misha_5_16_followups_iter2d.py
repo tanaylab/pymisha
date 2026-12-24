@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from _band_edge import band_d2_edge
 from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
@@ -87,10 +88,10 @@ def rows(df):
                   for v in r) for r in df.itertuples(index=False)]
 
 
-def check(df, cols, expected):
-    """df has the columns and the rows (NaN written as NAN) R 5.16 gives."""
+def check(df, cols, expected, band=None):
+    """df has the columns and the rows (NaN written as NAN) R 5.16 gives, but for the edge of the band."""
     assert list(df.columns) == cols
-    assert rows(df) == rows(DF(expected, columns=cols))
+    assert rows(df) == rows(band_d2_edge(DF(expected, columns=cols), band))
 
 
 def with_values(coords, *values, ids=None):
@@ -140,13 +141,13 @@ def test_gextract_expression_of_two_tracks_and_two_expressions():
 
 def test_gextract_with_band():
     check(pm.gextract("rB", A2(), iterator="rA", band=(-300, 0)), ex_cols("rB"),
-          with_values(RA_ROWS[:2], [11, 17], ids=[1, 1]))
+          with_values(RA_ROWS[:2], [11, 17], ids=[1, 1]), band=(-300, 0))
     check(pm.gextract("rB", A2(), iterator="rA", band=(-150, 1000)), ex_cols("rB"),
-          with_values(RA_ROWS[:2], [12, 17], ids=[1, 1]))
+          with_values(RA_ROWS[:2], [12, 17], ids=[1, 1]), band=(-150, 1000))
     # a rectangle the band crosses is cut by it
     check(pm.gextract("rA", A2(), iterator="rA", band=(-6000, -100)), ex_cols("rA"),
           [("chr1", 100, 300, "chr1", 200, 400, 5, 1), ("chr1", 1000, 1900, "chr1", 1100, 2000, 3, 1),
-           ("chr1", 3000, 3500, "chr1", 8000, 9000, 2, 1)])
+           ("chr1", 3000, 3500, "chr1", 8000, 9000, 2, 1)], band=(-6000, -100))
     assert pm.gextract("rB", A2(), iterator="rA", band=(10000, 20000)) is None
 
 
@@ -164,7 +165,7 @@ def test_gextract_over_2d_intervals_cuts_the_rectangles_by_the_scope():
           with_values(PP_ROWS, [5, 5, 3, 2, 7], ids=[1, 1, 2, 2, 3]))
     check(pm.gextract("rB", scope2d(), iterator="rA", band=(-300, 0)), ex_cols("rB"),
           [("chr1", 100, 300, "chr1", 250, 400, 11, 1), ("chr1", 1000, 1200, "chr1", 1000, 1500, NAN, 1),
-           ("chr1", 1200, 2000, "chr1", 1200, 2000, 17, 2)])
+           ("chr1", 1200, 2000, "chr1", 1200, 2000, 17, 2)], band=(-300, 0))
 
 
 def test_gextract_without_intervals_is_over_the_whole_2d_genome():
@@ -202,7 +203,7 @@ def test_gscreen():
     check(pm.gscreen("rA > 2", A2(), iterator="rA"), COLS_2D, [RA_ROWS[0], RA_ROWS[1], RA_ROWS[3]])
     check(pm.gscreen("pP > 1", A2(), iterator="rA"), COLS_2D, RA_ROWS)
     check(pm.gscreen("rB > 0", scope2d(), iterator="rA"), COLS_2D, [RA_IN_SCOPE[0], RA_IN_SCOPE[2], RA_IN_SCOPE[4]])
-    check(pm.gscreen("rB > 0", A2(), iterator="rA", band=(-300, 0)), COLS_2D, RA_ROWS[:2])
+    check(pm.gscreen("rB > 0", A2(), iterator="rA", band=(-300, 0)), COLS_2D, RA_ROWS[:2], band=(-300, 0))
     check(pm.gscreen("rA > 2", A2(), iterator="pP"), COLS_2D, [PP_ROWS[0], PP_ROWS[1], PP_ROWS[2], PP_ROWS[4]])
     pm.gscreen("rB > 0", A2(), iterator="rA", intervals_set_out="sout")
     check(pm.gintervals_load("sout"), COLS_2D, [RA_ROWS[0], RA_ROWS[1], RA_ROWS[3]])
@@ -299,7 +300,8 @@ def test_giterator_intervals():
     check(pm.giterator_intervals(intervals=A2(), iterator="rA"), COLS_2D, RA_ROWS)
     check(pm.giterator_intervals(iterator="rA"), COLS_2D, RA_ROWS)
     check(pm.giterator_intervals(intervals=scope2d(), iterator="pP"), COLS_2D, PP_ROWS)
-    check(pm.giterator_intervals(intervals=A2(), iterator="rA", band=(-300, 0)), COLS_2D, RA_ROWS[:2])
+    check(pm.giterator_intervals(intervals=A2(), iterator="rA", band=(-300, 0)), COLS_2D, RA_ROWS[:2],
+          band=(-300, 0))
     check(pm.giterator_intervals(intervals="is2d", iterator="rA"), COLS_2D, RA_IN_SCOPE)
     rev = scope2d().iloc[[2, 0, 1]].reset_index(drop=True)
     check(pm.giterator_intervals(intervals=rev, iterator="rA"), COLS_2D, RA_IN_SCOPE)
@@ -341,14 +343,16 @@ def test_gtrack_create_with_points_makes_a_rectangles_track():
 
 def test_gtrack_create_with_band():
     pm.gtrack_create("c_band", "d", "rB", iterator="rA", band=(-300, 0))
-    check(created("c_band")[1], ex_cols("c_band"), with_values(RA_ROWS[:2], [11, 17], ids=[1, 1]))
+    check(created("c_band")[1], ex_cols("c_band"), with_values(RA_ROWS[:2], [11, 17], ids=[1, 1]), band=(-300, 0))
     # the implicit iterator, the rectangles of rB, takes the band too
     pm.gtrack_create("c_band_noit", "d", "rB", band=(-300, 0))
     check(created("c_band_noit")[1], ex_cols("c_band_noit"),
-          [("chr1", 200, 250, "chr1", 300, 350, 11, 1), ("chr1", 1500, 2500, "chr1", 1500, 2500, 17, 1)])
+          [("chr1", 200, 250, "chr1", 300, 350, 11, 1), ("chr1", 1500, 2500, "chr1", 1500, 2500, 17, 1)],
+          band=(-300, 0))
     pm.gtrack_create("c_df_band", "d", "rB", iterator=scope2d(), band=(-300, 0))
     check(created("c_df_band")[1], ex_cols("c_df_band"),
-          [("chr1", 0, 1200, "chr1", 250, 1500, 11, 1), ("chr1", 1200, 3200, "chr1", 1200, 3500, 17, 1)])
+          [("chr1", 0, 1200, "chr1", 250, 1500, 11, 1), ("chr1", 1200, 3200, "chr1", 1200, 3500, 17, 1)],
+          band=(-300, 0))
 
 
 def test_gtrack_create_with_2d_intervals_and_rectangle_size_iterators():
@@ -441,7 +445,7 @@ def test_2d_virtual_tracks_over_the_rectangles_of_a_2d_track():
     check(pm.gextract("vB", A2(), iterator="pP"), ex_cols("vB"),
           with_values(PP_ROWS, [0, 1, 0, 0, 0], ids=[1, 1, 1, 1, 2]))
     check(pm.gextract("vB", A2(), iterator="rA", band=(-300, 0)), ex_cols("vB"),
-          with_values(RA_ROWS[:2], [2500, 104850], ids=[1, 1]))
+          with_values(RA_ROWS[:2], [2500, 104850], ids=[1, 1]), band=(-300, 0))
     check(pm.gextract("vB", scope2d(), iterator="rA"), ex_cols("vB"),
           with_values(RA_IN_SCOPE, [2500, 0, 250000, 0, 20000], ids=[1, 1, 2, 2, 3]))
     check(pm.gextract("vB + rA", A2(), iterator="rA"), ex_cols("vB + rA"),

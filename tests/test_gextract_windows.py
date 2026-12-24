@@ -321,3 +321,66 @@ def test_onehot_and_gseq_extract_mask():
         pm.gseq_onehot(["ACGT"], mask=mask)
     with pytest.raises(ValueError, match="DataFrame of intervals"):
         pm.gseq_onehot(iv, mask=[1, 2])
+
+
+_DTYPES = (np.uint8, np.int8, np.int16, np.int32, np.int64, np.float32, np.float64, bool)
+
+
+def _onehot_of_bytes(rows):
+    """The encoding by its definition: x[n, c, p] = 1 if byte p of row n (uint8) is "ACGT"[c] or
+    "acgt"[c]."""
+    b = np.asarray(rows, dtype=np.uint8)[:, None, :]
+    upper = np.frombuffer(b"ACGT", dtype=np.uint8)[None, :, None]
+    return ((b == upper) | (b == upper + 32)).astype(np.uint8)
+
+
+@pytest.mark.parametrize("width", [1, 63, 64, 65, 128, 293])
+def test_onehot_every_byte_value(width):
+    """Every byte value, at widths around the 64 bases encoded at a time, forward and reverse
+    complemented, in every dtype."""
+    from pymisha import _pymisha
+
+    rng = np.random.default_rng(60427)
+    stream = rng.permutation(np.repeat(np.arange(256, dtype=np.uint8), 6))
+    rows = stream[: len(stream) // width * width].reshape(-1, width)
+    seqs = [r.tobytes() for r in rows]
+    fwd = _onehot_of_bytes(rows)
+    rev = _onehot_of_bytes(rows[:, ::-1])[:, ::-1, :]   # the complement of channel c is 3 - c
+    np.testing.assert_array_equal(pm.gseq_onehot(seqs), fwd)
+    for dt in _DTYPES:
+        for revcomp, want in ((False, fwd), (True, rev)):
+            out = np.empty((len(rows), 4, width), dtype=dt)
+            _pymisha.pm_seq_onehot_strings(seqs, revcomp, out)
+            np.testing.assert_array_equal(out, want.astype(dt))
+
+
+@pytest.fixture
+def every_byte_genome(tmp_path):
+    """A database of one chromosome, chr1, holding every byte value 8 times in a random order;
+    yields its sequence as a uint8 array."""
+    rng = np.random.default_rng(60427)
+    seq = rng.permutation(np.repeat(np.arange(256, dtype=np.uint8), 8))
+    (tmp_path / "seq").mkdir()
+    (tmp_path / "tracks").mkdir()
+    (tmp_path / "seq" / "chr1.seq").write_bytes(seq.tobytes())
+    (tmp_path / "chrom_sizes.txt").write_text(f"chr1\t{len(seq)}\n")
+    pm.gsetroot(str(tmp_path))
+    return seq
+
+
+def test_onehot_windows_every_byte_value(every_byte_genome):
+    """Windows read from the sequence, both strands and past both ends, in every dtype."""
+    seq = every_byte_genome
+    size = len(seq)
+    rng = np.random.default_rng(60427)
+    for width in (1, 63, 64, 65, 200, 1000):
+        starts = np.r_[rng.integers(0, size - width, 30), -width // 2, size - width // 2]
+        strand = np.tile([1, -1], len(starts) // 2)
+        iv = pd.DataFrame({"chrom": "chr1", "start": starts, "end": starts + width, "strand": strand})
+        padded = np.concatenate([np.full(width, ord("N"), np.uint8), seq, np.full(width, ord("N"), np.uint8)])
+        rows = np.stack([padded[s + width: s + 2 * width] for s in starts])
+        want = _onehot_of_bytes(rows)
+        minus = strand == -1
+        want[minus] = _onehot_of_bytes(rows[minus][:, ::-1])[:, ::-1, :]
+        for dt in _DTYPES:
+            np.testing.assert_array_equal(pm.gseq_onehot(iv, pad=True, dtype=dt), want.astype(dt))

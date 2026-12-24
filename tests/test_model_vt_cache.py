@@ -344,7 +344,7 @@ def test_waiting_misses_hold_no_batches(monkeypatch):
 
     monkeypatch.setattr(_model_vt, "_batch_codes", batch_codes)
     batches = _model_vt._cached_batches(m, w, names, None, 2, ["gc", "idx"], None, ["gc"], 32, "pred",
-                                        ("gc", 2048, 32))
+                                        ("gc", 2048, 32, ""))    # the key of run_model, with no seq
     lo, out = next(batches)
     assert lo == 0 and out.shape == (2, 32, 1)
     assert len(refs) <= _model_vt._MAX_PENDING and m.windows == 1

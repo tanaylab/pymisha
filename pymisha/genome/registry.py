@@ -4,7 +4,8 @@ Resolves a genome name (e.g. ``"hg38"``) to a recipe dict by walking a
 prioritized chain of YAML registry files:
 
 1. ``explicit`` argument (if provided; must exist)
-2. ``$PYMISHA_GENOME_REGISTRY`` environment variable (if set and the file exists)
+2. ``$PYMISHA_GENOME_REGISTRY`` environment variable (if set; a file that does not exist is
+   left out with a warning)
 3. ``./misha.yaml`` in the current working directory (if present)
 4. Bundled ``pymisha/genome/recipes.yaml`` (lowest-priority fallback)
 
@@ -14,9 +15,12 @@ The first layer that contains an entry for ``name`` wins.
 from __future__ import annotations
 
 import os
+import warnings
 from pathlib import Path
 
 import yaml
+
+from .._log import PymishaWarning, user_stacklevel
 
 _BUNDLED = Path(__file__).parent / "recipes.yaml"
 
@@ -48,6 +52,9 @@ def _registry_chain(explicit: str | None) -> list[Path]:
         p = Path(env).expanduser()
         if p.exists():
             chain.append(p)
+        else:
+            warnings.warn(f"PYMISHA_GENOME_REGISTRY names a file that does not exist, {p}: it is not read",
+                          PymishaWarning, stacklevel=user_stacklevel())
     proj = Path.cwd() / "misha.yaml"
     if proj.exists():
         chain.append(proj)

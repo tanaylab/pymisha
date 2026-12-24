@@ -9,10 +9,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "PMTrackExpressionScanner.h"
+#include "PMDb.h"
 #include "ReadAhead.h"
 #include "TGLException.h"
 
@@ -108,7 +110,8 @@ private:
     PyObject *m_old = NULL;        // the caller's numpy.geterr()
 };
 
-// Reparenthesize & and | to R operator precedence before Python compilation.
+// Reparenthesize & and | to R operator precedence, for CppExpr, as
+// pymisha._safe_eval._normalize_logical_precedence does it for Python.
 // In R these bind looser than comparisons (and & tighter than |), so
 // "track > a & track < b" means "(track > a) & (track < b)". Python binds
 // &/| tighter than comparisons, which mis-parses the expression (and raises a
@@ -265,8 +268,9 @@ std::string normalize_logical_precedence(const std::string &expr)
 
 }  // namespace
 
-// Sets other_names if code, or a code object nested in it (a lambda, a comprehension), reads a
-// name that is not in ldict, and nested_code if there is a nested code object
+// Sets other_names if code, or a code object nested in it (a lambda, a comprehension: validate_expr
+// refuses them unless CONFIG['validate_expressions'] is False), reads a name that is not in ldict,
+// and nested_code if there is a nested code object
 static void scan_code_names(PyObject *code, PyObject *ldict, bool &other_names, bool &nested_code)
 {
     PMPY names(PyObject_GetAttrString(code, "co_names"), true);
@@ -286,20 +290,40 @@ static void scan_code_names(PyObject *code, PyObject *ldict, bool &other_names, 
 }
 
 // An expression Python evaluates with numpy, which a forked kid evaluates in C++ instead (a kid's
-// scan does not call into Python): numbers, the names of track and virtual track variables, parentheses,
-// unary - and +, + - * / and the comparisons of numbers, and & | of comparisons, with Python's
-// precedence (the expression is the one compiled for Python, its & and | operands already in
-// parentheses). The results are numpy's: the same IEEE operations, a comparison false where a
-// value is NaN (!= true), and a comparison or & | result a boolean. Any other expression (a
-// function, CHROM, a chained comparison, arithmetic on booleans, ...) is not taken: parse() fails.
-// A kid does not give numpy's floating point warnings (overflow, division by zero).
+// scan does not call into Python), with Python's precedence (its & and | operands are already
+// in parentheses, normalize_logical_precedence()):
+// - numbers, np.nan, np.inf, the names of track and virtual track variables, parentheses;
+// - unary - and +, + - * / and the comparisons of numbers, & | and ~ of booleans;
+// - np.where(condition, x, y) of a boolean condition, and np.isnan, np.isinf, np.isfinite and
+//   np.nan_to_num of a number, nan_to_num with numbers as nan=, posinf= and neginf= (np. or numpy.).
+// The results are those of the code compiled for Python (pymisha._logic): the same IEEE operations;
+// a comparison gives a boolean, NaN (missing, as R's NA) where a value is NaN; & | ~ of booleans
+// follow R (NaN & false is false, NaN | true is true, the rest of NaN is NaN); np.where takes its y
+// where its condition is missing; isnan, isinf and isfinite give booleans; nan_to_num turns NaN into 0
+// and the infinities into the largest finite doubles (or into its nan=, posinf= and neginf=);
+// np.where's result has the type numpy promotes its two values to, booleans if both are, integers
+// if both are (Python's int or numpy's int64), numbers otherwise. numpy computes on the integers of
+// np.where and nan_to_num in int64, which gives what the doubles of a kid give while every integer
+// stays below 2^53 in magnitude (an integer zero is +0, never -0): an expression whose integers
+// may not is not taken. Neither is any other expression (another function or keyword, CHROM, a
+// chained comparison, arithmetic on booleans, an np.where of a boolean and a number, ~ of a number,
+// ...): parse() fails. A kid does not give numpy's floating point warnings (overflow, division by
+// zero).
 struct PMTrackExprScanner::CppExpr {
+    // A value's type as numpy has it: a double, an integer or a boolean
+    enum Kind : char { NUMBER, INTEGER, BOOLEAN };
+
     struct Node {
-        char op;             // 'n' number, 'v' variable, 'm' unary -, 'p' unary +, an operator ('l' <=, 'g' >=, '=' ==, '!' !=)
-        double num;
-        const double *var;
-        int a, b;
-        bool is_bool;
+        // 'n' number, 'v' variable, 'm' unary -, 'p' unary +, '~' not, an operator ('l' <=, 'g' >=,
+        // '=' ==, '!' !=), 'w' np.where, 'i' np.isnan, 'I' np.isinf, 'f' np.isfinite, 'z' np.nan_to_num
+        char op;
+        Kind kind;
+        bool np_value;          // numpy's (an array or a numpy scalar), not a Python number or bool
+        int a, b, c;            // the operands ('w': the condition, the value where true, where false)
+        double num{0};          // 'n': the number
+        double bound{0};        // INTEGER: the largest magnitude it can take
+        const double *var{nullptr};
+        double fill[3]{0, 0, 0};  // 'z': what NaN, +inf and -inf become
     };
     std::vector<Node> nodes;
     int root{-1};
@@ -315,29 +339,72 @@ struct PMTrackExprScanner::CppExpr {
         return root >= 0 && !m_s[m_pos] && m_has_var;
     }
 
-    bool is_bool() const { return nodes[root].is_bool; }
+    bool is_bool() const { return nodes[root].kind == BOOLEAN; }
 
-    void eval(unsigned n, double *out) const { eval_node(root, n, out); }
+    // truth: a boolean's missing values may be given as false (gscreen, which asks where it is true)
+    void eval(unsigned n, double *out, bool truth) const { eval_node(root, n, out, truth); }
 
 private:
+    // 2^53: integers below it in magnitude, and their sums, differences and products below it, are
+    // exact in a double
+    static constexpr double EXACT_INT = 9007199254740992.0;
+
     const char *m_s{nullptr};
     size_t m_pos{0};
     bool m_has_var{false};
 
     void skip_ws() { while (m_s[m_pos] == ' ' || m_s[m_pos] == '\t' || m_s[m_pos] == '\n') ++m_pos; }
 
-    int add(char op, int a, int b, bool is_bool, double num = 0, const double *var = nullptr)
+    int add(char op, Kind kind, bool np_value, int a = -1, int b = -1, int c = -1)
     {
-        nodes.push_back({op, num, var, a, b, is_bool});
+        Node nd;
+        nd.op = op;
+        nd.kind = kind;
+        nd.np_value = np_value;
+        nd.a = a;
+        nd.b = b;
+        nd.c = c;
+        nodes.push_back(nd);
         return (int)nodes.size() - 1;
     }
 
-    // a binary operator on operands both of type is_bool, giving a result of type res_bool
-    int binary(char op, int a, int b, bool operands_bool, bool res_bool)
+    bool exact(int i) const { return i < 0 || nodes[i].kind != INTEGER || nodes[i].bound < EXACT_INT; }
+
+    bool np_int(int i) const { return i >= 0 && nodes[i].kind == INTEGER && nodes[i].np_value; }
+
+    // An operation on numpy's integers (int64) takes and gives integers below 2^53 only
+    int check_ints(int i) const
     {
-        if (a < 0 || b < 0 || nodes[a].is_bool != operands_bool || nodes[b].is_bool != operands_bool)
+        const Node &nd = nodes[i];
+        if (!np_int(i) && !np_int(nd.a) && !np_int(nd.b))
+            return i;
+        return exact(i) && exact(nd.a) && exact(nd.b) ? i : -1;
+    }
+
+    // + - * / of numbers: integers from + - * of integers, as Python's and numpy's
+    int arith(char op, int a, int b)
+    {
+        if (a < 0 || b < 0 || nodes[a].kind == BOOLEAN || nodes[b].kind == BOOLEAN)
             return -1;
-        return add(op, a, b, res_bool);
+        const bool ints = op != '/' && nodes[a].kind == INTEGER && nodes[b].kind == INTEGER;
+        const double bound = !ints ? 0 : op == '*' ? nodes[a].bound * nodes[b].bound : nodes[a].bound + nodes[b].bound;
+        int res = add(op, ints ? INTEGER : NUMBER, nodes[a].np_value || nodes[b].np_value, a, b);
+        nodes[res].bound = bound;
+        return check_ints(res);
+    }
+
+    int compare(char op, int a, int b)
+    {
+        if (a < 0 || b < 0 || nodes[a].kind == BOOLEAN || nodes[b].kind == BOOLEAN)
+            return -1;
+        return check_ints(add(op, BOOLEAN, nodes[a].np_value || nodes[b].np_value, a, b));
+    }
+
+    int logical(char op, int a, int b)
+    {
+        if (a < 0 || b < 0 || nodes[a].kind != BOOLEAN || nodes[b].kind != BOOLEAN)
+            return -1;
+        return add(op, BOOLEAN, nodes[a].np_value || nodes[b].np_value, a, b);
     }
 
     template <typename F>
@@ -356,7 +423,7 @@ private:
         if (!op)
             return a;
         m_pos += op == '<' || op == '>' ? 1 : 2;
-        int res = binary(op, a, parse_or(var_values), false, true);
+        int res = compare(op, a, parse_or(var_values));
         skip_ws();
         // a chained comparison is not taken
         const char *d = m_s + m_pos;
@@ -371,7 +438,7 @@ private:
         int a = parse_and(var_values);
         for (skip_ws(); a >= 0 && m_s[m_pos] == '|'; skip_ws()) {
             ++m_pos;
-            a = binary('|', a, parse_and(var_values), true, true);
+            a = logical('|', a, parse_and(var_values));
         }
         return a;
     }
@@ -382,7 +449,7 @@ private:
         int a = parse_arith(var_values);
         for (skip_ws(); a >= 0 && m_s[m_pos] == '&'; skip_ws()) {
             ++m_pos;
-            a = binary('&', a, parse_arith(var_values), true, true);
+            a = logical('&', a, parse_arith(var_values));
         }
         return a;
     }
@@ -393,7 +460,7 @@ private:
         int a = parse_term(var_values);
         for (skip_ws(); a >= 0 && (m_s[m_pos] == '+' || m_s[m_pos] == '-'); skip_ws()) {
             char op = m_s[m_pos++];
-            a = binary(op, a, parse_term(var_values), false, false);
+            a = arith(op, a, parse_term(var_values));
         }
         return a;
     }
@@ -404,7 +471,7 @@ private:
         int a = parse_unary(var_values);
         for (skip_ws(); a >= 0 && (m_s[m_pos] == '*' || m_s[m_pos] == '/'); skip_ws()) {
             char op = m_s[m_pos++];
-            a = binary(op, a, parse_unary(var_values), false, false);
+            a = arith(op, a, parse_unary(var_values));
         }
         return a;
     }
@@ -416,7 +483,19 @@ private:
         if (m_s[m_pos] == '-' || m_s[m_pos] == '+') {
             char op = m_s[m_pos++] == '-' ? 'm' : 'p';
             int a = parse_unary(var_values);
-            return a < 0 || nodes[a].is_bool ? -1 : add(op, a, -1, false);
+            if (a < 0 || nodes[a].kind == BOOLEAN)
+                return -1;
+            int res = add(op, nodes[a].kind, nodes[a].np_value, a);
+            nodes[res].bound = nodes[a].bound;
+            return res;
+        }
+        if (m_s[m_pos] == '~') {
+            // numpy's logical not of booleans (~ of a Python bool is an integer)
+            ++m_pos;
+            int a = parse_unary(var_values);
+            if (a < 0 || nodes[a].kind != BOOLEAN || !nodes[a].np_value)
+                return -1;
+            return add('~', BOOLEAN, true, a);
         }
         return parse_primary(var_values);
     }
@@ -456,25 +535,155 @@ private:
                 return -1;
             double num = strtod(std::string(c, i).c_str(), nullptr);
             m_pos += i;
-            return add('n', -1, -1, false, num);
+            int res = add('n', is_float ? NUMBER : INTEGER, false);
+            nodes[res].num = num;
+            nodes[res].bound = std::fabs(num);
+            return res;
         }
         if (isalpha((unsigned char)*c) || *c == '_') {
             size_t i = 0;
             while (isalnum((unsigned char)c[i]) || c[i] == '_')
                 ++i;
-            const double *values = var_values(std::string(c, i));
+            const std::string name(c, i);
+            const double *values = var_values(name);
             m_pos += i;
             skip_ws();
-            // a function call or an attribute (np.log, ...) is not taken
+            if (!values && (name == "np" || name == "numpy") && m_s[m_pos] == '.')
+                return parse_numpy(var_values);
+            // another function call or attribute (np.log, ...) is not taken
             if (!values || m_s[m_pos] == '(' || m_s[m_pos] == '.' || m_s[m_pos] == '[')
                 return -1;
             m_has_var = true;
-            return add('v', -1, -1, false, 0, values);
+            int res = add('v', NUMBER, true);
+            nodes[res].var = values;
+            return res;
         }
         return -1;
     }
 
-    void eval_node(int i, unsigned n, double *out) const
+    // At a keyword argument: moves past its '=' and returns 0, 1 or 2 for nan, posinf or neginf
+    // (np.nan_to_num's), -2 for another name; -1 if not at a keyword argument
+    int keyword()
+    {
+        const char *c = m_s + m_pos;
+        if (!isalpha((unsigned char)*c) && *c != '_')
+            return -1;
+        size_t i = 0;
+        while (isalnum((unsigned char)c[i]) || c[i] == '_')
+            ++i;
+        size_t j = i;
+        while (c[j] == ' ' || c[j] == '\t' || c[j] == '\n')
+            ++j;
+        if (c[j] != '=' || c[j + 1] == '=')
+            return -1;
+        const std::string name(c, i);
+        m_pos += j + 1;
+        return name == "nan" ? 0 : name == "posinf" ? 1 : name == "neginf" ? 2 : -2;
+    }
+
+    // a number, signed or not (np.nan and np.inf included)
+    bool is_number(int i) const
+    {
+        const Node &nd = nodes[i];
+        return nd.op == 'n' || ((nd.op == 'm' || nd.op == 'p') && is_number(nd.a));
+    }
+
+    // np.nan, np.inf or a call of np.where, np.isnan, np.isinf, np.isfinite or np.nan_to_num,
+    // m_pos at the point after np or numpy
+    template <typename F>
+    int parse_numpy(F &var_values)
+    {
+        ++m_pos;
+        skip_ws();
+        const char *c = m_s + m_pos;
+        size_t i = 0;
+        while (isalnum((unsigned char)c[i]) || c[i] == '_')
+            ++i;
+        const std::string fn(c, i);
+        m_pos += i;
+        skip_ws();
+        if (m_s[m_pos] != '(') {
+            if ((fn != "nan" && fn != "inf") || m_s[m_pos] == '.' || m_s[m_pos] == '[')
+                return -1;
+            int res = add('n', NUMBER, false);
+            nodes[res].num = fn == "nan" ? std::numeric_limits<double>::quiet_NaN() : HUGE_VAL;
+            return res;
+        }
+        ++m_pos;
+
+        std::vector<int> args;
+        double fill[3] = {0, std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()};
+        bool keywords[3] = {false, false, false};
+        for (;;) {
+            skip_ws();
+            if (m_s[m_pos] == ')') {
+                ++m_pos;
+                break;
+            }
+            int kw = keyword();
+            if (kw == -2 || (kw >= 0 && (fn != "nan_to_num" || keywords[kw])))
+                return -1;
+            if (kw >= 0) {
+                int v = parse_cmp(var_values);
+                if (v < 0 || !is_number(v) || !exact(v))
+                    return -1;
+                eval_node(v, 1, &fill[kw]);
+                keywords[kw] = true;
+            } else {
+                int a = parse_cmp(var_values);
+                if (a < 0 || keywords[0] || keywords[1] || keywords[2])
+                    return -1;
+                args.push_back(a);
+            }
+            skip_ws();
+            if (m_s[m_pos] == ',')
+                ++m_pos;
+            else if (m_s[m_pos] != ')')
+                return -1;
+        }
+
+        if (fn == "where" && args.size() == 3) {
+            const int cond = args[0], x = args[1], y = args[2];
+            if (nodes[cond].kind != BOOLEAN || (nodes[x].kind == BOOLEAN) != (nodes[y].kind == BOOLEAN) ||
+                !exact(x) || !exact(y))
+                return -1;
+            const Kind kind = nodes[x].kind == nodes[y].kind ? nodes[x].kind : NUMBER;
+            int res = add('w', kind, true, cond, x, y);
+            nodes[res].bound = kind == INTEGER ? std::max(nodes[x].bound, nodes[y].bound) : 0;
+            return res;
+        }
+        if ((fn == "isnan" || fn == "isinf" || fn == "isfinite" || fn == "nan_to_num") && args.size() == 1) {
+            const int a = args[0];
+            if (nodes[a].kind == BOOLEAN || !exact(a))
+                return -1;
+            if (fn != "nan_to_num")
+                return add(fn == "isnan" ? 'i' : fn == "isinf" ? 'I' : 'f', BOOLEAN, true, a);
+            // numpy returns integers as they are
+            int res = add('z', nodes[a].kind, true, a);
+            nodes[res].bound = nodes[a].bound;
+            std::copy(fill, fill + 3, nodes[res].fill);
+            return res;
+        }
+        return -1;
+    }
+
+    // A comparison of out and r, into out: NaN where either is NaN, or false with truth (for an op
+    // false with NaN: all but !=)
+    template <typename Op>
+    static void compare_values(unsigned n, double *out, const double *r, bool truth, Op op)
+    {
+        if (truth) {
+            for (unsigned k = 0; k < n; ++k)
+                out[k] = op(out[k], r[k]);
+            return;
+        }
+        for (unsigned k = 0; k < n; ++k) {
+            const double v = op(out[k], r[k]);
+            out[k] = std::isnan(out[k]) || std::isnan(r[k]) ? NAN : v;
+        }
+    }
+
+    void eval_node(int i, unsigned n, double *out, bool truth = false) const
     {
         const Node &nd = nodes[i];
         if (nd.op == 'n') {
@@ -485,32 +694,74 @@ private:
             std::copy(nd.var, nd.var + n, out);
             return;
         }
-        eval_node(nd.a, n, out);
-        if (nd.op == 'm') {
+        // & and | of missing values given as false are true exactly where they are true: truth is
+        // handed to their operands, and to np.where's condition and values (not to ~'s operand)
+        eval_node(nd.a, n, out, nd.op == 'w' || (truth && (nd.op == '&' || nd.op == '|')));
+        switch (nd.op) {
+        case 'p':
+            return;
+        case 'm':
             for (unsigned k = 0; k < n; ++k)
                 out[k] = -out[k];
+            break;
+        case '~':
+            for (unsigned k = 0; k < n; ++k)
+                out[k] = std::isnan(out[k]) ? out[k] : out[k] == 0;
+            return;
+        case 'i':
+            for (unsigned k = 0; k < n; ++k)
+                out[k] = std::isnan(out[k]);
+            return;
+        case 'I':
+            for (unsigned k = 0; k < n; ++k)
+                out[k] = std::isinf(out[k]);
+            return;
+        case 'f':
+            for (unsigned k = 0; k < n; ++k)
+                out[k] = std::isfinite(out[k]);
+            return;
+        case 'z':
+            for (unsigned k = 0; k < n; ++k) {
+                const double v = out[k];
+                out[k] = std::isnan(v) ? nd.fill[0] : v == HUGE_VAL ? nd.fill[1] : v == -HUGE_VAL ? nd.fill[2] : v;
+            }
+            return;
+        case 'w': {
+            std::vector<double> x(n), y(n);
+            eval_node(nd.b, n, x.data(), truth);
+            eval_node(nd.c, n, y.data(), truth);
+            for (unsigned k = 0; k < n; ++k)
+                out[k] = out[k] == 1 ? x[k] : y[k];
             return;
         }
-        if (nd.op == 'p')
-            return;
-
-        std::vector<double> rhs(n);
-        eval_node(nd.b, n, rhs.data());
-        const double *r = rhs.data();
-        switch (nd.op) {
-        case '+': for (unsigned k = 0; k < n; ++k) out[k] = out[k] + r[k]; break;
-        case '-': for (unsigned k = 0; k < n; ++k) out[k] = out[k] - r[k]; break;
-        case '*': for (unsigned k = 0; k < n; ++k) out[k] = out[k] * r[k]; break;
-        case '/': for (unsigned k = 0; k < n; ++k) out[k] = out[k] / r[k]; break;
-        case '<': for (unsigned k = 0; k < n; ++k) out[k] = out[k] < r[k]; break;
-        case '>': for (unsigned k = 0; k < n; ++k) out[k] = out[k] > r[k]; break;
-        case 'l': for (unsigned k = 0; k < n; ++k) out[k] = out[k] <= r[k]; break;
-        case 'g': for (unsigned k = 0; k < n; ++k) out[k] = out[k] >= r[k]; break;
-        case '=': for (unsigned k = 0; k < n; ++k) out[k] = out[k] == r[k]; break;
-        case '!': for (unsigned k = 0; k < n; ++k) out[k] = out[k] != r[k]; break;
-        case '&': for (unsigned k = 0; k < n; ++k) out[k] = out[k] != 0 && r[k] != 0; break;
-        case '|': for (unsigned k = 0; k < n; ++k) out[k] = out[k] != 0 || r[k] != 0; break;
+        default: {
+            std::vector<double> rhs(n);
+            eval_node(nd.b, n, rhs.data(), truth && (nd.op == '&' || nd.op == '|'));
+            const double *r = rhs.data();
+            switch (nd.op) {
+            case '+': for (unsigned k = 0; k < n; ++k) out[k] = out[k] + r[k]; break;
+            case '-': for (unsigned k = 0; k < n; ++k) out[k] = out[k] - r[k]; break;
+            case '*': for (unsigned k = 0; k < n; ++k) out[k] = out[k] * r[k]; break;
+            case '/': for (unsigned k = 0; k < n; ++k) out[k] = out[k] / r[k]; break;
+            case '<': compare_values(n, out, r, truth, [](double a, double b) { return a < b; }); break;
+            case '>': compare_values(n, out, r, truth, [](double a, double b) { return a > b; }); break;
+            case 'l': compare_values(n, out, r, truth, [](double a, double b) { return a <= b; }); break;
+            case 'g': compare_values(n, out, r, truth, [](double a, double b) { return a >= b; }); break;
+            case '=': compare_values(n, out, r, truth, [](double a, double b) { return a == b; }); break;
+            case '!': compare_values(n, out, r, false, [](double a, double b) { return a != b; }); break;
+            // each side is 0, 1 or NaN
+            case '&': for (unsigned k = 0; k < n; ++k) out[k] = out[k] == 0 || r[k] == 0 ? 0 : out[k] * r[k]; break;
+            case '|':
+                for (unsigned k = 0; k < n; ++k)
+                    out[k] = out[k] == 1 || r[k] == 1 ? 1 : out[k] + r[k];
+                break;
+            }
         }
+        }
+        // an integer zero is +0 (Python's int and numpy's int64 have no -0)
+        if (nd.kind == INTEGER)
+            for (unsigned k = 0; k < n; ++k)
+                out[k] += 0.0;
     }
 };
 
@@ -615,6 +866,69 @@ int64_t PMTrackExprScanner::implicit_iterator(std::string &track_path)
     return 0;
 }
 
+// Every expression the scan evaluates in Python is compiled here, whichever function passed it:
+// expr_eval, the Python code of expression expr, is validated and compiled as the functions that
+// evaluate expressions in Python do it (pymisha._safe_eval._compile_scan_expression), with the
+// names the scan defines (its track and virtual track variables) and, unless
+// set_caller_names(false), the variables of the user's calling frame. An expression it refuses
+// raises the ValueError of the validation ("Unsafe expression '...': ..."), as gextract's does.
+// With CONFIG['validate_expressions'] False nothing is refused but a syntax error.
+void PMTrackExprScanner::compile_expr(const std::string &expr, const std::string &expr_eval, PMPY &code) const
+{
+    PMPY module(PyImport_ImportModule("pymisha._safe_eval"), true);
+    if (module) {
+        PMPY compile(PyObject_GetAttrString(module, "_compile_scan_expression"), true);
+        std::vector<std::string> names = m_expr_vars.var_names();
+        PMPY py_names(PyTuple_New((Py_ssize_t)names.size()), true);
+        bool ok = compile && py_names;
+        for (size_t i = 0; ok && i < names.size(); ++i) {
+            PyObject *name = PyUnicode_FromString(names[i].c_str());
+            if (name)
+                PyTuple_SET_ITEM((PyObject *)py_names, (Py_ssize_t)i, name);     // steals the reference
+            else
+                ok = false;
+        }
+        if (ok)
+            code.assign(PyObject_CallFunction(compile, "ssOiii", expr.c_str(), expr_eval.c_str(), (PyObject *)py_names,
+                                              (int)m_caller_names, (int)m_check_names, (int)(m_valtype == LOGICAL_T)),
+                        true);
+    }
+    if (code)
+        return;
+
+    PyObject *py_type, *py_value, *py_traceback;
+    PyErr_Fetch(&py_type, &py_value, &py_traceback);
+    if (!py_type)
+        TGLError("Failed to compile expression '%s'", expr.c_str());
+    if (PyErr_GivenExceptionMatches(py_type, PyExc_KeyboardInterrupt)) {
+        // Ctrl-C: left pending, as check_interrupt() leaves it
+        PyErr_Restore(py_type, py_value, py_traceback);
+        TGLError("Command interrupted!");
+    }
+    PyErr_NormalizeException(&py_type, &py_value, &py_traceback);
+    std::string msg;
+    if (py_value) {
+        PMPY str(PyObject_Str(py_value), true);
+        const char *s = str ? PyUnicode_AsUTF8(str) : NULL;
+        if (s)
+            msg = s;
+        else
+            PyErr_Clear();
+    }
+    if (PyErr_GivenExceptionMatches(py_type, PyExc_SyntaxError)) {
+        Py_XDECREF(py_type);
+        Py_XDECREF(py_value);
+        Py_XDECREF(py_traceback);
+        TGLError("Error while compiling expression '%s': %s", expr.c_str(), msg.c_str());
+    }
+    PyErr_Restore(py_type, py_value, py_traceback);
+    // the call raises this exception, not a pymisha.error of msg (which a forked kid reports)
+    PyMisha::keep_py_error();
+    if (msg.empty())
+        msg = "Unsafe expression '" + expr + "'";
+    TGLError("%s", msg.c_str());
+}
+
 void PMTrackExprScanner::check(const std::vector<std::string> &exprs, ValType valtype, PyObject *py_vtracks)
 {
     m_track_exprs = exprs;
@@ -645,30 +959,8 @@ void PMTrackExprScanner::check(const std::vector<std::string> &exprs, ValType va
         if ((var || vvar) && valtype == LOGICAL_T)
             TGLError("Expression \"%s\" does not produce a logical result", m_track_exprs[iexpr].c_str());
         if (!var && !vvar) {
-            // Need to compile: not a simple track name
-            m_py_compiled_exprs[iexpr].assign(
-                Py_CompileString(normalize_logical_precedence(exprs4compile[iexpr]).c_str(),
-                                 "<string>", Py_eval_input),
-                true);
-
-            if (!m_py_compiled_exprs[iexpr]) {
-                PyObject *py_type, *py_value, *py_traceback;
-                PyErr_Fetch(&py_type, &py_value, &py_traceback);
-                std::string err_msg = "Error while compiling expression '";
-                err_msg += m_track_exprs[iexpr];
-                err_msg += "'";
-                if (py_value) {
-                    PMPY str(PyObject_Str(py_value), true);
-                    if (str) {
-                        err_msg += ": ";
-                        err_msg += PyUnicode_AsUTF8(str);
-                    }
-                }
-                Py_XDECREF(py_type);
-                Py_XDECREF(py_value);
-                Py_XDECREF(py_traceback);
-                TGLError("%s", err_msg.c_str());
-            }
+            // Need to compile: not a simple track name.
+            compile_expr(m_track_exprs[iexpr], exprs4compile[iexpr], m_py_compiled_exprs[iexpr]);
         }
     }
 
@@ -701,6 +993,14 @@ void PMTrackExprScanner::define_py_vars(unsigned eval_buf_limit)
         if (np_module) {
             PyDict_SetItemString(m_py_ldict, "np", np_module);
             PyDict_SetItemString(m_py_ldict, "numpy", np_module);
+        }
+
+        // The functions a compiled expression calls for R's comparisons, logical operators and ^
+        PMPY logic(PyImport_ImportModule("pymisha._logic"), true);
+        PMPY helpers(logic ? PyObject_GetAttrString(logic, "HELPERS") : NULL, true);
+        if (!helpers || PyDict_Merge(m_py_ldict, helpers, 1)) {
+            PyErr_Clear();
+            TGLError("Failed to import pymisha._logic");
         }
     }
 
@@ -1112,17 +1412,17 @@ bool PMTrackExprScanner::eval_next()
 
         check_interrupt();
 
-        // Evaluate compiled expressions: in a kid in C++ (kid_can_scan())
+        // Evaluate compiled expressions: in a kid in C++ (kid_can_scan()), the filled slots only
         if (m_use_python && PyMisha::is_kid()) {
             for (size_t iexpr = 0; iexpr < m_track_exprs.size(); ++iexpr) {
                 if (!m_cpp_exprs[iexpr])
                     continue;
                 double *out = m_cpp_out[iexpr].data();
-                m_cpp_exprs[iexpr]->eval(m_eval_buf_limit, out);
+                m_cpp_exprs[iexpr]->eval(m_eval_buf_size, out, m_valtype == LOGICAL_T);
                 if (!m_cpp_out_bool[iexpr].empty()) {
                     bool *bout = (bool *)m_cpp_out_bool[iexpr].data();
-                    for (unsigned k = 0; k < m_eval_buf_limit; ++k)
-                        bout[k] = out[k] != 0;
+                    for (unsigned k = 0; k < m_eval_buf_size; ++k)
+                        bout[k] = out[k] == 1;     // not where missing
                     m_eval_bools[iexpr] = bout;
                 } else if (m_valtype == LOGICAL_T)
                     TGLError("Expression \"%s\" does not produce a logical result", m_track_exprs[iexpr].c_str());
@@ -1155,6 +1455,10 @@ bool PMTrackExprScanner::eval_next()
                                 err_msg += PyUnicode_AsUTF8(str);
                             }
                         }
+                        // a name the expression does not know may be a track another session or
+                        // process created after the names were listed
+                        if (py_type && PyErr_GivenExceptionMatches(py_type, PyExc_NameError))
+                            err_msg = with_unlisted_hint(err_msg, expr_identifiers(m_track_exprs[iexpr]));
                         Py_XDECREF(py_type);
                         Py_XDECREF(py_value);
                         Py_XDECREF(py_traceback);

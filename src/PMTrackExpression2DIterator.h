@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <string>
 #include <vector>
 #include "GInterval2D.h"
 #include "GenomeChromKey.h"
@@ -99,6 +100,13 @@ public:
     // 1-based index, into the scope the iterator was given, of the scope interval
     // that the current emission comes from (R: the scanner's last scope interval).
     virtual uint64_t original_interval_idx() const { return 0; }
+
+    // For an iterator over the objects of a track, value_track() (null for others): true if one
+    // object of the track covers the current emission, no other object meets it, and one leaf of
+    // the track's quad tree holds it. The statistics of the track over the emission are then
+    // those of the object, whose value is val.
+    virtual bool last_value(float &val) const { (void)val; return false; }
+    virtual const std::string *value_track() const { return nullptr; }
 
     // Tag method: always true for 2D iterators (mirrors 1D base's is_1d()).
     virtual bool is_2d() const { return true; }

@@ -141,7 +141,7 @@ PyObject *pm_track_convert_to_indexed(PyObject *self, PyObject *args)
 
         string track_name(track);
         if (!g_pmdb->track_exists(track_name)) {
-            verror("Track not found: %s", track);
+            verror("%s", with_unlisted_hint(std::string("Track not found: ") + track, {track_name}).c_str());
         }
 
         string track_dir = g_pmdb->track_path(track_name);

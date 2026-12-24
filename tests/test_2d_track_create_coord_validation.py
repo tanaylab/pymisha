@@ -241,3 +241,14 @@ class TestR2dImportStart2:
         with pytest.raises(ValueError, match=msg):
             pm.gtrack_2d_import_contacts(tname, "start2 >= end2", src)
         assert not pm.gtrack_exists(tname)
+
+    @pytest.mark.parametrize("side", ["chrom1", "chrom2"])
+    def test_gtrack_2d_create_refuses_an_unknown_chromosome(self, side):
+        # as R's gtrack.2d.create; the row was dropped and a track made of the others
+        tname = "test.t2dc_unknown_chrom"
+        iv = pd.DataFrame({"chrom1": ["chr1", "chr1"], "start1": [0, 100], "end1": [50, 200],
+                           "chrom2": ["chr2", "chr2"], "start2": [0, 100], "end2": [50, 200]})
+        iv.loc[1, side] = "chrNone"
+        with pytest.raises(ValueError, match='Chromosome "chrNone" does not exist'):
+            pm.gtrack_2d_create(tname, "", iv, [1.0, 2.0])
+        assert not pm.gtrack_exists(tname)

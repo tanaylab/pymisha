@@ -675,7 +675,7 @@ def test_cached_percentiles_and_2d_readers_follow_a_track_another_session_replac
     pm.gtrack_create_dense("dt", "", pm.gintervals(["chr1", "chr2"], 0, 10), [1, 2], 10, float("nan"))
     pm.gvtrack_create("gp", "dt", func="global.percentile")
     iv = pm.gintervals("chr2", 0, 10)
-    assert pm.gextract("gp", iv, iterator=10)["gp"].tolist() == [1.0]
+    assert pm.gextract("gp", iv, iterator=10)["gp"].item() > 0.99
 
     res = in_other_session(db, """
         pm.gtrack_rm("dt", force=True)
@@ -683,7 +683,7 @@ def test_cached_percentiles_and_2d_readers_follow_a_track_another_session_replac
     """)
     assert res.returncode == 0, res.stderr
     # chr2's 3 is now the lower of the two
-    assert pm.gextract("gp", iv, iterator=10)["gp"].tolist() == [0.5]
+    assert pm.gextract("gp", iv, iterator=10)["gp"].item() < 0.01
 
     from pymisha._quadtree import _get_indexed_reader
 
@@ -724,7 +724,7 @@ def test_forced_2d_reconversion_refuses_when_only_some_pairs_have_a_file(tmp_pat
     pm.gtrack_2d_create("partial", "", pm.gintervals_2d(["chr1", "chr2"], 0, 100, ["chr1", "chrX"], 0, 100), [1, 2])
     pm.gtrack_2d_convert_to_indexed("partial", remove_old=False, force=True)
     d = Path(pm.gtrack_path("partial"))
-    pair_files = sorted(set(os.listdir(d)) - {"track.dat", "track.idx", ".attributes"})
+    pair_files = sorted(set(os.listdir(d)) - {"track.dat", "track.idx", ".attributes", ".attributes.lock"})
     assert len(pair_files) == 2
     (d / pair_files[0]).unlink()
     dat_before = (d / "track.dat").read_bytes()

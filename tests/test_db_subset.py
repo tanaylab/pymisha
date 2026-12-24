@@ -43,6 +43,11 @@ def _snapshot(tracks, chroms):
     return out
 
 
+def _files(track_dir):
+    """The files of a track that a copy of it holds: all but the lock of its attributes."""
+    return sorted(set(os.listdir(track_dir)) - {".attributes.lock"})
+
+
 def _check(sub, before, tracks, chroms):
     pm.gdb_init(str(sub))
     assert list(pm.gintervals_all()["chrom"]) == chroms
@@ -69,8 +74,8 @@ def test_all_chromosomes_copies_the_files(db, tmp_path, capsys):
     for t in keep:   # no re-encoding
         rel = t.replace(".", "/") + ".track"
         src, dst = db / "tracks" / rel, tmp_path / "sub" / "tracks" / rel
-        assert sorted(os.listdir(src)) == sorted(os.listdir(dst))
-        for f in os.listdir(src):
+        assert _files(src) == sorted(os.listdir(dst))
+        for f in _files(src):
             if os.path.isfile(src / f):
                 assert (src / f).read_bytes() == (dst / f).read_bytes()
                 assert not os.path.samefile(src / f, dst / f)
@@ -125,7 +130,7 @@ def test_patterns_and_no_tracks(db, tmp_path):
 def test_link(db, tmp_path):
     sub = pm.gdb_subset(str(tmp_path / "sub"), tracks="dense", link=True, verbose=False)
     src = db / "tracks" / "dense.track"
-    for f in os.listdir(src):
+    for f in _files(src):
         if os.path.isfile(src / f):
             assert os.path.samefile(src / f, os.path.join(sub, "tracks", "dense.track", f))
 

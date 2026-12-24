@@ -327,5 +327,5 @@ def test_top_level_numbers_broadcast(expr, device):
 # --------------------------------------------------------------------------- iterator
 
 def test_infinite_iterator_raises_pymisha_error(device):
-    with pytest.raises(pm.error, match="iterator must be a finite number"):
+    with pytest.raises(pm.error, match="Bin size of a fixed bin iterator .inf. must be positive"):
         pm.gextract("dense_track", IV, iterator=np.inf, device=device, progress=False)

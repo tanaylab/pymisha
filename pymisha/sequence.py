@@ -13,6 +13,7 @@ import pandas as _pandas
 from ._shared import (
     CONFIG,
     _check_intervals_strand,
+    _check_memory,
     _check_spat_bounds,
     _checkroot,
     _coerce_pssm_matrix,
@@ -748,6 +749,9 @@ def _unify_overlaps(intervals: _pandas.DataFrame | str) -> _pandas.DataFrame | s
     return out
 
 
+_KMER_DIST_WINDOWS = 1 << 22    # the k-mers gseq_kmer_dist codes at a time
+
+
 def gseq_kmer_dist(
     intervals: _pandas.DataFrame | str, k: int = 6, mask: _pandas.DataFrame | None = None
 ) -> _pandas.DataFrame:
@@ -767,6 +771,8 @@ def gseq_kmer_dist(
         K-mer size (1-10).
     mask : DataFrame, optional
         Intervals to exclude: a k-mer with any base in one is not counted.
+        The mask names genome positions, on a strand -1 row too, where the
+        sequence is read reverse complemented.
 
     Returns
     -------
@@ -801,6 +807,12 @@ def gseq_kmer_dist(
     # a k-mer that crosses from one into the next is not counted, as before.
     intervals = _unify_overlaps(intervals)
 
+    # The sequences, and for one of them at a time a few arrays of its length (computed: 6 bytes a base,
+    # and 33 for the mask's positions)
+    if isinstance(intervals, _pandas.DataFrame) and len(intervals):
+        lens = intervals["end"].to_numpy() - intervals["start"].to_numpy()
+        _check_memory("gseq_kmer_dist", lens.sum() + (6 if mask is None else 39) * lens.max(), 1, "bytes", False)
+
     # Extract sequences for the intervals
     seqs = gseq_extract(intervals)
     _check_intervals_strand(mask)
@@ -826,13 +838,20 @@ def gseq_kmer_dist(
         }
         iv_chrom = _normalize_chroms(intervals["chrom"].tolist())
         iv_start = intervals["start"].to_numpy(dtype=_numpy.int64)
+        if "strand" in intervals.columns:
+            iv_strand = intervals["strand"].fillna(0).to_numpy(dtype=_numpy.int64)
+        else:
+            iv_strand = _numpy.zeros(len(intervals), dtype=_numpy.int64)
         for i, seq in enumerate(seqs):
             if iv_chrom[i] not in by_chrom:
                 continue
             ms, me = by_chrom[iv_chrom[i]]
             pos = iv_start[i] + _numpy.arange(len(seq), dtype=_numpy.int64)
             j = _numpy.searchsorted(ms, pos, side="right") - 1
-            masked_pos[i] = (j >= 0) & (pos < me[_numpy.maximum(j, 0)])
+            masked = (j >= 0) & (pos < me[_numpy.maximum(j, 0)])
+            # A minus-strand interval is read reverse complemented, so its first base is the
+            # interval's last genomic base: the mask follows the sequence.
+            masked_pos[i] = masked[::-1] if iv_strand[i] == -1 else masked
 
     num_kmers = 4**k
     counts = _numpy.zeros(num_kmers, dtype=_numpy.int64)
@@ -862,12 +881,11 @@ def gseq_kmer_dist(
         starts = _numpy.flatnonzero(transitions == 1)
         ends = _numpy.flatnonzero(transitions == -1)
 
-        for start, end in zip(starts, ends, strict=False):
-            segment = codes[start:end].astype(_numpy.int64, copy=False)
-            seg_len = int(segment.size)
-            n_windows = seg_len - k + 1
-            if n_windows <= 0:
-                continue
+        # the k-mers of a run, _KMER_DIST_WINDOWS at a time: each takes 20 bytes or so here
+        for start, n_windows in ((a + first, min(b - k + 1 - a - first, _KMER_DIST_WINDOWS))
+                                 for a, b in zip(starts.tolist(), ends.tolist(), strict=True)
+                                 for first in range(0, b - a - k + 1, _KMER_DIST_WINDOWS)):
+            segment = codes[start:start + n_windows + k - 1].astype(_numpy.int64, copy=False)
 
             # Rolling base-4 hash: use dot product with pre-computed powers.
             # For small k, this is faster than the multiply-accumulate loop.
@@ -2589,10 +2607,15 @@ def gseq_pwm_edits(
 
         With ``"below"`` and ``bidirect=True``, as in the
         ``pwm.edit_distance`` virtual track, both strand readings of a
-        window must end up below the threshold, so the strand needing more
-        edits decides ``n_edits`` (a strand that cannot be brought below
-        makes the window unreachable); the reported edits and ``strand``
-        are those of that strand's reading.
+        window must end up below the threshold, and one substitution changes
+        both, so the substitutions are searched for over the two readings at
+        once; a window that cannot be brought below on both is left out. The
+        row is reported as the forward reading of the window (``strand`` 1,
+        with ``window_seq``, ``score_before``, ``score_after`` and each
+        edit's ``gain`` that reading's), since the edits are genomic and
+        neither strand decides on its own. With ``max_indels > 0`` the
+        readings are aligned apart and the strand needing more edits decides,
+        as before.
 
     Returns
     -------

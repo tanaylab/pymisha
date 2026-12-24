@@ -96,7 +96,7 @@ def test_giterator_intervals_takes_the_callers_variables():
 
 def test_giterator_intervals_does_not_take_its_own_names():
     # R: object 'CHROM' not found; pymisha's helper had a local named chrom
-    with pytest.raises(ValueError, match="Unknown identifier 'chrom'"):
+    with pytest.raises(ValueError, match="Track chrom does not exist"):
         pm.giterator_intervals("dense_track * chrom", pm.gintervals("chr1", 0, 1000), iterator=100)
 
 
@@ -118,7 +118,7 @@ def test_giterator_intervals_checks_names_and_dimensions_for_every_iterator():
     # R: object 'nosuch' not found, whatever the iterator
     for itr, sc in ((100, iv), ((100000, 100000), S2), ("annotations", iv), ("sparse_track", iv),
                     ("rects_track", S2), (pm.gintervals("chr1", 0, 500), iv), (EMPTY, iv)):
-        with pytest.raises(ValueError, match="Unknown identifier 'nosuch'"):
+        with pytest.raises(ValueError, match="Track nosuch does not exist"):
             pm.giterator_intervals("nosuch", sc, iterator=itr)
     # R: a 2D track with a 1D iterator, a 1D track with a 2D one
     for itr in ("annotations", pm.gintervals("chr1", 0, 500), "dense_track"):
@@ -190,13 +190,13 @@ def test_empty_scope_errors_are_rs(path):
     e1 = EMPTY
     with _vtracks(("r5_vgp", "dense_track", "global.percentile"), ("r5_v2", "rects_track", "area")):
         for fn, f in _fns(path).items():
-            # (path b of the functions with no vars= adds a Python virtual track, whose source gives
-            # the iterator: a known difference from R)
+            # (path b of the functions with no vars= adds a virtual track of a Dense track, which needs
+            # an iterator next to a Sparse one)
             python_vtrack = path == "b" and fn in ("glookup", "gpartition", "gintervals_summary",
                                                    "gintervals_quantiles")
             # R: an empty result, the dimension of the tracks not checked against the scope's
             for e, s, it in (("dense_track", e1, None), ("dense_track", E2, None), ("dense_track", e1, 100),
-                             ("sparse_track", E2, None)):
+                             ("sparse_track", E2, 100 if python_vtrack else None)):
                 f(e, s, it)
             if path != "b":     # (path b adds a 1D virtual track)
                 for e, s, it in (("rects_track", e1, None), ("rects_track", E2, None),
@@ -208,16 +208,15 @@ def test_empty_scope_errors_are_rs(path):
             with pytest.raises(Exception, match="2D iterator is applied to a 1D track dense_track"):
                 f("dense_track", E2, (100, 100))
             # R: no iterator can be chosen
-            for e in ("rects_track + dense_track",) if python_vtrack else ("dense_track + sparse_track",
-                                                                           "rects_track + dense_track"):
+            for e in ("dense_track + sparse_track", "rects_track + dense_track"):
                 for s in (e1, E2):
                     with pytest.raises(Exception, match="Cannot implicitly determine iterator policy"):
                         f(e, s, None)
             # R: an unknown name
             for it in (None, 100):
-                with pytest.raises(ValueError, match="Unknown identifier 'r5_nosuchvar'"):
+                with pytest.raises(ValueError, match="Track r5_nosuchvar does not exist"):
                     f("dense_track * r5_nosuchvar", e1, it)
-            with pytest.raises(ValueError, match="Unknown identifier 'r5_nosuch'"):
+            with pytest.raises(ValueError, match="Track r5_nosuch does not exist"):
                 f("r5_nosuch", e1, 100)
 
 

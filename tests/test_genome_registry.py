@@ -238,3 +238,10 @@ def test_gdb_genome_info_unknown_raises():
 
     with pytest.raises(KeyError):
         pm.gdb_genome_info("not_a_real_genome_xyz")
+
+
+def test_env_registry_that_does_not_exist_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PYMISHA_GENOME_REGISTRY", str(tmp_path / "nosuch.yaml"))
+    monkeypatch.chdir(tmp_path)
+    with pytest.warns(RuntimeWarning, match=r"_REGISTRY names a file that does not exist, .*nosuch\.yaml"):
+        assert _resolve_genome("hg38")["source"]   # the bundled registry's

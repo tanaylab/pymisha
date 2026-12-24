@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 import pymisha as pm
-from pymisha import _pymisha, _shared
+from pymisha import _pymisha, _shared, summary
 
 # (RAM in bytes, detectCores(), calculate_optimal_gmax_data_size) from R misha 5.18.1, printed with
 # %.17g, with parallel::detectCores replaced to return the cores (None: NA)
@@ -73,7 +73,8 @@ def fresh_default():
 
 
 def test_the_default_is_set_at_import_from_this_host(fresh_default):
-    expected = _shared._optimal_max_data_size(_shared._system_memory(), _shared._detect_cores())
+    expected = _shared._default_max_data_size(_shared._system_memory(), _shared._detect_cores(),
+                                              _shared._memory_limit(), _shared._process_cpu_count())
     assert fresh_default == expected == _shared._LIMIT_DEFAULTS["max_data_size"]
 
 
@@ -94,10 +95,8 @@ def test_a_value_set_by_the_user_applies_to_python_and_cpp(monkeypatch):
     assert _shared._config_limit("max_data_size") == 399
     with pytest.raises(_pymisha.error, match=r"maximum allowed \(399 rows"):
         pm.gextract("dense_track", scope)
-    # the Python sampler of a virtual track's quantiles
-    pm.gvtrack_create("vt_max_data_size", "dense_track", func="avg")
-    try:
-        with pytest.warns(RuntimeWarning, match="approximate"):
-            pm.gquantiles("vt_max_data_size", 0.5, scope, iterator=50)
-    finally:
-        pm.gvtrack_rm("vt_max_data_size")
+    # the Python sampler, of an expression with a variable (a quantile among so many of the lowest or
+    # highest values is exact)
+    monkeypatch.setattr(summary, "_QUANTILE_EDGE_DATA_SIZE", 10)
+    with pytest.warns(RuntimeWarning, match="approximate"):
+        pm.gquantiles("dense_track * one", 0.5, scope, iterator=50, vars={"one": 1})

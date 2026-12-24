@@ -13,22 +13,21 @@
 #include <exception>
 #include <new>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "BigWigWriter.h"
+#include "CpuCount.h"
 #include "pymisha.h"
 
 using namespace std;
 
 namespace {
 
-// The threads that compress blocks: at most CONFIG['max_processes'] and 8
+// The threads that compress blocks: the CPUs this process may run on, at most
+// CONFIG['max_processes'] and 8
 unsigned num_threads(const PyMisha &pymisha)
 {
-	unsigned hw = std::thread::hardware_concurrency();
-
-	return (unsigned)min<int64_t>({ hw ? (int64_t)hw : 1, max<int64_t>(pymisha.max_processes(), 1), 8 });
+	return (unsigned)min<int64_t>({ process_cpu_count(), max<int64_t>(pymisha.max_processes(), 1), 8 });
 }
 
 void state_arg(PyObject *py_state, vector<char> &state)

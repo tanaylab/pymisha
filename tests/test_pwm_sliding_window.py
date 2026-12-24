@@ -267,7 +267,7 @@ class TestPwmSlidingWindowBidirectional:
 
         out = pm.gextract(
             ["count_bidi_s1_slide", "count_bidi_sneg1_slide"],
-            ivs, iterator=-1,
+            ivs, iterator=ivs,
         )
 
         np.testing.assert_allclose(
@@ -691,7 +691,7 @@ class TestPwmSlidingVsSpatialBaselineByMode:
 
         res = pm.gextract(
             ["pwm_plus_slide", "pwm_plus_spatial_ref"],
-            ivs, iterator=-1,
+            ivs, iterator=ivs,
         )
         np.testing.assert_allclose(
             res["pwm_plus_slide"].values,
@@ -718,7 +718,7 @@ class TestPwmSlidingVsSpatialBaselineByMode:
 
         res = pm.gextract(
             ["pwmmax_plus_slide", "pwmmax_plus_spatial_ref"],
-            ivs, iterator=-1,
+            ivs, iterator=ivs,
         )
         np.testing.assert_allclose(
             res["pwmmax_plus_slide"].values,
@@ -745,7 +745,7 @@ class TestPwmSlidingVsSpatialBaselineByMode:
 
         res = pm.gextract(
             ["pwmmax_minus_slide", "pwmmax_minus_spatial_ref"],
-            ivs, iterator=-1,
+            ivs, iterator=ivs,
         )
         np.testing.assert_allclose(
             res["pwmmax_minus_slide"].values,
@@ -772,7 +772,7 @@ class TestPwmSlidingVsSpatialBaselineByMode:
 
         res = pm.gextract(
             ["count_plus_slide", "count_plus_spatial_ref"],
-            ivs, iterator=-1,
+            ivs, iterator=ivs,
         )
         np.testing.assert_allclose(
             res["count_plus_slide"].values,
@@ -799,7 +799,7 @@ class TestPwmSlidingVsSpatialBaselineByMode:
 
         res = pm.gextract(
             ["count_minus_slide", "count_minus_spatial_ref"],
-            ivs, iterator=-1,
+            ivs, iterator=ivs,
         )
         np.testing.assert_allclose(
             res["count_minus_slide"].values,

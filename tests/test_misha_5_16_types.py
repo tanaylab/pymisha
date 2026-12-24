@@ -251,9 +251,14 @@ def test_max_data_size_inf_is_no_limit_below_1_counts_as_1_nan_or_negative_is_an
             pm.gextract("dense_track", SCOPE)
     for small in (0, 0.5):
         config["max_data_size"] = small
+        # 400 values: all among the 100,000 lowest and highest, which are kept beside the sample
+        config["max_data_size"] = None
+        exact = pm.gquantiles("dense_track", [0.1, 0.5], SCOPE)
+        config["max_data_size"] = small
+        pd.testing.assert_series_equal(pm.gquantiles("dense_track", [0.1, 0.5], SCOPE), exact)
         with pytest.warns(RuntimeWarning, match="approximate"):
             # a sampling buffer of one value, not a crash
-            assert len(pm.gquantiles("dense_track", [0.1, 0.5], SCOPE)) == 2
+            assert len(pm.gquantiles("dense_track", [0.1, 0.5], pm.gintervals_all(), iterator=1)) == 2
         with pytest.raises(_pymisha.error, match=r"maximum allowed \(1 rows"):
             pm.gextract("dense_track", SCOPE)
     for bad, msg in ((float("nan"), "must be a number, not NA"), (pd.NA, "must be a number, not NA"),
@@ -269,7 +274,7 @@ def test_max_data_size_inf_is_no_limit_below_1_counts_as_1_nan_or_negative_is_an
 
 def test_max_data_size_absent_is_the_default(config):
     config.pop("max_data_size")
-    default = _shared._optimal_max_data_size(_shared._system_memory(), _shared._detect_cores())
+    default = _shared._DEFAULT_MAX_DATA_SIZE
     assert _shared._config_limit("max_data_size") == int(default)
     assert len(pm.gextract("dense_track", SCOPE)) == 400
 
@@ -403,6 +408,47 @@ def test_multitasking_must_be_true_or_false(config):
         config["multitasking"] = bad
         with pytest.raises(ERRORS, match=r"CONFIG\['multitasking'\] must be True or False"):
             pm.gsummary("dense_track", SCOPE)
+
+
+@pytest.mark.parametrize("key", ["max_processes", "eval_buf_size"])
+def test_counts_must_be_numbers_of_at_least_one(config, key):
+    # a string left the default, and 0, None or a negative number counted as 1 or the default
+    for bad in ("8", None, True, float("nan"), float("inf"), 0, 0.5, -3, pd.NA, [4]):
+        config[key] = bad
+        with pytest.raises(ERRORS, match=rf"CONFIG\['{key}'\] must be"):
+            pm.gsummary("dense_track", SCOPE)
+        with pytest.raises(ValueError, match=rf"CONFIG\['{key}'\] must be"):
+            _shared._config_count(key)
+    for ok, want in ((3, 3), (3.9, 3), (np.int64(3), 3), (np.float32(3), 3)):
+        config[key] = ok
+        assert _shared._config_count(key) == want
+        assert pm.gsummary("dense_track", SCOPE)["Total intervals"] == 400
+    if key == "max_processes":
+        config[key] = "8"
+        with pytest.raises(ValueError, match="max_processes"):
+            pm.gmax_processes()
+    config.pop(key)
+    assert _shared._config_count(key) == {"max_processes": 1, "eval_buf_size": 1000}[key]
+
+
+def test_progress_must_name_a_bar(config):
+    # an unknown name showed no progress and no error
+    for bad in ("bar", "", 2, 1.0, ["rich"]):
+        config["progress"] = bad
+        with pytest.raises(ERRORS, match=r"CONFIG\['progress'\] must be"):
+            pm.gsummary("dense_track", SCOPE)
+        with pytest.raises(ERRORS, match=r"CONFIG\['progress'\] must be"):
+            pm.gextract("dense_track", SCOPE)
+    for ok in (False, None, 0, np.False_, "text", "rich", "tqdm", lambda done, total, pct: None):
+        config["progress"] = ok
+        assert len(pm.gextract("dense_track", SCOPE)) == 400
+
+
+def test_multicontig_2d_mode_is_checked_below_the_threshold(config):
+    config["multicontig_2d_mode"] = "cis"
+    for call in (pm.gintervals_2d_all, lambda: pm.gsummary("rects_track")):
+        with pytest.raises(ValueError, match=r"CONFIG\['multicontig_2d_mode'\] must be"):
+            call()
 
 
 def test_out_of_range_integer_config_leaves_no_python_error(config):
