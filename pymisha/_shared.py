@@ -22,7 +22,7 @@ import subprocess as _subprocess
 import sys as _sys
 import threading as _threading
 import warnings as _warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -410,6 +410,38 @@ def _one_random_stream() -> Any:
 # wait starts, does not end the wait: a Ctrl-C would otherwise stop the call only when the next
 # worker ends.
 _FORKED_WAIT = 0.2
+
+
+def _each_finished(futures: Iterable[Any]) -> Iterator[Any]:
+    """The futures of a thread or process pool as they finish (concurrent.futures.as_completed,
+    in a wait that ends every _FORKED_WAIT seconds)."""
+    import queue
+
+    finished: queue.SimpleQueue[Any] = queue.SimpleQueue()
+    left = 0
+    for future in futures:
+        future.add_done_callback(finished.put)
+        left += 1
+    while left:
+        with _contextlib.suppress(queue.Empty):
+            future = finished.get(timeout=_FORKED_WAIT)
+            left -= 1
+            yield future
+
+
+def _map_threads(fn: Callable[[Any], Any], items: Iterable[Any], threads: int) -> list[Any]:
+    """fn(item) for each of *items*, in order, on *threads* threads. After an error or Ctrl-C the
+    items not started yet are left out, and the call waits for those that run."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(max(1, threads))
+    try:
+        futures = [pool.submit(fn, item) for item in items]
+        for future in _each_finished(futures):
+            future.result()
+        return [future.result() for future in futures]
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 @contextmanager
@@ -2208,10 +2240,18 @@ def _memory_rows(rows, record_bytes, share=1.0):
     return max(1, min(rows, int(budget * share // record_bytes))) if budget else rows
 
 
+def _is_interrupt(exc: BaseException) -> bool:
+    """Is *exc* a Ctrl-C? A call to C++ that one stops raises pymisha.error ("Command interrupted!"),
+    not KeyboardInterrupt; a loop that goes on after the failure of one item must stop for both."""
+    return isinstance(exc, KeyboardInterrupt) or (isinstance(exc, _pymisha.error)
+                                                  and "Command interrupted" in str(exc))
+
+
 def _release_freed_memory():
-    """Under a memory limit of the job, between the steps of a call: gives back to the system the freed
-    memory that the C library's heap and pyarrow keep. pymisha counts it as held by the session, and
-    the next step would have less for its records."""
+    """Gives back to the system the freed memory that the C library's heap and pyarrow keep. pymisha
+    counts it as held by the session, so a call that fits could be refused; the C++ layer calls this
+    before it reads what the session holds, and the steps of a call that works in steps call it
+    between them. Does nothing without a memory limit of the job."""
     if not _memory_limit():
         return
     import ctypes

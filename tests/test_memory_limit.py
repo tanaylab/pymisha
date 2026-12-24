@@ -140,6 +140,7 @@ def test_a_result_over_half_the_limit_is_an_error(two_processes, monkeypatch):
     pdt.assert_frame_equal(pm.gextract(**call), whole)
 
 
+@pytest.mark.slow     # 12 minutes on the coverage build: 3,000,000 kmer fractions
 def test_gquantiles_over_half_the_limit_samples(two_processes, monkeypatch, tmp_path):
     """The processes' values and their copy in the shared memory fit in half the limit: values that
     do not are sampled, which a warning says, and not an error"""

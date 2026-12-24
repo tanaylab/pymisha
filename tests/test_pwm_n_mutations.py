@@ -480,9 +480,11 @@ class TestNMutationsSemantics:
         assert "nmut_screen" in extracted.columns
 
     def test_returns_zero_when_threshold_trivially_met(self):
+        # a threshold every window reaches with a prior; with prior=0 one that lacks the A or the C
+        # scores -Inf and does not reach it
         pm.gvtrack_create("nmut_easy", None, "pwm.n_mutations",
                           pssm=_create_test_pssm(), score_thresh=-20.0,
-                          bidirect=False, extend=True, prior=0)
+                          bidirect=False, extend=True, prior=0.01)
         r = pm.gextract("nmut_easy", intervals=pm.gintervals("1", 200, 210), iterator=1)
         assert len(r) > 0
         vals = r["nmut_easy"].dropna()

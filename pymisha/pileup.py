@@ -142,7 +142,7 @@ def gpileup(
     _check_memory("gpileup", cells * (1 if reduce == "sum" else len(center)) * len(groups), 16, "cells", False)
     if workers > 1 and len(canonical) > 1:
         import multiprocessing
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ProcessPoolExecutor, wait
 
         from . import _shared
 
@@ -150,16 +150,27 @@ def gpileup(
         shape = (cells, len(groups)) if pooled else (len(center), cells, len(groups))
         output = np.zeros(shape, dtype=np.float64)
         indices = [np.flatnonzero(codes == i) for i in range(len(canonical))]
-        with ProcessPoolExecutor(max_workers=min(int(workers), len(indices)),
-                                 mp_context=multiprocessing.get_context("spawn"),
-                                 initializer=_init_worker, initargs=(_shared._GROOT, _shared._UROOT)) as pool:
-            jobs = ((groups, name, center[idx], binsize, radius, upper, pooled)
-                    for name, idx in zip(canonical, indices, strict=True))
-            for idx, values in zip(indices, pool.map(_chromosome, jobs), strict=True):
+        pool = ProcessPoolExecutor(max_workers=min(int(workers), len(indices)),
+                                   mp_context=multiprocessing.get_context("spawn"),
+                                   initializer=_init_worker, initargs=(_shared._GROOT, _shared._UROOT))
+        try:
+            with _shared._sigint_deferred():    # the processes start here
+                futures = [pool.submit(_chromosome, (groups, name, center[idx], binsize, radius, upper, pooled))
+                           for name, idx in zip(canonical, indices, strict=True)]
+            for idx in indices:     # in genome order: the sums are the same at every call
+                future = futures.pop(0)
+                while not wait([future], _shared._FORKED_WAIT).done:
+                    pass
                 if pooled:
-                    output += values
+                    output += future.result()
                 else:
-                    output[idx] = values
+                    output[idx] = future.result()
+        except BaseException:       # an error or Ctrl-C: the chromosomes being read are not waited for
+            for proc in list((pool._processes or {}).values()):
+                proc.terminate()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
         return output
     result: np.ndarray = _pymisha.pm_pileup(groups, ids, center, binsize, radius, upper, reduce == "sum")
     return result

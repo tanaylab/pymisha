@@ -1044,6 +1044,10 @@ def _compute_value_df_vtrack(
     if func == "nearest":
         last = _numpy.r_[first[1:], len(oi)] - 1
         need = _numpy.isnan(vals[first])
+        if need.any():  # no value in the parts, or both Inf and -Inf
+            size = _pymisha.pm_vtrack_compute(dict(payload, func="size"),
+                                              _df2pymisha(seg_df[["chrom", "start", "end"]]), CONFIG)
+            need &= ~(_numpy.asarray(size, dtype=float)[first] > 0)
         if need.any():
             assert src_df is not None  # only neighbor.count goes on without a source
             masks = _mask_by_chrom(filter_df)
@@ -3632,6 +3636,11 @@ def gvtrack_filter(vtrack_name: str, mask: pd.DataFrame | str | list[Any] | None
     without any, for a sparse, array or value-based source, the value whose
     unmasked part is nearest (never one inside the mask; the left one at the
     same distance). ``'weighted.sum'`` counts the unmasked bp of each value.
+
+    Of a source that is a DataFrame, infinity and minus infinity are values
+    (a track reads an infinite value as NaN): they count in ``'size'`` and
+    ``'exists'``, they are the ``'min'`` and ``'max'`` of values that are all
+    infinite, and sums over both are NaN, as they are in Python.
 
     A filter on a virtual track of a 2D track is not supported: the call that
     evaluates the virtual track raises ``ValueError``, as R misha does.
