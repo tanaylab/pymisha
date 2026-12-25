@@ -414,3 +414,26 @@ def test_dataset_reads_the_other_genome_in_a_fork_pool(other):
     serial = [_batch_digest(t) for t in tasks]
     with multiprocessing.get_context("fork").Pool(2, initializer=ml._worker_init) as pool:
         assert pool.map(_batch_digest, tasks, chunksize=1) == serial
+
+
+def test_a_corrected_index_is_read_again(tmp_path):
+    fa = write_fasta(tmp_path / "g.fa", [("chr1", "ACGT" * 25)], width=100)
+    pm.gdb_create(str(tmp_path / "db"), fa)
+    prev = pm._shared._GROOT
+    other = write_fasta(tmp_path / "other.fa", [("chr1", "GGCC" * 25)], width=100)
+    good = (tmp_path / "other.fa.fai").read_text()
+    link = tmp_path / "link.fa"
+    link.symlink_to(other)
+    try:
+        pm.gdb_init(str(tmp_path / "db"))
+        iv = pm.gintervals("chr1", 0, 100)
+        for path in (other, str(link)):
+            with open(f"{other}.fai", "w") as f:
+                f.write(good.replace("\t100\t", "\t90\t", 1))
+            with pytest.raises(ValueError, match="90 bp"):
+                pm.gseq_onehot(iv, seq=path)
+            with open(f"{other}.fai", "w") as f:
+                f.write(good)
+            assert pm.gseq_onehot(iv, seq=path).sum(axis=(0, 2)).tolist() == [0, 50, 50, 0]
+    finally:
+        pm.gdb_init(prev)

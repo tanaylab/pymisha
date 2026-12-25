@@ -18,6 +18,7 @@
 #include "pmutils.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -30,6 +31,80 @@
 // Defined in PMStubs.cpp
 extern void convert_py_intervals(PyObject *py_intervals,
                                  std::vector<GInterval> &intervals);
+
+// The code of a base (A, C, G, T in either case: 0 to 3), -1 for any other byte, as
+// StratifiedMarkovModel::encode_base
+static const struct BaseCode {
+    int8_t code[256];
+    BaseCode() {
+        memset(code, -1, sizeof(code));
+        code['A'] = code['a'] = 0;
+        code['C'] = code['c'] = 1;
+        code['G'] = code['g'] = 2;
+        code['T'] = code['t'] = 3;
+    }
+} s_base_code;
+
+// The draws of pm::pm_rnd_func() (drand48), computed here: the state of drand48 is taken at the
+// first draw and put back at the end, so that the next draw of drand48 continues the stream.
+// drand48 is X = (0x5DEECE66D * X + 0xB) mod 2^48, returned as X / 2^48 (POSIX).
+class Drand48 {
+public:
+    Drand48() = default;
+
+    ~Drand48() {
+        if (m_loaded) {
+            unsigned short state[3] = {(unsigned short)m_x, (unsigned short)(m_x >> 16), (unsigned short)(m_x >> 32)};
+            seed48(state);
+        }
+    }
+
+    double next() {
+        if (!m_loaded)
+            load();
+        m_x = (m_x * 0x5DEECE66DULL + 0xBULL) & 0xFFFFFFFFFFFFULL;
+        return (double)m_x * (1. / 281474976710656.);
+    }
+
+private:
+    uint64_t m_x{0};
+    bool     m_loaded{false};
+
+    void load() {
+        if (!pm::g_rng_loaded)
+            pm::rng_load();
+        // seed48 returns the state it replaces
+        unsigned short zero[3] = {0, 0, 0};
+        const unsigned short *state = seed48(zero);
+        m_x = (uint64_t)state[2] << 32 | (uint64_t)state[1] << 16 | (uint64_t)state[0];
+        m_loaded = true;
+    }
+
+    Drand48(const Drand48 &) = delete;
+    Drand48 &operator=(const Drand48 &) = delete;
+};
+
+// The CDF of a context as the floats that a draw, rounded to float, is compared with. One draw in 2^25
+// rounds to 1, which no entry is above, and gave T even if its probability is 0. The entry of the last
+// base with a probability above 0 is put above every draw, so that such a draw gives this base, as in
+// R misha; no other draw changes. A step within the rounding error of a sum of probabilities is none.
+static void cdf_floats(const double *cdf, float *out)
+{
+    for (int b = 0; b < NUM_BASES; ++b)
+        out[b] = static_cast<float>(cdf[b]);
+    int last = NUM_BASES - 1;
+    while (last > 0 && cdf[last] - cdf[last - 1] <= 4 * std::numeric_limits<double>::epsilon())
+        --last;
+    out[last] = 2.f;
+}
+
+// Appends a sequence to a list as a str, one character per byte (Latin-1), as gseq_extract
+static void collect_seq(PyObject *list, const std::vector<char> &seq)
+{
+    PMPY py_str(PyUnicode_DecodeLatin1(seq.data(), seq.size(), NULL), true);
+    if (!py_str || PyList_Append(list, py_str) < 0)
+        verror("Failed to create sequence string");
+}
 
 // ============================================================================
 // FASTA helper + .fai support
@@ -71,25 +146,36 @@ static void write_fasta_record(std::ofstream &ofs,
     }
 }
 
-// Flush a collected vector of FaiEntry to <fasta_path>.fai (samtools format).
-// On failure to open the file, sets a Python RuntimeError and returns; the
-// caller should check PyErr_Occurred().
-static void flush_fai(const std::string &fasta_path,
-                      const std::vector<FaiEntry> &entries) {
-    std::string fai_path = fasta_path + ".fai";
-    FILE *ffai = std::fopen(fai_path.c_str(), "w");
-    if (!ffai) {
-        PyErr_Format(PyExc_RuntimeError,
-                     "Failed to open .fai file for writing: %s",
-                     fai_path.c_str());
-        return;
-    }
+// Raises the error of a failed write of path; err is its errno, 0 if unknown
+static void write_failed(const char *path, int err)
+{
+    verror("Failed to write %s: %s", path, err ? strerror(err) : "an earlier write failed");
+}
+
+// Closes the FASTA output, whose last buffer is written only now
+static void close_fasta(std::ofstream &ofs, const char *path)
+{
+    errno = 0;
+    ofs.close();
+    if (!ofs)
+        write_failed(path, errno);
+}
+
+// Write a collected vector of FaiEntry to fai_path (samtools format).
+static void write_fai(const char *fai_path, const std::vector<FaiEntry> &entries) {
+    FILE *ffai = std::fopen(fai_path, "w");
+    if (!ffai)
+        verror("Failed to open .fai file for writing: %s", fai_path);
     for (const auto &e : entries) {
         std::fprintf(ffai, "%s\t%lld\t%lld\t%d\t%d\n",
                      e.name.c_str(), e.length, e.offset,
                      e.linebases, e.linewidth);
     }
-    std::fclose(ffai);
+    int err = std::ferror(ffai) ? errno : 0;
+    if (std::fclose(ffai) && !err)
+        err = errno;
+    if (err)
+        write_failed(fai_path, err);
 }
 
 // ============================================================================
@@ -103,6 +189,8 @@ static void flush_fai(const std::string &fasta_path,
  *   intervals      - DataFrame (internal list format) of genomic intervals
  *   bin_indices    - numpy int32 array, flat bin index per iterator position
  *   iter_starts    - numpy int64 array, start position of each iterator interval
+ *   iter_ends      - numpy int64 array, end position of each iterator interval; a base
+ *                    between two iterator intervals is in no bin
  *   iter_chroms    - numpy int32 array, chromid of each iterator interval
  *   breaks         - Python list of float, bin boundaries (num_bins+1 elements)
  *   bin_map        - numpy int32 array or None, bin mapping for merging sparse bins
@@ -123,21 +211,21 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
         PyObject *py_intervals = NULL;
         PyObject *py_bin_indices = NULL;
         PyObject *py_iter_starts = NULL;
+        PyObject *py_iter_ends = NULL;
         PyObject *py_iter_chroms = NULL;
         PyObject *py_breaks = NULL;
         PyObject *py_bin_map = NULL;
         PyObject *py_mask = NULL;
         double pseudocount = 1.0;
         int k = 5;
-        long long iter_size_arg = 0;
         const char *prior_mode_arg = "uniform";
         PyObject *py_prior_matrix = NULL;
 
-        if (!PyArg_ParseTuple(args, "OOOOOOOdiLsO",
+        if (!PyArg_ParseTuple(args, "OOOOOOOOdisO",
                               &py_intervals, &py_bin_indices,
-                              &py_iter_starts, &py_iter_chroms,
+                              &py_iter_starts, &py_iter_ends, &py_iter_chroms,
                               &py_breaks, &py_bin_map, &py_mask,
-                              &pseudocount, &k, &iter_size_arg,
+                              &pseudocount, &k,
                               &prior_mode_arg, &py_prior_matrix)) {
             verror("Invalid arguments to pm_gsynth_train");
         }
@@ -148,15 +236,6 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
             verror("Markov order k must be in [1, %d], got %d",
                    StratifiedMarkovModel::MAX_K, k);
         }
-
-        // Validate iterator: callers must pass the iterator value used during
-        // bin extraction. Inferring it from iter_starts diffs silently breaks
-        // when intervals are not aligned to the iterator bin boundary (the
-        // first diff equals the partial first bin width, not the iterator).
-        if (iter_size_arg <= 0) {
-            verror("iterator must be a positive integer, got %lld", iter_size_arg);
-        }
-        int64_t iter_size = (int64_t)iter_size_arg;
 
         int num_kmers = 1 << (2 * k);  // 4^k
 
@@ -198,6 +277,15 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
         }
         int64_t *iter_starts = (int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)arr_starts);
 
+        // --- Parse iter_ends ---
+        PMPY arr_ends(PyArray_FROM_OTF(py_iter_ends, NPY_INT64,
+                                        NPY_ARRAY_IN_ARRAY), true);
+        if (!arr_ends) {
+            PyErr_Clear();
+            verror("iter_ends must be convertible to int64 array");
+        }
+        int64_t *iter_ends = (int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)arr_ends);
+
         // --- Parse iter_chroms ---
         PMPY arr_chroms(PyArray_FROM_OTF(py_iter_chroms, NPY_INT32,
                                           NPY_ARRAY_IN_ARRAY), true);
@@ -206,6 +294,11 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
             verror("iter_chroms must be convertible to int32 array");
         }
         int32_t *iter_chroms = (int32_t *)PyArray_DATA((PyArrayObject *)(PyObject *)arr_chroms);
+        if (PyArray_SIZE((PyArrayObject *)(PyObject *)arr_starts) != num_iter_positions ||
+            PyArray_SIZE((PyArrayObject *)(PyObject *)arr_ends) != num_iter_positions ||
+            PyArray_SIZE((PyArrayObject *)(PyObject *)arr_chroms) != num_iter_positions) {
+            verror("iterator starts, ends and chromosomes must match the bin indices in length");
+        }
 
         // --- Parse bin_map (optional) ---
         std::vector<int> bin_map_vec;
@@ -251,12 +344,13 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
         GenomeSeqFetch seqfetch;
         seqfetch.set_seqdir(g_pmdb->groot() + "/seq");
 
-        // --- Build per-chromosome bin lookup ---
-        std::vector<std::vector<std::pair<int64_t, int>>> chrom_bins(num_chroms);
+        // --- Per-chromosome bin lookup: (start, end, bin index) of the iterator intervals ---
+        std::vector<std::vector<std::tuple<int64_t, int64_t, int>>> chrom_bins(num_chroms);
         for (int i = 0; i < num_iter_positions; ++i) {
             int chromid = iter_chroms[i];
             if (chromid >= 0 && chromid < num_chroms) {
-                chrom_bins[chromid].push_back({iter_starts[i], bin_indices[i]});
+                chrom_bins[chromid].push_back(
+                    std::make_tuple(iter_starts[i], iter_ends[i], (int)bin_indices[i]));
             }
         }
         for (int c = 0; c < num_chroms; ++c) {
@@ -310,67 +404,66 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
 
                 size_t bin_cursor = 0;
                 while (bin_cursor + 1 < bins.size() &&
-                       interval_start >= bins[bin_cursor + 1].first) {
+                       interval_start >= std::get<0>(bins[bin_cursor + 1])) {
                     ++bin_cursor;
                 }
 
-                // Process each position in the interval
-                for (int64_t pos = interval_start; pos + k < interval_end; ++pos) {
-                    int64_t rel = pos - interval_start;
+                // Process each position in the interval: the (k+1)-mer that starts there and its
+                // reverse complement, as codes kept up base by base
+                const int64_t len = std::min<int64_t>(interval_end - interval_start, (int64_t)seq_buf.size());
+                const bool has_mask = !mask_ivs.empty();
+                const uint32_t kmer_mask = (uint32_t)((1u << (2 * window_size)) - 1);
+                const int rc_shift = 2 * k;
+                uint32_t kmer = 0, rc_kmer = 0;
+                int run = 0;    // the A, C, G or T in a row up to this base, window_size at most
+                for (int64_t i = 0; i < len; ++i) {
+                    const int base = s_base_code.code[(unsigned char)seq_buf[i]];
+                    if (base < 0) {
+                        run = 0;
+                    } else {
+                        kmer = ((kmer << 2) | (uint32_t)base) & kmer_mask;
+                        rc_kmer = (rc_kmer >> 2) | ((uint32_t)(3 - base) << rc_shift);
+                        if (run < window_size)
+                            ++run;
+                    }
+                    if (i < k)
+                        continue;
+                    const int64_t pos = interval_start + i - k;
 
                     // Skip (k+1)-mers that overlap the mask, as gseq_kmer_dist does. When pos
                     // itself is not masked, the cursor is at the first mask interval that
                     // starts after it, and no later one starts earlier.
-                    if (is_position_masked(pos, mask_ivs, mask_cursor) ||
-                        (mask_cursor < mask_ivs.size() && mask_ivs[mask_cursor].start < pos + window_size)) {
+                    if (has_mask && (is_position_masked(pos, mask_ivs, mask_cursor) ||
+                        (mask_cursor < mask_ivs.size() && mask_ivs[mask_cursor].start < pos + window_size))) {
                         total_masked++;
                         continue;
                     }
 
-                    // Check for N in the (k+1)-mer window
-                    bool has_n = false;
-                    for (int w = 0; w < window_size; ++w) {
-                        char c = seq_buf[rel + w];
-                        if (c != 'A' && c != 'C' && c != 'G' && c != 'T' &&
-                            c != 'a' && c != 'c' && c != 'g' && c != 't') {
-                            has_n = true;
-                            break;
-                        }
-                    }
-                    if (has_n) {
+                    // An N in the (k+1)-mer window
+                    if (run < window_size) {
                         total_n++;
                         continue;
                     }
 
                     // Determine bin for this position
                     while (bin_cursor + 1 < bins.size() &&
-                           pos >= bins[bin_cursor + 1].first) {
+                           pos >= std::get<0>(bins[bin_cursor + 1])) {
                         ++bin_cursor;
                     }
 
                     int bin_idx = -1;
                     if (!bins.empty() &&
-                        pos >= bins[bin_cursor].first &&
-                        pos - bins[bin_cursor].first < iter_size) {  // no overflow when iter_size is INT64_MAX
-                        bin_idx = bins[bin_cursor].second;
+                        pos >= std::get<0>(bins[bin_cursor]) &&
+                        pos < std::get<1>(bins[bin_cursor])) {
+                        bin_idx = std::get<2>(bins[bin_cursor]);
                     }
 
                     if (bin_idx < 0 || bin_idx >= num_bins) continue;
 
-                    // Encode forward k-mer context and next base
-                    int context_idx = StratifiedMarkovModel::encode_kmer(&seq_buf[rel], k);
-                    int next_base = StratifiedMarkovModel::encode_base(seq_buf[rel + k]);
-
-                    if (context_idx < 0 || next_base < 0) continue;
-
-                    // Count forward strand
-                    model.increment_count(bin_idx, context_idx, next_base);
-
-                    // Count reverse complement
-                    int rc_context, rc_next;
-                    StratifiedMarkovModel::revcomp_kmer(context_idx, next_base, k,
-                                                        rc_context, rc_next);
-                    model.increment_count(bin_idx, rc_context, rc_next);
+                    // Count the forward strand and the reverse complement: the context is the
+                    // first k bases of the (k+1)-mer, the next base its last
+                    model.increment_both_strands(bin_idx, (int)(kmer >> 2), (int)(kmer & 3),
+                                                 (int)(rc_kmer >> 2), (int)(rc_kmer & 3));
                 }
             }
 
@@ -541,6 +634,7 @@ PyObject *pm_gsynth_train(PyObject *self, PyObject *args)
  *   intervals      - DataFrame, intervals to synthesize
  *   mask_copy      - DataFrame or None, intervals where original seq is copied
  *   output_path    - str, output file path (ignored if format="vector")
+ *   fai_path       - str, path of the .fai index of a FASTA output (ignored otherwise)
  *   output_format  - int: 0=seq, 1=fasta, 2=vector
  *   n_samples      - int, number of samples per interval
  *   seed           - int or None, random seed
@@ -566,6 +660,7 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
         PyObject *py_intervals = NULL;
         PyObject *py_mask_copy = NULL;
         const char *output_path = "";
+        const char *fai_path = "";
         int output_format = 2;
         int n_samples = 1;
         PyObject *py_seed = NULL;
@@ -573,11 +668,11 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
         int preserve_n_arg = 1;
         PyObject *py_fallback_cdf = NULL;
 
-        if (!PyArg_ParseTuple(args, "OOOOOOOOsiiOipO",
+        if (!PyArg_ParseTuple(args, "OOOOOOOOssiiOipO",
                               &py_cdf_list, &py_breaks,
                               &py_bin_indices, &py_iter_starts, &py_iter_ends, &py_iter_ivids,
                               &py_intervals, &py_mask_copy,
-                              &output_path, &output_format, &n_samples,
+                              &output_path, &fai_path, &output_format, &n_samples,
                               &py_seed, &k, &preserve_n_arg, &py_fallback_cdf)) {
             verror("Invalid arguments to pm_gsynth_sample");
         }
@@ -599,13 +694,13 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
                 verror("fallback_cdf must be a numeric vector of length %d", NUM_BASES);
             }
             const double *fb = (const double *)PyArray_DATA((PyArrayObject *)(PyObject *)arr_fb);
-            for (int b = 0; b < NUM_BASES; ++b)
-                fallback_cdf[b] = static_cast<float>(fb[b]);
+            cdf_floats(fb, fallback_cdf);
         }
+        Drand48 rng;
         auto draw_fallback_base = [&]() -> int {
             if (!has_fallback)
-                return static_cast<int>(pm::pm_rnd_func() * NUM_BASES);
-            float r = static_cast<float>(pm::pm_rnd_func());
+                return static_cast<int>(rng.next() * NUM_BASES);
+            float r = static_cast<float>(rng.next());
             for (int b = 0; b < NUM_BASES - 1; ++b) {
                 if (r < fallback_cdf[b])
                     return b;
@@ -618,10 +713,11 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
         // Set random seed if provided
         if (py_seed && py_seed != Py_None) {
             long seed = PyLong_AsLong(py_seed);
-            if (!PyErr_Occurred()) {
-                pm::rng_seed(seed);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                verror("seed must be an integer of at most 64 bits");
             }
-            PyErr_Clear();
+            pm::rng_seed(seed);
         }
 
         // --- Parse breaks ---
@@ -655,9 +751,8 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
             }
             double *data = (double *)PyArray_DATA(mat);
             cdf_data[b].resize(num_kmers * NUM_BASES);
-            for (int i = 0; i < num_kmers * NUM_BASES; ++i) {
-                cdf_data[b][i] = static_cast<float>(data[i]);
-            }
+            for (int i = 0; i < num_kmers * NUM_BASES; i += NUM_BASES)
+                cdf_floats(data + i, cdf_data[b].data() + i);
         }
 
         // --- Parse bin indices ---
@@ -768,7 +863,8 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
             if (seq_bfile.error()) verror("Failed to open output file: %s", output_path);
         }
 
-        std::vector<std::string> collected_seqs;
+        PMPY collected_seqs(PyList_New(0), true);
+        if (!collected_seqs) verror("Failed to create result list");
         std::vector<FaiEntry> fai_entries;
 
         // --- Sample per chromosome ---
@@ -819,6 +915,25 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
 
                     std::vector<char> synth_seq(interval_len);
 
+                    // The last k bases written, as a code kept up base by base: the context of
+                    // the next one when all of them are A, C, G or T
+                    const uint32_t context_mask = (uint32_t)(num_kmers - 1);
+                    uint32_t context = 0;
+                    int run = 0;    // the A, C, G or T in a row up to the last base written, k at most
+                    auto put = [&](int64_t at, char c) {
+                        synth_seq[at] = c;
+                        const int base = s_base_code.code[(unsigned char)c];
+                        if (base < 0) {
+                            run = 0;
+                        } else {
+                            context = ((context << 2) | (uint32_t)base) & context_mask;
+                            if (run < k)
+                                ++run;
+                        }
+                    };
+                    const bool has_mask = !mask_copy_ivs.empty();
+                    const int64_t original_len = (int64_t)original_seq.size();
+
                     size_t mask_cursor = 0;
                     while (mask_cursor < mask_copy_ivs.size() &&
                            mask_copy_ivs[mask_cursor].end <= interval_start) {
@@ -829,21 +944,21 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
                     int64_t init_len = std::min<int64_t>(k, interval_len);
                     for (int64_t i = 0; i < init_len; ++i) {
                         int64_t pos = interval_start + i;
-                        if (is_position_masked(pos, mask_copy_ivs, mask_cursor) &&
-                            i < (int64_t)original_seq.size()) {
-                            synth_seq[i] = original_seq[i];
+                        if (has_mask && is_position_masked(pos, mask_copy_ivs, mask_cursor) &&
+                            i < original_len) {
+                            put(i, original_seq[i]);
                             continue;
                         }
                         // preserve_n: keep N (or n) from the reference rather
                         // than fabricating an ACGT base at a gap position.
-                        if (preserve_n && i < (int64_t)original_seq.size()) {
+                        if (preserve_n && i < original_len) {
                             char orig = original_seq[i];
                             if (orig == 'N' || orig == 'n') {
-                                synth_seq[i] = orig;
+                                put(i, orig);
                                 continue;
                             }
                         }
-                        synth_seq[i] = StratifiedMarkovModel::decode_base(draw_fallback_base());
+                        put(i, StratifiedMarkovModel::decode_base(draw_fallback_base()));
                     }
 
                     // Sample remaining using Markov chain
@@ -851,21 +966,21 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
                         int64_t rel_pos = pos - interval_start;
 
                         // Check mask_copy
-                        if (is_position_masked(pos, mask_copy_ivs, mask_cursor)) {
-                            if (rel_pos < (int64_t)original_seq.size()) {
-                                synth_seq[rel_pos] = original_seq[rel_pos];
+                        if (has_mask && is_position_masked(pos, mask_copy_ivs, mask_cursor)) {
+                            if (rel_pos < original_len) {
+                                put(rel_pos, original_seq[rel_pos]);
                             } else {
-                                synth_seq[rel_pos] = StratifiedMarkovModel::decode_base(draw_fallback_base());
+                                put(rel_pos, StratifiedMarkovModel::decode_base(draw_fallback_base()));
                             }
                             continue;
                         }
 
                         // preserve_n: keep N (or n) from the reference rather
                         // than fabricating an ACGT base at a gap position.
-                        if (preserve_n && rel_pos < (int64_t)original_seq.size()) {
+                        if (preserve_n && rel_pos < original_len) {
                             char orig = original_seq[rel_pos];
                             if (orig == 'N' || orig == 'n') {
-                                synth_seq[rel_pos] = orig;
+                                put(rel_pos, orig);
                                 continue;
                             }
                         }
@@ -886,33 +1001,27 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
                             }
                         }
 
-                        // Get k-mer context
-                        int context_idx = StratifiedMarkovModel::encode_kmer(
-                            &synth_seq[rel_pos - k], k);
-
                         int next_base;
-                        if (context_idx < 0 || bin_idx < 0 || bin_idx >= num_bins) {
+                        if (run < k || bin_idx < 0 || bin_idx >= num_bins) {
                             next_base = draw_fallback_base();
                         } else {
-                            float r = static_cast<float>(pm::pm_rnd_func());
-                            int base_offset = context_idx * NUM_BASES;
-                            next_base = NUM_BASES - 1;
-                            for (int b = 0; b < NUM_BASES; ++b) {
-                                if (r < cdf_data[bin_idx][base_offset + b]) {
-                                    next_base = b;
-                                    break;
-                                }
-                            }
+                            // the first base whose CDF value is above the draw, or the last base
+                            float r = static_cast<float>(rng.next());
+                            const float *cdf = cdf_data[bin_idx].data() + (size_t)context * NUM_BASES;
+                            next_base = __builtin_ctz((unsigned)(r < cdf[0]) | (unsigned)(r < cdf[1]) << 1 |
+                                                      (unsigned)(r < cdf[2]) << 2 | 8u);
                         }
 
-                        synth_seq[rel_pos] =
-                            StratifiedMarkovModel::decode_base(next_base);
+                        // put() of a base of known code
+                        synth_seq[rel_pos] = "ACGT"[next_base];
+                        context = ((context << 2) | (uint32_t)next_base) & context_mask;
+                        if (run < k)
+                            ++run;
                     }
 
                     // Write output
                     if (output_format == 2) {
-                        collected_seqs.push_back(
-                            std::string(synth_seq.begin(), synth_seq.end()));
+                        collect_seq(collected_seqs, synth_seq);
                     } else if (output_format == 1) {
                         std::string header = chrom_name;
                         if (!(interval_start == 0 && interval_end == chrom_size)) {
@@ -925,8 +1034,11 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
                         }
                         long long header_offset = static_cast<long long>(fasta_ofs.tellp());
                         FaiEntry entry;
+                        errno = 0;
                         write_fasta_record(fasta_ofs, header, synth_seq, 60,
                                            header_offset, &entry);
+                        if (!fasta_ofs)
+                            write_failed(output_path, errno);
                         fai_entries.push_back(entry);
                     } else {
                         seq_bfile.write(&synth_seq[0], synth_seq.size());
@@ -937,26 +1049,18 @@ PyObject *pm_gsynth_sample(PyObject *self, PyObject *args)
         }
 
         // Close files
-        if (output_format == 1) fasta_ofs.close();
-        else if (output_format == 0) seq_bfile.close();
-
-        // Write samtools-compatible .fai index alongside the FASTA.
         if (output_format == 1) {
-            flush_fai(output_path, fai_entries);
-            if (PyErr_Occurred()) return NULL;
+            close_fasta(fasta_ofs, output_path);
+            // the samtools-compatible .fai index of the FASTA
+            write_fai(fai_path, fai_entries);
+        } else if (output_format == 0) {
+            seq_bfile.close();
         }
 
         // Return result
         if (output_format == 2) {
-            PMPY result(PyList_New(collected_seqs.size()), true);
-            for (size_t i = 0; i < collected_seqs.size(); ++i) {
-                // one character per byte (Latin-1), as gseq_extract
-                PyObject *py_str = PyUnicode_DecodeLatin1(
-                    collected_seqs[i].c_str(), collected_seqs[i].size(), NULL);
-                PyList_SET_ITEM((PyObject *)result, i, py_str);
-            }
-            result.to_be_stolen();
-            return (PyObject *)result;
+            collected_seqs.to_be_stolen();
+            return (PyObject *)collected_seqs;
         }
 
         Py_RETURN_NONE;
@@ -1054,8 +1158,12 @@ PyObject *pm_gsynth_replace_kmer(PyObject *self, PyObject *args)
             if (seq_bfile.error()) verror("Failed to open output file: %s", output_path);
         }
 
-        std::vector<std::string> collected_seqs;
+        PMPY collected_seqs(PyList_New(0), true);
+        if (!collected_seqs) verror("Failed to create result list");
         size_t kmer_len = target.length();
+        char upper[256];
+        for (int c = 0; c < 256; ++c)
+            upper[c] = (char)toupper(c);
 
         // --- Process intervals ---
         for (int chromid = 0; chromid < num_chroms; ++chromid) {
@@ -1076,68 +1184,90 @@ PyObject *pm_gsynth_replace_kmer(PyObject *self, PyObject *args)
                 GInterval read_iv(chromid, interval_start, interval_end, 0);
                 seqfetch.read_interval(read_iv, chromkey, seq);
 
-                // Convert to uppercase for matching
-                for (auto &c : seq) c = toupper(c);
+                // Matched in upper case; out keeps the case of the bases that are not replaced
+                std::vector<char> out(seq);
+                for (auto &c : seq) c = upper[(unsigned char)c];
 
-                // Iteratively replace. Replacing a k-mer by itself changes
+                // Iteratively replace: passes from left to right, each replacing every match as
+                // it comes to it, until a pass finds none. Replacing a k-mer by itself changes
                 // nothing (and would match forever), so it is a no-op.
-                bool found_any = target != replacement;
-                while (found_any) {
-                    found_any = false;
-                    for (size_t i = 0; i + kmer_len <= seq.size(); ++i) {
-                        bool match = true;
-                        for (size_t j = 0; j < kmer_len; ++j) {
-                            if (seq[i + j] != target[j]) {
-                                match = false;
+                if (target != replacement && seq.size() >= kmer_len) {
+                    const char *t = target.data(), *r = replacement.data();
+                    const size_t last = seq.size() - kmer_len;
+                    // where the pass replaced, in order
+                    std::vector<size_t> hits, next_hits;
+
+                    // The first pass looks at every position
+                    for (size_t i = 0; i <= last; ++i) {
+                        const char *p = (const char *)memchr(&seq[i], t[0], last - i + 1);
+                        if (!p)
+                            break;
+                        i = p - &seq[0];
+                        if (!memcmp(p, t, kmer_len)) {
+                            memcpy(&seq[i], r, kmer_len);
+                            memcpy(&out[i], r, kmer_len);
+                            hits.push_back(i);
+                        }
+                    }
+
+                    // A later pass can match only where the sequence changed after the pass
+                    // before looked: at the kmer_len - 1 positions before a replacement of that
+                    // pass, and, as in every pass, at those after a replacement of its own
+                    while (!hits.empty()) {
+                        next_hits.clear();
+                        size_t h = 0;         // the first replacement of the pass before at or after i
+                        size_t i = 0;         // the positions before it are done
+                        size_t own_end = 0;   // the positions before it follow a replacement of this pass
+                        while (true) {
+                            if (i >= own_end) {
+                                while (h < hits.size() && hits[h] <= i)
+                                    ++h;
+                                if (h == hits.size())
+                                    break;
+                                i = std::max(i, hits[h] >= kmer_len - 1 ? hits[h] - (kmer_len - 1) : (size_t)0);
+                            }
+                            if (i > last)
                                 break;
+                            if (!memcmp(&seq[i], t, kmer_len)) {
+                                memcpy(&seq[i], r, kmer_len);
+                                memcpy(&out[i], r, kmer_len);
+                                next_hits.push_back(i);
+                                own_end = i + kmer_len;
                             }
+                            ++i;
                         }
-                        if (match) {
-                            for (size_t j = 0; j < kmer_len; ++j) {
-                                seq[i + j] = replacement[j];
-                            }
-                            found_any = true;
-                        }
+                        hits.swap(next_hits);
                     }
                 }
 
                 // Write output
                 if (output_format == 2) {
-                    collected_seqs.push_back(std::string(seq.begin(), seq.end()));
+                    collect_seq(collected_seqs, out);
                 } else if (output_format == 1) {
                     std::string header = chrom_name;
                     if (intervals.size() > 1) {
                         header += "_" + std::to_string(interval_start) + "_" +
                                   std::to_string(interval_end);
                     }
-                    fasta_ofs << ">" << header << "\n";
-                    for (size_t i = 0; i < seq.size(); i += 60) {
-                        size_t len = std::min<size_t>(60, seq.size() - i);
-                        fasta_ofs.write(&seq[i], len);
-                        fasta_ofs << "\n";
-                    }
+                    errno = 0;
+                    write_fasta_record(fasta_ofs, header, out, 60, 0, nullptr);
+                    if (!fasta_ofs)
+                        write_failed(output_path, errno);
                 } else {
-                    seq_bfile.write(&seq[0], seq.size());
+                    seq_bfile.write(&out[0], out.size());
                 }
             }
             check_interrupt();
         }
 
         // Close files
-        if (output_format == 1) fasta_ofs.close();
+        if (output_format == 1) close_fasta(fasta_ofs, output_path);
         else if (output_format == 0) seq_bfile.close();
 
         // Return result
         if (output_format == 2) {
-            PMPY result(PyList_New(collected_seqs.size()), true);
-            for (size_t i = 0; i < collected_seqs.size(); ++i) {
-                // one character per byte (Latin-1), as gseq_extract
-                PyObject *py_str = PyUnicode_DecodeLatin1(
-                    collected_seqs[i].c_str(), collected_seqs[i].size(), NULL);
-                PyList_SET_ITEM((PyObject *)result, i, py_str);
-            }
-            result.to_be_stolen();
-            return (PyObject *)result;
+            collected_seqs.to_be_stolen();
+            return (PyObject *)collected_seqs;
         }
 
         Py_RETURN_NONE;

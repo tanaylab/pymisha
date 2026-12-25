@@ -22,15 +22,16 @@ PWMEditDistanceScorer::PWMEditDistanceScorer(const DnaPSSM& pssm,
                                              Direction direction)
     : GenomeSeqScorer(shared_seqfetch, extend, strand),
       m_pssm(pssm),
-      m_threshold(threshold),
-      m_max_edits(max_edits),
+      m_threshold(edit_search_threshold(pssm, threshold, direction == Direction::BELOW)),
+      // no window needs more edits than every column substituted plus the indels
+      m_max_edits(std::min(max_edits, static_cast<int>(pssm.length()) + std::max(0, max_indels))),
       m_max_indels(max_indels),
       m_mode(mode),
       m_direction(direction),
       m_score_min(score_min),
       m_score_max(score_max),
-      m_S_max(0.0f),
-      m_S_min(0.0f)
+      m_S_max(0.0),
+      m_S_min(0.0)
 {
     precompute_tables();
 }
@@ -58,8 +59,8 @@ void PWMEditDistanceScorer::precompute_tables()
     m_col_min_scores.resize(L);
 
     // Compute column maxima, minima, S_max, and S_min
-    m_S_max = 0.0f;
-    m_S_min = 0.0f;
+    m_S_max = 0.0;
+    m_S_min = 0.0;
     for (int i = 0; i < L; i++) {
         float max_score = -std::numeric_limits<float>::infinity();
         float min_score = std::numeric_limits<float>::infinity();
@@ -78,7 +79,7 @@ void PWMEditDistanceScorer::precompute_tables()
 
     // Precompute suffix sums for early-abandon pruning.
     // Uses target_score() which returns col_max for ABOVE, col_min for BELOW.
-    m_max_suffix_score.resize(L + 1, 0.0f);
+    m_max_suffix_score.resize(L + 1, 0.0);
     for (int i = L - 1; i >= 0; i--) {
         m_max_suffix_score[i] = m_max_suffix_score[i + 1] + target_score(i);
     }
@@ -97,7 +98,7 @@ void PWMEditDistanceScorer::precompute_tables()
             m_ic_col_order[i] = col_ics[i].second;
         }
         // Suffix target scores in IC-sorted order
-        m_ic_suffix_target[L] = 0.0f;
+        m_ic_suffix_target[L] = 0.0;
         for (int i = L - 1; i >= 0; i--) {
             m_ic_suffix_target[i] = m_ic_suffix_target[i + 1] + target_score(m_ic_col_order[i]);
         }
@@ -114,7 +115,7 @@ void PWMEditDistanceScorer::precompute_tables()
             col_max_deltas[i] = m_col_max_scores[i] - m_col_min_scores[i];
         }
         std::sort(col_max_deltas.begin(), col_max_deltas.end(), std::greater<float>());
-        m_max_gain_budget.resize(L + 1, 0.0f);
+        m_max_gain_budget.resize(L + 1, 0.0);
         for (int k = 0; k < L; k++) {
             m_max_gain_budget[k + 1] = m_max_gain_budget[k] + col_max_deltas[k];
         }
@@ -127,8 +128,6 @@ void PWMEditDistanceScorer::precompute_tables()
     m_bin_index.resize(L);
 
     for (int i = 0; i < L; i++) {
-        m_bin_index[i].resize(5);  // 5 to handle unknown bases (index 4)
-
         for (int b = 0; b < 4; b++) {
             float score = m_pssm[i].get_log_prob_from_code(b);
             unique_deltas.insert(compute_position_delta(score, i));
@@ -155,7 +154,7 @@ void PWMEditDistanceScorer::precompute_tables()
             float delta = compute_position_delta(score, i);
             auto it = std::lower_bound(m_gain_values.begin(), m_gain_values.end(),
                                       delta, std::greater<float>());
-            m_bin_index[i][b] = static_cast<uint8_t>(std::distance(m_gain_values.begin(), it));
+            m_bin_index[i][b] = static_cast<int>(std::distance(m_gain_values.begin(), it));
         }
     }
 
@@ -262,7 +261,7 @@ void PWMEditDistanceScorer::precompute_tables()
                 blk.avg_ic = total_ic / block_len;
 
                 // Compute sum of col_max for columns outside this block
-                float outside_col_max = 0.0f;
+                double outside_col_max = 0.0;
                 if (score_aware) {
                     std::vector<bool> in_block(L, false);
                     for (int col : blk.columns) in_block[col] = true;
@@ -273,7 +272,7 @@ void PWMEditDistanceScorer::precompute_tables()
 
                 for (int h = 0; h < blk.num_entries; h++) {
                     bool ok = true;
-                    float block_score = 0.0f;
+                    double block_score = 0.0;
                     for (int j = 0; j < block_len && ok; j++) {
                         int base = (h >> (2 * j)) & 3;
                         if (m_mandatory_table[blk.columns[j]][base]) {
@@ -505,19 +504,20 @@ float PWMEditDistanceScorer::compute_heuristic(const int* bidx, bool reverse, in
     double adjusted_score = 0.0;
     m_heur_deltas.clear();
 
-    // Flat top-K delta tracker: for K <= 3, a sorted array of K floats is faster
-    // than std::push_heap/pop_heap. For larger K, falls back to insertion sort
-    // which is still efficient for small K.
+    // The largest deltas so far, sorted: at most kTopDeltas of them, whatever max_k is. Each of the
+    // extra_k other substitutions allowed changes the score by no more than the smallest one kept.
+    constexpr int kTopDeltas = 4;
     double top_deltas_sum = 0.0;
-    float top_k[4] = {};  // up to K=4 supported; stack-allocated, no heap
+    float top_k[kTopDeltas] = {};
     int n_top_k = 0;
 
     // Choose column processing order and matching suffix table:
     // - IC-sorted order (high-IC first) for subs-only: early-abandon kicks in faster
     // - Positional order for indel mode (alignment-dependent)
     const int* col_order = m_use_ic_order ? m_ic_col_order : nullptr;
-    const float* suffix_target = m_use_ic_order ? m_ic_suffix_target : m_max_suffix_score.data();
-    const int capped_k = std::min(max_k, 4);
+    const double* suffix_target = m_use_ic_order ? m_ic_suffix_target : m_max_suffix_score.data();
+    const int capped_k = std::min(max_k, kTopDeltas);
+    const int extra_k = max_k - capped_k;
 
     for (int i = 0; i < L; i++) {
         int col = col_order ? col_order[i] : i;
@@ -563,13 +563,17 @@ float PWMEditDistanceScorer::compute_heuristic(const int* bidx, bool reverse, in
         // Column-by-column suffix-bound early-abandon:
         // ABOVE: adjusted_score + top_k_gains + suffix_max < threshold → unreachable
         // BELOW: adjusted_score - top_k_losses + suffix_min > threshold → unreachable
+        double max_delta = top_deltas_sum;  // most that max_k substitutions of the columns so far can give
+        if (extra_k > 0 && n_top_k == kTopDeltas) {
+            max_delta += static_cast<double>(extra_k) * static_cast<double>(top_k[kTopDeltas - 1]);
+        }
         if (below) {
-            if (adjusted_score - top_deltas_sum + static_cast<double>(suffix_target[i + 1])
+            if (adjusted_score - max_delta + static_cast<double>(suffix_target[i + 1])
                 > static_cast<double>(m_threshold)) {
                 return std::numeric_limits<float>::quiet_NaN();
             }
         } else {
-            if (adjusted_score + top_deltas_sum + static_cast<double>(suffix_target[i + 1])
+            if (adjusted_score + max_delta + static_cast<double>(suffix_target[i + 1])
                 < static_cast<double>(m_threshold)) {
                 return std::numeric_limits<float>::quiet_NaN();
             }
@@ -845,6 +849,26 @@ float PWMEditDistanceScorer::compute_window_edits_both(const int* bidx, int cap)
         return std::numeric_limits<float>::quiet_NaN();
     }
 
+    // A reading that cannot be brought below on its own settles the window, before the tables of the
+    // joint search are made
+    const float fwd_alone = compute_window_edits(bidx, L, /*reverse=*/false);
+    if (std::isnan(fwd_alone)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    std::vector<int>& rev_bidx = m_both_rev_bidx;
+    rev_bidx.resize(L);
+    for (int i = 0; i < L; i++) {
+        rev_bidx[i] = 3 - bidx[L - 1 - i];
+    }
+    const float rev_alone = compute_window_edits(rev_bidx.data(), L, /*reverse=*/false);
+    if (std::isnan(rev_alone)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const int lower = (int)std::max(fwd_alone, rev_alone);
+    if (lower > cap) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+
     // The positions that can take the most off the two readings first: the bounds below then
     // cut the walk earlier
     std::vector<int>& order = m_both_order;
@@ -868,9 +892,10 @@ float PWMEditDistanceScorer::compute_window_edits_both(const int* bidx, int cap)
     best_fwd.assign((size_t)W * (cap + 1), 0.0);
     best_rev.assign((size_t)W * (cap + 1), 0.0);
     {
-        std::vector<double> sorted_fwd, sorted_rev;   // drops of the suffix, largest first
-        sorted_fwd.reserve(L);
-        sorted_rev.reserve(L);
+        std::vector<double>& sorted_fwd = m_both_sorted_fwd;   // drops of the suffix, largest first
+        std::vector<double>& sorted_rev = m_both_sorted_rev;
+        sorted_fwd.clear();
+        sorted_rev.clear();
         for (int i = L - 1; i >= 0; i--) {
             const int pos = order[i];
             suf_fwd[i] = suf_fwd[i + 1] + fwd_fixed[pos];
@@ -893,35 +918,24 @@ float PWMEditDistanceScorer::compute_window_edits_both(const int* bidx, int cap)
         }
     }
 
-    // A reading that cannot be brought below on its own settles the window
-    const float fwd_alone = compute_window_edits(bidx, L, /*reverse=*/false);
-    if (std::isnan(fwd_alone)) {
-        return std::numeric_limits<float>::quiet_NaN();
-    }
-    std::vector<int> rev_bidx(L);
-    for (int i = 0; i < L; i++) {
-        rev_bidx[i] = 3 - bidx[L - 1 - i];
-    }
-    const float rev_alone = compute_window_edits(rev_bidx.data(), L, /*reverse=*/false);
-    if (std::isnan(rev_alone)) {
-        return std::numeric_limits<float>::quiet_NaN();
-    }
-    const int lower = (int)std::max(fwd_alone, rev_alone);
-    if (lower > cap) {
-        return std::numeric_limits<float>::quiet_NaN();
-    }
-
     for (int target = lower; target <= cap; target++) {
-        m_both_cur.assign(target + 1, {});
-        m_both_next.assign(target + 1, {});
+        // levels 0..target, emptied (their memory is kept from window to window)
+        if ((int)m_both_cur.size() < target + 1) {
+            m_both_cur.resize(target + 1);
+            m_both_next.resize(target + 1);
+        }
+        for (int k = 0; k <= target; k++) {
+            m_both_cur[k].clear();
+            m_both_next[k].clear();
+        }
         m_both_cur[0].emplace_back(0.0, 0.0);
 
         for (int step = 0; step < L; step++) {
             const int pos = order[step];
             const int orig = bidx[pos];
             const int rev_col = L - 1 - pos;
-            for (auto& level : m_both_next) {
-                level.clear();
+            for (int k = 0; k <= target; k++) {
+                m_both_next[k].clear();
             }
             const double rest_fwd = suf_fwd[step + 1];
             const double rest_rev = suf_rev[step + 1];

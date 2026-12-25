@@ -15,7 +15,15 @@
 
 namespace quadtree {
 
-static constexpr int MAX_DEPTH = 100000;
+// A written tree has some tens of levels (at most 20 below a subtree). A deeper one is damaged, its nodes
+// pointing back at a node above them, and the walkers below, which recurse, must not follow it.
+static constexpr int MAX_DEPTH = 256;
+
+static inline void check_depth(size_t depth)
+{
+    if (depth > (size_t)MAX_DEPTH)
+        TGLError("Truncated or corrupt 2D track file: the quad tree is over %d levels deep", MAX_DEPTH);
+}
 
 // Under a memory limit, a query whose objects do not fit ends with the error of the call's result
 static inline void check_memory(const QueryObjects &result)
@@ -253,7 +261,7 @@ void query_stats_node(const FileView &file, int64_t chunk_fpos, int64_t node_off
                       const Rectangle &query,
                       QueryStat &stat,
                       int depth) {
-    if (depth > MAX_DEPTH) return;
+    check_depth(depth);
 
     int64_t abs_offset = chunk_fpos + node_offset;
     const NodeBase *nb = read_node_base(file, abs_offset);
@@ -266,14 +274,16 @@ void query_stats_node(const FileView &file, int64_t chunk_fpos, int64_t node_off
         const char *objs_ptr = file.buf + abs_offset + sizeof(Leaf);
 
         if (is_points) {
-            for (uint32_t i = 0; i < leaf->num_objs; ++i) {
-                const PointObj *obj = reinterpret_cast<const PointObj *>(
-                    objs_ptr + i * sizeof(PointObj));
-                // Point intersection with query clamped to leaf arena
-                int64_t eqx1 = std::max(query.x1, nb->arena.x1);
-                int64_t eqy1 = std::max(query.y1, nb->arena.y1);
-                int64_t eqx2 = std::min(query.x2, nb->arena.x2);
-                int64_t eqy2 = std::min(query.y2, nb->arena.y2);
+            // The query clamped to the leaf arena, once for the leaf: computed for every point,
+            // it was a fifth of the time of a grid of small cells.
+            const int64_t eqx1 = std::max(query.x1, nb->arena.x1);
+            const int64_t eqy1 = std::max(query.y1, nb->arena.y1);
+            const int64_t eqx2 = std::min(query.x2, nb->arena.x2);
+            const int64_t eqy2 = std::min(query.y2, nb->arena.y2);
+            const uint32_t num_objs = leaf->num_objs;
+            const PointObj *objs = reinterpret_cast<const PointObj *>(objs_ptr);
+            for (uint32_t i = 0; i < num_objs; ++i) {
+                const PointObj *obj = objs + i;
                 if (obj->x >= eqx1 && obj->x < eqx2 &&
                     obj->y >= eqy1 && obj->y < eqy2) {
                     update_stat_obj(obj->val, 1, stat);
@@ -343,7 +353,7 @@ void query_stats_node_band(const FileView &file, int64_t chunk_fpos, int64_t nod
                            const DiagonalBand &band,
                            QueryStat &stat,
                            int depth) {
-    if (depth > MAX_DEPTH) return;
+    check_depth(depth);
 
     int64_t abs_offset = chunk_fpos + node_offset;
     const NodeBase *nb = read_node_base(file, abs_offset);
@@ -471,7 +481,7 @@ static void walk_objects(const FileView &file, int64_t chunk_fpos, int64_t node_
                          F &f,
                          const Skip &skip,
                          int depth) {
-    if (depth > MAX_DEPTH) return;
+    check_depth(depth);
 
     int64_t abs_offset = chunk_fpos + node_offset;
     const NodeBase *nb = read_node_base(file, abs_offset);
@@ -568,7 +578,7 @@ void query_objects_node_band(const FileView &file, int64_t chunk_fpos, int64_t n
                              std::unordered_set<uint64_t> &seen_ids,
                              QueryObjects &result,
                              int depth) {
-    if (depth > MAX_DEPTH) return;
+    check_depth(depth);
 
     int64_t abs_offset = chunk_fpos + node_offset;
     const NodeBase *nb = read_node_base(file, abs_offset);
@@ -685,7 +695,7 @@ static void query_points_node(const FileView &file, int64_t chunk_fpos, int64_t 
                               const Rectangle &query,
                               std::vector<PointHit> &out,
                               int depth) {
-    if (depth > MAX_DEPTH) return;
+    check_depth(depth);
 
     int64_t abs_offset = chunk_fpos + node_offset;
     const NodeBase *nb = read_node_base(file, abs_offset);
@@ -923,8 +933,7 @@ bool ObjectWalk::visit(int64_t chunk, int64_t kid_ptr, const Frame *parent) {
         return leaf->num_objs > 0;
     }
 
-    if (m_path.size() > (size_t)MAX_DEPTH)
-        TGLError("Truncated or corrupt 2D track file: the quad tree is over %d levels deep", MAX_DEPTH);
+    check_depth(m_path.size());
     Frame f = {read_node(m_file, abs_offset), chunk, idx_begin, idx_end, cells_begin, cells_end, inside, in_band, 0, -1};
     f.kids = (uint8_t)kids_to_read(m_file, f.node, [&](const Rectangle &kid) { return tree_if(to_visit(kid, f)); });
     m_path.push_back(f);
@@ -977,7 +986,8 @@ void ObjectWalk::find_first_leaf(const Rectangle &obj, std::vector<Cell> &cells,
                 continue;
             const Node *node = f.node;
             int64_t chunk = f.chunk;
-            while (true) {
+            for (size_t depth = 0;; ++depth) {
+                check_depth(depth);
                 const int64_t kid_ptr = node->kid_ptr[iquad];
                 int64_t node_offset;
                 if (m_file.pages && kid_ptr < 0)
@@ -1014,7 +1024,7 @@ static void band_pieces_node(const FileView &file, int64_t chunk_fpos, int64_t n
                              const DiagonalBand &band,
                              const std::function<void(const Rectangle &, float)> &f,
                              int depth) {
-    if (depth > MAX_DEPTH) return;
+    check_depth(depth);
 
     int64_t abs_offset = chunk_fpos + node_offset;
     const NodeBase *nb = read_node_base(file, abs_offset);
@@ -1079,6 +1089,28 @@ BatchQueryStats query_stats_batch(const FileView &file, bool is_points,
 
     int64_t top_node_offset = get_chunk_top_node_offset(file, root_chunk_fpos);
 
+    // The nodes from the root down to the deepest one whose arena holds the query and is not the
+    // query itself. A query from the root goes down this path and nowhere else: at each node of
+    // it one quad holds the query, the others do not meet it, and a node that is not inside the
+    // query is entered, not read for its statistics. The query is therefore started at the end of
+    // the path, which gives the same sums in the same order; and the next query, usually a
+    // neighbouring cell of a grid, keeps the part of the path that holds it too, instead of
+    // coming down from the root again (half the time of a grid of small cells).
+    struct PathNode {
+        int64_t   chunk_fpos, node_offset;
+        Rectangle arena;
+        bool      is_leaf;
+    };
+    std::vector<PathNode> path;
+    auto holds = [](const Rectangle &arena, const Rectangle &q) {
+        return q.is_inside(arena) && !arena.is_inside(q);
+    };
+    {
+        const NodeBase *nb = read_node_base(file, root_chunk_fpos + top_node_offset);
+        path.push_back({root_chunk_fpos, top_node_offset, nb->arena, nb->is_leaf != 0});
+    }
+    const bool banded = band && band->active;
+
     for (size_t i = 0; i < n; ++i) {
         int64_t qx1 = rects[i * 4 + 0];
         int64_t qy1 = rects[i * 4 + 1];
@@ -1088,12 +1120,49 @@ BatchQueryStats query_stats_batch(const FileView &file, bool is_points,
         Rectangle query = {qx1, qy1, qx2, qy2};
         QueryStat stat;
 
-        if (band && band->active) {
-            query_stats_node_band(file, root_chunk_fpos, top_node_offset,
+        while (path.size() > 1 && !holds(path.back().arena, query))
+            path.pop_back();
+        while (!path.back().is_leaf && (int)path.size() <= MAX_DEPTH && query.is_non_empty_area()) {
+            const PathNode top = path.back();
+            const Node *node = read_node(file, top.chunk_fpos + top.node_offset);
+            int iquad = 0;
+            Rectangle quad{0, 0, 0, 0};
+            for (; iquad < NUM_QUADS; ++iquad) {
+                quad = quad_arena(node->arena, iquad);
+                if (holds(quad, query))
+                    break;
+            }
+            if (iquad == NUM_QUADS)
+                break;
+            // as the query from the root reads the kid and enters it
+            if (file.pages && node->kid_ptr[iquad] < 0)
+                file.pages->ask_chunk(-node->kid_ptr[iquad]);
+            int64_t kid_chunk, kid_offset;
+            resolve_kid(file, top.chunk_fpos, node->kid_ptr[iquad], kid_chunk, kid_offset);
+            const NodeBase *kid_nb = read_node_base(file, kid_chunk + kid_offset);
+            // a query goes by the arena the kid stores: the path ends at a kid that stores another
+            if (kid_nb->arena.x1 != quad.x1 || kid_nb->arena.y1 != quad.y1 || kid_nb->arena.x2 != quad.x2 ||
+                kid_nb->arena.y2 != quad.y2)
+                break;
+            enter_kid(file, node->kid_ptr[iquad]);
+            path.push_back({kid_chunk, kid_offset, kid_nb->arena, kid_nb->is_leaf != 0});
+        }
+        const PathNode &start = path.back();
+        const int depth = (int)path.size() - 1;
+
+        if (!banded) {
+            query_stats_node(file, start.chunk_fpos, start.node_offset,
+                             is_points, query, stat, depth);
+        } else if (!depth) {
+            query_stats_node_band(file, start.chunk_fpos, start.node_offset,
                                   is_points, query, *band, stat, 0);
-        } else {
-            query_stats_node(file, root_chunk_fpos, top_node_offset,
-                             is_points, query, stat, 0);
+        } else if (band->do_contain(query)) {
+            // the node above entered this one without the band
+            query_stats_node(file, start.chunk_fpos, start.node_offset,
+                             is_points, query, stat, depth);
+        } else if (band->do_intersect(query)) {
+            query_stats_node_band(file, start.chunk_fpos, start.node_offset,
+                                  is_points, query, *band, stat, depth);
         }
 
         finish_stat(stat);

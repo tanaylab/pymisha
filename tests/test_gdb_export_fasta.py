@@ -1,5 +1,6 @@
 """Tests for gdb_export_fasta (database FASTA export)."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,19 @@ def test_export_with_explicit_groot_restores_previous_root(tmp_path):
         "CC",
         "CC",
     ]
+
+
+def test_the_file_has_the_mode_of_the_umask(tmp_path):
+    pm.gdb_init(str(_create_db(tmp_path, "db_mode", ">chr1\nACTG\n")))
+    old = os.umask(0o022)
+    try:
+        pm.gdb_export_fasta(str(tmp_path / "mode.fa"))
+    finally:
+        os.umask(old)
+    assert (tmp_path / "mode.fa").stat().st_mode & 0o777 == 0o644
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        pm.gdb_export_fasta(str(tmp_path / "none.fa"), groot=str(tmp_path / "nowhere"))
+    assert not [p for p in tmp_path.iterdir() if "none.fa" in p.name]
 
 
 def test_overwrite_guard(tmp_path):

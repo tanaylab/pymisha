@@ -158,7 +158,7 @@ pm.gtrack_2d_create("hic.derived", "Per-rectangle scores",
                     intervals=rects_with_value, values=rects_with_value["value"])
 ```
 
-**Raw contacts of a region.** `pm.gextract("hic.es.score", pm.gintervals_2d("chr21", 30_000_000, 31_000_000, "chr21", 30_000_000, 31_000_000))` returns the track's objects in the block (the track is its own iterator), reading only the parts of the track that hold them. Many intervals far apart on one chromosome pair go in one call: 2,000 random 100 kb squares of chr19 of an hg38 Hi-C track (100 million points) take 0.2 s. `gextract(..., file=)`, `gquantiles`, `gsummary` and `gcis_decay` of a bare 2D track (or a vtrack of one) stream whole chromosome pairs: 9 s and 0.3 GB for `gcis_decay` of that pair.
+**Raw contacts of a region.** `pm.gextract("hic.es.score", pm.gintervals_2d("chr21", 30_000_000, 31_000_000, "chr21", 30_000_000, 31_000_000))` returns the track's objects in the block (the track is its own iterator), reading only the parts of the track that hold them. Many intervals far apart on one chromosome pair go in one call: 2,000 random 100 kb squares of chr19 of an hg38 Hi-C track (100 million points) take 0.2 s. `gextract(..., file=)`, `gquantiles`, `gsummary`, `gcis_decay`, `gdist`, `gscreen`, `gpartition` and `glookup` of a bare 2D track (or a vtrack of one) stream whole chromosome pairs, and all but `gquantiles`, `gsummary` and `gcis_decay` also an element-wise expression of 2D tracks such as `"t * 2"` or `"t1 > t2"` (not one whose value depends on other rows, such as `"t - np.mean(t)"`): 9 s and 0.3 GB for `gcis_decay` of that pair.
 
 **Avoid:**
 - 2D iterator without `min_band_idx` / `max_band_idx` when you only care about cis - the implicit "everything" scope is much slower.

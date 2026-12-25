@@ -501,3 +501,29 @@ class TestUnnormalizedPssmRows:
             with contextlib.suppress(Exception):
                 pm.gtrack_rm("unnorm_energy", force=True)
             pm.gvtrack_clear()
+
+
+def test_failure_keeps_the_track_of_a_dataset(tmp_path, monkeypatch):
+    """The name of a loaded dataset's track is free in the working database: a creation that
+    fails leaves the dataset's track there."""
+    from pymisha import extract
+
+    root, dataset = tmp_path / "db", tmp_path / "dataset"
+    shutil.copytree(TEST_DB, root)
+    shutil.copytree(TEST_DB, dataset)
+
+    def failing(*args, **kwargs):
+        raise RuntimeError("the scan failed")
+
+    try:
+        pm.gdb_init(str(dataset))
+        pm.gtrack_create_sparse("shared_pwm", "of the dataset", pm.gintervals("1", [10], [20]), [7.0])
+        pm.gdb_init(str(root))
+        pm.gdataset_load(str(dataset), force=True)
+        monkeypatch.setattr(extract, "gextract", failing)
+        with pytest.raises(RuntimeError, match="the scan failed"):
+            pm.gtrack_create_pwm_energy("shared_pwm", "", "pssm", 0, 0.01, 50)
+        assert (dataset / "tracks" / "shared_pwm.track").is_dir()
+        assert pm.gtrack_exists("shared_pwm")
+    finally:
+        pm.gdb_init(str(TEST_DB))

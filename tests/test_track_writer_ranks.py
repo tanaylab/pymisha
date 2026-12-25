@@ -62,7 +62,7 @@ def _rank(staging, rank, world, chroms, tracks=TRACKS, **kw):
 def _files(track):
     """The files of a track, its attributes but the creation date."""
     path = Path(_pymisha.pm_track_path(track))
-    out = {f: (path / f).read_bytes() for f in sorted(os.listdir(path)) if f != ".attributes"}
+    out = {f: (path / f).read_bytes() for f in sorted(os.listdir(path)) if f != ".attributes" and not f.endswith(".lock")}
     attrs = (path / ".attributes").read_bytes().split(b"\0")
     out[".attributes"] = [x for i, x in enumerate(attrs) if not (i and attrs[i - 1] == b"created.date")]
     return out

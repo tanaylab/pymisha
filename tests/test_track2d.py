@@ -6,10 +6,10 @@ import struct
 
 import numpy as np
 import pytest
+from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
 
-from _dbpath import TESTDB_ROOT
 TRACK_DIR = os.path.join(str(TESTDB_ROOT), "tracks")
 
 
@@ -401,3 +401,34 @@ class TestQuadTreeBinaryCompat:
             assert info["dimensions"] == 2
         finally:
             _cleanup_track(tname)
+
+
+def test_overlap_checks_agree():
+    """gtrack_2d_create asks the quad-tree check whether any two intervals overlap and runs the
+    sweep, which words its error, only when they do: the two must agree, for touching rectangles
+    too."""
+    import _pymisha
+
+    from pymisha._quadtree import verify_no_overlaps_2d
+
+    rng = np.random.default_rng(60427)
+    free = 0
+    for _ in range(1500):
+        n = int(rng.integers(1, 12))
+        g = int(rng.choice([20, 60, 400]))
+        x1, y1 = rng.integers(0, g, n), rng.integers(0, g, n)
+        x2, y2 = x1 + rng.integers(1, max(2, g // 3), n), y1 + rng.integers(1, max(2, g // 3), n)
+        try:
+            verify_no_overlaps_2d(list(zip(x1.tolist(), y1.tolist(), x2.tolist(), y2.tolist(), strict=True)))
+            sweep = True
+        except ValueError:
+            sweep = False
+        chrom = np.zeros(n, dtype=np.int64)
+        try:
+            _pymisha.pm_verify_no_overlaps_2d(chrom, x1, x2, chrom, y1, y2)
+            tree = True
+        except pm.error:
+            tree = False
+        assert sweep == tree
+        free += sweep
+    assert 300 < free < 1200

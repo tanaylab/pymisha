@@ -119,6 +119,8 @@ def _parse_chrom_alias_tsv(text: str) -> pd.DataFrame:
             header=None,
             names=names,
             dtype=str,
+            keep_default_na=False,   # a contig may be named NA; only an empty cell is missing
+            na_values=[""],
             comment=None,
             quoting=csv.QUOTE_NONE,
         )
@@ -130,6 +132,8 @@ def _parse_chrom_alias_tsv(text: str) -> pd.DataFrame:
         header=None,
         names=["alias", "chrom", "source"],
         dtype=str,
+        keep_default_na=False,
+        na_values=[""],
         comment=None,
         quoting=csv.QUOTE_NONE,
     )

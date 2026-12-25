@@ -1,5 +1,7 @@
 """Tests for gtrack_attr_get and gtrack_attr_set functions."""
 
+import os
+
 import pandas as pd
 import pytest
 
@@ -133,3 +135,74 @@ class TestGtrackAttrExport:
         """Export with invalid track raises error."""
         with pytest.raises(ValueError, match="does not exist"):
             pm.gtrack_attr_export(tracks=["nonexistent_track"])
+
+    def test_many_tracks_read_by_threads_give_the_table_of_reading_in_turn(self, monkeypatch):
+        """The attributes of many tracks are read by several threads."""
+        from pymisha import tracks as tracks_module
+
+        in_turn = pm.gtrack_attr_export()
+        filtered = pm.gtrack_ls(created_by=".")
+        monkeypatch.setattr(tracks_module, "_ATTRIBUTE_READ_THREADS", (2, 4))
+        pd.testing.assert_frame_equal(pm.gtrack_attr_export(), in_turn)
+        assert pm.gtrack_ls(created_by=".") == filtered
+
+    def test_many_tracks_read_by_threads_raise_the_error_of_the_first_bad_track(self, monkeypatch):
+        """As when the tracks are read in turn."""
+        import os
+
+        from pymisha import _pymisha
+        from pymisha import tracks as tracks_module
+
+        names = [t for t in pm.gtrack_ls() if os.path.isfile(os.path.join(_pymisha.pm_track_path(t), ".attributes"))]
+        assert len(names) >= 3
+        bad = names[1:3]
+        saved = {}
+        monkeypatch.setattr(tracks_module, "_ATTRIBUTE_READ_THREADS", (2, 4))
+        try:
+            for t in bad:
+                path = os.path.join(_pymisha.pm_track_path(t), ".attributes")
+                with open(path, "rb") as f:
+                    saved[path] = f.read()
+                with open(path, "wb") as f:
+                    f.write(b"name\x00")      # ends before a value
+            with pytest.raises(ValueError, match="Invalid format of attributes file") as err:
+                pm.gtrack_attr_export(names)
+            assert _pymisha.pm_track_path(bad[0]) in str(err.value)
+        finally:
+            for path, data in saved.items():
+                with open(path, "wb") as f:
+                    f.write(data)
+
+
+@pytest.fixture
+def attr_track():
+    pm.gtrack_create_sparse("test.attrs", "", pm.gintervals("chr1", 0, 10), [1])
+    yield "test.attrs"
+    pm.gtrack_rm("test.attrs", force=True)
+
+
+def test_an_empty_attribute_name_is_refused(attr_track):
+    for value in ("x", ""):
+        with pytest.raises(ValueError, match="empty"):
+            pm.gtrack_attr_set(attr_track, "", value)
+    assert pm.gtrack_attr_get(attr_track, "created.by")
+
+
+def test_remove_others_keeps_an_attribute_whose_cell_is_missing(attr_track):
+    pm.gtrack_attr_set(attr_track, "keep", "1")
+    pm.gtrack_attr_set(attr_track, "other", "1")
+    pm.gtrack_attr_import(pd.DataFrame({"keep": [None], "new": ["n"]}, index=[attr_track]), remove_others=True)
+    assert [pm.gtrack_attr_get(attr_track, a) for a in ("keep", "other", "new")] == ["1", "", "n"]
+
+
+def test_other_attributes_keep_bytes_that_are_not_utf8(attr_track):
+    path = os.path.join(pm.gtrack_path(attr_track), ".attributes")
+    with open(path, "ab") as f:
+        f.write(b"latin\x00caf\xe9\x00")
+    pm.gtrack_attr_set(attr_track, "z", "1")
+    pm.gtrack_attr_import(pd.DataFrame({"y": ["2"]}, index=[attr_track]))
+    with open(path, "rb") as f:
+        assert b"latin\x00caf\xe9\x00" in f.read()
+    assert pm.gtrack_attr_get(attr_track, "latin") == "caf�"
+    with pytest.raises(UnicodeEncodeError):
+        pm.gtrack_attr_set(attr_track, "z", "\udce9")

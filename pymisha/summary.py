@@ -41,6 +41,7 @@ from .extract import (
     _check_empty_scope_iterator,
     _check_scope_arg,
     _is_2d_intervals,
+    _Kept2DRows,
     _maybe_load_2d_intervals_set,
     _maybe_load_intervals_set,
     _scan_2d_parts,
@@ -413,57 +414,73 @@ def _gdist_band_path(
     # All the expressions are extracted together, so each iterator interval
     # gives one value per expression.
     value_cols = [f"v{i}" for i in range(len(exprs))]
+
+    def count(columns: list[Any]) -> None:
+        bin_idx = [
+            _bin_values(_numpy.asarray(col, dtype=float), _numpy.asarray(breaks, dtype=float), include_lowest)
+            for col, breaks in zip(columns, breaks_list, strict=True)
+        ]
+        valid = _numpy.logical_and.reduce([idx >= 0 for idx in bin_idx])
+        if valid.any():
+            flat = _numpy.ravel_multi_index(tuple(idx[valid] for idx in bin_idx), counts.shape)
+            counts[...] += _numpy.bincount(flat, minlength=counts.size).reshape(counts.shape)
+
+    # the objects of a 2D track: counted a part of the scan at a time
+    rows = (_scan_2d_parts(list(exprs), intervals, iterator, value_cols, band)
+            if isinstance(intervals, _pandas.DataFrame) and _is_2d_intervals(intervals) else None)
+    if rows is not None:
+        for part in rows:
+            count([part[col] for col in value_cols])
+        return counts
+
     result = gextract(list(exprs), intervals, iterator=iterator, band=band, colnames=value_cols,
                       progress=progress, progress_desc=progress_desc, vars=vars)
     if result is None or len(result) == 0:
         return counts
-
-    bin_idx = [
-        _bin_values(result[col].to_numpy(dtype=float, copy=False),
-                    _numpy.asarray(breaks, dtype=float), include_lowest)
-        for col, breaks in zip(value_cols, breaks_list, strict=True)
-    ]
-    valid = _numpy.logical_and.reduce([idx >= 0 for idx in bin_idx])
-    if valid.any():
-        flat = _numpy.ravel_multi_index(tuple(idx[valid] for idx in bin_idx), counts.shape)
-        counts += _numpy.bincount(flat, minlength=counts.size).reshape(counts.shape)
-
+    count([result[col].to_numpy(dtype=float, copy=False) for col in value_cols])
     return counts
+
+
+def _inv_binsize(breaks: np.ndarray) -> float:
+    """As BinFinder: ``(value - breaks[0]) * _inv_binsize(breaks)`` is the position of a value
+    among the breaks, and that of break i is within 1/4 of i, so that the rounded position of
+    a value is one of the two breaks around it. 0 if the breaks are not evenly spaced."""
+    with _numpy.errstate(all="ignore"):
+        inv = (len(breaks) - 1) / (breaks[-1] - breaks[0])
+        off = _numpy.abs((breaks - breaks[0]) * inv - _numpy.arange(len(breaks)))
+    return float(inv) if (off <= 0.25).all() else 0.0     # False for NaN: infinite breaks
 
 
 def _bin_values(values: np.ndarray, breaks: np.ndarray, include_lowest: bool) -> np.ndarray:
     """Assign values to bin indices as the C++ BinFinder::val2bin does.
 
-    Bins are ``(breaks[i], breaks[i+1]]``, open on the left and closed on the right.
-    With *include_lowest*, the first bin becomes ``[breaks[0], breaks[1]]``. When all
-    the bins have the same width (compared as float32, as BinFinder does), the bin is
-    ``ceil((value - breaks[0]) / width) - 1``, which BinFinder uses instead of a search;
-    otherwise a value equal to a break belongs to the bin that ends at it.
+    Bins are ``(breaks[i], breaks[i+1]]``, open on the left and closed on the right: a
+    value equal to a break belongs to the bin that ends at it. With *include_lowest*, the
+    first bin becomes ``[breaks[0], breaks[1]]``.
 
     Returns an int32 array of bin indices (0-based). Out-of-range or NaN values
     receive -1.
     """
     breaks = _numpy.asarray(breaks, dtype=float)
     values = _numpy.asarray(values, dtype=float)
-    n_bins = len(breaks) - 1
-    binsize = breaks[1] - breaks[0]
-    steps = _numpy.diff(breaks)
-    with _numpy.errstate(over="ignore"):
-        uniform = bool(_numpy.isfinite(binsize)) and bool(
-            (steps.astype(_numpy.float32) == _numpy.float32(binsize)).all())
 
-    out = _numpy.full(values.shape, -1, dtype=_numpy.int64)
+    out = _numpy.full(values.shape, -1, dtype=_numpy.int32)
     in_range = (values > breaks[0]) & (values <= breaks[-1])  # False for NaN
     v = values[in_range]
-    if uniform:
-        with _numpy.errstate(over="ignore", invalid="ignore"):
-            idx = _numpy.ceil((v - breaks[0]) / binsize) - 1
-        out[in_range] = _numpy.minimum(idx, n_bins - 1).astype(_numpy.int64)
+    inv = _inv_binsize(breaks)
+    if inv:
+        # faster than a search; the comparison with the nearest break decides
+        pos = v - breaks[0]
+        pos *= inv
+        pos += 0.5
+        nearest = pos.astype(_numpy.int64)
+        nearest -= v <= breaks.take(nearest)
+        out[in_range] = nearest
     else:
         out[in_range] = _numpy.searchsorted(breaks, v, side="left") - 1
     if include_lowest:
         out[values == breaks[0]] = 0
-    return out.astype(_numpy.int32)
+    return out
 
 
 # Iterator intervals the Python path reads from the tracks at a time; it evaluates them a chunk of
@@ -1097,6 +1114,12 @@ def _extract_values_direct(
 
     # Direct C++ path — skip gextract wrapper
     result = _pymisha.pm_extract([expr], _df2pymisha(intervals), iterator, CONFIG)
+    if result is None:
+        return _numpy.array([], dtype=float)
+    # the columns of the result are chrom, start, end, the values and intervalID, after their
+    # names: the values alone are wanted, so no frame is made of them
+    if isinstance(result, list) and len(result) == 6 and isinstance(result[4], _numpy.ndarray):
+        return _numpy.asarray(result[4], dtype=float)
     df = _pymisha2df(result)
     if df is None or len(df) == 0:
         return _numpy.array([], dtype=float)
@@ -2048,13 +2071,25 @@ def _gpartition_cpu(expr, breaks_list, intervals, include_lowest, iterator, band
                                            include_lowest, CONFIG)
             if result is None:
                 return None
-            out = _pandas.DataFrame(result)
+            out = _pymisha2df(result)
     return out
 
 
 def _gpartition_2d(expr, breaks, intervals, iterator, include_lowest, band):
     """R's 2D gpartition: each iterator rectangle whose value falls in a bin, in the
     scanner's order, with its 1-based bin; rectangles are not merged."""
+    edges = _numpy.asarray(breaks, dtype=float)
+    rows = (_scan_2d_parts([expr], intervals, iterator, ["v"], band)
+            if isinstance(intervals, _pandas.DataFrame) and _is_2d_intervals(intervals) else None)
+    if rows is not None:
+        # the rectangles that fall in a bin, a part of the scan at a time
+        kept = _Kept2DRows(interval_id=False)
+        for part in rows:
+            bins = _bin_values(_numpy.asarray(part["v"], dtype=float), edges, include_lowest)
+            keep = bins >= 0
+            if keep.any():
+                kept.add(part, keep, bin=bins[keep] + 1)
+        return kept.frame(["bin"])
     with _no_max_data_size():   # the values of every iterator rectangle; gpartition limits its result
         df = gextract(expr, intervals, iterator=iterator, band=band, progress=False)
     if df is None or len(df) == 0:
@@ -2609,6 +2644,22 @@ def _gbins_iterator(exprs: list[str], intervals: Any, iterator: Any) -> Any:
     return iterator if it is None else it
 
 
+def _group_by_bin(flat_idx: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The rows of each bin together, for *flat_idx* (the bin of each row) and *counts* (the rows of
+    each bin): the order that puts the rows by bin, each bin's rows in their order, the bins that
+    have rows, and where each one's rows start and end in that order. A stable sort of the bins,
+    which numpy does in linear time on integers of 8 or 16 bits."""
+    key = flat_idx
+    if len(counts) <= 1 << 8:
+        key = flat_idx.astype(_numpy.uint8)
+    elif len(counts) <= 1 << 16:
+        key = flat_idx.astype(_numpy.uint16)
+    order = _numpy.argsort(key, kind="stable")
+    bins = _numpy.flatnonzero(counts)
+    ends = _numpy.cumsum(counts)[bins]
+    return order, bins, ends - counts[bins], ends
+
+
 def _assign_bins(values: np.ndarray, breaks: np.ndarray, include_lowest: bool) -> np.ndarray:
     """Assign values to bins defined by breaks.
 
@@ -2785,15 +2836,10 @@ def gbins_summary(
 
         valid_count = _numpy.bincount(flat_valid, minlength=total_flat_bins)
 
-        # Sort by bin for grouped operations
-        sort_order = _numpy.argsort(flat_valid, kind="mergesort")
-        flat_sorted = flat_valid[sort_order]
+        # The values of each bin together, in their order
+        sort_order, unique_bins, starts, ends = _group_by_bin(flat_valid, valid_count)
         vals_sorted = vals_valid[sort_order]
-
-        unique_bins, starts = _numpy.unique(flat_sorted, return_index=True)
-        ends = _numpy.empty_like(starts)
-        ends[:-1] = starts[1:]
-        ends[-1] = len(flat_sorted)
+        del sort_order
 
         # Sum per bin (vectorized)
         sum_per_bin = _numpy.bincount(flat_valid, weights=vals_valid, minlength=total_flat_bins)
@@ -2955,14 +3001,9 @@ def gbins_quantiles(
         raise _pymisha.error("Memory limit was reached. To reduce memory usage you can lower down the number of "
                              "bins.\nNote: the memory limit is controlled via CONFIG['max_data_size'].")
 
-    sort_order = _numpy.argsort(flat_idx_nn, kind="mergesort")
-    flat_sorted = flat_idx_nn[sort_order]
+    sort_order, unique_bins, starts, ends = _group_by_bin(flat_idx_nn, counts)
     vals_sorted = vals_nn[sort_order]
-
-    unique_bins, starts = _numpy.unique(flat_sorted, return_index=True)
-    ends = _numpy.empty_like(starts)
-    ends[:-1] = starts[1:]
-    ends[-1] = len(flat_sorted)
+    del sort_order
 
     result_flat = result.reshape(-1, len(pct))
     for ub, s, e in zip(unique_bins, starts, ends, strict=False):

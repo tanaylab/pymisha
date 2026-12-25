@@ -545,12 +545,14 @@ def _run_forked(fn: Any, worker_args: list[Any]) -> tuple[list[Any], list[Any]]:
         for proc in procs:
             proc.join()
     finally:
-        for conn in pending:
+        # the workers still at work: SIGTERM would run the session's handler in them. A process whose
+        # pipe ended is left to end, or gone (is_alive() cannot tell where the session ignores SIGCHLD).
+        for conn, i in pending.items():
             conn.close()
+            if i < len(procs):
+                procs[i].kill()
         for proc in procs:
-            if proc.is_alive():
-                proc.terminate()
-                proc.join()
+            proc.join()
     dead = [proc for proc, ok in zip(procs, got, strict=True) if not ok]
     out = []
     for res, ok in zip(results, got, strict=True):
@@ -616,8 +618,7 @@ def _each_forked(fn: Any, items: list[Any], n_workers: int, done: Callable[[int,
     finally:
         for conn, (_, proc) in running.items():
             conn.close()
-            if proc.is_alive():
-                proc.terminate()
+            proc.kill()     # SIGTERM would run the session's handler in it
             proc.join()
 
 
@@ -775,7 +776,76 @@ def gwith_config(**values):
         CONFIG.update(old)
 
 
+def _tqdm_bar(total, desc, bar):
+    from tqdm.auto import tqdm
+
+    pbar = tqdm(total=total, desc=desc)
+
+    def cb(done, total, pct):
+        if total is not None and pbar.total != total:
+            pbar.total = total
+        pbar.n = int(done)
+        pbar.refresh()
+
+    bar[:] = cb, pbar.close
+
+
+def _rich_bar(total, desc, bar):
+    from rich.progress import Progress
+
+    progress_obj = Progress()
+    bar[:] = None, progress_obj.stop    # an interrupt from here on finds a bar to stop
+    progress_obj.start()
+    task_id = progress_obj.add_task(desc or "working", total=total)
+
+    def cb(done, total, pct):
+        if total is not None:
+            progress_obj.update(task_id, total=total)
+        progress_obj.update(task_id, completed=done)
+
+    bar[0] = cb
+
+
+def _text_bar(total, desc, bar):
+    last = {'pct': -1}
+    label = desc or "progress"
+
+    def cb(done, total, pct):
+        if pct != last['pct']:
+            _sys.stderr.write(f"\r{label}: {pct}%")
+            if pct >= 100:
+                _sys.stderr.write("\n")
+            _sys.stderr.flush()
+            last['pct'] = pct
+
+    bar[:] = cb, None
+
+
+_PROGRESS_BARS = {'tqdm': _tqdm_bar, 'auto': _tqdm_bar, 'rich': _rich_bar, 'text': _text_bar}
+
+
+def _start_progress_bar(style, total, desc, bar):
+    """Puts in the list *bar* the callback of a new progress bar of *style* and what closes it (None
+    for nothing to close); a style whose package is missing or fails is replaced by text."""
+    try:
+        _PROGRESS_BARS[style](total, desc, bar)
+        return
+    except ImportError:
+        _logger.debug("%s is not installed; falling back to text progress", style, exc_info=True)
+    except Exception:
+        _logger.warning("%s progress bar failed; falling back to text progress", style, exc_info=True)
+        if bar and bar[1]:
+            bar[1]()
+    _text_bar(total, desc, bar)
+
+
 def _make_progress_callback(progress, total=None, desc=None):
+    """The callback, f(done, total, percent), that shows the progress of a call as *progress* asks (None
+    for none), and what to call at the end of the call to close its bar (None for nothing).
+
+    The bar is made at the first report that is not the last of the call (done < total): one that
+    ends before it has more to report draws nothing, and does not pay for a bar (a rich one costs
+    about as much as a small gextract)."""
     if progress is None:
         progress = _config_progress("rich")
     if not progress:
@@ -784,67 +854,24 @@ def _make_progress_callback(progress, total=None, desc=None):
     if callable(progress):
         return progress, None
 
-    style = progress
-    if style is True:
-        style = CONFIG.get('progress_style', 'rich')
+    style = CONFIG.get('progress_style', 'rich') if progress is True else progress
+    if not isinstance(style, str) or style not in _PROGRESS_BARS:
+        return None, None
 
-    if style in ('tqdm', 'auto'):
-        try:
-            from tqdm.auto import tqdm
-            pbar = tqdm(total=total, desc=desc)
+    bar: list[Any] = []
 
-            def cb(done, total, pct):
-                if total is not None and pbar.total != total:
-                    pbar.total = total
-                pbar.n = int(done)
-                pbar.refresh()
+    def cb(done, total_now, pct):
+        if not bar:
+            if total_now is not None and done >= total_now:
+                return
+            _start_progress_bar(style, total if total_now is None else total_now, desc, bar)
+        bar[0](done, total_now, pct)
 
-            return cb, pbar.close
-        except ImportError:
-            _logger.debug("tqdm is not installed; falling back to text progress", exc_info=True)
-            style = 'text'
-        except Exception:
-            _logger.warning("tqdm progress bar failed; falling back to text progress", exc_info=True)
-            style = 'text'
+    def close():
+        if bar and bar[1]:
+            bar[1]()
 
-    if style == 'rich':
-        try:
-            from rich.progress import Progress
-            progress_obj = Progress()
-            progress_obj.start()
-            task_id = progress_obj.add_task(desc or "working", total=total)
-
-            def cb(done, total, pct):
-                if total is not None:
-                    progress_obj.update(task_id, total=total)
-                progress_obj.update(task_id, completed=done)
-
-            def close():
-                progress_obj.stop()
-
-            return cb, close
-        except ImportError:
-            _logger.debug("rich is not installed; falling back to text progress", exc_info=True)
-            style = 'text'
-        except Exception:
-            _logger.warning("rich progress bar failed; falling back to text progress", exc_info=True)
-            style = 'text'
-
-    if style == 'text':
-        last = {'pct': -1}
-        label = desc or "progress"
-
-        def cb(done, total, pct):
-            if pct != last['pct']:
-                _sys.stderr.write(f"\r{label}: {pct}%")
-                if pct >= 100:
-                    _sys.stderr.write("\n")
-                _sys.stderr.flush()
-                last['pct'] = pct
-
-        return cb, None
-
-    return None, None
+    return cb, close
 
 
 # The progress callback of this thread's calls (None for none), set by _thread_progress: the C++
@@ -1177,12 +1204,12 @@ def _quantile_interpolate(v1: Any, v2: Any, weight: Any) -> Any:
     return _numpy.where((v1 == v2) | (weight <= 0) | _numpy.isinf(v1), v1, q)
 
 
-def _check_attribute_text(*texts: str) -> None:
+def _check_attribute_text(*texts: str, errors: str = "strict") -> None:
     """Refuse an attribute name or value that the file cannot hold: its strings end at a NUL."""
     for text in texts:
         if "\0" in text:
             raise ValueError(f"Attribute names and values must not contain NUL characters: {text!r}")
-        text.encode("utf-8")   # raises UnicodeEncodeError on a lone surrogate
+        text.encode("utf-8", errors)   # raises UnicodeEncodeError on a lone surrogate
 
 
 def _invalidate_dir_cache(*paths: object) -> None:
@@ -1339,11 +1366,36 @@ def _pymisha2df(arg):
                 return arg
             numrows = len(col[1])
             if len(col) == 3:
-                data[colname] = _pandas.Series(col[0]).array.take(col[1])
+                data[colname] = _names_column(col[0], col[1])
             else:
                 data[colname] = _pandas.Categorical.from_codes(col[1], col[0])
 
-    return _pandas.DataFrame(data)
+    # the columns as they are (each was made for this frame): no copy of them into blocks by type
+    return _pandas.DataFrame(data, copy=False)
+
+
+# The rows from which _names_column writes the text of a column itself
+_NAMES_COLUMN_MIN_ROWS = 10_000
+
+
+def _names_column(names: Any, codes: _numpy.ndarray) -> Any:
+    """The column of the strings names[codes] (names: a list or an object array of str, codes: an
+    index of each row into it), as pandas makes it of an object array of them: of
+    pandas' string type where it reads strings as that (pandas 3), else of objects. For many rows
+    of Arrow strings the text is written in C++ (pm_names_text), which takes about a third of the
+    time of pandas' take()."""
+    proto = _pandas.Series(names).array
+    dtype = proto.dtype
+    if (len(codes) >= _NAMES_COLUMN_MIN_ROWS and isinstance(dtype, _pandas.StringDtype)
+            and getattr(dtype, "storage", None) == "pyarrow" and hasattr(dtype, "__from_arrow__")):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            return proto.take(codes)
+        offsets, text = _pymisha.pm_names_text([str(name) for name in names], codes)
+        return dtype.__from_arrow__(pa.LargeStringArray.from_buffers(
+            len(codes), pa.py_buffer(offsets), pa.py_buffer(text)))
+    return proto.take(codes)
 
 
 def _itr2pymisha(itr):
@@ -1468,14 +1520,27 @@ def _with_canonical_chroms(df: _pandas.DataFrame, cols: tuple[str, ...] = _CHROM
     return out
 
 
+def _chrom_codes(chroms: Any) -> tuple[_numpy.ndarray, _numpy.ndarray]:
+    """The distinct values of *chroms* as strings (str() of each value), in the order they first
+    appear, and for each value the index of its string: (codes, names). A column of strings is
+    not turned into a str object per row."""
+    if isinstance(chroms, (_pandas.Series, _pandas.Index, _numpy.ndarray, _pandas.api.extensions.ExtensionArray)):
+        codes, uniques = _pandas.factorize(chroms, use_na_sentinel=False)
+        names = list(uniques)
+        # other values (numbers, missing values) may be equal with different strings: by value
+        if all(isinstance(name, str) for name in names):
+            return codes, _numpy.asarray(names, dtype=str)
+    codes, uniques = _pandas.factorize(_numpy.asarray(chroms, dtype=object).astype(str))
+    return codes, _numpy.asarray(uniques, dtype=str)
+
+
 def _chrom_sort_keys(chroms: Any) -> tuple[_numpy.ndarray, _numpy.ndarray]:
     """The keys that order chromosome names as misha orders them, for ``numpy.lexsort``
     (the primary key last): the chrom id, and the name for names the database does not
     know, which come after all its chromosomes. An alias (such as "1" for chr1) has its
     chromosome's id. In a per-chromosome database the ids follow R's collation of the
     names, not the order of the strings (chr1_KI270706v1_random sorts before chr10)."""
-    codes, uniques = _pandas.factorize(_numpy.asarray(chroms, dtype=object).astype(str))
-    uniques = _numpy.asarray(uniques, dtype=str)
+    codes, uniques = _chrom_codes(chroms)
     ids: _numpy.ndarray = _numpy.full(len(uniques), -1, dtype=_numpy.intp)
     if _GROOT is not None and len(uniques):
         ids = _numpy.asarray(_pymisha.pm_chrom_ids(uniques.tolist()), dtype=_numpy.intp)
@@ -1595,29 +1660,44 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
         - id_map : 1-D int array, one entry per result row, holding the
           1-based index of the originating scope interval.
     """
+    return _intersect_scope_with_merged_iterator(scope, iterator_intervals)[:2]
+
+
+def _name_sort_keys(codes: _numpy.ndarray, names: _numpy.ndarray) -> tuple[_numpy.ndarray, _numpy.ndarray]:
+    """_chrom_sort_keys of the names names[codes], from the keys of the names."""
+    name_rank, rank = _chrom_sort_keys(names)
+    return name_rank[codes], rank[codes]
+
+
+def _intersect_scope_with_merged_iterator(scope, iterator_intervals):
+    """_intersect_scope_with_iterator, and whether intervals of the iterator overlapped and were
+    merged into one. A chromosome is handled as the index of its name (_chrom_codes), not as a
+    string per row."""
+    def empty():
+        return (_pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
+                                   "start": _pandas.Series([], dtype=int),
+                                   "end": _pandas.Series([], dtype=int)}), _numpy.array([], dtype=int))
+
     if len(scope) == 0 or len(iterator_intervals) == 0:
-        empty = _pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
-                                    "start": _pandas.Series([], dtype=int),
-                                    "end": _pandas.Series([], dtype=int)})
-        return empty, _numpy.array([], dtype=int)
+        return *empty(), False
 
     # --- iterator: sort by (chrom, start), merge overlapping within chrom ---
-    itr_chroms = iterator_intervals["chrom"].to_numpy()
+    itr_codes, itr_names = _chrom_codes(iterator_intervals["chrom"])
     itr_starts = iterator_intervals["start"].to_numpy(dtype=_numpy.int64, copy=False)
     itr_ends = iterator_intervals["end"].to_numpy(dtype=_numpy.int64, copy=False)
     # misha's order: by chrom id, not by the name (see _chrom_sort_keys)
-    itr_order = _numpy.lexsort((itr_starts, *_chrom_sort_keys(itr_chroms)))
-    itr_chroms = itr_chroms[itr_order]
+    itr_order = _numpy.lexsort((itr_starts, *_name_sort_keys(itr_codes, itr_names)))
+    itr_codes = itr_codes[itr_order]
     itr_starts = itr_starts[itr_order]
     itr_ends = itr_ends[itr_order]
 
-    n_iter = len(itr_chroms)
+    n_iter = len(itr_codes)
     # Per-chrom running max of end (reset on chrom boundary) - vectorized
     # per slice via np.maximum.accumulate.
     chrom_boundary = _numpy.empty(n_iter, dtype=bool)
     chrom_boundary[0] = True
     if n_iter > 1:
-        chrom_boundary[1:] = itr_chroms[1:] != itr_chroms[:-1]
+        chrom_boundary[1:] = itr_codes[1:] != itr_codes[:-1]
     chrom_start_idx = _numpy.flatnonzero(chrom_boundary)
     chrom_end_idx = _numpy.r_[chrom_start_idx[1:], n_iter]
 
@@ -1632,49 +1712,47 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
 
     group_id = _numpy.cumsum(new_group) - 1
     n_groups = int(group_id[-1] + 1)
-    merged_chroms = itr_chroms[new_group]
+    merged = n_groups < n_iter
+    merged_codes = itr_codes[new_group]
     merged_starts = itr_starts[new_group]
-    merged_ends = _numpy.zeros(n_groups, dtype=_numpy.int64)
-    _numpy.maximum.at(merged_ends, group_id, itr_ends)
+    if merged:
+        merged_ends = _numpy.zeros(n_groups, dtype=_numpy.int64)
+        _numpy.maximum.at(merged_ends, group_id, itr_ends)
+    else:
+        merged_ends = _numpy.maximum(itr_ends, 0)   # a group an interval
 
     # --- scope: sort by (chrom, start), keep original 1-based ids ---
-    sc_chroms = scope["chrom"].to_numpy()
+    sc_codes, sc_names = _chrom_codes(scope["chrom"])
     sc_starts = scope["start"].to_numpy(dtype=_numpy.int64, copy=False)
     sc_ends = scope["end"].to_numpy(dtype=_numpy.int64, copy=False)
-    sc_order = _numpy.lexsort((sc_starts, *_chrom_sort_keys(sc_chroms)))
-    sc_chroms_sorted = sc_chroms[sc_order]
+    sc_order = _numpy.lexsort((sc_starts, *_name_sort_keys(sc_codes, sc_names)))
+    sc_codes_sorted = sc_codes[sc_order]
     sc_starts_sorted = sc_starts[sc_order]
     sc_ends_sorted = sc_ends[sc_order]
     sc_orig_ids = sc_order.astype(_numpy.int64, copy=False) + 1
 
     # Per-chrom processing - all ops inside each chrom are vectorized.
-    n_merged = len(merged_chroms)
-    if n_merged == 0:
-        empty = _pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
-                                    "start": _pandas.Series([], dtype=int),
-                                    "end": _pandas.Series([], dtype=int)})
-        return empty, _numpy.array([], dtype=int)
-    merged_chrom_boundary = _numpy.empty(n_merged, dtype=bool)
+    merged_chrom_boundary = _numpy.empty(n_groups, dtype=bool)
     merged_chrom_boundary[0] = True
-    if n_merged > 1:
-        merged_chrom_boundary[1:] = merged_chroms[1:] != merged_chroms[:-1]
+    if n_groups > 1:
+        merged_chrom_boundary[1:] = merged_codes[1:] != merged_codes[:-1]
     merged_chrom_starts = _numpy.flatnonzero(merged_chrom_boundary)
-    merged_chrom_ends = _numpy.r_[merged_chrom_starts[1:], n_merged]
+    merged_chrom_ends = _numpy.r_[merged_chrom_starts[1:], n_groups]
     iter_chrom_map = {
-        merged_chroms[s]: (int(s), int(e))
+        str(itr_names[merged_codes[s]]): (int(s), int(e))
         for s, e in zip(merged_chrom_starts, merged_chrom_ends, strict=False)
     }
 
-    sc_chrom_boundary = _numpy.empty(len(sc_chroms_sorted), dtype=bool)
+    sc_chrom_boundary = _numpy.empty(len(sc_codes_sorted), dtype=bool)
     sc_chrom_boundary[0] = True
-    if len(sc_chroms_sorted) > 1:
-        sc_chrom_boundary[1:] = sc_chroms_sorted[1:] != sc_chroms_sorted[:-1]
+    if len(sc_codes_sorted) > 1:
+        sc_chrom_boundary[1:] = sc_codes_sorted[1:] != sc_codes_sorted[:-1]
     sc_chrom_starts = _numpy.flatnonzero(sc_chrom_boundary)
-    sc_chrom_ends = _numpy.r_[sc_chrom_starts[1:], len(sc_chroms_sorted)]
+    sc_chrom_ends = _numpy.r_[sc_chrom_starts[1:], len(sc_codes_sorted)]
 
     overlaps = []   # of each chromosome: its name, its rows of the scope and the iterator's rows each overlaps
     for sc_s, sc_e in zip(sc_chrom_starts, sc_chrom_ends, strict=False):
-        chrom = sc_chroms_sorted[sc_s]
+        chrom = str(sc_names[sc_codes_sorted[sc_s]])
         rng = iter_chrom_map.get(chrom)
         if rng is None:
             continue
@@ -1695,7 +1773,8 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
     # measured 213 to 220 bytes each at 2M and 6M rows of gextract, in one process
     _check_memory("an iterator of intervals", sum(o[-1] for o in overlaps), 220, "intervals")
 
-    out_chroms_parts = []
+    out_names = []      # the chromosome of each part
+    out_codes_parts = []
     out_starts_parts = []
     out_ends_parts = []
     out_ids_parts = []
@@ -1704,14 +1783,20 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
         sc_s_arr = sc_starts_sorted[sc_rows]
         sc_e_arr = sc_ends_sorted[sc_rows]
         sc_ids_arr = sc_orig_ids[sc_rows]
-        sc_rep_idx = _numpy.repeat(_numpy.arange(len(sc_s_arr)), sizes)
-        offsets = _numpy.repeat(lo, sizes)
-        cum_sizes = _numpy.r_[0, _numpy.cumsum(sizes[:-1])]
-        within_group = _numpy.arange(total) - _numpy.repeat(cum_sizes, sizes)
-        iter_idx = offsets + within_group
+        if total == len(sizes) and bool((sizes == 1).all()):
+            # each scope interval meets one interval of the iterator, as when they are the same
+            sc_rep_idx = None
+            iter_idx = lo
+            sc_s_rep, sc_e_rep = sc_s_arr, sc_e_arr
+        else:
+            sc_rep_idx = _numpy.repeat(_numpy.arange(len(sc_s_arr)), sizes)
+            offsets = _numpy.repeat(lo, sizes)
+            cum_sizes = _numpy.r_[0, _numpy.cumsum(sizes[:-1])]
+            within_group = _numpy.arange(total) - _numpy.repeat(cum_sizes, sizes)
+            iter_idx = offsets + within_group
+            sc_s_rep = sc_s_arr[sc_rep_idx]
+            sc_e_rep = sc_e_arr[sc_rep_idx]
 
-        sc_s_rep = sc_s_arr[sc_rep_idx]
-        sc_e_rep = sc_e_arr[sc_rep_idx]
         ov_s = _numpy.maximum(sc_s_rep, it_s[iter_idx])
         ov_e = _numpy.minimum(sc_e_rep, it_e[iter_idx])
         valid = ov_s < ov_e
@@ -1719,28 +1804,31 @@ def _intersect_scope_with_iterator(scope, iterator_intervals):
             continue
 
         n_valid = int(valid.sum())
-        out_chroms_parts.append(_numpy.full(n_valid, chrom, dtype=object))
-        out_starts_parts.append(ov_s[valid])
-        out_ends_parts.append(ov_e[valid])
-        out_ids_parts.append(sc_ids_arr[sc_rep_idx][valid])
+        out_codes_parts.append(_numpy.full(n_valid, len(out_names), dtype=_numpy.int32))
+        out_names.append(chrom)
+        if n_valid == len(valid):
+            out_starts_parts.append(ov_s)
+            out_ends_parts.append(ov_e)
+            out_ids_parts.append(sc_ids_arr if sc_rep_idx is None else sc_ids_arr[sc_rep_idx])
+        else:
+            out_starts_parts.append(ov_s[valid])
+            out_ends_parts.append(ov_e[valid])
+            out_ids_parts.append((sc_ids_arr if sc_rep_idx is None else sc_ids_arr[sc_rep_idx])[valid])
 
-    if not out_chroms_parts:
-        empty = _pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
-                                    "start": _pandas.Series([], dtype=int),
-                                    "end": _pandas.Series([], dtype=int)})
-        return empty, _numpy.array([], dtype=int)
+    if not out_codes_parts:
+        return *empty(), merged
 
-    out_chroms = _numpy.concatenate(out_chroms_parts)
     out_starts = _numpy.concatenate(out_starts_parts)
     out_ends = _numpy.concatenate(out_ends_parts)
     out_ids = _numpy.concatenate(out_ids_parts)
 
+    # the chrom column pandas makes of a str object per row
     result_df = _pandas.DataFrame({
-        "chrom": out_chroms,
+        "chrom": _names_column(_numpy.array(out_names, dtype=object), _numpy.concatenate(out_codes_parts)),
         "start": out_starts,
         "end": out_ends,
-    })
-    return result_df, out_ids
+    }, copy=False)
+    return result_df, out_ids, merged
 
 
 def _canonic_scope(intervals):
@@ -1929,10 +2017,14 @@ def _check_iterator_intervals(iterator: _pandas.DataFrame) -> None:
     sizes = _chrom_sizes_for_2d_verify()
     if sizes is None or len(iterator) == 0:
         return
-    names = iterator["chrom"].astype(str)
-    size = names.map(sizes).to_numpy(dtype=float)
-    if _numpy.isnan(size).any() and _add_alias_sizes(sizes, names[_numpy.isnan(size)].unique()):
-        size = names.map(sizes).to_numpy(dtype=float)
+    # the size of each name once, not of each row
+    codes, uniques = _pandas.factorize(iterator["chrom"], use_na_sentinel=False)
+    unique_names = [str(name) for name in uniques]
+    unique_sizes = _numpy.array([sizes.get(name, _numpy.nan) for name in unique_names], dtype=float)
+    if _numpy.isnan(unique_sizes).any() and _add_alias_sizes(
+            sizes, [name for name, size in zip(unique_names, unique_sizes, strict=True) if _numpy.isnan(size)]):
+        unique_sizes = _numpy.array([sizes.get(name, _numpy.nan) for name in unique_names], dtype=float)
+    size = unique_sizes[codes]
     s = _pandas.to_numeric(iterator["start"], errors="coerce").to_numpy(dtype=float)
     e = _pandas.to_numeric(iterator["end"], errors="coerce").to_numpy(dtype=float)
     unknown = _numpy.isnan(size)
@@ -1945,8 +2037,8 @@ def _check_iterator_intervals(iterator: _pandas.DataFrame) -> None:
         return
     i = int(_numpy.argmax(bad))
     if unknown[i]:
-        raise _pymisha.error(f'Chromosome "{names.iloc[i]}" does not exist')
-    where = f"Interval ({names.iloc[i]}, {int(s[i])}, {int(e[i])}): "
+        raise _pymisha.error(f'Chromosome "{unique_names[codes[i]]}" does not exist')
+    where = f"Interval ({unique_names[codes[i]]}, {int(s[i])}, {int(e[i])}): "
     if neg[i]:
         raise _pymisha.error(where + "start coordinate must be greater or equal than zero")
     if inverted[i]:
@@ -2088,8 +2180,9 @@ def _preprocess_intervals_iterator(intervals, iterator, canonic_scope=False):
     if canonic_scope and len(intervals) > 1:
         intervals = _canonic_scope(intervals)
 
-    new_intervals, id_map = _intersect_scope_with_iterator(intervals, iterator)
-    _warn_overlapping_iterator(iterator, new_intervals)
+    new_intervals, id_map, merged = _intersect_scope_with_merged_iterator(intervals, iterator)
+    if merged:  # (the warning names two overlapping intervals of the iterator)
+        _warn_overlapping_iterator(iterator, new_intervals)
     if len(new_intervals) == 0:
         empty = _pandas.DataFrame({"chrom": _pandas.Series([], dtype=str),
                                     "start": _pandas.Series([], dtype=int),
@@ -2144,9 +2237,13 @@ def _remap_interval_ids(df, id_map):
     # ids are 1-based sequential indices into the intersected intervals
     # id_map holds the original scope 1-based intervalID for each
     valid = (ids >= 1) & (ids <= len(id_map))
-    new_ids = _numpy.zeros_like(ids)
-    new_ids[valid] = id_map[ids[valid] - 1]
-    df = df.copy()
+    if valid.all():
+        new_ids = _numpy.asarray(id_map)[ids - 1].astype(ids.dtype, copy=False)
+    else:
+        new_ids = _numpy.zeros_like(ids)
+        new_ids[valid] = id_map[ids[valid] - 1]
+    # a frame of its own that shares the other columns: only intervalID is replaced
+    df = df.copy(deep=False)
     df["intervalID"] = new_ids
     return df
 
@@ -2448,6 +2545,26 @@ def _name_matcher(pattern: str, *, ignore_case: bool = False, perl: bool = False
 def _same_path(a: Any, b: Any) -> bool:
     """Whether two paths are the same directory, links resolved (None is no path)."""
     return a is not None and b is not None and _os.path.realpath(str(a)) == _os.path.realpath(str(b))
+
+
+# The BGZF end-of-file block: an empty block that bgzip and htslib append (SAM/BAM specification, 4.1.2)
+_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+
+
+def _check_bgzf_end(path: Any) -> None:
+    """Warns of a bgzipped file that does not end with the BGZF end-of-file block, such as a copy
+    that stopped at the end of a block, which unzips without an error. Any other file, or a pipe,
+    is not checked."""
+    if not _os.path.isfile(path):
+        return
+    with open(path, "rb") as fh:
+        head = fh.read(18)
+        if head[:4] != b"\x1f\x8b\x08\x04" or head[12:16] != b"BC\x02\x00":
+            return
+        fh.seek(max(0, _os.path.getsize(path) - len(_BGZF_EOF)))
+        if fh.read() != _BGZF_EOF:
+            _warnings.warn(f"File {path} does not end with the BGZF end-of-file block: it may be cut short",
+                           PymishaWarning, stacklevel=user_stacklevel())
 
 
 def _import_text(text: str, errors: str = "backslashreplace") -> str:

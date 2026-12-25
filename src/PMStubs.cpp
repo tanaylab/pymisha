@@ -6,6 +6,7 @@
 #include "PMDataFrame.h"
 #include "PMDirectAccumulator.h"
 #include "PMMultitask.h"
+#include "PMTrackCreate.h"
 #include "PMDb.h"
 #include "PMTrackExpressionScanner.h"
 #include "PMTrackExpressionIterator.h"
@@ -14,6 +15,7 @@
 #include "TrackIndex2D.h"
 #include "GenomeSeqFetch.h"
 #include "ReadAhead.h"
+#include "IOThreads.h"
 #include "StreamPercentiler.h"
 #include "StreamSampler.h"
 #include "RandomShuffle.h"
@@ -346,7 +348,7 @@ void convert_py_intervals(PyObject *py_intervals, std::vector<GInterval> &interv
                 PyObject *name = PyArray_GETITEM((PyArrayObject *)colnames,
                     (const char *)PyArray_GETPTR1((PyArrayObject *)colnames, i));
                 if (name && PyUnicode_Check(name)) {
-                    const char *name_str = PyUnicode_AsUTF8(name);
+                    const char *name_str = py_column_name(name);
                     if (strcmp(name_str, "chrom") == 0) chrom_idx = i;
                     else if (strcmp(name_str, "start") == 0) start_idx = i;
                     else if (strcmp(name_str, "end") == 0) end_idx = i;
@@ -436,25 +438,27 @@ void convert_py_intervals(PyObject *py_intervals, std::vector<GInterval> &interv
         const int64_t *start_data = (const int64_t *)PyArray_DATA(start_arr);
         const int64_t *end_data   = (const int64_t *)PyArray_DATA(end_arr);
 
-        // Single-entry cache: avoids re-resolving chromid when the
-        // PyObject* (or its UTF-8 contents) match the previous row. Hg38
-        // sparse inputs typically have one or a few runs over millions of
-        // rows; the cached lookup is essentially free.
-        PyObject *last_obj = nullptr;
-        int last_id = -1;
+        // The chromid of each of the last objects seen, by address: a chrom column is mostly
+        // a few str objects, each in many rows (the names of a categorical or coded column, or
+        // the names a previous call returned), in runs or in any order. The array holds a
+        // reference to each for the whole loop, so an address names one object.
+        struct ChromSlot {
+            PyObject *obj{nullptr};
+            int       id{-1};
+        };
+        const size_t NUM_SLOTS = 256;
+        ChromSlot slots[NUM_SLOTS];
 
         for (Py_ssize_t i = 0; i < len; ++i) {
             PyObject *obj = chrom_data[i];
             if (!obj) TGLError("Null chromosome at index %ld", (long)i);
 
-            int id;
-            if (obj == last_obj) {
-                id = last_id;
-            } else {
-                id = resolve_chrom_id(obj, chromkey, i);
-                last_obj = obj;
-                last_id = id;
+            ChromSlot &slot = slots[((uintptr_t)obj >> 4) & (NUM_SLOTS - 1)];
+            if (slot.obj != obj) {
+                slot.id = resolve_chrom_id(obj, chromkey, i);
+                slot.obj = obj;
             }
+            const int id = slot.id;
             if (start_data[i] < 0 || start_data[i] >= end_data[i] ||
                 (uint64_t)end_data[i] > chromkey.get_chrom_size(id))
                 verify_interval_coords(chromkey, id, start_data[i], end_data[i]);
@@ -1419,6 +1423,16 @@ static uint64_t max_iterator_intervals(const std::vector<GInterval> &intervals, 
     return bps;
 }
 
+// The number of iterator intervals a scan of intervals gives, for prepare4multitasking(): 0 (not
+// known) for the intervals of a sparse or array track
+static uint64_t known_iterator_intervals(PMTrackExprScanner &scanner, const std::vector<GInterval> &intervals,
+                                         int64_t iterator_policy)
+{
+    std::string path;
+    const int64_t policy = iterator_policy ? iterator_policy : scanner.implicit_iterator(path);
+    return policy ? max_iterator_intervals(intervals, policy) : 0;
+}
+
 // The scope's row (1-based) of the current interval of a kid's scan, from its intervals' rows
 static inline uint64_t scope_row_id(const PMTrackExprScanner &scanner, const std::vector<uint64_t> &ids)
 {
@@ -1784,19 +1798,28 @@ static void run_extract_kids(PMDirectAccumulator &acc,
     }
 }
 
+// Makes column col of df the chrom column of a result: the chromosome id of each row
+// (PMDataFrame::val_long) gives its name. A str object per row costs more than the scan: the column
+// is a categorical of the chromosomes or, with plain, the column of names a STR column would be.
+static void init_chrom_col(PMDataFrame &df, size_t col, bool plain)
+{
+    const GenomeChromKey &chromkey = g_pmdb->chromkey();
+    std::vector<std::string> chrom_names(chromkey.get_num_chroms());
+    for (size_t id = 0; id < chrom_names.size(); ++id)
+        chrom_names[id] = chromkey.id2chrom(id);
+    df.init_col(col, "chrom", PMDataFrame::CAT);
+    df.cats(col, chrom_names);
+    if (plain)
+        df.plain(col);
+}
+
 static PMPY build_intervals_df(const std::vector<GInterval> &intervals,
                                const std::vector<uint64_t> &interval_ids)
 {
     size_t num_cols = 4;  // chrom, start, end, intervalID
     PMDataFrame df(intervals.size(), num_cols, "intervals");
 
-    // chrom as a categorical of the chromosome ids: a str object per row cost more than the scan
-    const GenomeChromKey &chromkey = g_pmdb->chromkey();
-    std::vector<std::string> chrom_names(chromkey.get_num_chroms());
-    for (size_t id = 0; id < chrom_names.size(); ++id)
-        chrom_names[id] = chromkey.id2chrom(id);
-    df.init_col(0, "chrom", PMDataFrame::CAT);
-    df.cats(0, chrom_names);
+    init_chrom_col(df, 0, false);
     df.init_col(1, "start", PMDataFrame::LONG);
     df.init_col(2, "end", PMDataFrame::LONG);
     df.init_col(3, "intervalID", PMDataFrame::LONG);
@@ -1856,8 +1879,6 @@ static std::vector<GInterval> compute_screen(PMTrackExprScanner &scanner, const 
                 have_prev = false;
             }
         }
-
-        check_interrupt();
     }
 
     if (have_prev) {
@@ -1935,7 +1956,9 @@ PyObject *pm_extract(PyObject *self, PyObject *args)
         plan = plan_scan_kids("gextract", scanner, intervals, iterator_policy > 0 ? iterator_policy : 0, iterator_policy,
                               scanner.get_expr_vars().has_motif_vars());
 
-        if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, extract_kid_row_size(exprs.size()))) {
+        if (!plan.empty() &&
+            PyMisha::prepare4multitasking(plan.size(), 0, extract_kid_row_size(exprs.size()), 0, 1,
+                                          known_iterator_intervals(scanner, intervals, iterator_policy))) {
             g_pymisha->set_record_bytes("gextract", extract_row_bytes(exprs.size()));
             run_extract_kids(acc, scanner, exprs.size(), colnames, plan, get_progress_cb(py_config));
         } else {
@@ -2200,14 +2223,13 @@ PyObject *pm_screen(PyObject *self, PyObject *args)
         // Build result DataFrame
         // Columns: chrom, start, end
         PMDataFrame df(out_intervals.size(), 3, "intervals");
-        df.init_col(0, "chrom", PMDataFrame::STR);
+        init_chrom_col(df, 0, true);
         df.init_col(1, "start", PMDataFrame::LONG);
         df.init_col(2, "end", PMDataFrame::LONG);
 
         // Fill data
-        const GenomeChromKey &chromkey = g_pmdb->chromkey();
         for (size_t i = 0; i < out_intervals.size(); ++i) {
-            df.val_str(i, 0, chromkey.id2chrom(out_intervals[i].chromid).c_str());
+            df.val_long(i, 0, out_intervals[i].chromid);
             df.val_long(i, 1, out_intervals[i].start);
             df.val_long(i, 2, out_intervals[i].end);
         }
@@ -2300,7 +2322,6 @@ static SummaryStats compute_summary(PMTrackExprScanner &scanner, const std::vect
     scanner.start(intervals);
     for (; !scanner.isend(); scanner.next()) {
         summary.update(scanner.vdouble(0));
-        check_interrupt();
     }
 
     return summary;
@@ -2367,7 +2388,6 @@ static void compute_interval_summaries(const std::string &expr,
         if (interval_id > 0 && interval_id <= intervals.size()) {
             summaries[interval_id - 1].update(scanner.vdouble(0));
         }
-        check_interrupt();
     }
 }
 
@@ -2611,7 +2631,6 @@ static void fill_stream_percentiler(PMTrackExprScanner &scanner, const std::vect
         double val = scanner.vdouble(0);
         if (!std::isnan(val))
             sp.add(val, pm::pm_rnd_func);
-        check_interrupt();
     }
 }
 
@@ -2619,12 +2638,15 @@ static void fill_stream_percentiler(PMTrackExprScanner &scanner, const std::vect
 // CONFIG['max_data_size'], that did not let all the values be held
 static void warn_sampled(bool by_memory)
 {
-    PyErr_WarnEx(PyExc_RuntimeWarning,
-                 by_memory ? "The memory limit of the job does not hold all the values; quantiles are approximate. "
-                             "Run in a job with more memory for exact ones."
-                           : "Data size exceeds the limit; quantiles are approximate. "
-                             "Adjust CONFIG['max_data_size'] to increase the limit.",
-                 1);
+    if (PyErr_WarnEx(PyExc_RuntimeWarning,
+                     by_memory ? "The memory limit of the job does not hold all the values; quantiles are approximate. "
+                                 "Run in a job with more memory for exact ones."
+                               : "Data size exceeds the limit; quantiles are approximate. "
+                                 "Adjust CONFIG['max_data_size'] to increase the limit.",
+                     1) < 0) {
+        PyMisha::keep_py_error();   // warnings turned into errors: the call raises the warning
+        TGLError("Python error");
+    }
 }
 
 // The quantiles of the expression of scanner (prepared) over each of intervals
@@ -2652,7 +2674,6 @@ static bool compute_interval_quantiles(PMTrackExprScanner &scanner,
     for (; !scanner.isend(); scanner.next()) {
         uint64_t interval_id = scanner.last_interval_id();
         if (interval_id == 0 || interval_id > num_intervals) {
-            check_interrupt();
             continue;
         }
 
@@ -2675,8 +2696,6 @@ static bool compute_interval_quantiles(PMTrackExprScanner &scanner,
         double val = scanner.vdouble(0);
         if (!std::isnan(val))
             sp.add(val, pm::pm_rnd_func);
-
-        check_interrupt();
     }
 
     if (cur_interval_id != 0) {
@@ -3429,8 +3448,10 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
         }
 
         // Get track type
+        // the type kept with the listing of the directory, so that a call which asks again about
+        // a track does not open one of its files to read it
         const GenomeTrack::ChromFiles &files = g_pmdb->chrom_files(track_path);
-        GenomeTrack::Type track_type = GenomeTrack::get_type(files, false);
+        GenomeTrack::Type track_type = g_pmdb->track_type(track_path);
 
         // Map type to user-friendly name
         const char *type_name;
@@ -3481,17 +3502,26 @@ PyObject *pm_track_info(PyObject *self, PyObject *args)
                 files.chromids();
             else
                 files.chrom_pairs();
-            for (const GenomeTrack::ChromFiles::File &file : files.files()) {
-                if (brief)
-                    break;
-                std::string full_path = track_path + "/" + file.name;
-                if (stat(full_path.c_str(), &st)) {
-                    if (file.link)
+            // (the files are looked at by several threads, and the first that cannot be is reported)
+            const std::vector<GenomeTrack::ChromFiles::File> &listed = files.files();
+            const size_t num_files = brief ? 0 : listed.size();
+            std::vector<int64_t> sizes(num_files);
+            std::vector<int> errors(num_files, 0);
+            for_each_on_io_threads(num_files, 64, [&](size_t i) {
+                struct stat file_st;
+                if (stat((track_path + "/" + listed[i].name).c_str(), &file_st))
+                    errors[i] = errno;
+                else
+                    sizes[i] = file_st.st_size;
+            });
+            for (size_t i = 0; i < num_files; ++i) {
+                if (errors[i]) {
+                    if (listed[i].link)
                         continue;
-                    verror("Cannot stat %s: %s", full_path.c_str(), strerror(errno));
+                    verror("Cannot stat %s: %s", (track_path + "/" + listed[i].name).c_str(), strerror(errors[i]));
                 }
-                if (!file.link)
-                    total_size += st.st_size;
+                if (!listed[i].link)
+                    total_size += sizes[i];
             }
         }
 
@@ -3770,7 +3800,7 @@ static void convert_py_intervals_with_strand(PyObject *py_intervals,
                 PyObject *name = PyArray_GETITEM((PyArrayObject *)colnames,
                     (const char *)PyArray_GETPTR1((PyArrayObject *)colnames, i));
                 if (name && PyUnicode_Check(name)) {
-                    const char *name_str = PyUnicode_AsUTF8(name);
+                    const char *name_str = py_column_name(name);
                     if (strcmp(name_str, "chrom") == 0) chrom_idx = i;
                     else if (strcmp(name_str, "start") == 0) start_idx = i;
                     else if (strcmp(name_str, "end") == 0) end_idx = i;
@@ -3818,6 +3848,68 @@ static void convert_py_intervals_with_strand(PyObject *py_intervals,
     intervals.reserve(len);
 
     const GenomeChromKey &chromkey = g_pmdb->chromkey();
+
+    // The usual columns are read from their buffers: chromosome names as an array of objects,
+    // int64 coordinates (normalize_interval_columns), and no strand or a numeric one, which
+    // check_strand_column has found to hold only -1, 0 and 1. Anything else is read an item at a
+    // time below.
+    {
+        auto is_carray = [len](PyObject *obj, bool (*type_ok)(int)) {
+            if (!obj || !PyArray_Check(obj))
+                return false;
+            PyArrayObject *arr = (PyArrayObject *)obj;
+            return PyArray_NDIM(arr) == 1 && PyArray_SIZE(arr) == len && type_ok(PyArray_TYPE(arr)) &&
+                   PyArray_ISCARRAY_RO(arr);
+        };
+        PMPY strand_double;
+        bool fast = is_carray(py_chrom, [](int t) { return t == NPY_OBJECT; }) &&
+                    is_carray(py_start, [](int t) { return t == NPY_INT64; }) &&
+                    is_carray(py_end, [](int t) { return t == NPY_INT64; });
+        if (fast && py_strand) {
+            fast = is_carray(py_strand, [](int t) { return PyTypeNum_ISFLOAT(t) || PyTypeNum_ISINTEGER(t); });
+            if (fast) {
+                strand_double.assign(PyArray_FROM_OTF(py_strand, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST), true);
+                if (!strand_double) {
+                    PyErr_Clear();
+                    fast = false;
+                }
+            }
+        }
+        if (fast) {
+            PyObject **chrom_data = (PyObject **)PyArray_DATA((PyArrayObject *)(PyObject *)py_chrom);
+            const int64_t *start_data = (const int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)py_start);
+            const int64_t *end_data = (const int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)py_end);
+            const double *strand_data = strand_double ? (const double *)PyArray_DATA((PyArrayObject *)(PyObject *)strand_double) : NULL;
+            // the chromosome of the row before, by object and, for a str, by name
+            PyObject *last_obj = NULL;
+            int last_id = -1;
+
+            for (Py_ssize_t i = 0; i < len; ++i) {
+                PyObject *obj = chrom_data[i] ? chrom_data[i] : Py_None;
+                int chromid;
+                if (obj == last_obj)
+                    chromid = last_id;
+                else {
+                    if (last_obj && PyUnicode_CheckExact(obj) && PyUnicode_CheckExact(last_obj) &&
+                        PyUnicode_GET_LENGTH(obj) == PyUnicode_GET_LENGTH(last_obj) && PyUnicode_Compare(obj, last_obj) == 0)
+                        chromid = last_id;
+                    else
+                        chromid = resolve_chrom_id(obj, chromkey, i);
+                    last_obj = obj;
+                    last_id = chromid;
+                }
+
+                const int64_t start = start_data[i], end = end_data[i];
+                if (start < 0 || start >= end || (uint64_t)end > chromkey.get_chrom_size(chromid))
+                    verify_interval_coords(chromkey, chromid, start, end);
+
+                GInterval interval(chromid, start, end);
+                interval.strand = !strand_data ? 0 : strand_data[i] == 1 ? 1 : strand_data[i] == -1 ? -1 : 0;
+                intervals.push_back(interval);
+            }
+            return;
+        }
+    }
 
     for (Py_ssize_t i = 0; i < len; ++i) {
         PMPY chrom_val(PySequence_GetItem(py_chrom, i), true);
@@ -3874,9 +3966,9 @@ static void convert_py_intervals_with_strand(PyObject *py_intervals,
     }
 }
 
-// Reads the sequences of the intervals, in the order given, and stores that of intervals[i] as item
-// ids[i] of the list (item i without ids)
-static void read_seqs(const std::vector<GInterval> &intervals, const std::vector<size_t> &ids, PyObject *result)
+// Reads the sequences of the intervals, in the order given, and calls use(i, sequence) for each
+template <class Use>
+static void for_each_seq(const std::vector<GInterval> &intervals, Use use)
 {
     GenomeSeqFetch seqfetch;
     seqfetch.set_seqdir(g_pmdb->groot() + "/seq");
@@ -3895,10 +3987,20 @@ static void read_seqs(const std::vector<GInterval> &intervals, const std::vector
             for (part_end = i; part_end < intervals.size() && (part_end == i || bytes < part_bytes); ++part_end)
                 bytes += (uint64_t)std::max<int64_t>(0, intervals[part_end].end - intervals[part_end].start);
             uint64_t budget = part_bytes;
-            seqfetch.ask_read_ahead(&intervals[i], part_end - i, chromkey, budget);
+            // (not for one interval: it is read next, and asking would only open its file once more)
+            if (part_end - i > 1)
+                seqfetch.ask_read_ahead(&intervals[i], part_end - i, chromkey, budget);
         }
         seqfetch.read_interval(intervals[i], chromkey, seq_buf);
+        use(i, seq_buf);
+    }
+}
 
+// Reads the sequences of the intervals, in the order given, and stores that of intervals[i] as item
+// ids[i] of the list (item i without ids)
+static void read_seqs(const std::vector<GInterval> &intervals, const std::vector<size_t> &ids, PyObject *result)
+{
+    for_each_seq(intervals, [&](size_t i, const std::vector<char> &seq_buf) {
         // One character per byte (Latin-1): a byte above 127 in a .seq file
         // comes back as it is, as R returns it, and the length stays end - start.
         PyObject *py_seq = PyUnicode_DecodeLatin1(seq_buf.data(), seq_buf.size(), NULL);
@@ -3906,6 +4008,209 @@ static void read_seqs(const std::vector<GInterval> &intervals, const std::vector
             verror("Failed to create sequence string");
         // steals the reference
         PyList_SetItem(result, ids.empty() ? i : ids[i], py_seq);
+    });
+}
+
+// pm_seq_complement(seqs, reverse): the complements of a list of sequences, reversed with reverse,
+// as str.translate with A<->T, C<->G (either case) and every other character kept. None when an
+// item is not a str of one byte a character: the caller then goes item by item in Python.
+PyObject *pm_seq_complement(PyObject *self, PyObject *args)
+{
+    PyObject *py_seqs;
+    int reverse;
+    if (!PyArg_ParseTuple(args, "O!p", &PyList_Type, &py_seqs, &reverse))
+        return NULL;
+
+    unsigned char comp[256];
+    for (int c = 0; c < 256; ++c)
+        comp[c] = (unsigned char)c;
+    comp['A'] = 'T'; comp['C'] = 'G'; comp['G'] = 'C'; comp['T'] = 'A';
+    comp['a'] = 't'; comp['c'] = 'g'; comp['g'] = 'c'; comp['t'] = 'a';
+
+    const Py_ssize_t n = PyList_GET_SIZE(py_seqs);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject *item = PyList_GET_ITEM(py_seqs, i);
+        if (!PyUnicode_CheckExact(item) || PyUnicode_KIND(item) != PyUnicode_1BYTE_KIND)
+            Py_RETURN_NONE;
+    }
+
+    PyObject *result = PyList_New(n);
+    if (!result)
+        return NULL;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        // the list may have changed while memory was allocated
+        if (PyList_GET_SIZE(py_seqs) != n) {
+            Py_DECREF(result);
+            PyErr_SetString(PyExc_RuntimeError, "the list of sequences changed during the call");
+            return NULL;
+        }
+        PyObject *item = PyList_GET_ITEM(py_seqs, i);
+        if (!PyUnicode_CheckExact(item) || PyUnicode_KIND(item) != PyUnicode_1BYTE_KIND) {
+            Py_DECREF(result);
+            Py_RETURN_NONE;
+        }
+        const Py_ssize_t len = PyUnicode_GET_LENGTH(item);
+        PyObject *out = PyUnicode_New(len, PyUnicode_MAX_CHAR_VALUE(item));
+        if (!out) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        const unsigned char *src = PyUnicode_1BYTE_DATA(item);
+        unsigned char *dst = PyUnicode_1BYTE_DATA(out);
+        if (reverse)
+            for (Py_ssize_t j = 0; j < len; ++j)
+                dst[j] = comp[src[len - 1 - j]];
+        else
+            for (Py_ssize_t j = 0; j < len; ++j)
+                dst[j] = comp[src[j]];
+        PyList_SET_ITEM(result, i, out);
+    }
+    return result;
+}
+
+// Sorts the intervals into genome order (chromosome, start), the order sequence is read in: where
+// a chromosome has a file of its own, the file is opened again at each change of chromosome
+static bool seq_read_before(const GInterval &a, const GInterval &b)
+{
+    return a.chromid != b.chromid ? a.chromid < b.chromid : a.start < b.start;
+}
+
+// Counts of the k-mers of the intervals' sequences
+//
+// pm_seq_kmer_dist(intervals, k, mask, config): the intervals as for pm_seq_extract (a strand -1
+// interval is read reverse complemented); mask None or a list of (chromosome name, starts, ends)
+// with int64 arrays, the starts sorted and ends[i] the furthest end of the masks up to i. A k-mer
+// counts when its k bases are A, C, G or T (either case) and none of them is in the mask.
+// Returns an int64 array of 4^k counts, the k-mers in the order of their base-4 codes (A < C < G < T).
+PyObject *pm_seq_kmer_dist(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(true);
+
+        PyObject *py_intervals = NULL, *py_mask = NULL, *py_config = NULL;
+        int k = 0;
+
+        if (!PyArg_ParseTuple(args, "Oi|OO", &py_intervals, &k, &py_mask, &py_config))
+            verror("Invalid arguments to pm_seq_kmer_dist");
+        if (k < 1 || k > 13)
+            verror("k must be between 1 and 13");
+
+        std::vector<GInterval> intervals;
+        convert_py_intervals_with_strand(py_intervals, intervals);
+        if (!std::is_sorted(intervals.begin(), intervals.end(), seq_read_before))
+            std::stable_sort(intervals.begin(), intervals.end(), seq_read_before);
+
+        const GenomeChromKey &chromkey = g_pmdb->chromkey();
+        struct ChromMask {
+            PMPY starts, ends;
+            const int64_t *s = NULL, *e = NULL;
+            size_t n = 0;
+        };
+        std::vector<ChromMask> masks;
+        if (py_mask && py_mask != Py_None) {
+            masks.resize(chromkey.get_num_chroms());
+            PMPY items(PySequence_Fast(py_mask, "mask must be a list"), true);
+            if (!items)
+                verror("mask must be a list");
+            for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE((PyObject *)items); ++i) {
+                PyObject *item = PySequence_Fast_GET_ITEM((PyObject *)items, i);
+                const char *name;
+                PyObject *py_starts, *py_ends;
+                if (!PyArg_ParseTuple(item, "sOO", &name, &py_starts, &py_ends))
+                    verror("Invalid mask");
+                int chromid;
+                try {
+                    chromid = chromkey.chrom2id(name);
+                } catch (TGLException &) {
+                    continue;
+                }
+                ChromMask &m = masks[chromid];
+                m.starts.assign(PyArray_FROM_OTF(py_starts, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+                m.ends.assign(PyArray_FROM_OTF(py_ends, NPY_INT64, NPY_ARRAY_IN_ARRAY), true);
+                if (!m.starts || !m.ends || PyArray_SIZE((PyArrayObject *)(PyObject *)m.starts) != PyArray_SIZE((PyArrayObject *)(PyObject *)m.ends))
+                    verror("Invalid mask");
+                m.s = (const int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)m.starts);
+                m.e = (const int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)m.ends);
+                m.n = (size_t)PyArray_SIZE((PyArrayObject *)(PyObject *)m.starts);
+            }
+        }
+
+        npy_intp num_kmers = (npy_intp)1 << (2 * k);
+        PMPY result(PyArray_ZEROS(1, &num_kmers, NPY_INT64, 0), true);
+        if (!result)
+            verror("Failed to allocate the k-mer counts");
+        int64_t *counts = (int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)result);
+
+        int8_t code[256];
+        memset(code, -1, sizeof(code));
+        code['A'] = code['a'] = 0;
+        code['C'] = code['c'] = 1;
+        code['G'] = code['g'] = 2;
+        code['T'] = code['t'] = 3;
+
+        const uint32_t kmer_mask = (uint32_t)(num_kmers - 1);
+        std::vector<char> masked;
+
+        for_each_seq(intervals, [&](size_t i, const std::vector<char> &seq) {
+            const size_t len = seq.size();
+            if ((i & 0xFFF) == 0)
+                check_interrupt();
+            if (len < (size_t)k)
+                return;
+
+            // the masked bases of the sequence, in the order it is read
+            const GInterval &interval = intervals[i];
+            const char *bad = NULL;
+            if (!masks.empty() && masks[interval.chromid].n) {
+                const ChromMask &m = masks[interval.chromid];
+                const int64_t from = interval.start, to = interval.start + (int64_t)len;
+                size_t j = std::upper_bound(m.s, m.s + m.n, from) - m.s;
+                j = j ? j - 1 : 0;
+                bool any = false;
+                for (; j < m.n && m.s[j] < to; ++j) {
+                    const int64_t a = std::max(m.s[j], from);
+                    const int64_t b = std::min(std::min(m.e[j], to), j + 1 < m.n ? m.s[j + 1] : to);
+                    if (a >= b)
+                        continue;
+                    if (!any) {
+                        masked.assign(len, 0);
+                        any = true;
+                    }
+                    memset(masked.data() + (a - from), 1, b - a);
+                }
+                if (any) {
+                    if (interval.strand == -1)
+                        std::reverse(masked.begin(), masked.end());
+                    bad = masked.data();
+                }
+            }
+
+            const unsigned char *p = (const unsigned char *)seq.data();
+            uint32_t kmer = 0;
+            int run = 0;     // the valid bases in a row up to this one, k at most
+            for (size_t pos = 0; pos < len; ++pos) {
+                const int c = code[p[pos]];
+                if (c < 0 || (bad && bad[pos])) {
+                    run = 0;
+                    continue;
+                }
+                kmer = ((kmer << 2) | (uint32_t)c) & kmer_mask;
+                if (++run >= k) {
+                    run = k;
+                    ++counts[kmer];
+                }
+            }
+        });
+
+        result.to_be_stolen();
+        return (PyObject *)result;
+
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return NULL;
     }
 }
 
@@ -4052,7 +4357,6 @@ static std::vector<PartitionInterval> compute_partition(
         }
 
         last_bin = cur_bin;
-        check_interrupt();
     }
 
     // Emit the last merged interval if valid
@@ -4186,60 +4490,20 @@ PyObject *pm_partition(PyObject *self, PyObject *args)
             return Py_None;
         }
 
-        // Build result DataFrame
-        const GenomeChromKey &chromkey = g_pmdb->chromkey();
-        size_t n = result.size();
-
-        npy_intp dims[1] = {(npy_intp)n};
-
-        // Create chrom array (object type for strings)
-        PMPY py_chrom(PyArray_SimpleNew(1, dims, NPY_OBJECT), true);
-        if (!py_chrom) verror("Failed to create chrom array");
-
-        // Create numeric arrays
-        PMPY py_start(PyArray_SimpleNew(1, dims, NPY_INT64), true);
-        PMPY py_end(PyArray_SimpleNew(1, dims, NPY_INT64), true);
-        PMPY py_bin(PyArray_SimpleNew(1, dims, NPY_INT64), true);
-        if (!py_start || !py_end || !py_bin) verror("Failed to create result arrays");
-
-        int64_t *start_data = (int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)py_start);
-        int64_t *end_data = (int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)py_end);
-        int64_t *bin_data = (int64_t *)PyArray_DATA((PyArrayObject *)(PyObject *)py_bin);
-        PyObject **chrom_data = (PyObject **)PyArray_DATA((PyArrayObject *)(PyObject *)py_chrom);
-
-        // Hot loop: reuse PyUnicode chrom string across same-chromid runs
-        // (partition output is sorted by chrom). Matches intervals_to_py.
-        int last_chromid = -1;
-        PyObject *last_str = nullptr;
-        for (size_t i = 0; i < n; ++i) {
-            const PartitionInterval &pi = result[i];
-
-            if (pi.chromid != last_chromid || !last_str) {
-                last_str = PyUnicode_FromString(chromkey.id2chrom(pi.chromid).c_str());
-                if (!last_str) verror("Failed to create chrom string");
-                last_chromid = pi.chromid;
-                chrom_data[i] = last_str;
-            } else {
-                Py_INCREF(last_str);
-                chrom_data[i] = last_str;
-            }
-
-            start_data[i] = pi.start;
-            end_data[i] = pi.end;
-            bin_data[i] = pi.bin;
+        // The result's columns (for _pymisha2df): chrom, start, end, bin
+        PMDataFrame df(result.size(), 4, "intervals");
+        init_chrom_col(df, 0, true);
+        df.init_col(1, "start", PMDataFrame::LONG);
+        df.init_col(2, "end", PMDataFrame::LONG);
+        df.init_col(3, "bin", PMDataFrame::LONG);
+        for (size_t i = 0; i < result.size(); ++i) {
+            df.val_long(i, 0, result[i].chromid);
+            df.val_long(i, 1, result[i].start);
+            df.val_long(i, 2, result[i].end);
+            df.val_long(i, 3, result[i].bin);
         }
 
-        // Return as dict matching DataFrame format
-        PMPY py_result(PyDict_New(), true);
-        if (!py_result) verror("Failed to create result dict");
-
-        if (PyDict_SetItemString(py_result, "chrom", py_chrom) < 0 ||
-            PyDict_SetItemString(py_result, "start", py_start) < 0 ||
-            PyDict_SetItemString(py_result, "end", py_end) < 0 ||
-            PyDict_SetItemString(py_result, "bin", py_bin) < 0) {
-            verror("Failed to set result dict items");
-        }
-
+        PMPY py_result = df.construct_py(true);
         py_result.to_be_stolen();
         return (PyObject *)py_result;
 
@@ -4787,7 +5051,7 @@ static std::vector<uint64_t> compute_dist(PMTrackExprScanner &scanner, size_t nu
         }
 
         // Convert to bin index
-        int index = bins_manager.vals2idx(vals);
+        int64_t index = bins_manager.vals2idx(vals);
 
         if (index >= 0) {
             distribution[index]++;
@@ -5039,6 +5303,34 @@ struct LookupResult {
     std::vector<uint64_t> interval_ids;
 };
 
+// The lookup table's value for the scanner's current interval: each expression's value is binned
+// and, with force_binning, a value outside the breaks goes to the first or the last bin. NaN for a NaN
+// value or one that is not binned.
+static inline double lookup_scanned_value(PMTrackExprScanner &scanner, unsigned num_exprs, const BinsManager &bins_manager,
+                                          const std::vector<double> &lookup_table, bool force_binning)
+{
+    uint64_t index = 0;
+    uint64_t mult = 1;   // of expression i: the product of the bins of those before it
+
+    for (unsigned i = 0; i < num_exprs; ++i) {
+        const double val = scanner.vdouble(i);
+
+        if (std::isnan(val))
+            return std::numeric_limits<double>::quiet_NaN();
+
+        const BinFinder &finder = bins_manager.get_bin_finder(i);
+        int bin = finder.val2bin(val);
+
+        if (bin < 0 && force_binning)
+            bin = (val <= finder.get_breaks().front()) ? 0 : (int)finder.get_numbins() - 1;
+        if (bin < 0)
+            return std::numeric_limits<double>::quiet_NaN();
+        index += bin * mult;
+        mult *= finder.get_numbins();
+    }
+    return index >= lookup_table.size() ? std::numeric_limits<double>::quiet_NaN() : lookup_table[index];
+}
+
 // glookup with the expressions of scanner (prepared) over intervals; ids: in a kid, the scope's row of
 // each of its intervals (NULL: the intervals are the scope)
 static LookupResult compute_lookup(
@@ -5057,7 +5349,6 @@ static LookupResult compute_lookup(
     scanner.start(intervals);
 
     unsigned num_exprs = num_exprs_;
-    std::vector<double> vals(num_exprs);
 
     uint64_t est_size = scanner.get_iterator()->size();
     if (est_size > 0) {
@@ -5067,56 +5358,7 @@ static LookupResult compute_lookup(
     }
 
     for (; !scanner.isend(); scanner.next()) {
-        bool nan = false;
-        unsigned index = 0;
-
-        for (unsigned i = 0; i < num_exprs; ++i) {
-            vals[i] = scanner.vdouble(i);
-        }
-
-        // Compute flat bin index, handling force_binning
-        for (unsigned i = 0; i < num_exprs; ++i) {
-            double val = vals[i];
-
-            if (std::isnan(val)) {
-                nan = true;
-                break;
-            }
-
-            int bin = bins_manager.get_bin_finder(i).val2bin(val);
-
-            if (bin < 0 && force_binning) {
-                const auto &breaks = bins_manager.get_bin_finder(i).get_breaks();
-                bin = (val <= breaks.front()) ? 0 : (int)bins_manager.get_bin_finder(i).get_numbins() - 1;
-            }
-
-            if (bin >= 0) {
-                // Use track_mult logic from BinsManager internals
-                // BinsManager stores multipliers: m_track_mult[i]
-                // We replicate: index += bin * mult[i]
-                // Since BinsManager::vals2idx does this, but we need force_binning,
-                // we compute manually using the same multiplier scheme.
-                uint64_t mult = 1;
-                for (unsigned j = 0; j < i; ++j) {
-                    mult *= bins_manager.get_bin_finder(j).get_numbins();
-                }
-                index += bin * mult;
-            } else {
-                nan = true;
-                break;
-            }
-        }
-
-        double value;
-        if (nan) {
-            value = std::numeric_limits<double>::quiet_NaN();
-        } else {
-            if (index >= lookup_table.size()) {
-                value = std::numeric_limits<double>::quiet_NaN();
-            } else {
-                value = lookup_table[index];
-            }
-        }
+        const double value = lookup_scanned_value(scanner, num_exprs, bins_manager, lookup_table, force_binning);
 
         result.intervals.push_back(scanner.last_interval());
         result.values.push_back(value);
@@ -5125,7 +5367,6 @@ static LookupResult compute_lookup(
         g_pymisha->verify_max_data_size(result.intervals.size(), "Result");
         if (ids)
             PyMisha::update_res_data_size(result.intervals.size());
-        check_interrupt();
     }
 
     return result;
@@ -5136,15 +5377,14 @@ static PMPY build_lookup_df(const LookupResult &result)
     size_t num_cols = 5;  // chrom, start, end, value, intervalID
     PMDataFrame df(result.intervals.size(), num_cols, "intervals");
 
-    df.init_col(0, "chrom", PMDataFrame::STR);
+    init_chrom_col(df, 0, true);
     df.init_col(1, "start", PMDataFrame::LONG);
     df.init_col(2, "end", PMDataFrame::LONG);
     df.init_col(3, "value", PMDataFrame::DOUBLE);
     df.init_col(4, "intervalID", PMDataFrame::LONG);
 
-    const GenomeChromKey &chromkey = g_pmdb->chromkey();
     for (size_t i = 0; i < result.intervals.size(); ++i) {
-        df.val_str(i, 0, chromkey.id2chrom(result.intervals[i].chromid).c_str());
+        df.val_long(i, 0, result.intervals[i].chromid);
         df.val_long(i, 1, result.intervals[i].start);
         df.val_long(i, 2, result.intervals[i].end);
         df.val_double(i, 3, result.values[i]);
@@ -5155,6 +5395,78 @@ static PMPY build_lookup_df(const LookupResult &result)
 }
 
 // pm_lookup(exprs, breaks_list, lookup_table, intervals, iterator, include_lowest, force_binning, config)
+// The expressions, the bins of their breaks and the lookup table (flat, the first expression's bin
+// varying fastest) of glookup and gtrack_lookup
+struct LookupArgs {
+    std::vector<std::string> exprs;
+    BinsManager bins_manager;
+    std::vector<double> lookup_table;
+
+    void parse(PyObject *py_exprs, PyObject *py_breaks_list, PyObject *py_lookup_table, bool include_lowest)
+    {
+        std::vector<std::vector<double>> breaks_list;
+        Py_ssize_t num_exprs;
+
+        // Parse expressions
+        if (!PyList_Check(py_exprs)) {
+            verror("glookup expressions must be a list");
+        }
+        num_exprs = PyList_Size(py_exprs);
+        if (num_exprs < 1) {
+            verror("glookup requires at least one expression");
+        }
+
+        exprs.reserve(num_exprs);
+        for (Py_ssize_t i = 0; i < num_exprs; ++i) {
+            PyObject *py_expr = PyList_GetItem(py_exprs, i);
+            if (!PyUnicode_Check(py_expr)) {
+                verror("glookup expression %ld must be a string", i + 1);
+            }
+            exprs.push_back(PyUnicode_AsUTF8(py_expr));
+        }
+
+        // Parse breaks list
+        if (!PyList_Check(py_breaks_list)) {
+            verror("glookup breaks_list must be a list of break arrays");
+        }
+        Py_ssize_t num_breaks_sets = PyList_Size(py_breaks_list);
+        if (num_breaks_sets != num_exprs) {
+            verror("glookup requires same number of break sets as expressions");
+        }
+
+        breaks_list.reserve(num_breaks_sets);
+        for (Py_ssize_t i = 0; i < num_breaks_sets; ++i) {
+            PyObject *py_breaks = PyList_GetItem(py_breaks_list, i);
+            std::vector<double> breaks = parse_breaks(py_breaks, "glookup");
+            if (breaks.size() < 2) {
+                verror("glookup breaks[%ld] must have at least 2 elements", i);
+            }
+            breaks_list.push_back(std::move(breaks));
+        }
+
+        // Initialize BinsManager
+        bins_manager.init(breaks_list, include_lowest);
+
+        uint64_t totalbins = bins_manager.get_total_bins();
+
+        // Parse lookup table from numpy array
+        PMPY arr_float(PyArray_FROM_OTF(py_lookup_table, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY), true);
+        if (!arr_float) {
+            verror("glookup lookup_table must be convertible to float array");
+        }
+        PyArrayObject *arr = (PyArrayObject *)(PyObject *)arr_float;
+        Py_ssize_t table_size = PyArray_SIZE(arr);
+        double *table_data = (double *)PyArray_DATA(arr);
+
+        if ((uint64_t)table_size != totalbins) {
+            verror("glookup lookup_table size (%ld) must match total bins (%lu)",
+                   table_size, (unsigned long)totalbins);
+        }
+
+        lookup_table.assign(table_data, table_data + table_size);
+    }
+};
+
 PyObject *pm_lookup(PyObject *self, PyObject *args)
 {
     try {
@@ -5176,66 +5488,11 @@ PyObject *pm_lookup(PyObject *self, PyObject *args)
             verror("Invalid arguments to pm_lookup");
         }
 
-        // Parse expressions
-        if (!PyList_Check(py_exprs)) {
-            verror("glookup expressions must be a list");
-        }
-        Py_ssize_t num_exprs = PyList_Size(py_exprs);
-        if (num_exprs < 1) {
-            verror("glookup requires at least one expression");
-        }
-
-        std::vector<std::string> exprs;
-        exprs.reserve(num_exprs);
-        for (Py_ssize_t i = 0; i < num_exprs; ++i) {
-            PyObject *py_expr = PyList_GetItem(py_exprs, i);
-            if (!PyUnicode_Check(py_expr)) {
-                verror("glookup expression %ld must be a string", i + 1);
-            }
-            exprs.push_back(PyUnicode_AsUTF8(py_expr));
-        }
-
-        // Parse breaks list
-        if (!PyList_Check(py_breaks_list)) {
-            verror("glookup breaks_list must be a list of break arrays");
-        }
-        Py_ssize_t num_breaks_sets = PyList_Size(py_breaks_list);
-        if (num_breaks_sets != num_exprs) {
-            verror("glookup requires same number of break sets as expressions");
-        }
-
-        std::vector<std::vector<double>> breaks_list;
-        breaks_list.reserve(num_breaks_sets);
-        for (Py_ssize_t i = 0; i < num_breaks_sets; ++i) {
-            PyObject *py_breaks = PyList_GetItem(py_breaks_list, i);
-            std::vector<double> breaks = parse_breaks(py_breaks, "glookup");
-            if (breaks.size() < 2) {
-                verror("glookup breaks[%ld] must have at least 2 elements", i);
-            }
-            breaks_list.push_back(std::move(breaks));
-        }
-
-        // Initialize BinsManager
-        BinsManager bins_manager;
-        bins_manager.init(breaks_list, include_lowest != 0);
-
-        uint64_t totalbins = bins_manager.get_total_bins();
-
-        // Parse lookup table from numpy array
-        PMPY arr_float(PyArray_FROM_OTF(py_lookup_table, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY), true);
-        if (!arr_float) {
-            verror("glookup lookup_table must be convertible to float array");
-        }
-        PyArrayObject *arr = (PyArrayObject *)(PyObject *)arr_float;
-        Py_ssize_t table_size = PyArray_SIZE(arr);
-        double *table_data = (double *)PyArray_DATA(arr);
-
-        if ((uint64_t)table_size != totalbins) {
-            verror("glookup lookup_table size (%ld) must match total bins (%lu)",
-                   table_size, (unsigned long)totalbins);
-        }
-
-        std::vector<double> lookup_table(table_data, table_data + table_size);
+        LookupArgs lookup;
+        lookup.parse(py_exprs, py_breaks_list, py_lookup_table, include_lowest != 0);
+        const std::vector<std::string> &exprs = lookup.exprs;
+        const BinsManager &bins_manager = lookup.bins_manager;
+        const std::vector<double> &lookup_table = lookup.lookup_table;
 
         // Parse iterator policy
         long iterator_policy = 0;
@@ -5287,7 +5544,8 @@ PyObject *pm_lookup(PyObject *self, PyObject *args)
 
         // a row: start, end, intervalID, value, chromid
         if (!plan.empty() &&
-            PyMisha::prepare4multitasking(plan.size(), 0, 3 * sizeof(int64_t) + sizeof(double) + sizeof(int32_t))) {
+            PyMisha::prepare4multitasking(plan.size(), 0, 3 * sizeof(int64_t) + sizeof(double) + sizeof(int32_t), 0, 1,
+                                          known_iterator_intervals(scanner, intervals, iterator_policy))) {
             fork_kids(plan, get_progress_cb(py_config),
                       [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &ids) {
                 LookupResult kid_result = compute_lookup(scanner, exprs.size(), sub, bins_manager, lookup_table,
@@ -5349,6 +5607,66 @@ PyObject *pm_lookup(PyObject *self, PyObject *args)
         result_df.to_be_stolen();
         return (PyObject *)result_df;
 
+    } catch (TGLException &e) {
+        PyMisha::handle_error(e.msg());
+        return NULL;
+    } catch (const std::bad_alloc &e) {
+        PyMisha::handle_error("Out of memory");
+        return NULL;
+    }
+}
+
+/*
+ * pm_track_lookup(track, exprs, breaks_list, lookup_table, intervals, iterator, include_lowest,
+ *                 force_binning, config, binsize) -> bool
+ *
+ * gtrack_lookup's dense track: the files of the track, written as the scope is scanned (as
+ * pm_track_create_expr writes them), each bin holding the value glookup gives for it. False, with
+ * nothing written, if the scan is not one of bins of binsize bp.
+ */
+PyObject *pm_track_lookup(PyObject *self, PyObject *args)
+{
+    try {
+        PyMisha pymisha(true);
+
+        const char *track = NULL;
+        PyObject *py_exprs = NULL;
+        PyObject *py_breaks_list = NULL;
+        PyObject *py_lookup_table = NULL;
+        PyObject *py_intervals = NULL;
+        PyObject *py_iterator = NULL;
+        int include_lowest = 0;
+        int force_binning = 1;
+        PyObject *py_config = NULL;
+        long long binsize = 0;
+
+        if (!PyArg_ParseTuple(args, "sOOOOOppOL", &track, &py_exprs, &py_breaks_list, &py_lookup_table, &py_intervals,
+                              &py_iterator, &include_lowest, &force_binning, &py_config, &binsize))
+            verror("Invalid arguments to pm_track_lookup");
+        if (binsize <= 0)
+            verror("binsize must be positive");
+
+        LookupArgs lookup;
+        lookup.parse(py_exprs, py_breaks_list, py_lookup_table, include_lowest != 0);
+
+        long iterator_policy = parse_iterator_policy(py_iterator, 0, "pm_track_lookup");
+
+        std::vector<GInterval> intervals;
+        pymisha_track_create::scope_intervals(py_intervals, intervals);
+
+        PMTrackExprScanner scanner;
+        scanner.prepare(lookup.exprs, PMTrackExprScanner::REAL_T, iterator_policy);
+
+        const unsigned num_exprs = lookup.exprs.size();
+        const bool force = force_binning != 0;
+        const bool created = pymisha_track_create::create_by_scan(
+            track, scanner, intervals, py_config, "gtrack_lookup", binsize, [&](PMTrackExprScanner &s) {
+                return (float)lookup_scanned_value(s, num_exprs, lookup.bins_manager, lookup.lookup_table, force);
+            });
+
+        if (created)
+            Py_RETURN_TRUE;
+        Py_RETURN_FALSE;
     } catch (TGLException &e) {
         PyMisha::handle_error(e.msg());
         return NULL;
@@ -5731,7 +6049,6 @@ struct CorPairScanners {
         if (!separate) {
             for (both.start(intervals); !both.isend(); both.next()) {
                 add(both.vdouble(0), both.vdouble(1));
-                check_interrupt();
             }
             return;
         }
@@ -5739,11 +6056,9 @@ struct CorPairScanners {
         std::vector<double> vals1, vals2;
         for (first.start(intervals); !first.isend(); first.next()) {
             vals1.push_back(first.vdouble(0));
-            check_interrupt();
         }
         for (second.start(intervals); !second.isend(); second.next()) {
             vals2.push_back(second.vdouble(0));
-            check_interrupt();
         }
         if (vals1.size() != vals2.size()) {
             verror("Expressions '%s' and '%s' produce different numbers of values (%zu vs %zu). "
@@ -6206,44 +6521,47 @@ PyObject *pm_quadtree_query_objects(PyObject *self, PyObject *args)
 
         {
             // id array (uint64)
-            PyObject *arr_id = PyArray_SimpleNew(1, dims, NPY_UINT64);
+            PyObject *arr_id = pm_new_array(1, dims, NPY_UINT64);
             if (n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr_id), qresult.ids.data(), n * sizeof(uint64_t));
             PyDict_SetItemString(result, "id", arr_id);
             Py_DECREF(arr_id);
 
             // x1 array (int64)
-            PyObject *arr_x1 = PyArray_SimpleNew(1, dims, NPY_INT64);
+            PyObject *arr_x1 = pm_new_array(1, dims, NPY_INT64);
             if (n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr_x1), qresult.x1s.data(), n * sizeof(int64_t));
             PyDict_SetItemString(result, "x1", arr_x1);
             Py_DECREF(arr_x1);
 
             // y1 array (int64)
-            PyObject *arr_y1 = PyArray_SimpleNew(1, dims, NPY_INT64);
+            PyObject *arr_y1 = pm_new_array(1, dims, NPY_INT64);
             if (n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr_y1), qresult.y1s.data(), n * sizeof(int64_t));
             PyDict_SetItemString(result, "y1", arr_y1);
             Py_DECREF(arr_y1);
 
             // x2 array (int64)
-            PyObject *arr_x2 = PyArray_SimpleNew(1, dims, NPY_INT64);
+            PyObject *arr_x2 = pm_new_array(1, dims, NPY_INT64);
             if (n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr_x2), qresult.x2s.data(), n * sizeof(int64_t));
             PyDict_SetItemString(result, "x2", arr_x2);
             Py_DECREF(arr_x2);
 
             // y2 array (int64)
-            PyObject *arr_y2 = PyArray_SimpleNew(1, dims, NPY_INT64);
+            PyObject *arr_y2 = pm_new_array(1, dims, NPY_INT64);
             if (n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr_y2), qresult.y2s.data(), n * sizeof(int64_t));
             PyDict_SetItemString(result, "y2", arr_y2);
             Py_DECREF(arr_y2);
 
             // val array (float32)
-            PyObject *arr_val = PyArray_SimpleNew(1, dims, NPY_FLOAT32);
+            PyObject *arr_val = pm_new_array(1, dims, NPY_FLOAT32);
             if (n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr_val), qresult.vals.data(), n * sizeof(float));
             PyDict_SetItemString(result, "val", arr_val);
             Py_DECREF(arr_val);
         }
+    } catch (const std::bad_alloc &) {
+        PyErr_NoMemory();
+        Py_CLEAR(result);
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
-        result = NULL;
+        Py_CLEAR(result);
     }
 
 cleanup:
@@ -7458,6 +7776,127 @@ static PyObject *_scan_2d_rows(const PMTrackExpr2DScanner &scanner, PyObject *co
     return result;
 }
 
+// A column of _scan_2d_rows_parts: a buffer that grows in place (realloc moves a large block
+// without copying it) and is handed to a numpy array at the end.
+struct GrownColumn {
+    void  *data{nullptr};
+    size_t item;
+    int    npy_type;
+
+    GrownColumn(size_t _item, int _npy_type) : item(_item), npy_type(_npy_type) {}
+    GrownColumn(GrownColumn &&o) noexcept : data(o.data), item(o.item), npy_type(o.npy_type) { o.data = nullptr; }
+    GrownColumn(const GrownColumn &) = delete;
+    GrownColumn &operator=(const GrownColumn &) = delete;
+    ~GrownColumn() { free(data); }
+
+    void resize(size_t rows)
+    {
+        void *grown = realloc(data, std::max<size_t>(rows, 1) * item);
+        if (!grown)
+            throw std::bad_alloc();
+        data = grown;
+    }
+
+    template <class T> T *at(size_t row) { return static_cast<T *>(data) + row; }
+
+    // A numpy array of the first rows of the buffer, which it frees; null with a Python error set.
+    PyObject *release(size_t rows)
+    {
+        resize(rows);
+        npy_intp dims[1] = {static_cast<npy_intp>(rows)};
+        PyObject *arr = PyArray_SimpleNewFromData(1, dims, npy_type, data);
+        if (!arr)
+            return nullptr;
+        PyObject *owner = PyCapsule_New(data, nullptr, [](PyObject *capsule) { free(PyCapsule_GetPointer(capsule, nullptr)); });
+        if (!owner) {
+            Py_DECREF(arr);
+            return nullptr;
+        }
+        data = nullptr;
+        if (PyArray_SetBaseObject(reinterpret_cast<PyArrayObject *>(arr), owner) < 0) {
+            Py_DECREF(arr);
+            return nullptr;
+        }
+        return arr;
+    }
+};
+
+// The rows of a scan that begin() started, as _scan_2d_rows gives those of run(): the scanner
+// emits and evaluates them a part at a time and they are appended to the columns of the result,
+// so that the emitted intervals and the values are not all held next to the arrays that are
+// returned. A part is a multiple of the evaluation buffer, which keeps the batches of run().
+// Null with a Python error set on failure.
+static PyObject *_scan_2d_rows_parts(PMTrackExpr2DScanner &scanner, PyObject *colnames_list)
+{
+    const Py_ssize_t nc = PyList_Size(colnames_list);
+    std::vector<GrownColumn> values;
+    for (Py_ssize_t i = 0; i < nc; ++i)
+        values.emplace_back(sizeof(double), NPY_DOUBLE);
+    GrownColumn c1(sizeof(int32_t), NPY_INT32), s1(sizeof(int64_t), NPY_INT64), e1(sizeof(int64_t), NPY_INT64);
+    GrownColumn c2(sizeof(int32_t), NPY_INT32), s2(sizeof(int64_t), NPY_INT64), e2(sizeof(int64_t), NPY_INT64);
+    GrownColumn sidx(sizeof(int64_t), NPY_INT64);
+    GrownColumn *coords[] = {&c1, &s1, &e1, &c2, &s2, &e2, &sidx};
+
+    int buf = g_pymisha ? g_pymisha->eval_buf_size() : 1000;
+    if (buf <= 0)
+        buf = 1000;
+    // parts of 16 evaluation buffers at first (a small result allocates little), then 4 times
+    // as many up to about a million rows
+    size_t part = (size_t)buf * 16;
+    const size_t max_part = (size_t)buf * std::max<size_t>(16, ((size_t)1 << 20) / buf);
+    const bool check_memory = g_pymisha && g_pymisha->memory_budget();
+    size_t n = 0, cap = 0;
+    while (size_t m = scanner.next_rows(part, false)) {
+        if (n + m > cap) {
+            cap = n + m + n / 4;
+            for (auto &v : values)
+                v.resize(cap);
+            for (GrownColumn *c : coords)
+                c->resize(cap);
+        }
+        for (Py_ssize_t i = 0; i < nc; ++i)
+            memcpy(values[i].at<double>(n), scanner.values_for_var(i), m * sizeof(double));
+        const GInterval2D *emitted = scanner.emitted_intervals().data();
+        for (size_t j = 0; j < m; ++j) {
+            *c1.at<int32_t>(n + j) = static_cast<int32_t>(emitted[j].chromid1);
+            *s1.at<int64_t>(n + j) = emitted[j].start1;
+            *e1.at<int64_t>(n + j) = emitted[j].end1;
+            *c2.at<int32_t>(n + j) = static_cast<int32_t>(emitted[j].chromid2);
+            *s2.at<int64_t>(n + j) = emitted[j].start2;
+            *e2.at<int64_t>(n + j) = emitted[j].end2;
+        }
+        memcpy(sidx.at<int64_t>(n), scanner.emitted_scope_idx().data(), m * sizeof(int64_t));
+        n += m;
+        // under a memory limit of the job, the rows of the result are to fit in it
+        if (check_memory)
+            g_pymisha->verify_memory(n);
+        part = std::min(part * 4, max_part);
+    }
+
+    PyObject *result = PyDict_New();
+    if (!result)
+        return nullptr;
+    auto set = [&](PyObject *name, const char *key, GrownColumn &col) {
+        PyObject *arr = col.release(n);
+        if (!arr)
+            return false;
+        const int rc = name ? PyDict_SetItem(result, name, arr) : PyDict_SetItemString(result, key, arr);
+        Py_DECREF(arr);
+        return rc == 0;
+    };
+    bool ok = true;
+    for (Py_ssize_t i = 0; ok && i < nc; ++i)
+        ok = set(PyList_GetItem(colnames_list, i), nullptr, values[i]);
+    static const char *const keys[] = {"_chrom1", "_start1", "_end1", "_chrom2", "_start2", "_end2", "_scope_idx"};
+    for (size_t k = 0; ok && k < 7; ++k)
+        ok = set(nullptr, keys[k], *coords[k]);
+    if (!ok) {
+        Py_DECREF(result);
+        return nullptr;
+    }
+    return result;
+}
+
 //---------------------------------------------------------------------------
 // pm_extract_2d_scanner
 //
@@ -7505,8 +7944,11 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args)
             g_pymisha->verify_memory(std::min(scan.policy.intervals.size(), scan.scope.size()));
         PMTrackExpr2DScanner scanner;
         size_t kids = fork_scanner_2d(scan.policy, scan.vars, scan.scope, scan.band.get());
-        if (!kids)
-            scanner.run(scan.policy, scan.vars, scan.scope, scan.band.get());
+        if (!kids) {
+            scanner.begin(scan.policy, scan.vars, scan.scope, scan.band.get());
+            std::vector<GInterval2D>().swap(scan.scope);    // the iterator has its own
+            return _scan_2d_rows_parts(scanner, colnames);
+        }
         return _scan_2d_rows(scanner, colnames, kids);
     } catch (const TGLException &e) {
         set_2d_error(e.msg());
@@ -7834,32 +8276,37 @@ PyObject *pm_extract_2d(PyObject *self, PyObject *args)
     if (!result) return NULL;
 
     auto set_int32 = [&](const char *name, const std::vector<int32_t> &v) {
-        PyObject *a = PyArray_SimpleNew(1, dims, NPY_INT32);
+        PyObject *a = pm_new_array(1, dims, NPY_INT32);
         std::memcpy(PyArray_DATA((PyArrayObject *)a), v.data(), out_n * sizeof(int32_t));
         PyDict_SetItemString(result, name, a);
         Py_DECREF(a);
     };
     auto set_int64 = [&](const char *name, const std::vector<int64_t> &v) {
-        PyObject *a = PyArray_SimpleNew(1, dims, NPY_INT64);
+        PyObject *a = pm_new_array(1, dims, NPY_INT64);
         std::memcpy(PyArray_DATA((PyArrayObject *)a), v.data(), out_n * sizeof(int64_t));
         PyDict_SetItemString(result, name, a);
         Py_DECREF(a);
     };
     auto set_f64 = [&](const char *name, const std::vector<double> &v) {
-        PyObject *a = PyArray_SimpleNew(1, dims, NPY_FLOAT64);
+        PyObject *a = pm_new_array(1, dims, NPY_FLOAT64);
         std::memcpy(PyArray_DATA((PyArrayObject *)a), v.data(), out_n * sizeof(double));
         PyDict_SetItemString(result, name, a);
         Py_DECREF(a);
     };
 
-    set_int32("chrom1", out_c1);
-    set_int64("start1", out_s1);
-    set_int64("end1",   out_e1);
-    set_int32("chrom2", out_c2);
-    set_int64("start2", out_s2);
-    set_int64("end2",   out_e2);
-    set_f64  ("value",  out_val);
-    set_int64("intervalID", out_id);
+    try {
+        set_int32("chrom1", out_c1);
+        set_int64("start1", out_s1);
+        set_int64("end1",   out_e1);
+        set_int32("chrom2", out_c2);
+        set_int64("start2", out_s2);
+        set_int64("end2",   out_e2);
+        set_f64  ("value",  out_val);
+        set_int64("intervalID", out_id);
+    } catch (const std::bad_alloc &) {
+        Py_DECREF(result);
+        return PyErr_NoMemory();
+    }
 
     return result;
 }

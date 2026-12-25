@@ -65,8 +65,8 @@ std::vector<std::vector<SplitInterval>> plan_scan_kids(const char *func, const P
                                                        const std::vector<GInterval> &intervals, int64_t range_split_bin,
                                                        int64_t iterator_policy, bool split_by_bp = false);
 
-// Runs work() in a forked kid and ends the kid: _exit(0), or _exit(1) once the error is handed to the
-// parent. No exception leaves it for the caller's frames, whose destructors would call into Python.
+// Runs work() in a forked kid and ends the kid: PyMisha::end_kid(), or _exit(1) once the error is handed
+// to the parent. No exception leaves it for the caller's frames, whose destructors would call into Python.
 template <typename F>
 [[noreturn]] void run_kid(F &&work)
 {
@@ -79,7 +79,7 @@ template <typename F>
     } catch (...) {
         PyMisha::handle_error("Unknown error in a multitasking process");
     }
-    _exit(0);
+    PyMisha::end_kid();
 }
 
 // Forks a kid per element of plan and waits for them all, reporting their progress to progress_cb

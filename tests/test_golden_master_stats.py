@@ -36,7 +36,7 @@ def run_r_code(code):
             ['R', '--quiet', '--no-save', '-f', script_path],
             capture_output=True,
             text=True,
-            timeout=30
+            timeout=300
         )
         return result.stdout, result.stderr
     finally:

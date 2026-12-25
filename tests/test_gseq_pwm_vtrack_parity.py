@@ -66,7 +66,7 @@ def _path_spy(request, monkeypatch):
     ran: set[str] = set()
     for name, mod, fn in (("cpp", _pymisha, "pm_pwm_score_strings"),
                           ("vectorized", seqmod, "_pwm_score_batch_vectorized"),
-                          ("python", seqmod, "_pwm_score_sequence")):
+                          ("python", _pymisha, "pm_pwm_score_roi")):
         orig = getattr(mod, fn)
         monkeypatch.setattr(mod, fn, lambda *a, _o=orig, _n=name, **k: ran.add(_n) or _o(*a, **k))
     yield

@@ -64,6 +64,19 @@ public:
     void increment_count(int bin_idx, int context_kmer_idx, int next_base_idx);
 
     /**
+     * increment_count() of a (k+1)-mer and of its reverse complement, for
+     * indices known to be in range.
+     */
+    void increment_both_strands(int bin_idx, int context_kmer_idx, int next_base_idx,
+                                int revcomp_context_idx, int revcomp_next_idx) {
+        uint64_t *counts = m_counts[bin_idx].data();
+        counts[context_kmer_idx * NUM_BASES + next_base_idx]++;
+        counts[revcomp_context_idx * NUM_BASES + revcomp_next_idx]++;
+        m_per_bin_kmers[bin_idx] += 2;
+        m_total_kmers += 2;
+    }
+
+    /**
      * Apply bin mapping: merge sparse bins into target bins.
      * @param bin_map Maps source bin indices to target bin indices.
      *                bin_map[i] = j means bin i's counts go to bin j.

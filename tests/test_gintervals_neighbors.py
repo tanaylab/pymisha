@@ -578,3 +578,51 @@ class TestGintervalsNeighborsRParity:
             assert len(loaded) == 1
         finally:
             pm.gintervals_rm("tmp_neighbors_out", force=True)
+
+
+@pytest.mark.parametrize("extra", [0, 1100])
+def test_a_boolean_column_is_missing_where_no_neighbor_is_found(extra):
+    # "Invalid value 'nan' for dtype 'bool'" on pandas 3, and a column of objects on pandas 2.
+    # extra: long sets take another way (_neighbors_by_rows)
+    query = pm.gintervals(["chr1", "chr2"], [100, 200], [200, 300])
+    query = pd.concat([query, *[query.iloc[[0]]] * extra], ignore_index=True)
+    target = pm.gintervals(["chr1", "chr1"], [1000, 5000], [1100, 5100]).assign(flag=[True, False], other=[False, True])
+    res = pm.gintervals_neighbors(query, target, na_if_notfound=True)
+    assert res["flag"].dtype == res["other"].dtype == "boolean"
+    missing = (res["chrom"] == "chr2").to_numpy()
+    assert missing.sum() == 1
+    assert (res["flag"].isna() == missing).all() and (res["other"].isna() == missing).all()
+    assert res["flag"][~missing].all() and not res["other"][~missing].any()
+    # nothing is missing: plain booleans, as before
+    found = pm.gintervals_neighbors(query[query["chrom"] == "chr1"], target, na_if_notfound=True)
+    assert found["flag"].dtype == bool
+    # as R misha's gintervals.annotate: NA, FALSE, or text
+    ann = pm.gintervals_annotate(query, target, ["flag"])
+    assert ann["flag"].dtype == "boolean" and (ann["flag"].isna() == missing).all()
+    ann = pm.gintervals_annotate(query, target, ["flag"], na_value=False)
+    assert ann["flag"].dtype == bool and (ann["flag"] == ~missing).all()
+    ann = pm.gintervals_annotate(query, target, ["flag"], na_value="none")
+    assert ann["flag"][missing].tolist() == ["none"] and all(v is True for v in ann["flag"][~missing])
+    # a neighbor found but too far
+    ann = pm.gintervals_annotate(query.iloc[:1], target, ["flag"], max_dist=10)
+    assert ann["flag"].dtype == "boolean" and ann["flag"].isna().all()
+
+
+def test_a_boolean_column_is_missing_where_no_2d_neighbor_is_found():
+    query = pm.gintervals_2d(["chr1", "chr2"], 0, 100, ["chr1", "chr2"], 0, 100)
+    res = pm.gintervals_neighbors(query, pm.gintervals_2d("chr1", 500, 600, "chr1", 500, 600).assign(flag=True),
+                                  na_if_notfound=True)
+    assert res["flag"].dtype == "boolean"
+    assert res["flag"].isna().tolist() == [False, True] and res["flag"][0]
+
+
+def test_a_boolean_column_with_missing_values_is_saved_as_rs_logical():
+    query = pm.gintervals(["chr1", "chr2"], [100, 200], [200, 300])
+    target = pm.gintervals("chr1", 1000, 1100).assign(flag=True)
+    pm.gintervals_annotate(query, target, ["flag"], intervals_set_out="saved_flags")
+    try:
+        loaded = pm.gintervals_load("saved_flags")
+        assert loaded["flag"].dtype == "boolean"
+        assert loaded["flag"].isna().tolist() == [False, True] and loaded["flag"][0]
+    finally:
+        pm.gintervals_rm("saved_flags", force=True)

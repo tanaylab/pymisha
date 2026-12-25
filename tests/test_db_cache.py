@@ -371,6 +371,36 @@ def test_a_link_back_to_a_directory_the_scan_is_in_is_not_looked_into_as_in_r(db
     assert got == _rescan()
 
 
+def test_many_directories_and_links_are_listed_as_a_scan_in_turn_lists_them(db):
+    # the directories at one depth, and the links among their entries, are looked at by several
+    # threads: the names and the stamps are those of a scan of one directory after another
+    tracks = Path(db) / "tracks"
+    outside = Path(f"{db}_outside")
+    expected = set(_open(db)[0])
+    for i in range(40):
+        d = tracks / f"dir{i:02d}"
+        (d / "sub").mkdir(parents=True)
+        for j in range(3):
+            (d / f"t{j}.track").mkdir()
+            expected.add(f"dir{i:02d}.t{j}")
+        (d / "sub" / "deep.track").mkdir()
+        expected.add(f"dir{i:02d}.sub.deep")
+        (outside / f"many{i}.track").mkdir()
+        os.symlink(outside / f"many{i}.track", d / "linked.track")
+        expected.add(f"dir{i:02d}.linked")
+        os.symlink(d, d / "sub" / "back")                       # a cycle is not looked into
+        (d / "sub" / "set.interv").write_bytes(b"")
+    intervs = sorted({*_names()[1], *(f"dir{i:02d}.sub.set" for i in range(40))})
+    time.sleep(_SETTLE_S)
+    assert _rescan() == (sorted(expected), intervs)
+    stamps = (Path(db) / ".db.cache.stamps").read_bytes()
+    assert stamps.count(b"\nL ") >= 80
+    assert _rescan() == (sorted(expected), intervs)
+    assert (Path(db) / ".db.cache.stamps").read_bytes() == stamps
+    assert _cached(db) == (sorted(expected), intervs)
+    assert _open(db) == (sorted(expected), intervs)
+
+
 def _other_file_system(path):
     """A new directory on a file system other than path's (a tmpfs), None if there is none."""
     for base in ("/dev/shm", "/run/shm"):

@@ -32,6 +32,7 @@ from ._crc64 import (
 )
 from ._db_trash import (
     _attributes_lock,
+    _conversion_lock,
     _gdb_staging_name,
     _gdb_trash,
     _namespace_publication_lock,
@@ -45,6 +46,7 @@ from ._name_validation import validate_dotted_name
 from ._shared import (
     CONFIG,
     _canonic_scope,
+    _check_bgzf_end,
     _check_concat,
     _check_flag,
     _check_intervals_strand,
@@ -81,12 +83,55 @@ _logger = get_logger(__name__)
 _CHROM_COLS_2D = ("chrom1", "chrom2")
 
 
+def _python_scalar(value: Any) -> Any:
+    """A numpy scalar (or an array of no dimensions) as the Python number, string or bool it holds,
+    so that it is taken wherever that is; anything else as it is."""
+    return value.item() if isinstance(value, _numpy.generic) or (
+        isinstance(value, _numpy.ndarray) and value.ndim == 0) else value
+
+
+def _python_iterator(iterator: Any) -> Any:
+    """An iterator argument, its numbers as _python_scalar's."""
+    if type(iterator) in (tuple, list):
+        return type(iterator)(_python_scalar(x) for x in iterator)
+    return _python_scalar(iterator)
+
+
 def _normalize_chroms(chroms: Any) -> Any:
+    chroms = _python_scalar(chroms)
     if chroms is None:
         return chroms
     if isinstance(chroms, (str, int)):
         chroms = [chroms]
     return list(_pymisha.pm_normalize_chroms(list(chroms)))
+
+
+def _normalized_chrom_column(values: Any, col: str = "chrom") -> Any:
+    """The database's names for the chromosomes of a chrom column (``_chrom_names``, then
+    ``_normalize_chroms``), as the column that a list of them makes when it is assigned to a
+    DataFrame. Each distinct name is resolved once, in the order the names appear, so the
+    error for an unknown chromosome names the first one in the column."""
+    names, codes = _normalized_chrom_codes(values, col)
+    if len(codes) == 0:
+        return _pandas.Series([], dtype=object).array
+    return _shared._names_column(names, codes)
+
+
+def _normalized_name_column(names: pd.Series) -> Any:
+    """``_normalize_chroms(names.tolist())`` for a column of strings, as the column that list
+    makes in a DataFrame; each distinct name is resolved once, in the order they appear."""
+    codes, uniques = _pandas.factorize(names)
+    if len(codes) == 0 or codes.min() < 0:
+        return _normalize_chroms(names.tolist())
+    return _shared._names_column(_normalize_chroms(uniques.tolist()), codes)
+
+
+def _normalized_chrom_codes(values: Any, col: str = "chrom") -> tuple[list[str], Any]:
+    """The database's names for the distinct chromosomes of a chrom column, in the order
+    they appear in it, and for each row the position of its chromosome's name among them
+    (see ``_normalized_chrom_column``)."""
+    codes, uniques = _pandas.factorize(_chrom_names(values, col))
+    return _normalize_chroms(uniques.tolist()), codes
 
 
 def _resolve_intervals(intervals: pd.DataFrame | str) -> pd.DataFrame:
@@ -415,6 +460,12 @@ def _normalize_strand_column(values: Any) -> list[int]:
         values = values.tolist()
     else:
         values = list(values)
+    if len(values) >= _VECTORIZE_MIN_INTERVALS and all(type(v) is str for v in values):
+        # each distinct label once, in the order the labels appear (an invalid one is an
+        # error that shows the first of them)
+        codes, uniques = _pandas.factorize(_numpy.array(values, dtype=object))
+        strands = _numpy.array([_normalize_strand_value(v) for v in uniques.tolist()], dtype=_numpy.int64)
+        return cast("list[int]", strands[codes].tolist())
     return [_normalize_strand_value(v) for v in values]
 
 
@@ -486,7 +537,8 @@ def gintervals(
 
     result_strands = None
     if strand is not None:
-        if isinstance(strand, (int, str, _numpy.integer)):
+        strand = _python_scalar(strand)
+        if isinstance(strand, (int, str)):
             strand = [strand]
         strand = list(strand)
         n = len(result_chroms)
@@ -509,14 +561,80 @@ def gintervals(
     return _sort_by_chrom(df, ['chrom', 'start'])
 
 
+# From this many intervals gintervals() and gintervals_2d() check them as arrays
+_VECTORIZE_MIN_INTERVALS = 256
+
+
+def _interval_error(chrom: str, start: int, end: int, chrom_sizes: dict[str, int]) -> ValueError | None:
+    """What is wrong with an interval of _make_1d_intervals (end is -1 for the chromosome's
+    size), if something is."""
+    if chrom not in chrom_sizes:
+        return ValueError(f"Unknown chromosome: {chrom}")
+    chrom_size = chrom_sizes[chrom]
+    if end == -1:
+        end = chrom_size
+    if start < 0:
+        return ValueError(f"Invalid interval ({chrom}, {start}, {end}): start must be >= 0")
+    if start >= end:
+        return ValueError(f"Invalid interval ({chrom}, {start}, {end}): start must be < end")
+    if end > chrom_size:
+        return ValueError(f"Invalid interval ({chrom}, {start}, {end}): end exceeds chromosome size ({chrom_size})")
+    return None
+
+
+def _make_1d_intervals_arrays(
+    chroms: list[Any],
+    starts: Any,
+    ends: Any,
+    n: int,
+) -> tuple[Any, Any, Any] | None:
+    """_make_1d_intervals for many intervals with chromosome names that are all strings and
+    coordinates that fit 64-bit integers: the same columns as arrays, and the same error for
+    the first invalid interval. None when the arguments are not of that kind."""
+    if not all(type(c) is str for c in chroms):
+        return None
+    try:
+        start_arr = _numpy.asarray(starts, dtype=_numpy.int64)
+        end_arr = _numpy.asarray(ends, dtype=_numpy.int64)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if start_arr.ndim != 1 or end_arr.ndim != 1:
+        return None
+
+    codes, uniques = _pandas.factorize(_numpy.array(chroms, dtype=object))
+    # each distinct name once, in the order the names appear: an unknown one is an error
+    # that names the first of them
+    names = _normalize_chroms(uniques.tolist())
+    chrom_sizes = _chrom_sizes_exact()
+    if n != len(codes):
+        codes = _numpy.tile(codes, n // len(codes))
+    if n != len(start_arr):
+        start_arr = _numpy.tile(start_arr, n // len(start_arr))
+    if n != len(end_arr):
+        end_arr = _numpy.tile(end_arr, n // len(end_arr))
+
+    known = _numpy.fromiter((c in chrom_sizes for c in names), dtype=bool, count=len(names))
+    sizes = _numpy.fromiter((chrom_sizes.get(c, 0) for c in names), dtype=_numpy.int64, count=len(names))[codes]
+    end_arr = _numpy.where(end_arr == -1, sizes, end_arr)
+    bad = ~known[codes] | (start_arr < 0) | (start_arr >= end_arr) | (end_arr > sizes)
+    if bad.any():
+        i = int(_numpy.argmax(bad))
+        err = _interval_error(names[codes[i]], int(start_arr[i]), int(end_arr[i]), chrom_sizes)
+        assert err is not None
+        raise err
+    return _shared._names_column(names, codes), start_arr, end_arr
+
+
 def _make_1d_intervals(
     chroms: Any,
     starts: Any,
     ends: Any,
-) -> tuple[list[str], list[int], list[int]]:
-    """Shared helper: validate and expand 1D interval args, return lists."""
+) -> tuple[Any, Any, Any]:
+    """Shared helper: validate and expand 1D interval args, return the columns (lists, or
+    arrays that make the same columns)."""
     _checkroot()
 
+    chroms, starts, ends = _python_scalar(chroms), _python_scalar(starts), _python_scalar(ends)
     if isinstance(chroms, (str, int)):
         chroms = [chroms]
     if isinstance(starts, (int, float)):
@@ -524,62 +642,57 @@ def _make_1d_intervals(
     if isinstance(ends, (int, float)):
         ends = [ends]
 
-    chroms = list(chroms)
-    starts = [int(s) for s in starts]
-    ends = [int(e) for e in ends]
+    # (a Series gives the same values as a list or an array, without boxing each one)
+    chroms = chroms.tolist() if isinstance(chroms, _pandas.Series) else list(chroms)
+    if isinstance(starts, _pandas.Series) and isinstance(starts.dtype, _numpy.dtype):
+        starts = starts.to_numpy()
+    if isinstance(ends, _pandas.Series) and isinstance(ends.dtype, _numpy.dtype):
+        ends = ends.to_numpy()
+    int_arrays = all(
+        isinstance(v, _numpy.ndarray) and v.ndim == 1
+        and (v.dtype.kind == "i" or (v.dtype.kind == "u" and v.dtype.itemsize < 8))
+        for v in (starts, ends)
+    )
+    if not int_arrays:
+        starts = [int(s) for s in starts]
+        ends = [int(e) for e in ends]
 
     n = max(len(chroms), len(starts), len(ends))
 
     # Recycle each argument to the common length, as R does (a shorter vector is
     # repeated when its length divides the longest).
-    def _recycle(vec: list, label: str) -> list:
-        if len(vec) == n:
-            return vec
-        if len(vec) and n % len(vec) == 0:
-            return vec * (n // len(vec))
-        raise ValueError("chroms, starts, and ends must have the same length")
+    for vec in (chroms, starts, ends):
+        if len(vec) != n and not (len(vec) and n % len(vec) == 0):
+            raise ValueError("chroms, starts, and ends must have the same length")
 
-    chroms = _recycle(chroms, "chroms")
-    starts = _recycle(starts, "starts")
-    ends = _recycle(ends, "ends")
+    if n >= _VECTORIZE_MIN_INTERVALS:
+        columns = _make_1d_intervals_arrays(chroms, starts, ends, n)
+        if columns is not None:
+            return columns
+    if int_arrays:
+        starts = [int(s) for s in starts]
+        ends = [int(e) for e in ends]
+
+    def _recycle(vec: list) -> list:
+        return vec if len(vec) == n else vec * (n // len(vec))
+
+    chroms = _recycle(chroms)
+    starts = _recycle(starts)
+    ends = _recycle(ends)
 
     chroms = _normalize_chroms(chroms)
+    chrom_sizes = _chrom_sizes_exact()
 
-    all_intervals = gintervals_all()
-    chrom_sizes = dict(
-        zip(
-            all_intervals["chrom"].astype(str).tolist(),
-            all_intervals["end"].astype(int).tolist(), strict=False,
-        )
-    )
-
-    result_chroms = []
-    result_starts = []
     result_ends = []
-
     for i in range(n):
         chrom = chroms[i]
-        start = starts[i]
         end = ends[i]
+        err = _interval_error(chrom, starts[i], end, chrom_sizes)
+        if err is not None:
+            raise err
+        result_ends.append(chrom_sizes[chrom] if end == -1 else end)
 
-        if chrom not in chrom_sizes:
-            raise ValueError(f"Unknown chromosome: {chrom}")
-
-        chrom_size = chrom_sizes[chrom]
-        if end == -1:
-            end = chrom_size
-        if start < 0:
-            raise ValueError(f"Invalid interval ({chrom}, {start}, {end}): start must be >= 0")
-        if start >= end:
-            raise ValueError(f"Invalid interval ({chrom}, {start}, {end}): start must be < end")
-        if end > chrom_size:
-            raise ValueError(f"Invalid interval ({chrom}, {start}, {end}): end exceeds chromosome size ({chrom_size})")
-
-        result_chroms.append(chrom)
-        result_starts.append(start)
-        result_ends.append(end)
-
-    return result_chroms, result_starts, result_ends
+    return chroms, starts, result_ends
 
 
 def gintervals_2d(
@@ -674,9 +787,20 @@ def gintervals_2d(
 
     # As R (gintervsort): sorted by chromosome pair only, as R's std::sort orders them; within a
     # pair the intervals keep their order
-    cids = [_numpy.asarray(_pymisha.pm_chrom_ids(list(df[c])), dtype=_numpy.int64) for c in ("chrom1", "chrom2")]
+    cids = [_chrom_ids(df[c]) for c in ("chrom1", "chrom2")]
     order = _numpy.asarray(_pymisha.pm_r_2d_sort_order(cids[0], cids[1]), dtype=_numpy.int64)
     return df.iloc[order].reset_index(drop=True)
+
+
+def _chrom_ids(names: pd.Series) -> Any:
+    """The chrom id of each name of a column of chromosome names (-1 for a name the database
+    does not have), as ``pm_chrom_ids`` of the list of them: each distinct name is looked up
+    once when the column is long."""
+    if len(names) >= _VECTORIZE_MIN_INTERVALS:
+        codes, uniques = _pandas.factorize(names)
+        if codes.min() >= 0:
+            return _numpy.asarray(_pymisha.pm_chrom_ids(uniques.tolist()), dtype=_numpy.int64)[codes]
+    return _numpy.asarray(_pymisha.pm_chrom_ids(list(names)), dtype=_numpy.int64)
 
 
 def gintervals_2d_all(mode: str | None = None) -> pd.DataFrame:
@@ -978,6 +1102,28 @@ def _validate_2d_intervals(intervals: pd.DataFrame, name: str = "intervals") -> 
 _chrom_sizes_cache: tuple[str | None, dict[str, int]] | None = None
 
 
+_chrom_sizes_exact_cache: tuple[str | None, dict[str, int]] | None = None
+
+
+def _chrom_sizes_exact() -> dict[str, int]:
+    """The size of each chromosome of the active database by the database's name for it,
+    memoized per root as ``_chrom_sizes_for_2d_verify``'s (which has the names without or with
+    the "chr" prefix too)."""
+    global _chrom_sizes_exact_cache
+    root = _shared._GROOT
+    if _chrom_sizes_exact_cache is not None and _chrom_sizes_exact_cache[0] == root:
+        return _chrom_sizes_exact_cache[1]
+    all_intervals = gintervals_all()
+    sizes = dict(
+        zip(
+            all_intervals["chrom"].astype(str).tolist(),
+            all_intervals["end"].astype(int).tolist(), strict=False,
+        )
+    )
+    _chrom_sizes_exact_cache = (root, sizes)
+    return sizes
+
+
 def _clear_chrom_sizes_cache() -> None:
     """Drop the memoized chrom-size dict. Called on root transitions
     (gdb_init/gdb_reload/gdb_unload), matching how _clear_track_names_cache
@@ -985,8 +1131,9 @@ def _clear_chrom_sizes_cache() -> None:
     mutation (unlike the track-names cache) since chrom_sizes.txt is a
     genome-root-level file those mutations never touch -- doing so would
     undercut the whole point of memoizing this for a streaming job."""
-    global _chrom_sizes_cache
+    global _chrom_sizes_cache, _chrom_sizes_exact_cache
     _chrom_sizes_cache = None
+    _chrom_sizes_exact_cache = None
 
 
 def _chrom_sizes_for_2d_verify() -> dict[str, int] | None:
@@ -1071,10 +1218,14 @@ def _verify_2d_intervals(intervals: pd.DataFrame) -> None:
     np = _numpy
     chrom1 = _chrom_names(intervals['chrom1'], 'chrom1').to_numpy()
     chrom2 = _chrom_names(intervals['chrom2'], 'chrom2').to_numpy()
-    start1 = pd.to_numeric(intervals['start1'], errors='coerce').to_numpy(dtype='float64')
-    end1 = pd.to_numeric(intervals['end1'], errors='coerce').to_numpy(dtype='float64')
-    start2 = pd.to_numeric(intervals['start2'], errors='coerce').to_numpy(dtype='float64')
-    end2 = pd.to_numeric(intervals['end2'], errors='coerce').to_numpy(dtype='float64')
+    def _floats(col: str) -> Any:
+        values = intervals[col]
+        # a column of numbers needs no parsing (gextract of one small interval spent 0.4 ms in it)
+        if isinstance(values.dtype, np.dtype) and values.dtype.kind in "iuf":
+            return values.to_numpy(dtype='float64')
+        return pd.to_numeric(values, errors='coerce').to_numpy(dtype='float64')
+
+    start1, end1, start2, end2 = _floats('start1'), _floats('end1'), _floats('start2'), _floats('end2')
 
     def _coord(v: float) -> str:
         # Only called on valid values (the others are handled separately, below).
@@ -1555,7 +1706,9 @@ def gintervals_from_bed(path: str | Path, has_strand: bool = False) -> pd.DataFr
     Create intervals from a BED-like file.
 
     Reads a tab- or space-delimited file with at least three columns
-    (chrom, start, end) and returns a sorted intervals DataFrame.
+    (chrom, start, end), plain or gzipped (a name ending in ``.gz``), and
+    returns a sorted intervals DataFrame. ``track``, ``browser`` and ``#``
+    header lines are skipped, as :func:`gintervals_import_bed` does.
 
     Parameters
     ----------
@@ -1592,14 +1745,14 @@ def gintervals_from_bed(path: str | Path, has_strand: bool = False) -> pd.DataFr
         raise FileNotFoundError(path)
 
     rows: list[Any] = []
-    with path.open(encoding="utf-8", errors="surrogateescape") as fh:
+    with _open_text_for_import(path) as fh:
         for lines, utf8 in _import_batches(fh):
             for line in lines:
                 line = line.strip()
-                if not line or line.startswith("#"):
+                if not line:
                     continue
                 parts = line.split() if utf8 else _import_fields(line, None, (0,))
-                if len(parts) < 3:
+                if len(parts) < 3 or (parts[0][0] in "tb#" and _BED_HEADER_RE.match(parts[0])):
                     continue
                 chrom = parts[0]
                 start = int(parts[1])
@@ -1625,27 +1778,39 @@ def _open_text_for_import(path: Path) -> IO[str]:
     """Open a BED/GFF/VCF file as text, transparently handling .gz; bytes that are not UTF-8
     are read with errors="surrogateescape", for _import_fields."""
     if str(path).endswith(".gz"):
+        _check_bgzf_end(path)
         return cast(IO[str], gzip.open(path, "rt", encoding="utf-8", errors="surrogateescape"))
     return path.open("rt", encoding="utf-8", errors="surrogateescape")
 
 
-def _read_table_filtered(path: Path, header_pattern: re.Pattern[str]) -> pd.DataFrame:
+def _read_table_filtered(path: Path, header_pattern: re.Pattern[str], end: str | None = None) -> pd.DataFrame:
     """Read a tab-delimited file, skipping header lines that match
-    *header_pattern* on column 1. Returns a DataFrame with all-string
-    columns; later importers coerce as needed.
+    *header_pattern* on column 1, up to the header line *end*. Returns a
+    DataFrame with all-string columns; later importers coerce as needed.
     """
     rows: list[list[str]] = []
     max_cols = 0
+    ended = False
     with _open_text_for_import(path) as fh:
         for lines, utf8 in _import_batches(fh):
+            if ended:
+                break
             for raw in lines:
                 line = raw.rstrip("\n").rstrip("\r")
                 if not line:
                     continue
-                first = line.split("\t", 1)[0].strip()
-                if header_pattern.match(first):
-                    continue
-                parts = line.split("\t") if utf8 else _import_fields(line, "\t", (0,))
+                if line == end:
+                    ended = True
+                    break
+                if utf8:
+                    parts = line.split("\t")
+                    if header_pattern.match(parts[0].strip()):
+                        continue
+                else:
+                    first = line.split("\t", 1)[0].strip()
+                    if header_pattern.match(first):
+                        continue
+                    parts = _import_fields(line, "\t", (0,))
                 rows.append(parts)
                 if len(parts) > max_cols:
                     max_cols = len(parts)
@@ -1664,9 +1829,17 @@ def _sort_intervals_df(df: pd.DataFrame) -> pd.DataFrame:
     """
     if df.empty:
         return df.reset_index(drop=True)
-    allchroms = gintervals_all()["chrom"].astype(str).tolist()
-    chrom_order = {c: i for i, c in enumerate(allchroms)}
-    chromid = _chrom_names(df["chrom"]).astype(str).map(
+    chrom_order = {c: i for i, c in enumerate(_chrom_sizes_exact())}
+    names = _chrom_names(df["chrom"]).astype(str)
+    if (len(df) >= _VECTORIZE_MIN_INTERVALS and "_chromid" not in df.columns
+            and all(isinstance(df[c].dtype, _numpy.dtype) and df[c].dtype.kind in "iu" for c in ("start", "end"))):
+        # the same stable order, from the distinct names and the integer coordinates
+        codes, uniques = _pandas.factorize(names)
+        if len(codes) and codes.min() >= 0:
+            ids = _numpy.array([chrom_order.get(c, len(chrom_order)) for c in uniques.tolist()], dtype=_numpy.int64)
+            order = _numpy.lexsort((df["end"].to_numpy(), df["start"].to_numpy(), ids[codes]))
+            return df.iloc[order].reset_index(drop=True)
+    chromid = names.map(
         lambda c: chrom_order.get(c, len(chrom_order))
     )
     df = df.assign(_chromid=chromid)
@@ -1779,7 +1952,8 @@ def gintervals_import_bed(
     file : str or Path
         Path to a BED file (``.bed`` or ``.bed.gz``) or a bigBed file.
     name : bool, default True
-        If True and a 4th column exists, include it as ``name``.
+        If True and a 4th column exists, include it as ``name``. Names are
+        text as written in the file: ``NA`` is the name "NA", not a missing one.
     score : bool, default True
         If True and a 5th column exists, include it as ``score``
         (numeric).
@@ -1888,7 +2062,7 @@ def gintervals_import_bed(
         raise ValueError(f"Non-numeric coordinates detected in BED file {path}")
 
     out = _pandas.DataFrame({
-        "chrom": _normalize_chroms(table.iloc[:, 0].astype(str).tolist()),
+        "chrom": _normalized_name_column(table.iloc[:, 0].astype(str)),
         "start": starts.astype("int64"),
         "end": ends.astype("int64"),
     })
@@ -2046,7 +2220,8 @@ def gintervals_import_gff(
     through the active database's aliases (``chr1`` <-> ``1``, and the
     names of its ``chrom_aliases.tsv``); a chromosome the database does
     not have is an error. Lines starting
-    with ``#`` are skipped.
+    with ``#`` are skipped, and the sequences after a ``##FASTA`` line are
+    not read.
 
     Parameters
     ----------
@@ -2056,7 +2231,8 @@ def gintervals_import_gff(
         If given, keep only records whose feature type (column 3) is in
         *feature*.
     strand : bool, default True
-        If True, include the ``strand`` column (``1``, ``-1`` or ``0``).
+        If True, include the ``strand`` column (``1``, ``-1`` or ``0``, the
+        last for ``.`` and ``?``).
     attrs : bool, default True
         If True, include the raw attribute string as ``attrs`` (not
         parsed).
@@ -2105,7 +2281,7 @@ def gintervals_import_gff(
     if not path.exists():
         raise FileNotFoundError(f"GFF file {path} does not exist")
 
-    table = _read_table_filtered(path, _GFF_HEADER_RE)
+    table = _read_table_filtered(path, _GFF_HEADER_RE, end="##FASTA")
     if table.empty:
         raise ValueError(
             f"GFF file {path} appears to be empty or contains no records"
@@ -2132,12 +2308,13 @@ def gintervals_import_gff(
         raise ValueError(f"Non-numeric coordinates detected in GFF file {path}")
 
     out = _pandas.DataFrame({
-        "chrom": _normalize_chroms(table.iloc[:, 0].astype(str).tolist()),
+        "chrom": _normalized_name_column(table.iloc[:, 0].astype(str)),
         "start": (starts1 - 1).astype("int64"),
         "end": ends1.astype("int64"),
     })
     if strand:
-        out["strand"] = _normalize_strand_column(table.iloc[:, 6])
+        # (GFF3's "?" is a strand that is not known)
+        out["strand"] = _normalize_strand_column(table.iloc[:, 6].replace("?", "."))
     out["source"] = table.iloc[:, 1].astype(str).values
     out["type"] = table.iloc[:, 2].astype(str).values
     out["score"] = _pandas.to_numeric(
@@ -2240,7 +2417,7 @@ def gintervals_import_vcf(
         raise ValueError(f"Empty REF allele detected in VCF file {path}")
 
     out = _pandas.DataFrame({
-        "chrom": _normalize_chroms(table.iloc[:, 0].astype(str).tolist()),
+        "chrom": _normalized_name_column(table.iloc[:, 0].astype(str)),
         "start": (pos - 1).astype("int64"),
         "end": (pos - 1 + ref_len).astype("int64"),
     })
@@ -2295,16 +2472,13 @@ def gintervals_window(
     >>> _ = pm.gdb_init_examples()
     >>> pm.gintervals_window("1", [1000, 2000], half_width=50)  # doctest: +SKIP
     """
+    chroms, centers = _python_scalar(chroms), _python_scalar(centers)
     if isinstance(chroms, (str, int)):
         chroms = [chroms]
     if isinstance(centers, int):
         centers = [centers]
 
-    if len(chroms) == 1 and len(centers) > 1:
-        chroms = chroms * len(centers)
-    if len(centers) == 1 and len(chroms) > 1:
-        centers = centers * len(chroms)
-
+    # (gintervals recycles the shorter of the two)
     starts = [c - half_width for c in centers]
     ends = [c + half_width for c in centers]
     return gintervals(chroms, starts, ends)
@@ -2368,13 +2542,7 @@ def gintervals_force_range(
     if len(intervals) == 0:
         return None
 
-    all_intervals = gintervals_all()
-    chrom_sizes = dict(
-        zip(
-            all_intervals["chrom"].astype(str).tolist(),
-            all_intervals["end"].astype(int).tolist(), strict=False,
-        )
-    )
+    chrom_sizes = _chrom_sizes_exact()
 
     def _force_axis(chrom_series, start_series, end_series):
         """Vectorized clamp of one axis to chromosome boundaries.
@@ -2384,32 +2552,43 @@ def gintervals_force_range(
         to an empty interval after clamping. Mirrors R's vectorized
         ``pmax``/``pmin`` fast path instead of looping per row.
         """
-        chrom_vals = _chrom_names(chrom_series, str(chrom_series.name)).tolist()
-        # each name on its own, so an unknown one (left as given; the map below drops
+        chrom_names = _chrom_names(chrom_series, str(chrom_series.name))
+        # the distinct names in the order they appear, and which of them each row holds
+        if len(chrom_names) >= _VECTORIZE_MIN_INTERVALS:
+            codes, uniques = _pandas.factorize(chrom_names)
+            uniq = uniques.tolist()
+        else:
+            chrom_vals = chrom_names.tolist()
+            uniq = list(dict.fromkeys(chrom_vals))
+            position = {c: i for i, c in enumerate(uniq)}
+            codes = _numpy.fromiter((position[c] for c in chrom_vals), dtype=_numpy.intp, count=len(chrom_vals))
+        # each name on its own, so an unknown one (left as given; the size below drops
         # it) does not keep an alias such as "1" from naming chr1, as in R misha 5.15
-        uniq = list(dict.fromkeys(chrom_vals))
         try:
-            names = dict(zip(uniq, _normalize_chroms(uniq), strict=True))
+            names = _normalize_chroms(uniq)
         except (_pymisha.error, ValueError):
-            names = {}
+            names = []
             for c in uniq:
                 try:
-                    names[c] = _normalize_chroms([c])[0]
+                    names.append(_normalize_chroms([c])[0])
                 except (_pymisha.error, ValueError):
-                    names[c] = c
-        chrom_arr = _numpy.asarray([names[c] for c in chrom_vals], dtype=object)
+                    names.append(c)
+        name_arr = _numpy.empty(len(names), dtype=object)
+        name_arr[:] = names
+        chrom_arr = name_arr[codes]
 
-        sizes = pd.Series(chrom_arr).map(chrom_sizes)
-        in_db = sizes.notna().to_numpy()
-        sizes_i = sizes.fillna(0).to_numpy().astype(_numpy.int64)
+        in_db = _numpy.fromiter((c in chrom_sizes for c in names), dtype=bool, count=len(names))[codes]
+        sizes_i = _numpy.fromiter((chrom_sizes.get(c, 0) for c in names), dtype=_numpy.int64, count=len(names))[codes]
 
-        # int() truncates toward zero; float64 -> int64 cast matches it and is
-        # exact for genomic coordinates (< 2^53).
-        starts_i = _numpy.asarray(start_series, dtype=_numpy.float64).astype(_numpy.int64)
-        ends_i = _numpy.asarray(end_series, dtype=_numpy.float64).astype(_numpy.int64)
-        start_c = _numpy.maximum(0, starts_i)
-        end_c = _numpy.minimum(sizes_i, ends_i)
-        keep = in_db & (start_c < end_c)
+        # Clamped as floats, exact for genomic coordinates (< 2^53), so that an infinite one is
+        # clamped too; the cast truncates toward zero, as int() does. An interval with a missing
+        # coordinate is not in the range of any chromosome.
+        starts = start_series.to_numpy(dtype=_numpy.float64, na_value=_numpy.nan)
+        ends = end_series.to_numpy(dtype=_numpy.float64, na_value=_numpy.nan)
+        missing = _numpy.isnan(starts) | _numpy.isnan(ends)
+        start_c = _numpy.where(missing, 0, _numpy.clip(starts, 0, 2.0 ** 53)).astype(_numpy.int64)
+        end_c = _numpy.where(missing, 0, _numpy.clip(ends, -1, sizes_i)).astype(_numpy.int64)
+        keep = in_db & ~missing & (start_c < end_c)
         return chrom_arr, start_c, end_c, keep
 
     # 2D intervals
@@ -2514,19 +2693,72 @@ def _intervals_to_cpp(intervals: pd.DataFrame) -> Any:
     DataFrame.copy() + per-column iloc that _df2pymisha goes through.
     """
     chrom_series = intervals['chrom']
-    if isinstance(chrom_series.dtype, pd.CategoricalDtype):
-        chrom_arr = chrom_series.astype(str).to_numpy()
+    coded = _coded_chroms(chrom_series)
+    chrom_arr: Any
+    if coded is not None:
+        chrom_arr = coded
+    elif isinstance(chrom_series.dtype, pd.CategoricalDtype):
+        chrom_arr = chrom_series.astype(str).to_numpy(dtype=object)
+        missing = chrom_series.cat.codes.to_numpy() < 0
+        if missing.any():   # (pandas 2 names it "nan")
+            chrom_arr = chrom_arr.copy()
+            chrom_arr[missing] = None
     else:
         chrom_arr = chrom_series.to_numpy()
     start_arr = intervals['start'].to_numpy()
     end_arr = intervals['end'].to_numpy()
     _validate_interval_coords(chrom_arr, start_arr, end_arr)
     return [
-        _numpy.array(['chrom', 'start', 'end'], dtype=object),
-        chrom_arr,
+        _COLNAMES_1D,
+        # (names and codes are a list for the extension, which reads the name of each code)
+        [coded.names, coded.codes] if coded is not None else chrom_arr,
         start_arr,
         end_arr,
     ]
+
+
+_COLNAMES_1D = _numpy.array(['chrom', 'start', 'end'], dtype=object)
+_COLNAMES_1D.flags.writeable = False
+
+# From this many rows a column of strings is handed to the extension as its distinct names
+# and a code for each row (below it, making the codes costs more than it saves)
+_CODED_CHROMS_MIN_ROWS = 4096
+
+
+class _CodedChroms:
+    """A chrom column as its distinct names (an object array of str) and the code of each
+    row's name; indexed, the name of a row."""
+
+    __slots__ = ("codes", "names")
+
+    def __init__(self, names: Any, codes: Any) -> None:
+        self.names = names
+        self.codes = codes
+
+    def __getitem__(self, i: int) -> Any:
+        return self.names[self.codes[i]]
+
+
+def _coded_chroms(chrom_series: pd.Series) -> _CodedChroms | None:
+    """The names and codes of a long chrom column that holds only strings and is not an
+    array of Python objects already (a pandas string or categorical column, for which the
+    array would be built one string per row); None for any other column."""
+    if len(chrom_series) < _CODED_CHROMS_MIN_ROWS:
+        return None
+    dtype = chrom_series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        if _pandas.api.types.infer_dtype(dtype.categories, skipna=False) != "string":
+            return None
+        codes = chrom_series.cat.codes.to_numpy()
+        names = dtype.categories.to_numpy(dtype=object)
+    elif isinstance(dtype, pd.StringDtype):
+        codes, uniques = _pandas.factorize(chrom_series)
+        names = uniques.to_numpy(dtype=object)
+    else:
+        return None
+    if codes.min() < 0:   # a missing value
+        return None
+    return _CodedChroms(names, codes)
 
 
 def _refuse_invalid_coords(start_arr: Any, end_arr: Any) -> None:
@@ -2631,7 +2863,7 @@ def gintervals_union(
         assert isinstance(canon, pd.DataFrame)
         out = canon[['chrom', 'start', 'end']].reset_index(drop=True)
         out.attrs = {}  # canonic's row mapping does not apply to a union
-        return out
+        return _save_set_or_return(out, intervals_set_out)
 
     _checkroot()
     # measured: 131 bytes an interval of the two sets, at 4M to 18M
@@ -2701,7 +2933,7 @@ def gintervals_intersect(
     if is2d1 != is2d2:
         raise ValueError("Cannot intersect 1D intervals with 2D intervals")  # as R
     if is2d1:
-        return gintervals_2d_intersect(intervals1, intervals2)
+        return _save_set_or_return(gintervals_2d_intersect(intervals1, intervals2), intervals_set_out)
     _check_intervals_strand(intervals1)
     _check_intervals_strand(intervals2)
 
@@ -2784,25 +3016,22 @@ def gintervals_diff(
     # R's gintervdiff sorts and unifies overlaps (incl. touching) on both
     # operands before the difference; mirror that so non-canonic (e.g.
     # rbind-ed) inputs give the same result as in R.
-    canon1 = gintervals_canonic(intervals1[['chrom', 'start', 'end']].copy())
-    assert isinstance(canon1, pd.DataFrame)
-    intervals1 = canon1[['chrom', 'start', 'end']]
-
     if len(intervals2) == 0:
-        return _sort_intervals(intervals1.copy())
+        canon1 = gintervals_canonic(intervals1[['chrom', 'start', 'end']].copy())
+        assert isinstance(canon1, pd.DataFrame)
+        intervals1 = canon1[['chrom', 'start', 'end']]
+        return _save_set_or_return(_sort_intervals(intervals1.copy()), intervals_set_out)
 
-    canon2 = gintervals_canonic(intervals2[['chrom', 'start', 'end']].copy())
-    assert isinstance(canon2, pd.DataFrame)
-    intervals2 = canon2[['chrom', 'start', 'end']]
+    # (the canonical forms go from the extension straight back to it, without a DataFrame
+    # of each in between)
+    cols1 = _canonic_columns(intervals1)
+    cols2 = _canonic_columns(intervals2)
 
     _checkroot()
     # measured: 162 to 170 bytes an interval of the two sets at 4M to 18M, of which 45 (their canonic
     # copies) are held here
-    _check_memory("gintervals_diff", len(intervals1) + len(intervals2), 120, "intervals")
-    result = _pymisha.pm_intervals_diff(
-        _intervals_to_cpp(intervals1),
-        _intervals_to_cpp(intervals2)
-    )
+    _check_memory("gintervals_diff", len(cols1[1]) + len(cols2[1]), 120, "intervals")
+    result = _pymisha.pm_intervals_diff(cols1, cols2)
 
     if result is None or len(result['chrom']) == 0:
         return None
@@ -2896,6 +3125,21 @@ def gintervals_canonic(
     if _is_2d_intervals_df(intervals):
         return _gintervals_canonic_2d(intervals)
 
+    canon = _canonic_1d(intervals, unify_touching_intervals)
+    if canon is None:
+        return None
+    result_dict, mapping = canon
+
+    result = _pandas.DataFrame(result_dict)
+    # 1-based, as R's "mapping" attribute
+    result.attrs['mapping'] = (_numpy.asarray(mapping, dtype=_numpy.int64) + 1).view(_RowMapping)
+    return result
+
+
+def _canonic_1d(intervals: pd.DataFrame, unify_touching_intervals: bool = True) -> tuple[dict[str, Any], Any] | None:
+    """The canonical form of 1D intervals (not empty, with a database loaded) as the extension
+    returns it: the chrom, start and end arrays of the result, and for each interval the
+    0-based row of its canonical interval. None when the result is empty."""
     # the strand is not used, but as in R a boolean column, a missing strand or a bad label
     # is an error
     _check_intervals_strand(intervals)
@@ -2915,11 +3159,21 @@ def gintervals_canonic(
 
     if len(result_dict['chrom']) == 0:
         return None
+    return result_dict, mapping
 
-    result = _pandas.DataFrame(result_dict)
-    # 1-based, as R's "mapping" attribute
-    result.attrs['mapping'] = (_numpy.asarray(mapping, dtype=_numpy.int64) + 1).view(_RowMapping)
-    return result
+
+def _canonic_columns(intervals: pd.DataFrame) -> list[Any]:
+    """The canonical form of the chrom, start and end columns of 1D intervals (not empty), as
+    the extension takes intervals: what gintervals_canonic makes of a frame of those columns."""
+    if not {'chrom', 'start', 'end'}.issubset(intervals.columns):
+        intervals = intervals[['chrom', 'start', 'end']]   # the error of a missing column
+    _checkroot()
+    _check_memory("gintervals_canonic", len(intervals), 130, "intervals")
+    cpp_result = _pymisha.pm_intervals_canonic(_intervals_to_cpp(intervals), True)
+    assert cpp_result is not None
+    cols = cpp_result[0]
+    assert len(cols['chrom'])
+    return [_COLNAMES_1D, cols['chrom'], cols['start'], cols['end']]
 
 
 def _gintervals_canonic_2d(intervals: pd.DataFrame) -> pd.DataFrame:
@@ -3188,11 +3442,11 @@ def _neighbors_2d_via_cpp_nn(
     # For NA rows, take the first i2 row as a template and overwrite to NA.
     if i2.shape[0] > 0:
         right = i2.iloc[[max(k, 0) for k in id2_arr]].reset_index(drop=True).rename(columns=rename2)
-        for col in rename2.values():
-            mask = [k < 0 for k in id2_arr]
-            if any(mask):
-                if pd.api.types.is_numeric_dtype(right[col]):
-                    right.loc[mask, col] = float("nan")
+        mask = _numpy.asarray(id2_arr) < 0
+        if mask.any():
+            for col in rename2.values():
+                if pd.api.types.is_numeric_dtype(right[col]):   # (a boolean column too)
+                    _set_missing(right, [col], mask)
                 else:
                     right.loc[mask, col] = pd.NA
     else:
@@ -3388,13 +3642,22 @@ def _neighbors_2d(
     out = _pandas.concat([left, right], axis=1)
     if has_na:
         na_mask = _numpy.array([t < 0 for t in id2_arr])
-        for col in rename2.values():
-            if out[col].dtype.kind in "iu":
-                out[col] = out[col].astype(float)
-            out.loc[na_mask, col] = _numpy.nan
+        _set_missing(out, list(rename2.values()), na_mask)
     out["dist1"] = d1_arr
     out["dist2"] = d2_arr
     return out.reset_index(drop=True)
+
+
+def _set_missing(df: pd.DataFrame, cols: list[Any], rows: Any) -> None:
+    """Sets the columns of the masked rows to missing. Integers become floats (NaN), and booleans
+    pandas' nullable boolean (NA, as R's logical; the dtype gintervals_load gives a logical
+    column with NA)."""
+    for col in cols:
+        if df[col].dtype.kind in "iu":
+            df[col] = df[col].astype(float)
+        elif df[col].dtype == bool:
+            df[col] = df[col].astype("boolean")
+        df.loc[rows, col] = _numpy.nan
 
 
 def gintervals_neighbors(
@@ -3442,7 +3705,10 @@ def gintervals_neighbors(
         are ranked by the sum of the two distances, which are returned as
         ``dist1`` and ``dist2``. Not used with 1D intervals.
     na_if_notfound : bool, default False
-        If True, include queries with no neighbors (with NA values).
+        If True, include queries with no neighbors, with missing values in the
+        columns of *intervals2* and ``dist``: NaN (integer columns become
+        float), or NA in a column of booleans, which gets pandas' nullable
+        ``"boolean"`` dtype.
     use_intervals1_strand : bool, default False
         If True, the sign of the distance follows the strand of the query
         (*intervals1*) instead: positive when the target lies downstream of
@@ -3604,24 +3870,29 @@ def gintervals_neighbors(
             return None
         return None
 
-    # the database's chrom names in the output (chr1, not an alias such as "1"), as in R
-    intervals1 = intervals1.assign(chrom=_normalize_chroms(_chrom_names(intervals1["chrom"]).tolist()))
-    if len(intervals2):
-        intervals2 = intervals2.assign(chrom=_normalize_chroms(_chrom_names(intervals2["chrom"]).tolist()))
+    if (len(intervals1) + len(intervals2) >= _NEIGHBORS_BY_ROWS_MIN
+            and _rows_takeable(intervals1) and _rows_takeable(intervals2)):
+        df = _neighbors_by_rows(intervals1, intervals2, int(maxneighbors), float(mindist), float(maxdist),
+                                int(na_if_notfound), int(use_intervals1_strand))
+    else:
+        # the database's chrom names in the output (chr1, not an alias such as "1"), as in R
+        intervals1 = intervals1.assign(chrom=_normalize_chroms(_chrom_names(intervals1["chrom"]).tolist()))
+        if len(intervals2):
+            intervals2 = intervals2.assign(chrom=_normalize_chroms(_chrom_names(intervals2["chrom"]).tolist()))
 
-    for df in (intervals1, intervals2):
-        _refuse_invalid_coords(df["start"].to_numpy(), df["end"].to_numpy())
-    result = _pymisha.pm_find_neighbors(
-        _df2pymisha(intervals1),
-        _df2pymisha(intervals2),
-        int(maxneighbors),
-        float(mindist),
-        float(maxdist),
-        int(na_if_notfound),
-        int(use_intervals1_strand)
-    )
+        for df in (intervals1, intervals2):
+            _refuse_invalid_coords(df["start"].to_numpy(), df["end"].to_numpy())
+        result = _pymisha.pm_find_neighbors(
+            _df2pymisha(intervals1),
+            _df2pymisha(intervals2),
+            int(maxneighbors),
+            float(mindist),
+            float(maxdist),
+            int(na_if_notfound),
+            int(use_intervals1_strand)
+        )
 
-    df = _pymisha2df(result)
+        df = _pymisha2df(result)
     if strand_col2 is not None and df is not None:
         n1 = len(intervals1.columns)
         pos, row_pos, orig = n1 + strand_col2[0], n1 + strand_col2[1], strand_col2[2]
@@ -3647,22 +3918,143 @@ def gintervals_neighbors(
         # The C++ layer stores a -1 long sentinel for the target start/end of
         # rows with no neighbor (it can't put NaN in an int column). R misha
         # returns NaN there, so coerce those coordinates to NaN to match.
-        # Not-found rows are exactly those whose target chrom became NaN.
+        # Not-found rows are exactly those whose distance, the last column, is NaN.
         n_left = len(intervals1.columns)
         target_cols = list(df.columns[n_left:-1])  # intervals2 cols (excl. dist)
         if target_cols:
-            notfound = df[target_cols[0]].isna()
+            notfound = df.iloc[:, -1].isna()
             if notfound.any():
-                for col in target_cols:
-                    if df[col].dtype.kind in "iu":
-                        df[col] = df[col].astype(float)
-                    df.loc[notfound, col] = _numpy.nan
+                _set_missing(df, target_cols, notfound)
 
     if intervals_set_out is not None:
         if df is not None and len(df) > 0:
             gintervals_save(df, intervals_set_out)
         return None
     return df
+
+
+# The dtype pandas gives a column made of str objects: a pandas string column of this dtype
+# comes back from the extension with the same dtype
+_INFERRED_STR_DTYPE = _pandas.Series(["a"]).dtype
+_TAKEABLE_DTYPES = (_numpy.dtype(_numpy.int64), _numpy.dtype(_numpy.float64), _numpy.dtype(bool))
+# From this many intervals (of the two sets together) gintervals_neighbors takes the columns of
+# its result from the sets by rows; for fewer, handing every column to the extension is quicker
+_NEIGHBORS_BY_ROWS_MIN = 1024
+
+
+def _rows_takeable(intervals: Any) -> bool:
+    """Whether the columns of a neighbors result can be made from the rows of this 1D set,
+    for the result to be what the extension makes of the whole set: int64 coordinates, a
+    numeric strand, the other columns int64, float64, bool or pandas' own string dtype (the
+    dtypes the extension returns as they are), and distinct column names that are strings."""
+    if not isinstance(intervals, _pandas.DataFrame) or not intervals.columns.is_unique:
+        return False
+    int64 = _TAKEABLE_DTYPES[0]
+    for name, dtype in intervals.dtypes.items():
+        if type(name) is not str:
+            return False
+        if name == "chrom":
+            continue
+        if name in ("start", "end"):
+            if dtype != int64:
+                return False
+        elif isinstance(dtype, _numpy.dtype):
+            if dtype not in _TAKEABLE_DTYPES or (name == "strand" and dtype.kind == "b"):
+                return False
+        elif not (isinstance(dtype, _pandas.StringDtype) and dtype == _INFERRED_STR_DTYPE) or name == "strand":
+            return False
+    return {"chrom", "start", "end"}.issubset(intervals.columns)
+
+
+def _neighbors_by_rows(
+    intervals1: pd.DataFrame,
+    intervals2: pd.DataFrame,
+    maxneighbors: int,
+    mindist: float,
+    maxdist: float,
+    na_if_notfound: int,
+    use_intervals1_strand: int,
+) -> pd.DataFrame | None:
+    """The neighbors of two sets whose columns are ``_rows_takeable``: the extension gets the
+    chromosomes, coordinates and strands only and returns which rows of the two sets each
+    result row is made of, and the columns are taken from the sets by these rows. The frame
+    is the one the extension builds when it is handed every column."""
+    np = _numpy
+    names1, codes1 = _normalized_chrom_codes(intervals1["chrom"])
+    names2: list[str] = []
+    codes2: Any = np.empty(0, dtype=np.intp)
+    if len(intervals2):
+        names2, codes2 = _normalized_chrom_codes(intervals2["chrom"])
+
+    def coords(df: pd.DataFrame, names: list[str], codes: Any) -> list[Any]:
+        cols = ["chrom", "start", "end"] + (["strand"] if "strand" in df.columns else [])
+        name_arr = np.empty(len(names), dtype=object)
+        name_arr[:] = names
+        return [np.array(cols, dtype=object), [name_arr, codes], *(df[c].to_numpy() for c in cols[1:])]
+
+    n1, n2 = len(intervals1.columns), len(intervals2.columns)
+    found = _pymisha.pm_find_neighbors(
+        coords(intervals1, names1, codes1), coords(intervals2, names2, codes2),
+        maxneighbors, mindist, maxdist, na_if_notfound, use_intervals1_strand, 1, n1 + n2,
+    )
+    if found is None:
+        return None
+    rows1, rows2, dist = found
+    missing = rows2 < 0
+    any_missing = bool(missing.any())
+
+    def strings(arr: Any) -> Any:
+        # (strings that are all missing come from the extension as an array of NaN objects)
+        if arr.isna().all():
+            return np.full(len(arr), np.nan, dtype=object)
+        return arr
+
+    def taken(col: pd.Series, rows: Any, fill: bool) -> Any:
+        if isinstance(col.dtype, np.dtype):
+            values = col.to_numpy()
+            if not fill:
+                return values[rows]
+            # no neighbor: -1 for an integer, NaN for a float, False for a bool
+            none = -1 if values.dtype.kind == "i" else np.nan if values.dtype.kind == "f" else False
+            if not len(values):
+                return np.full(len(rows), none, dtype=values.dtype)
+            out = values[rows]
+            out[missing] = none
+            return out
+        if not len(col):
+            return np.full(len(rows), np.nan, dtype=object)
+        return strings(col.array.take(rows, allow_fill=fill))
+
+    # the names: those of intervals1, those of intervals2 (with "1" appended to one that
+    # intervals1 has too) and dist, a name already taken extended with "_" (_pymisha2df)
+    cols1 = list(intervals1.columns)
+    in1 = set(cols1)
+    data: dict[str, Any] = {}
+
+    def add(name: str, values: Any) -> None:
+        while name in data:
+            name += "_"
+        data[name] = values
+
+    for name in cols1:
+        if name == "chrom":
+            add(name, _shared._names_column(names1, codes1[rows1]))
+        else:
+            add(name, taken(intervals1[name], rows1, False))
+    for name in intervals2.columns:
+        out_name = name + "1" if name in in1 else name
+        if name == "chrom":
+            if len(names2):
+                chrom_rows = codes2[rows2]
+                if any_missing:
+                    chrom_rows[missing] = -1
+                add(out_name, strings(_pandas.Series(names2).array.take(chrom_rows, allow_fill=any_missing)))
+            else:
+                add(out_name, np.full(len(rows2), np.nan, dtype=object))
+        else:
+            add(out_name, taken(intervals2[name], rows2, any_missing))
+    add("dist", dist)
+    return _pandas.DataFrame(data)
 
 
 def _r_strand_values(col: _pandas.Series) -> _pandas.Series:
@@ -4385,8 +4777,8 @@ def _set_pair_files(path: Path, pairs: list[tuple[str, str]]) -> list[Path | Non
 
 
 def _chrom_id_map() -> dict[str, int]:
-    chroms = gintervals_all()["chrom"].tolist()
-    return {chrom: idx for idx, chrom in enumerate(chroms)}
+    _checkroot()
+    return {chrom: idx for idx, chrom in enumerate(_chrom_sizes_exact())}
 
 
 def _chrom_id_lookup(chrom_map: dict[str, int], chrom_name: str) -> int | None:
@@ -4465,8 +4857,7 @@ def _normalize_chrom_column(df: pd.DataFrame, col: str) -> None:
     if col in df.columns and len(df) == 0:
         df[col] = df[col].astype(str)   # (R's empty factor is read as numbers)
     elif col in df.columns:
-        df[col] = _normalize_chroms(_chrom_names(df[col], col).tolist())
-        df[col] = _pandas.Series(df[col])
+        df[col] = _normalized_chrom_column(df[col], col)
 
 
 def _refuse_dense_track_as_set(track: str) -> None:
@@ -4555,7 +4946,8 @@ def _normalize_interval_df(df: pd.DataFrame | None) -> pd.DataFrame | None:
     for col in ("start", "end", "start1", "end1", "start2", "end2"):
         if col in df.columns:
             df[col] = df[col].astype(int)
-    if "strand" in df.columns:
+    # (labels such as "+" are kept, as in R)
+    if "strand" in df.columns and _pandas.api.types.is_numeric_dtype(df["strand"]) and not df["strand"].isna().any():
         df["strand"] = df["strand"].astype(int)
     return df
 
@@ -4891,8 +5283,8 @@ def _frame_to_save(intervals: pd.DataFrame) -> pd.DataFrame:
 
     if is_2d:
         # Normalize chromosome names
-        df["chrom1"] = _normalize_chroms(_chrom_names(df["chrom1"], "chrom1").tolist())
-        df["chrom2"] = _normalize_chroms(_chrom_names(df["chrom2"], "chrom2").tolist())
+        df["chrom1"] = _normalized_chrom_column(df["chrom1"], "chrom1")
+        df["chrom2"] = _normalized_chrom_column(df["chrom2"], "chrom2")
         # a point (start == end) is saved as 1 bp, as R's .gintervals.save_file does
         for a, b in (("start1", "end1"), ("start2", "end2")):
             df[b] = df[b].where(df[a] != df[b], df[b] + 1)
@@ -4912,7 +5304,7 @@ def _frame_to_save(intervals: pd.DataFrame) -> pd.DataFrame:
             df[col] = df[col].astype(float)
     else:
         # Normalize chromosome names
-        df["chrom"] = _normalize_chroms(_chrom_names(df["chrom"]).tolist())
+        df["chrom"] = _normalized_chrom_column(df["chrom"])
         # Sort by chrom, as R does (by chrom id)
         df = _sort_by_chrom(df, ["chrom"])
         # Convert chrom to categorical (R factor style)
@@ -5091,22 +5483,43 @@ _BIG_INTERVALS_SIZE = 1_000_000
 
 
 def _set_column_kinds(df: pd.DataFrame) -> list[str]:
-    """The type each column is stored with in an intervals set: numeric, logical or character."""
+    """The type each column is stored with in an intervals set: integer, double, logical or character."""
     from ._r_serialize import _series_to_r_column
-    kinds = [_series_to_r_column(df[c])[0] for c in df.columns]
-    return ["numeric" if k in ("integer", "double") else k for k in kinds]
+
+    def kind(col: pd.Series) -> str:
+        if isinstance(col.dtype, _pandas.api.extensions.ExtensionDtype) and col.dtype.kind in "iu":
+            col = col.dropna()   # (a missing integer is an integer NA in R)
+            col = col.astype(col.dtype.kind + "8")
+        return _series_to_r_column(col)[0]
+
+    return [kind(df[c]) for c in df.columns]
+
+
+def _check_set_columns(intervals: pd.DataFrame, intervals_set: str, template: pd.DataFrame, big: bool) -> None:
+    """Refuses *intervals* whose columns are not of the types of the set's, *template*. In a *big*
+    set, R misha loads a chromosome's file only if its columns have the types that .meta lists, so
+    doubles do not go into an integer column, as in R's gintervals.update; integers do go into one
+    of doubles, which gintervals_load gives as integers for the coordinates. In a one-file set,
+    written in full, all numbers are of one type."""
+    kinds = zip(template.columns, _set_column_kinds(intervals), _set_column_kinds(template), strict=True)
+    for name, new, old in kinds:
+        if new != old and not (new == "integer" and old == "double") and (
+                big or {new, old} != {"integer", "double"}):
+            raise ValueError(f"Cannot update intervals set {intervals_set}: columns differ "
+                             f"(column '{name}' is {new}, the set's is {old})")
 
 
 def _update_rows(
     intervals: pd.DataFrame, intervals_set: str, template: pd.DataFrame, chroms: dict[str, str],
-    typed: bool,
+    typed: bool, big: bool,
 ) -> pd.DataFrame:
     """The rows of *intervals* on the updated chromosome (pair) *chroms*, as they are stored. The
     columns must be those of the set (*template*: its rows or its .meta zeroline), in its order
-    and, where both have types (*typed*: the template's), of the same type."""
-    if (list(intervals.columns) != list(template.columns)
-            or (typed and len(intervals) and _set_column_kinds(intervals) != _set_column_kinds(template))):
+    and, where both have types (*typed*: the template's), of the same type (_check_set_columns)."""
+    if list(intervals.columns) != list(template.columns):
         raise ValueError(f"Cannot update intervals set {intervals_set}: columns differ")
+    if typed and len(intervals):
+        _check_set_columns(intervals, intervals_set, template, big)
     rows = intervals.copy()
     keep = _numpy.ones(len(rows), dtype=bool)
     for col, chrom in chroms.items():
@@ -5136,6 +5549,8 @@ def _big_set_rows(rows: pd.DataFrame, zeroline: pd.DataFrame, is_2d: bool, genom
             rows[col] = _pandas.Categorical(values, categories=levels)
         elif dtype.kind == "f":
             rows[col] = rows[col].astype(float)
+        elif isinstance(rows[col].dtype, _pandas.CategoricalDtype):   # into a character column
+            rows[col] = rows[col].astype(object)
     return rows
 
 
@@ -5174,6 +5589,16 @@ def _big_set_stat(rows: pd.DataFrame, is_2d: bool) -> dict[str, Any]:
     }
 
 
+def _write_big_set_file(path: str, rows: pd.DataFrame) -> None:
+    """Writes *rows*, of _big_set_rows, as the file of a chromosome (pair) of a big intervals set."""
+    from . import _r_serialize as rs
+
+    columns = [(name, *rs._series_to_r_column(rows[name], True)) for name in rows.columns]
+    with _shared._with_umask(), rs._write_file(path) as fh:
+        rs._write_header(fh)
+        rs._write_dataframe_sexp(fh, columns, len(rows))
+
+
 def _update_big_set(
     path: Path, rows: pd.DataFrame | None, chroms: dict[str, str], stats: pd.DataFrame, zeroline: pd.DataFrame,
 ) -> None:
@@ -5181,7 +5606,7 @@ def _update_big_set(
     *rows* (None: removes it) and writes its .meta. The other files, those of the set's index
     included, are not read or written; other files named by an alias of the chromosome (pair) are
     removed, as a reader could take them for it (R's gintervals.update)."""
-    from ._r_serialize import write_dataframe, write_dataframe_list
+    from ._r_serialize import write_dataframe_list
 
     file = path / "-".join(chroms.values())
 
@@ -5195,7 +5620,7 @@ def _update_big_set(
             file.unlink(missing_ok=True)
         else:
             with _replaced_file(file) as tmp:
-                write_dataframe(tmp, rows, factors=True)
+                _write_big_set_file(tmp, rows)
         files = _pymisha.pm_chrom_files(str(path), len(chroms) == 2, True)
         for *names, name in zip(*(files[c] for c in chroms), files["file"], strict=True):
             if names == list(chroms.values()) and name != file.name:
@@ -5225,10 +5650,9 @@ def gintervals_update(
     1,000,000 intervals (or ``CONFIG['max_data_size']``, if smaller) becomes a
     one-file set.
 
-    Several processes, those of R misha included, can update one one-file set at
-    once: each waits for the lock of the set's attributes (a hidden file,
-    ``.iattr.lock``, in its directory). Updates of one big set at once can lose
-    the statistics of one of them.
+    Several processes, those of R misha included, can update one set at once:
+    each waits for the lock of the sets of its directory (a hidden file in it,
+    ``.iattr.lock``).
 
     Parameters
     ----------
@@ -5252,7 +5676,9 @@ def gintervals_update(
         If intervals set does not exist or belongs to a loaded dataset (not the
         working database), or no chrom/chrom1/chrom2 specified, or wrong
         dimensionality (e.g. ``chrom`` on a 2D set), or the columns of
-        *intervals* differ from those of the set.
+        *intervals* differ from those of the set. In a big set, floats differ
+        from integers, as in R misha (integers are taken for a column of
+        floats).
     BlockingIOError
         If another process keeps the lock for 60 seconds.
 
@@ -5288,12 +5714,14 @@ def gintervals_update(
     _check_writable(intervals_set)
 
     path = _intervset_path(intervals_set)
-    if _retry_stale(path.is_dir):
-        _update_set(intervals_set, path, intervals, chrom, chrom1, chrom2)
-        return
-    # A one-file set is read, changed and written in full: under the lock of its attributes, as in
-    # R misha, so that an update by another process meanwhile is not lost
+    # A one-file set is read, changed and written in full, and so is the .meta of a big one: under the
+    # lock of a one-file set's attributes, as in R misha, so that an update by another process meanwhile
+    # is not lost
     with _attributes_lock(path.with_suffix(".iattr")):
+        if _retry_stale(path.is_dir):
+            # as the lock does for its own directory: an NFS client looks for the .meta that another
+            # host put there last
+            os.close(os.open(path, os.O_RDONLY))
         _update_set(intervals_set, path, intervals, chrom, chrom1, chrom2)
 
 
@@ -5329,7 +5757,7 @@ def _update_set(
 
     rows = None
     if intervals is not None:
-        rows = _update_rows(intervals, intervals_set, template, chroms, typed=big or len(template) > 0)
+        rows = _update_rows(intervals, intervals_set, template, chroms, typed=big or len(template) > 0, big=big)
         if len(rows) == 0:
             rows = None
 
@@ -5624,15 +6052,32 @@ def gintervals_convert_to_indexed(
         return
 
     idx_path = interv_path / "intervals.idx"
-    dat_path = interv_path / "intervals.dat"
     if idx_path.exists() and not force:
         return
     _refuse_subdir_order(set_name, interv_path)
+    with _conversion_lock(interv_path):
+        # not when another process converted it while this one waited for the lock
+        if force or not idx_path.exists():
+            _pack_interval_set_1d(set_name, interv_path, remove_old)
+
+
+def _check_has_files(set_name: str, interv_path: Path, files: dict) -> None:
+    """Stops the conversion of a set whose .meta lists intervals when it has no file of them: its
+    index would be of an empty set."""
+    if not files["file"] and _decode_intervals_meta(interv_path / ".meta")[0]["size"].sum() > 0:
+        raise ValueError(f"Interval set {set_name} has no per-chromosome files to convert. Nothing was changed.")
+
+
+def _pack_interval_set_1d(set_name: str, interv_path: Path, remove_old: bool) -> None:
+    """The conversion of gintervals_convert_to_indexed, under the lock of the set's attributes:
+    a second conversion would pack the files that the first one is removing."""
+    idx_path = interv_path / "intervals.idx"
+    dat_path = interv_path / "intervals.dat"
     if idx_path.exists():
         _check_reconvert(set_name, interv_path, is_2d=False)
 
-    dat_tmp = interv_path / "intervals.dat.tmp"
-    idx_tmp = interv_path / "intervals.idx.tmp"
+    dat_tmp = interv_path / _gdb_staging_name("intervals.dat")
+    idx_tmp = interv_path / _gdb_staging_name("intervals.idx")
 
     chroms = gintervals_all()["chrom"].tolist()
     chrom_map = _chrom_id_map()
@@ -5645,6 +6090,7 @@ def gintervals_convert_to_indexed(
         raise ValueError(
             f"Intervals set {set_name}: file {files['unnamed'][0]} is not named by a chromosome"
         )
+    _check_has_files(set_name, interv_path, files)
     used = {c: interv_path / f for c, f, u in zip(files["chrom"], files["file"], files["used"], strict=True) if u}
     # removed with remove_old, also those that the packed ones hid
     files_to_remove = [interv_path / f for f in files["file"]]
@@ -5677,6 +6123,8 @@ def gintervals_convert_to_indexed(
         os.fsync(idx_fh.fileno())
         dat_fh.flush()
         os.fsync(dat_fh.fileno())
+        if os.fstat(dat_fh.fileno()).st_size != current_offset:
+            raise OSError(f"{dat_tmp} has not the {current_offset} bytes written to it")
 
     os.replace(dat_tmp, dat_path)
     os.replace(idx_tmp, idx_path)
@@ -5747,15 +6195,25 @@ def gintervals_2d_convert_to_indexed(
         return
 
     idx_path = interv_path / "intervals2d.idx"
-    dat_path = interv_path / "intervals2d.dat"
     if idx_path.exists() and not force:
         return
     _refuse_subdir_order(set_name, interv_path)
+    with _conversion_lock(interv_path):
+        # not when another process converted it while this one waited for the lock
+        if force or not idx_path.exists():
+            _pack_interval_set_2d(set_name, interv_path, remove_old)
+
+
+def _pack_interval_set_2d(set_name: str, interv_path: Path, remove_old: bool) -> None:
+    """The conversion of gintervals_2d_convert_to_indexed, under the lock of the set's attributes:
+    a second conversion would pack the files that the first one is removing."""
+    idx_path = interv_path / "intervals2d.idx"
+    dat_path = interv_path / "intervals2d.dat"
     if idx_path.exists():
         _check_reconvert(set_name, interv_path, is_2d=True)
 
-    dat_tmp = interv_path / "intervals2d.dat.tmp"
-    idx_tmp = interv_path / "intervals2d.idx.tmp"
+    dat_tmp = interv_path / _gdb_staging_name("intervals2d.dat")
+    idx_tmp = interv_path / _gdb_staging_name("intervals2d.idx")
 
     chrom_map = _chrom_id_map()
 
@@ -5768,6 +6226,7 @@ def gintervals_2d_convert_to_indexed(
         raise ValueError(
             f"Intervals set {set_name}: file {files['unnamed'][0]} is not named by a chromosome pair"
         )
+    _check_has_files(set_name, interv_path, files)
     pair_files = sorted(
         (chrom_map[c1], chrom_map[c2], interv_path / f)
         for c1, c2, f, u in zip(files["chrom1"], files["chrom2"], files["file"], files["used"], strict=True)
@@ -5798,6 +6257,8 @@ def gintervals_2d_convert_to_indexed(
         os.fsync(idx_fh.fileno())
         dat_fh.flush()
         os.fsync(dat_fh.fileno())
+        if os.fstat(dat_fh.fileno()).st_size != current_offset:
+            raise OSError(f"{dat_tmp} has not the {current_offset} bytes written to it")
 
     os.replace(dat_tmp, dat_path)
     os.replace(idx_tmp, idx_path)
@@ -6284,6 +6745,7 @@ def _enumerate_2d_iterator_intervals(
     from ._iterator_policy import CartesianGridSpec
     from .tracks import _track_core_info, gtrack_exists
 
+    iterator = _python_iterator(iterator)
     if isinstance(iterator, CartesianGridSpec):
         return _enumerate_cartesian_grid_cells(iterator, intervals, band)
 
@@ -6489,6 +6951,7 @@ def _giterator_intervals_rows(expr, intervals, iterator, band, interval_relative
     # (R's giterator.intervals(expr, scope, iterator = cartesian_grid[, band])).
     from ._iterator_policy import CartesianGridSpec
     from .expr import _expr_is_2d
+    iterator = _python_iterator(iterator)
     if isinstance(iterator, CartesianGridSpec):
         return _enumerate_cartesian_grid_cells(iterator, intervals, band=band)
 
@@ -6916,15 +7379,27 @@ def gintervals_mark_overlaps(
 
     _checkroot()
 
-    canon = gintervals_canonic(intervals, unify_touching_intervals)
-    if canon is None:
-        result = intervals.copy()
-        result[group_col] = 1
-        return result
+    mapping: Any
+    if _is_2d_intervals_df(intervals):
+        canon = gintervals_canonic(intervals, unify_touching_intervals)
+        if canon is None:
+            result = intervals.copy()
+            result[group_col] = 1
+            return result
 
-    mapping = canon.attrs.get("mapping")
-    if mapping is None:
-        raise RuntimeError("gintervals_canonic did not return a mapping attribute")
+        mapping = canon.attrs.get("mapping")
+        if mapping is None:
+            raise RuntimeError("gintervals_canonic did not return a mapping attribute")
+    else:
+        # as gintervals_canonic, without the DataFrame of the canonical intervals
+        _check_flag(unify_touching_intervals, "unify_touching_intervals",
+                    "unify_touching_intervals argument must be True or False")
+        canon_1d = _canonic_1d(intervals, unify_touching_intervals)
+        if canon_1d is None:
+            result = intervals.copy()
+            result[group_col] = 1
+            return result
+        mapping = _numpy.asarray(canon_1d[1], dtype=_numpy.int64) + 1
 
     result = intervals.copy()
     # gintervals_canonic returns `mapping` already indexed by original input order
@@ -7191,6 +7666,14 @@ def gintervals_annotate(
                 f"different column_names."
             )
 
+    # Only the coordinates, the strand and the asked columns of the annotation set are used
+    # below: the others of a long set are not passed through the neighbors search
+    if len(annotation_intervals) >= _NEIGHBORS_BY_ROWS_MIN and annotation_intervals.columns.is_unique:
+        wanted = basic_cols | set(annotation_columns)
+        used = [c for c in annotation_intervals.columns if c in wanted]
+        if len(used) < len(annotation_intervals.columns):
+            annotation_intervals = annotation_intervals[used]
+
     # Find neighbors
     nbrs = gintervals_neighbors(
         intervals, annotation_intervals,
@@ -7236,7 +7719,17 @@ def gintervals_annotate(
         col = ann_part[src_col].reset_index(drop=True)
         if to_fill.any():
             fill = na_value[out_name] if isinstance(na_value, dict) and out_name in na_value else na_value
-            col = col.where(~to_fill, other=fill)
+            if _pandas.api.types.is_bool_dtype(col.dtype):
+                # True, False and a missing value are pandas' nullable boolean; with a True or False
+                # for the missing ones, plain bool; with any other, objects
+                is_flag = isinstance(fill, (bool, _numpy.bool_))
+                col = col.astype("boolean" if is_flag or _pandas.api.types.is_scalar(fill) and _pandas.isna(fill)
+                                 else object)
+                col = col.where(~to_fill, other=fill)
+                if is_flag and not col.isna().any():
+                    col = col.astype(bool)
+            else:
+                col = col.where(~to_fill, other=fill)
         output[out_name] = col
     if dist_columns:
         output[dist_columns[0]] = dist
@@ -7247,12 +7740,12 @@ def gintervals_annotate(
     return _save_set_or_return(output.drop(columns=["_orig_order"]), intervals_set_out)
 
 
-def _save_set_or_return(result: pd.DataFrame, intervals_set_out: str | None) -> pd.DataFrame | None:
+def _save_set_or_return(result: pd.DataFrame | None, intervals_set_out: str | None) -> pd.DataFrame | None:
     """R misha's .gintervals.save_set_or_return: the result, or with intervals_set_out, None after
-    saving the result under that name (nothing is saved when it has no rows)."""
+    saving the result under that name (nothing is saved when it is None or has no rows)."""
     if intervals_set_out is None:
         return result
-    if len(result):
+    if result is not None and len(result):
         gintervals_save(result, intervals_set_out)
     return None
 
@@ -7426,8 +7919,10 @@ def gintervals_normalize(
     Raises
     ------
     ValueError
-        If *size* contains non-positive values or if vector length does not
-        match the number of intervals.
+        If *size* contains non-positive values, if vector length does not
+        match the number of intervals, or if an interval has a missing
+        coordinate, ``start >= end``, a negative start or an end past its
+        chromosome.
 
     Examples
     --------
@@ -7479,26 +7974,28 @@ def gintervals_normalize(
         size = _numpy.full(n_intervals, size[0], dtype=_numpy.int64)
 
     # Get chromosome sizes
-    all_intervals = gintervals_all()
-    chrom_sizes = dict(
-        zip(
-            all_intervals["chrom"].astype(str).tolist(),
-            all_intervals["end"].astype(int).tolist(), strict=False,
-        )
-    )
+    chrom_sizes = _chrom_sizes_exact()
 
     # Compute new intervals
+    # an alias such as "1" is the database's chr1, as in misha
+    chrom_names, chrom_codes = _normalized_chrom_codes(intervals["chrom"])
+    chroms = _shared._names_column(chrom_names, chrom_codes)
+    chrom_sz = _pandas.Series(chrom_names).map(chrom_sizes).to_numpy().astype(_numpy.int64)[chrom_codes]
+    _validate_interval_coords(chroms, intervals["start"].to_numpy(), intervals["end"].to_numpy())
     starts = intervals["start"].values.astype(_numpy.int64)
     ends = intervals["end"].values.astype(_numpy.int64)
-    # an alias such as "1" is the database's chr1, as in misha
-    chroms = _numpy.asarray(_normalize_chroms(_chrom_names(intervals["chrom"]).tolist()), dtype=object)
+
+    past = ends > chrom_sz
+    if past.any():
+        i = int(_numpy.argmax(past))
+        raise ValueError(f"Interval ({chroms[i]}, {starts[i]}, {ends[i]}): "
+                         "end coordinate exceeds chromosome boundaries")
 
     # As R's gintervals_normalize (GenomeIntervalUtils.cpp): integer center, an
     # odd size's extra bp on the right, and the result clipped (not shifted) at
     # the chromosome ends.
     new_starts = (starts + ends) // 2 - size // 2
     new_ends = new_starts + size
-    chrom_sz = _pandas.Series(chroms).map(chrom_sizes).to_numpy().astype(_numpy.int64)
     new_starts = _numpy.maximum(new_starts, 0)
     new_ends = _numpy.minimum(new_ends, chrom_sz)
 
@@ -7515,11 +8012,7 @@ def gintervals_normalize(
         if col not in basic_cols:
             result[col] = intervals[col].to_numpy()
 
-    if intervals_set_out is not None:
-        gintervals_save(result[["chrom", "start", "end"]], intervals_set_out)
-        return None
-
-    return result
+    return _save_set_or_return(result, intervals_set_out)
 
 
 # Routing threshold for gintervals_random: dispatch to the C++ fast path when

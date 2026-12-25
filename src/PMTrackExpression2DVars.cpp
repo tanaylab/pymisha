@@ -201,9 +201,12 @@ void PMTrackExpression2DVars::set_vars_batch(
             if (is_object_func(v.func)) {
                 // Object-level funcs: one query per cell (shifts applied inside).
                 // For exists/size: no data means 0, not NaN (R parity).
-                if (v.track->set_chrom_pair(key.c1, key.c2))
-                    apply_agg_objects(v, v.func, intervals, idxs, band);
-                else if (v.func == AGG_EXISTS || v.func == AGG_SIZE) {
+                if (v.track->set_chrom_pair(key.c1, key.c2)) {
+                    if ((v.func == AGG_EXISTS || v.func == AGG_SIZE) && v.track->is_points())
+                        apply_count_points(v, intervals, idxs, band);
+                    else
+                        apply_agg_objects(v, v.func, intervals, idxs, band);
+                } else if (v.func == AGG_EXISTS || v.func == AGG_SIZE) {
                     for (unsigned global_idx : idxs)
                         v.values[global_idx] = 0.0;
                 }
@@ -271,7 +274,7 @@ double PMTrackExpression2DVars::object_stat(AggFunc func, float val, const GInte
     if (func == AGG_MIN || func == AGG_MAX)
         return val;
     const double sum = 0. + static_cast<double>(val) * area;
-    return func == AGG_AVG ? sum / static_cast<double>(area) : sum;
+    return func == AGG_AVG ? static_cast<float>(sum / static_cast<double>(area)) : sum;
 }
 
 bool PMTrackExpression2DVars::uses_values(const std::string &value_track) const
@@ -312,11 +315,36 @@ void PMTrackExpression2DVars::apply_agg(AggFunc func,
             case AGG_WEIGHTED_SUM: values[idx] = batch.weighted_sum[j];                 break;
             case AGG_MIN:          values[idx] = batch.min_val[j];                      break;
             case AGG_MAX:          values[idx] = batch.max_val[j];                      break;
-            // the mean over the area that has a value
-            case AGG_AVG:          values[idx] = batch.weighted_sum[j] / static_cast<double>(valued); break;
+            // the mean over the area that has a value, in single precision as R's (GenomeTrack2D::last_avg)
+            case AGG_AVG:
+                values[idx] = static_cast<float>(batch.weighted_sum[j] / static_cast<double>(valued));
+                break;
             // Object funcs handled separately in apply_agg_objects; cannot reach here.
             default: break;
         }
+    }
+}
+
+void PMTrackExpression2DVars::apply_count_points(
+    TrackVar2D &var,
+    const std::vector<GInterval2D> &intervals,
+    const std::vector<unsigned> &indices,
+    const quadtree::DiagonalBand *band)
+{
+    // The rects as apply_agg_objects queries them: shifted, not clamped to the chromosomes.
+    std::vector<int64_t> rects;
+    rects.reserve(indices.size() * 4);
+    for (unsigned global_idx : indices) {
+        const GInterval2D &iv = intervals[global_idx];
+        rects.push_back(iv.start1 + var.sshift1);
+        rects.push_back(iv.start2 + var.sshift2);
+        rects.push_back(iv.end1 + var.eshift1);
+        rects.push_back(iv.end2 + var.eshift2);
+    }
+    const quadtree::BatchQueryStats batch = var.track->query_stats_batch(rects.data(), indices.size(), band);
+    for (size_t j = 0; j < indices.size(); ++j) {
+        const int64_t points = batch.occupied_area[j];
+        var.values[indices[j]] = var.func == AGG_EXISTS ? (points > 0 ? 1.0 : 0.0) : static_cast<double>(points);
     }
 }
 

@@ -92,6 +92,9 @@ protected:
 	int64_t     m_sbuf_pos;
 	int64_t     m_ebuf_pos;
 	bool        m_writable{false};
+	// The last operation on m_fp. A stream opened for update needs a seek between a read and a write,
+	// also where the one starts at the position the other ended: without it the data written are lost.
+	enum { NO_IO, READ, WRITE } m_last_io{NO_IO};
 	pid_t       m_pid{0};    // the process that opened the file
 
 	void init(unsigned bufsize);
@@ -173,8 +176,9 @@ inline uint64_t BufferedFile::read(void *ptr, uint64_t size)
     // we must perform a new read
     if (m_pid != getpid())
         reopen_in_kid();
-    if (m_phys_pos != m_virt_pos)
+    if (m_phys_pos != m_virt_pos || m_last_io == WRITE)
         fseeko(m_fp, m_virt_pos, SEEK_SET);
+    m_last_io = READ;
 
     // For very large requests (>= buffer size), bypass cache and read directly
     if (size >= m_bufsize) {
@@ -239,10 +243,11 @@ inline uint64_t BufferedFile::read(void *ptr, uint64_t size)
 
 inline uint64_t BufferedFile::write(const void *ptr, uint64_t size)
 {
-	if (m_phys_pos != m_virt_pos) {
+	if (m_phys_pos != m_virt_pos || m_last_io == READ) {
 		fseeko(m_fp, m_virt_pos, SEEK_SET);
 		m_phys_pos = m_virt_pos;
 	}
+	m_last_io = WRITE;
 
 	uint64_t retv = fwrite(ptr, 1, size, m_fp);
 

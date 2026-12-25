@@ -462,7 +462,7 @@ def test_deletion_improves_alignment_one_indel_solver():
     threshold = float(np.sum(np.log([0.97] * 4)))
     no_indel = pm.gseq_pwm_edits(seq, _ACGT_PSSM, score_thresh=threshold, max_indels=0,
                                  prior=0, bidirect=False)
-    assert len(no_indel) == 0
+    assert (no_indel["n_edits"] == 2).all() and len(no_indel) == 2  # ACAG -> ACGT
     with_indel = pm.gseq_pwm_edits(seq, _ACGT_PSSM, score_thresh=threshold, max_indels=1,
                                    prior=0, bidirect=False)
     assert len(with_indel) > 0
@@ -761,6 +761,82 @@ def test_lse_matches_an_exhaustive_search_on_short_regions(tmp_path):
         np.testing.assert_array_equal(got, expected, err_msg=f"case {k}: {seq} {direction} thr {thr:.3f}")
         pm.gvtrack_rm("lse_f")
         pm.gvtrack_rm("lse_e")
+
+
+def _lse_of(codes, lp, n_starts, bidirect):
+    """The LSE of the windows starting at 0..n_starts-1 of each row of codes (0-3)."""
+    L = lp.shape[0]
+    cols = []
+    for p in range(n_starts):
+        cols.append(sum(lp[i, codes[:, p + i]] for i in range(L)))
+        if bidirect:
+            cols.append(sum(lp[L - 1 - i, 3 - codes[:, p + i]] for i in range(L)))
+    sc = np.column_stack(cols)
+    m = sc.max(axis=1)
+    return m + np.log(np.exp(sc - m[:, None]).sum(axis=1))
+
+
+def _lse_min_edits_up_to_2(seq, lp, n_starts, thr, direction, bidirect):
+    """The fewest substitutions (0, 1 or 2) that bring the LSE past thr, 3 if none does, by
+    scoring every single substitution and every pair; None if a score is too close to thr to
+    call."""
+    b = np.array([BASES.index(c) for c in seq])
+    singles = [(q, y) for q in range(len(b)) for y in range(4) if y != b[q]]
+    for k, edits in ((0, [()]), (1, [(e,) for e in singles]),
+                     (2, [(e1, e2) for e1, e2 in itertools.combinations(singles, 2) if e1[0] != e2[0]])):
+        codes = np.tile(b, (len(edits), 1))
+        for row, es in enumerate(edits):
+            for q, y in es:
+                codes[row, q] = y
+        f = _lse_of(codes, lp, n_starts, bidirect)
+        if (np.abs(f - thr) < 1e-4).any():
+            return None
+        if (f >= thr).any() if direction == "above" else (f <= thr).any():
+            return k
+    return 3
+
+
+def test_lse_one_and_two_substitutions_match_every_pair_on_regions_longer_than_the_motif(tmp_path):
+    # Regions several motifs long: most pairs of substitutions share no window
+    rng = np.random.default_rng(SEED)
+    L, width = 4, 22
+    seq = "".join(rng.choice(list(BASES), 40 * 30))
+    _tiny_genome(tmp_path, seq)
+    starts = np.arange(40) * 30
+    iv = pd.DataFrame({"chrom": "chr1", "start": starts, "end": starts + width})
+    counts = {1: 0, 2: 0, 3: 0}
+    for case in range(6):
+        pssm = _gamma_pssm(rng, L, 0.5)
+        lp = _log_probs(pssm, 0.01)
+        bidirect = case % 2 == 0
+        direction = "above" if case % 3 else "below"
+        for shift in (1.0, 2.5):
+            kw = {"pssm": pssm, "bidirect": bidirect, "prior": 0.01, "direction": direction}
+            if not bidirect:
+                kw["strand"] = 1
+            pm.gvtrack_create("lse_f", None, "pwm", pssm=pssm, bidirect=bidirect, prior=0.01,
+                              **({} if bidirect else {"strand": 1}))
+            f0 = pm.gextract("lse_f", iv, iterator=iv)["lse_f"].to_numpy(dtype=float)
+            thr = float(np.median(f0) + shift if direction == "above" else np.median(f0) - shift)
+            pm.gvtrack_create("lse_e", None, "pwm.edit_distance.lse", score_thresh=thr, **kw)
+            pm.gvtrack_create("lse_e2", None, "pwm.edit_distance.lse", score_thresh=thr, max_edits=2, **kw)
+            got = pm.gextract(["lse_e", "lse_e2"], iv, iterator=iv)
+            for row, s in enumerate(starts):
+                region = seq[s:s + width + L - 1]
+                expected = _lse_min_edits_up_to_2(region, lp, width, thr, direction, bidirect)
+                if expected is None:
+                    continue
+                e, e2 = float(got["lse_e"].iloc[row]), float(got["lse_e2"].iloc[row])
+                if expected == 3:
+                    assert np.isnan(e2), (case, shift, row)
+                    assert np.isnan(e) or e >= 3, (case, shift, row)
+                else:
+                    assert e == expected and e2 == expected, (case, shift, row, e, e2, expected)
+                counts[max(expected, 1)] += 1
+            pm.gvtrack_rm("lse_f")
+            pm.gvtrack_rm("lse_e")
+            pm.gvtrack_rm("lse_e2")
+    assert counts[2] > 20 and counts[3] > 20   # the cases the pairs decide
 
 
 # ---------------------------------------------------------------------------

@@ -67,8 +67,9 @@ void PMGenomeTrack2D::init(const std::string &track_name)
         return;
     }
 
-    GenomeTrack::Type track_type = GenomeTrack::get_type(
-        m_track_path.c_str(), g_pmdb->chromkey(), false);
+    // the type kept with the listing of the track's directory: a call that opens a track it
+    // opened before neither lists the directory nor opens a file to read the type
+    GenomeTrack::Type track_type = g_pmdb->track_type(m_track_path);
 
     if (track_type == GenomeTrack::RECTS) {
         m_is_points = false;

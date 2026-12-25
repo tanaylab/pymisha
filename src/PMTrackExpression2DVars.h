@@ -141,6 +141,16 @@ private:
     static double object_stat(AggFunc func, float val, const GInterval2D &interval,
                               const quadtree::DiagonalBand *band);
 
+    // exists and size of a POINTS track from the statistics of its tree instead of its objects:
+    // a point has an area of 1 (a NaN one too) and lies in one leaf, so the occupied area of a
+    // rect, under a band the area inside it, is the number of points that apply_agg_objects
+    // would be given. The query reads the stored statistics of the nodes inside the rect, not
+    // their points, and no list of objects is built for each cell.
+    void apply_count_points(TrackVar2D &var,
+                            const std::vector<GInterval2D> &intervals,
+                            const std::vector<unsigned> &indices,
+                            const quadtree::DiagonalBand *band);
+
     // Apply an object-level func (exists/size/first/last/sample/quantile) by calling
     // query_objects for each index in `indices`. The var's track must already
     // have the correct chrom-pair open. `band` may be nullptr.

@@ -3,6 +3,7 @@
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -412,3 +413,87 @@ def test_big_set_becomes_small_at_the_limit(big_db, monkeypatch):
     pymisha.gintervals_update("big1d_idx", None, chrom="chr1")
     assert not pymisha.gintervals_is_bigset("big1d_idx")
     assert len(pymisha.gintervals_load("big1d_idx")) == n - n1
+
+
+def _write_big_set(path, df):
+    """The big set *df* as R misha writes one: a file per chromosome, and .meta with a zeroline."""
+    from pymisha._r_serialize import write_dataframe, write_dataframe_list
+    from pymisha.intervals import _big_set_stat
+
+    genome = pymisha.gintervals_all()["chrom"].tolist()
+    df = df.assign(chrom=pd.Categorical(df["chrom"], categories=genome))
+    path.mkdir()
+    stats = []
+    for chrom in df["chrom"].unique():
+        rows = df[df["chrom"] == chrom].reset_index(drop=True)
+        write_dataframe(str(path / chrom), rows, factors=True)
+        stats.append({"chrom": chrom, **_big_set_stat(rows, False)})
+    stats = pd.DataFrame(stats)
+    stats["chrom"] = pd.Categorical(stats["chrom"], categories=genome)
+    write_dataframe_list(str(path / ".meta"), {"stats": stats, "zeroline": df.iloc[:0]})
+    pymisha.gdb_reload()
+
+
+@pytest.fixture()
+def typed_set(big_db):
+    """A big set of integer coordinates with a column of each type."""
+    df = pd.DataFrame({"chrom": ["chr1", "chr1", "chr2"], "start": [1, 5, 9], "end": [3, 8, 20]})
+    df = df.astype({"start": "int32", "end": "int32"})
+    df["n"] = np.array([1, 2, 3], dtype="int32")
+    df["d"] = [1.0, 2.0, 3.0]
+    df["flag"] = [True, False, True]
+    df["name"] = ["a", None, "b"]
+    df["kind"] = pd.Categorical(["x", "y", "x"])
+    _write_big_set(big_db / "typed.interv", df)
+    return big_db / "typed.interv"
+
+
+def _file_types(path, chrom):
+    """The R types of the columns of a chromosome's file, as R compares them with the zeroline's."""
+    from pymisha._r_serialize import read
+    return {c: "factor" if isinstance(t, pd.CategoricalDtype) else {"i": "integer", "f": "numeric", "b": "logical"}.get(
+        t.kind, "character") for c, t in read(path / chrom).dtypes.items()}
+
+
+_TYPES = {"chrom": "factor", "start": "integer", "end": "integer", "n": "integer", "d": "numeric",
+          "flag": "logical", "name": "character", "kind": "factor"}
+
+
+def test_big_set_update_with_its_own_rows_keeps_the_types(typed_set):
+    before = pymisha.gintervals_load("typed")
+    assert before["name"].dtype == pymisha.gintervals_load("typed", chrom="chrX")["name"].dtype
+    pymisha.gintervals_update("typed", before, chrom="chr1")
+    pd.testing.assert_frame_equal(pymisha.gintervals_load("typed"), before)
+    assert _file_types(typed_set, "chr1") == _file_types(typed_set, "chr2") == _TYPES
+    pymisha.gintervals_update("typed", None, chrom="chr1")
+    assert _meta(typed_set)[1]["name"].dtype.kind not in "iuf"   # still a character column
+
+
+def test_big_set_update_converts_what_fits(typed_set):
+    rows = pymisha.gintervals_load("typed", chrom="chr1")
+    rows = rows.assign(n=pd.array([7, None], dtype="Int64"), d=[4, 5], name=pd.Categorical(["q", "r"]), kind=["z", "x"])
+    pymisha.gintervals_update("typed", rows, chrom="chr1")
+    assert _file_types(typed_set, "chr1") == _TYPES
+    got = pymisha.gintervals_load("typed", chrom="chr1")
+    assert got["n"].iloc[0] == 7 and pd.isna(got["n"].iloc[1])
+    assert got["d"].tolist() == [4.0, 5.0]
+    assert got["name"].tolist() == ["q", "r"] and got["kind"].tolist() == ["z", "x"]
+
+
+@pytest.mark.parametrize(("col", "value"), [
+    ("start", [1.0, 5.0]), ("end", [3.0, 8.0]), ("n", [1.0, 2.0]), ("n", [1.0, np.nan]), ("n", [1, 2**40]),
+    ("n", [True, False]), ("d", ["a", "b"]), ("name", [1, 2]), ("kind", [1.0, 2.0]), ("flag", [1, 0])])
+def test_big_set_update_refuses_other_types(typed_set, col, value):
+    """R misha loads a chromosome's file only when its columns have the types in .meta."""
+    before = _files(typed_set)
+    rows = pymisha.gintervals_load("typed", chrom="chr1").assign(**{col: value})
+    with pytest.raises(ValueError, match=f"columns differ .*'{col}'"):
+        pymisha.gintervals_update("typed", rows, chrom="chr1")
+    assert _files(typed_set) == before
+
+
+def test_one_file_set_takes_floats_for_integers(_iset_name):
+    df = pymisha.gintervals(["1", "2"], 0, 100).assign(n=[1, 2])
+    pymisha.gintervals_save(df, _iset_name)
+    pymisha.gintervals_update(_iset_name, df.assign(n=[1.5, 2.5]), chrom="2")
+    assert pymisha.gintervals_load(_iset_name)["n"].tolist() == [1.0, 2.5]

@@ -150,3 +150,45 @@ def test_fsync_tree_syncs_files_and_directories(tmp_path):
 
     with pytest.raises(OSError):
         _fsync_dir(tmp_path / "does-not-exist")
+
+
+def test_fsync_tree_of_a_large_directory(tmp_path, monkeypatch):
+    """A directory of many entries is synced on several threads: every regular file once, files
+    before their directory, subdirectories before their parent, symbolic links passed over."""
+    import pymisha.tracks as tracks_mod
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "inner").write_text("i")
+    names = [f"chr{i}" for i in range(60)]
+    for name in names:
+        (tmp_path / name).write_text(name)
+    (tmp_path / "link").symlink_to(tmp_path / "chr0")
+    (tmp_path / "dangling").symlink_to(tmp_path / "nothing")
+
+    synced = []
+    real_file, real_dir = tracks_mod._fsync_file, tracks_mod._fsync_dir
+    monkeypatch.setattr(tracks_mod, "_fsync_file", lambda p: (synced.append(os.fspath(p)), real_file(p))[1])
+    monkeypatch.setattr(tracks_mod, "_fsync_dir", lambda p: (synced.append(os.fspath(p)), real_dir(p))[1])
+    tracks_mod._fsync_tree(tmp_path)
+
+    files = {str(tmp_path / n) for n in names}
+    assert set(synced[:60]) == files
+    assert synced[60:] == [str(tmp_path / "sub" / "inner"), str(tmp_path / "sub"), str(tmp_path)]
+
+
+def test_fsync_tree_raises_the_failure_of_a_file(tmp_path, monkeypatch):
+    """A file that cannot be synced stops the publication, on several threads too."""
+    import pymisha.tracks as tracks_mod
+
+    for i in range(60):
+        (tmp_path / f"chr{i}").write_text("x")
+    real = tracks_mod._fsync_file
+
+    def failing(path):
+        if os.path.basename(path) == "chr41":
+            raise OSError(5, "Input/output error")
+        real(path)
+
+    monkeypatch.setattr(tracks_mod, "_fsync_file", failing)
+    with pytest.raises(OSError, match="Input/output error"):
+        tracks_mod._fsync_tree(tmp_path)

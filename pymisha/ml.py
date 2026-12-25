@@ -17,6 +17,7 @@ import numpy as _numpy
 import pandas as _pandas
 
 from . import _seq_source, _shared
+from ._db_trash import _replaced_output
 from ._shared import CONFIG, _checkroot, gwith_config
 from .windows import (
     _chrom_codes,
@@ -242,7 +243,7 @@ def _base_fractions(iv: _pandas.DataFrame) -> tuple[_numpy.ndarray, _numpy.ndarr
         acgt[first:first + chunk] = x.sum(axis=(1, 2), dtype=_numpy.int64)
         gc[first:first + chunk] = x[:, 1:3].sum(axis=(1, 2), dtype=_numpy.int64)
     with _numpy.errstate(invalid="ignore", divide="ignore"):
-        return 1 - acgt / width, gc / acgt
+        return (width - acgt) / width, gc / acgt
 
 
 def _drop_excluded(iv: _pandas.DataFrame, exclude: Any) -> _pandas.DataFrame:
@@ -558,7 +559,7 @@ class _Spec(dict):
         """The spec as JSON text; written to *path* if one is given."""
         text = json.dumps(self, indent=2)
         if path is not None:
-            with open(path, "w") as f:
+            with _replaced_output(path) as tmp, open(tmp, "w") as f:
                 f.write(text + "\n")
         return text
 
@@ -1755,7 +1756,7 @@ class WindowDataset:
                  shifts: _numpy.ndarray) -> tuple[_numpy.ndarray, _Signals]:
         y: _Signals
         with gwith_config(multitasking=False, progress=False):
-            if self.targets is not None or self.pad or self.shift_max or len(self._groups) > 1:
+            if self.targets is not None or self.pad or shifts.any() or len(self._groups) > 1:
                 x, y = (gseq_onehot(loci, pad=self.pad, seq=self.seq),
                         self._signals(loci, lengths, shifts))
             else:
@@ -1885,14 +1886,14 @@ class WindowDataset:
                 raise ValueError(f"the signal window in row {i} starts at {int(sig_start[i])}, but this "
                                  f"dataset centres it on the sequence window: signal_start must be "
                                  f"{int(want[i])} (start - shift + width // 2 - signal_width // 2)")
-        self._check_bins(loci, starts - shifts)
+        self._check_bins(loci, starts - shifts, shifts)
         return loci
 
-    def _check_bins(self, loci: _pandas.DataFrame, starts: _numpy.ndarray) -> None:
+    def _check_bins(self, loci: _pandas.DataFrame, starts: _numpy.ndarray, shifts: _numpy.ndarray) -> None:
         """Refuse a table of windows (:meth:`read`) that the targets or the contacts cannot be read
         for: a chromosome they do not hold, or a window that does not start on their bins, whose
         values would be those of other positions. *starts* are the starts of the sequence windows
-        without their shift."""
+        without their *shifts*, which move the signal window of the *shift_tracks*."""
         held: list[tuple[str, str, dict[str, str], int, _numpy.ndarray, str]] = [
             ("targets", self._target_dirs[size].path, self._target_dirs[size].chroms, size,
              loci["signal_start"].to_numpy(dtype=_numpy.int64), "signal window")
@@ -1911,6 +1912,15 @@ class WindowDataset:
                 raise ValueError(f"the {window} in row {i} starts at {int(at[i])} (without its shift), which is not "
                                  f"on the {size} bp bins of the {what} this dataset reads; give the windows of a "
                                  f"dataset made with the same {what}")
+        if not self._target_dirs:
+            return
+        for size, _, follows in self._groups:
+            off = _numpy.flatnonzero(shifts % size)
+            if follows and len(off):
+                i = int(off[0])
+                raise ValueError(f"the shift in row {i} is {int(shifts[i])} bp, but the tracks of shift_tracks are "
+                                 f"read from targets with bins of {size} bp, which hold only the bins of the grid: "
+                                 "give shifts of whole bins, or read those tracks at bin size 1")
 
     def _check_on_chrom(self, loci: _pandas.DataFrame, lengths: _numpy.ndarray) -> None:
         """Refuse, naming the row, a window of :meth:`read` whose sequence or signal window runs past
@@ -1969,7 +1979,8 @@ class WindowDataset:
             and, without *pad*, every window must lie within its chromosome.
             With *targets* or *contacts*, its chromosomes must be in them,
             and every window, before its shift, must start on their bins, as
-            the windows of a dataset made with them do.
+            the windows of a dataset made with them do. *shift_tracks* read
+            from *targets* take only shifts of whole bins.
         epoch : int, optional
             With sample indexes, the epoch whose draws to read. Default: the
             current epoch, which this argument does not change. A table

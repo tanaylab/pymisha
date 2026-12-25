@@ -410,6 +410,7 @@ PyObject *pm_segment(PyObject *self, PyObject *args)
         IncrementalWilcox wilcox(onetailed != 0);
         int32_t cur_chromid = -1;
         int64_t cur_coord = 0;
+        int64_t scope_start_coord = 0;
         int64_t segment_start_coord = 0;
         int64_t segment_end_coord = 0;
         int64_t best_end_coord = 0;
@@ -427,8 +428,9 @@ PyObject *pm_segment(PyObject *self, PyObject *args)
                 (!scanner.isend() && prev_interval.end != scanner.last_interval().start)) {
 
                 if (cur_scope_idx >= 0) {
-                    // Interval ended - extend the last segment to cover remaining values
-                    if (segments.empty() || segments.back().chromid != cur_chromid) {
+                    // Interval ended - extend its last segment to cover the remaining values; without a
+                    // segment of its own it is one segment
+                    if (segments.empty() || segments.back().chromid != cur_chromid || segments.back().start < scope_start_coord) {
                         GInterval interval(cur_chromid, segment_start_coord, cur_coord);
                         segments.push_back(interval);
                         g_pymisha->verify_max_data_size(segments.size(), "Result");
@@ -443,7 +445,7 @@ PyObject *pm_segment(PyObject *self, PyObject *args)
                 cur_scope_idx = scope_idx++;
                 cur_chromid = scanner.last_interval().chromid;
                 wilcox.reset();
-                cur_coord = segment_start_coord = segment_end_coord = best_end_coord = scanner.last_interval().start;
+                cur_coord = scope_start_coord = segment_start_coord = segment_end_coord = best_end_coord = scanner.last_interval().start;
                 segment_closing = false;
                 best_z = 1;
                 best_sample_idx = 0;

@@ -307,20 +307,17 @@ def quantiles(expr: str, pct: np.ndarray, intervals: Any, iterator: Any, device:
 
 def bin_index(torch, v, breaks: np.ndarray, include_lowest: bool):
     """The 0-based bin of each value, -1 outside the breaks or NaN, as misha's BinFinder:
-    bins (b0, b1], (b1, b2], ...; with include_lowest the first is [b0, b1]. Equal bins
-    (equal in float) are found by division, others by binary search, as BinFinder does."""
+    bins (b0, b1], (b1, b2], ...; with include_lowest the first is [b0, b1]."""
+    from .summary import _inv_binsize
+
     b = np.asarray(breaks, dtype=np.float64)
-    nb = len(b) - 1
-    size = b[1] - b[0]
-    if not all(np.float32(b[i] - b[i - 1]) == np.float32(size) for i in range(1, len(b))) \
-            or not np.isfinite(size):
-        size = 0.0
-    if size:
-        # by a tensor: CUDA multiplies by the reciprocal of a number, which can cross a break
-        div = torch.tensor(size, dtype=torch.float64, device=v.device)
-        k = torch.clamp(torch.ceil((v - b[0]) / div).long() - 1, max=nb - 1)
+    bt = torch.as_tensor(b, dtype=torch.float64, device=v.device)
+    inv = _inv_binsize(b)
+    if inv:
+        # faster than a search; the comparison with the nearest break decides
+        k = ((v - b[0]) * inv).clamp_(0, len(b) - 1).add_(0.5).nan_to_num_(0).long()
+        k -= (v <= bt[k]).long()
     else:
-        bt = torch.as_tensor(b, dtype=torch.float64, device=v.device)
         k = torch.searchsorted(bt, v.contiguous(), right=False) - 1   # b[k] < v <= b[k + 1]
     bad = v.isnan() | (v <= b[0]) | (v > b[-1])
     k = torch.where(bad, -1, k)

@@ -212,7 +212,7 @@ void GenomeTrackSparse::read_interval(const GInterval &interval)
     if (has_function(LSE))
         m_last_lse = std::numeric_limits<float>::quiet_NaN();
 
-    if (m_use_quantile)
+    if (m_use_quantile && !m_merging_parts)
         m_sp.reset();
 
     read_file_into_mem();

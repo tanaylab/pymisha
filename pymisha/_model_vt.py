@@ -597,7 +597,7 @@ def _take(out, *idx):
 def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: int | None = None,
               edits: tuple | None = None, keep: list[int] | None = None,
               kept: tuple[np.ndarray, np.ndarray] | None = None, name: str = "",
-              seq_root: str = ""):
+              seq_root: str = "", emit=None):
     """``model.score`` on the windows in batches of ``model.batch_size`` (default 64).
 
     ``edits`` is ``(literal edits, owner, anchor)``: the windows are read as :func:`edited_codes`
@@ -614,10 +614,14 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     device; the result is not moved. ``name``: the virtual track(s) named in errors.
 
     ``score`` may return a dict by head name (:func:`_head_stack`); a head with one value per
-    window gives that value at every bin of the window.
+    window gives that value at every bin of the window. A run that returns both arrays and
+    tensors gives a host array.
 
     ``seq_root`` is the root of another genome the bases are read from (``_seq_source``), in place
     of the open database's.
+
+    With ``emit``, the track writer has checked that the kept bins are in window order.
+    Send it consecutive float32 batches and return only the remaining rows, if any.
 
     A model with a ``cache_key`` (any hashable value; None for none) goes through the session cache
     of model outputs (:data:`_CACHE`, about ``CONFIG["model_cache_size"]`` bytes at most, 0 for
@@ -645,8 +649,9 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     kob, korder, kcut = kwin, kwin, kwin
     if kept is not None:    # the kept bins by window, and where each batch's begin
         kwin, kob = _i64(kept[0]), _i64(kept[1])
-        korder = np.argsort(kwin, kind="stable")
-        kwin, kob = kwin[korder], kob[korder]
+        if emit is None:
+            korder = np.argsort(kwin, kind="stable")
+            kwin, kob = kwin[korder], kob[korder]
         kcut = np.searchsorted(kwin, np.arange(0, n + batch, batch))
     cache_key = getattr(model, "cache_key", None)
     size = _cache_size()
@@ -664,24 +669,38 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
         heads = names if keep is None else [names[i] for i in keep]
         batches = _cached_batches(model, w, chrom_names, edits, batch, names, asked, heads, bins, who,
                                   (cache_key, seq_len, bin_size, seq_root), seq_root)
-    parts = []
+    parts: list[Any] = []
+    emitted = False
     for lo, out in batches:
         if kept is not None:
             j = slice(kcut[lo // batch], kcut[lo // batch + 1])
             out = _take(out, kwin[j] - lo, kob[j])
+            if emit is not None and not parts:
+                if type(out) is np.ndarray and out.dtype == np.float32:
+                    emit(out)
+                    emitted = True
+                    continue
+                if emitted:
+                    # Keep NumPy concatenation and the prefix dtype even for a tensor suffix.
+                    parts.append(np.empty((0, nkeep), dtype=np.float32))
         elif batches_from_model and (keep is None or asked is not None):
             # Without advanced indexing the result may still alias a scorer's reusable buffer.
             out = out.copy() if isinstance(out, np.ndarray) else out.clone()
         parts.append(out)
+    if not parts and emitted:
+        return None
     if len(parts) == 1:
         res = parts[0]
-    elif isinstance(parts[0], np.ndarray):
+    elif all(isinstance(p, np.ndarray) for p in parts):
         res = np.concatenate(parts)
+    elif any(isinstance(p, np.ndarray) for p in parts):
+        # arrays and tensors in one run (a streamed prefix among them): joined on the host
+        res = np.concatenate([_on_host(p) for p in parts])
     else:
         import torch
 
         res = torch.cat(parts)
-    if kept is not None:
+    if kept is not None and emit is None:
         inv = np.empty_like(korder)
         inv[korder] = np.arange(len(korder))
         res = _take(res, inv)

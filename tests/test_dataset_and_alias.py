@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import pymisha as pm
+from pymisha.dataset import _scan_tracks
 
 from _dbpath import TESTDB_ROOT
 TEST_DB = TESTDB_ROOT
@@ -932,3 +933,33 @@ def test_scan_intervals_does_not_walk_into_track_dirs(tmp_path):
     (tracks / ".trash.x").mkdir()
     (tracks / ".trash.x" / "gone.interv").write_text("")
     assert _scan_intervals(str(tmp_path)) == {"top", "ns.deep.inner", "ns.big"}
+
+
+def test_dataset_load_sees_the_tracks_below_a_linked_directory(tmp_path):
+    """R: a name in a linked directory of tracks/ collides as one in a plain directory does."""
+    dataset_root = _copy_db(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    shutil.move(dataset_root / "tracks" / "subdir", elsewhere)
+    (elsewhere / "back").symlink_to(dataset_root / "tracks")   # a cycle is not looked into
+    (elsewhere / "again").symlink_to(elsewhere)
+    for entry in (dataset_root / "tracks").iterdir():
+        shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+    (dataset_root / "tracks" / "subdir").symlink_to(elsewhere)
+    assert _scan_tracks(str(dataset_root)) == {"subdir.dense_track2"}
+    with pytest.raises(ValueError, match="subdir.dense_track2"):
+        pm.gdataset_load(str(dataset_root))
+    assert pm.gdataset_info(str(dataset_root))["track_count"] == 1
+
+
+def test_dataset_save_that_fails_leaves_nothing(tmp_path, monkeypatch):
+    out = tmp_path / "saved"
+
+    def fails(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m, pytest.raises(OSError, match="disk full"):
+        m.setattr("pymisha.dataset._write_dataset_metadata", fails)
+        pm.gdataset_save(str(out), "d", tracks=["dense_track"])
+    assert not out.exists()
+    pm.gdataset_save(str(out), "d", tracks=["dense_track"])
+    assert pm.gdataset_info(str(out))["track_count"] == 1

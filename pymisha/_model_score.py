@@ -116,7 +116,7 @@ def _models(model: Any, fn: str) -> list[Any]:
 
 def _score_chrom(model: Any, c: int, *, chrom_names: list[str], sizes: np.ndarray, seq_len: int,
                  span: int, step: int, offset: int, bin_size: int, bins: int, keep: list[int] | None,
-                 ntracks: int, fn: str, seq_root: str = "",
+                 ntracks: int, fn: str, seq_root: str = "", send: Any = None,
                  scope: list[tuple[np.ndarray, np.ndarray]] | None = None) -> np.ndarray | None:
     """One chromosome of output on the model's bins, or None if it holds no bin. With *scope*
     (:func:`_scope`), the bins of the windows whose output meets it."""
@@ -128,13 +128,50 @@ def _score_chrom(model: Any, c: int, *, chrom_names: list[str], sizes: np.ndarra
     _, bstart, _, win, ob, _ = _model_vt.bins_of(w, span, bin_size, sizes)
     if not len(bstart):
         return None     # no bin from offset on: the writer fills it with NaN
+    # The nearest-centre rule can leave a consecutive run even with overlapping windows.
+    stream = (send is not None and scope is None and len(w.chrom) > getattr(model, "batch_size", 64)
+              and np.all(np.diff(bstart) == bin_size) and np.all(win[1:] >= win[:-1]))
+    sent = 0
+
+    def emit(rows: np.ndarray) -> None:
+        nonlocal sent
+        if len(rows):
+            first = int(bstart[sent] // bin_size)
+            send(c, rows, (first, sent == 0, sent + len(rows) == len(bstart)))
+            sent += len(rows)
+
     with _errors(fn), _model_vt.in_pieces():    # every window is new: the cache would only evict
-        out = _model_vt._on_host(_model_vt.run_model(model, w, chrom_names, bins=bins, keep=keep,
-                                                     kept=(win, ob), name=fn, seq_root=seq_root))
+        result = _model_vt.run_model(model, w, chrom_names, bins=bins, keep=keep, kept=(win, ob),
+                                     name=fn, seq_root=seq_root, emit=emit if stream else None)
+        if result is None:
+            return None
+        out = _model_vt._on_host(result)
+    if sent:
+        emit(np.asarray(out, dtype=np.float32))
+        return None
     dense = np.full((-(-int(size) // bin_size), ntracks), np.nan, dtype=np.float32)
     dense[bstart // bin_size] = out
     dense[~np.isfinite(dense)] = np.nan
     return dense
+
+
+def _contiguous_columns(dense: np.ndarray) -> Iterable[np.ndarray]:
+    """Transpose nearby heads together, in row tiles that fit in cache.
+
+    Each block holds at most 128 MiB or one chromosome column if larger.
+    Its column views keep it alive until their writes have finished.
+    """
+    if dense.flags.f_contiguous:
+        yield from dense.T
+        return
+    width = min(32, max(1, (128 << 20) // (len(dense) * dense.itemsize)))
+    for start in range(0, dense.shape[1], width):
+        group = dense[:, start:start + width]
+        block = np.empty(group.T.shape, dtype=dense.dtype)
+        for row in range(0, len(group), 2048):
+            block[:, row:row + 2048] = group[row:row + 2048].T
+        yield from block
+        del block
 
 
 def _track_columns(dense: np.ndarray, bin_size: int, binsize: int, size: int) -> Iterable[np.ndarray]:
@@ -145,7 +182,7 @@ def _track_columns(dense: np.ndarray, bin_size: int, binsize: int, size: int) ->
     overlaps, weighted by the overlap, over those with a value (NaN if none has one), as
     ``write`` of gtrack_writer computes it from the model's bins."""
     if binsize == bin_size:
-        return (dense[:, j] for j in range(dense.shape[1]))
+        return _contiguous_columns(dense)
     from .tracks import _dense_bin_columns
 
     starts = np.arange(len(dense), dtype=np.int64) * bin_size
@@ -222,7 +259,8 @@ def _largest_first(sizes: Any) -> list[int]:
     return sorted(range(len(sizes)), key=lambda c: -int(sizes[c]))
 
 
-def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: list[int]) -> None:
+def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: list[int], *,
+                  stream: bool = False) -> None:
     """Score the chromosomes *chroms* on *models*, in the order given, writing on another thread.
 
     One model runs in the calling thread, as a model virtual track does, so the caller's
@@ -236,11 +274,9 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
     jobs: queue.Queue = queue.Queue()
     for c in chroms:
         jobs.put(c)
-    # ponytail: one writer thread. The filer sets the write rate, not this code, and the bound
-    # keeps at most one scored chromosome per model waiting in the queue.
+    # At most one batch or chromosome per model waits in the queue.
     scored: queue.Queue = queue.Queue(maxsize=len(models))
     stop = threading.Event()
-    done = threading.Event()        # every model has returned
     failures: list[BaseException] = []
     modes = _torch_modes()
 
@@ -257,19 +293,21 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
                     ended.set()
         return run
 
+    def send(c: int, dense: np.ndarray, part: tuple[int, bool, bool] | None = None) -> None:
+        while not stop.is_set():
+            with contextlib.suppress(queue.Full):
+                scored.put((c, dense, part), timeout=0.2)
+                return
+
     def score(model: Any) -> None:
         while not stop.is_set():
             try:
                 c = jobs.get_nowait()
             except queue.Empty:
                 return
-            dense = _score_chrom(model, c, **plan)
-            if dense is None:
-                continue
-            while not stop.is_set():        # waits here rather than growing the queue
-                with contextlib.suppress(queue.Full):
-                    scored.put((c, dense), timeout=0.2)
-                    break
+            dense = _score_chrom(model, c, send=send if stream else None, **plan)
+            if dense is not None:
+                send(c, dense)
             del dense       # not held while the next chromosome is scored
 
     def worker(model: Any) -> None:
@@ -280,15 +318,30 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
                 _BUSY.discard(id(model))
 
     def write() -> None:
+        files: dict = {}
+        try:
+            drain(files)
+        finally:
+            with contextlib.ExitStack() as closing:
+                for fout in files.values():
+                    closing.callback(fout.close)
+
+    def drain(files: dict) -> None:
         while not stop.is_set():
-            finished = done.is_set()        # read before the get: no put can follow it
             try:
-                c, dense = scored.get(timeout=0.2)
+                item = scored.get(timeout=0.2)
             except queue.Empty:
-                if finished:
-                    return
                 continue
+            if item is None:
+                return
+            c, dense, part = item
+            del item
             name = plan["chrom_names"][c]
+            if part is not None:
+                dense[~np.isfinite(dense)] = np.nan
+                writer._write_batch(name, _contiguous_columns(dense), files, *part)
+                del dense
+                continue
             columns = _track_columns(dense, plan["bin_size"], writer._binsize, writer._sizes[name])
             if plan["scope"] is not None:
                 columns = _in_scope(columns, plan["scope"][c], writer._binsize)
@@ -322,11 +375,16 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
             for t in workers:   # a worker checks for the stop between chromosomes, not inside one
                 while t.is_alive():
                     t.join(_FORKED_WAIT)
+        # Wake the writer after the last result. A full queue can outlive a failed
+        # writer, so check stop between attempts just as the producers do.
+        while not stop.is_set():
+            with contextlib.suppress(queue.Full):
+                scored.put(None, timeout=0.2)
+                break
     except BaseException:       # an interrupt or the one model failing: the workers stop after
         stop.set()              # the chromosome they are on
         raise
     finally:
-        done.set()
         if writing.ident is not None:       # started
             _wait(wrote, stop)
     if failures:
@@ -623,9 +681,12 @@ def gtrack_create_from_model(model: Any, heads: list[str] | dict[str, str] | Non
     still being written; at another ``binsize`` that thread also computes
     the track bins.
 
-    Memory grows with the largest chromosome. While a chromosome is scored its
-    windows are planned at once (more of them at a smaller stride) and the
-    model's output for all of them is held, as the model returns it (on the
+    Windows are planned a chromosome at a time. Without ``staging``,
+    ``intervals`` or another ``binsize``, each batch is written while the
+    next one is scored, as long as the model returns NumPy float32 arrays,
+    and at most one batch per model waits to be written. From the first
+    other result on, and in the other cases, the model's output for the
+    remaining windows is held as the model returns it (on the
     device, for a model that returns tensors there), before it becomes one
     float32 array in host memory of the chromosome's bins for the heads
     written.
@@ -768,7 +829,7 @@ def gtrack_create_from_model(model: Any, heads: list[str] | dict[str, str] | Non
         _score_rank(models, plan, run, rank_, path, fn)
         return tracks
     with gtrack_writer(tracks, binsize, description, overwrite, attrs) as writer:
-        _score_genome(models, writer, plan, _largest_first(_loads(plan)))
+        _score_genome(models, writer, plan, _largest_first(_loads(plan)), stream=binsize == bin_size)
     return tracks
 
 

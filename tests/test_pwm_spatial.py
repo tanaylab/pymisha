@@ -419,11 +419,11 @@ class TestPwmSpatialRangeEdges:
 # cannot differ): the C++ PWMScorer takes only neutral_chars_policy =
 # "log_quarter" (and never the minus strand alone), the vectorized path
 # anything without a region of interest, and start_pos = 1 - the whole
-# sequence - leaves only the per-sequence path.
+# sequence - leaves only the per-sequence path (pm_pwm_score_roi).
 _GSEQ_PATHS = {
     "cpp": ({"neutral_chars_policy": "log_quarter"}, "pm_pwm_score_strings"),
     "vectorized": ({}, "_pwm_score_batch_vectorized"),
-    "python": ({"start_pos": 1}, "_pwm_score_sequence"),
+    "python": ({"start_pos": 1}, "pm_pwm_score_roi"),
 }
 
 
@@ -452,7 +452,7 @@ def test_gseq_pwm_spat_bounds_agree_on_all_three_paths(strand, spatial, bounds, 
         got = {}
         for path, (pkw, fn) in _GSEQ_PATHS.items():
             calls = []
-            mod = pm._shared._pymisha if path == "cpp" else seqmod
+            mod = seqmod if path == "vectorized" else pm._shared._pymisha
             orig = getattr(mod, fn)
             monkeypatch.setattr(mod, fn, lambda *a, _o=orig, _c=calls, **k: _c.append(1) or _o(*a, **k))
             got[path] = np.asarray(pm.gseq_pwm(seqs, pssm, mode=mode, **mkw, **pkw, **bounds),

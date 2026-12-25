@@ -78,6 +78,10 @@ def gsegment(
 
     Notes
     -----
+    Each interval of the scope is segmented on its own: no segment reaches
+    into the gap between two of them. The last segment of an interval, or its
+    only one, can be shorter than ``minsegment``.
+
     The P-value is that of the normal approximation of the rank sum, without
     a correction for ties or for continuity, as in R misha and
     :func:`gwilcox`: with many tied values it is too large.
@@ -534,11 +538,8 @@ def gcis_decay(
             "intervals=None, include_lowest=False, iterator=None, band=None)"
         )
 
-    from ._quadtree import (
-        _read_file_header,
-        query_2d_track_opened_arrays,
-    )
-    from .extract import _find_2d_track_file, _validate_band
+    from ._quadtree import open_2d_pair, query_2d_track_opened_arrays
+    from .extract import _validate_band
     from .intervals import _normalize_chroms
 
     breaks_arr = _numpy.asarray(breaks, dtype=_numpy.float64)
@@ -627,27 +628,19 @@ def gcis_decay(
             chrom_sizes = intervals_df.groupby("chrom")["end"].max().to_dict()
 
         for chrom, csize in chrom_sizes.items():
-            filepath = _find_2d_track_file(track_path, chrom, chrom)
-            if filepath is None:
+            pair = open_2d_pair(track_path, chrom, chrom)
+            if pair is None:
                 continue
-
-            # Open file once, query all objects as numpy arrays
-            file_is_points, num_objs, data = _read_file_header(filepath)
+            is_points, num_objs, data, root_chunk_fpos, close_fn = pair
             try:
                 if num_objs == 0:
                     continue
-                import struct as _struct
-
-                from ._quadtree import _payload_offset
-
-                payload_offset = _payload_offset(data)
-                root_chunk_fpos = _struct.unpack_from("<q", data, payload_offset + 8)[0]
                 arrays = query_2d_track_opened_arrays(
-                    data, file_is_points, num_objs, root_chunk_fpos,
+                    data, is_points, num_objs, root_chunk_fpos,
                     0, 0, csize, csize, band=band,
                 )
             finally:
-                data.close()
+                close_fn()
             # I1 = (x1, x2), I2 = (y1, y2) - contact coordinates
             yield str(chrom), arrays["x1"], arrays["x2"], arrays["y1"], arrays["y2"]
 

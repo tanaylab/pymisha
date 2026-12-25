@@ -270,6 +270,8 @@ void GenomeTrackFixedBin::classify_fast_path_mode()
 	if (!m_use_quantile && func_mask != 0 &&
 	    (func_mask & ~SLIDING_COMPATIBLE_MASK) == 0)
 		m_fast_path_mode = 1;
+	else if (!m_use_quantile && func_mask != 0 && !(func_mask & ~((1u << MIN) | (1u << MAX))))
+		m_fast_path_mode = 2;
 	else
 		m_fast_path_mode = -1;
 }
@@ -326,16 +328,31 @@ MISHA_SLIDE_INLINE bool GenomeTrackFixedBin::sums_exact(int lo_exp, int hi_exp, 
 	return (int64_t)hi_exp - lo_exp + 24 + log2n <= 53;
 }
 
+// Whether the rounding errors of a sliding sum may show in sum, of a window of num_vals bins: it is far
+// smaller than the largest value since the sum was last computed afresh, of exponent field hi_exp. A
+// value of 1e18 that has left the window takes with it what the sum had of values near 1. The errors
+// are about 2^-52 of the largest sum; below 2^-30 of it a float no longer hides them.
+MISHA_SLIDE_INLINE bool GenomeTrackFixedBin::sum_is_lost(double sum, int hi_exp, int64_t num_vals)
+{
+	if (hi_exp < 0)
+		return false;	// no value yet
+	const uint64_t bits = (uint64_t)(hi_exp - 126 - 30 + 1023) << 52;
+	double bound;		// 2^(hi_exp - 126 - 30)
+	memcpy(&bound, &bits, sizeof(bound));
+	return std::fabs(sum) < bound * (double)num_vals;
+}
+
 // Moves the sliding state (window bins, sum, count and, if need_lse, the running LSE) by `drop`
 // bins at the front and `add` bins read from m_lse_prev_ebin on. The old bins leave before the new
-// ones come in. Returns false, with the state untouched, if fewer than `add` bins can be read.
+// ones come in. Returns false if fewer than `add` bins can be read, or the sum is one to compute
+// afresh (sum_is_lost): the window is then to be read whole.
 //
 // A window of another size than the last was read afresh before, and is slid only where that
 // gives the same values to the bit (otherwise false is returned too): the count of values always;
 // the sum (need_exact_sum: sum, avg or nearest, which come from it) only while every sum of the
 // values since it was last computed afresh is exact (sums_exact), as both are then the exact sum;
 // the running LSE (need_lse) never, as it rounds differently slid than computed afresh. The exponent
-// range is kept only while a sum is asked for and still exact.
+// range is kept only while a sum is asked for.
 MISHA_SLIDE_INLINE bool GenomeTrackFixedBin::slide_window(int64_t drop, int64_t add, bool need_lse, bool need_exact_sum)
 {
 	if (drop != add && (need_lse || (need_exact_sum && !m_sum_exact)))
@@ -356,7 +373,7 @@ MISHA_SLIDE_INLINE bool GenomeTrackFixedBin::slide_window(int64_t drop, int64_t 
 		new_vals = m_scratch_bin_vals.data();
 	}
 
-	if (need_exact_sum && m_sum_exact) {
+	if (need_exact_sum) {
 		int lo_exp = m_sum_lo_exp;
 		int hi_exp = m_sum_hi_exp;
 		bool widened = false;
@@ -368,7 +385,7 @@ MISHA_SLIDE_INLINE bool GenomeTrackFixedBin::slide_window(int64_t drop, int64_t 
 		if (drop != add) {
 			if (!sums_exact(lo_exp, hi_exp, std::max(window + add, 2 * (window - drop + add))))
 				return false;
-		} else if (widened)
+		} else if (widened && m_sum_exact)
 			m_sum_exact = sums_exact(lo_exp, hi_exp, 2 * window);
 		m_sum_lo_exp = lo_exp;
 		m_sum_hi_exp = hi_exp;
@@ -395,7 +412,7 @@ MISHA_SLIDE_INLINE bool GenomeTrackFixedBin::slide_window(int64_t drop, int64_t 
 				m_running_lse.push(new_val);
 		}
 	}
-	return true;
+	return !need_exact_sum || m_sum_exact || !sum_is_lost(m_sliding_sum, m_sum_hi_exp, (int64_t)m_lse_window_bins.size());
 }
 
 // Incremental sliding-window reducer (port of R misha
@@ -687,14 +704,14 @@ bool GenomeTrackFixedBin::read_intervals_sum_avg(const GInterval *intervals, uns
 						ok = false;
 
 					const float *new_vals = data + prev_ebin;
-					if (ok && sum_exact) {
+					if (ok) {
 						int lo = lo_exp, hi = hi_exp;
 						bool widened = false;
 						for (int64_t k = 0; k < add; ++k)
 							widened |= add_to_exp_range(new_vals[k], lo, hi);
 						if (drop != add)
 							ok = sums_exact(lo, hi, std::max(prev_window + add, 2 * (prev_window - drop + add)));
-						else if (widened)
+						else if (widened && sum_exact)
 							sum_exact = sums_exact(lo, hi, 2 * prev_window);
 						if (ok) {
 							lo_exp = lo;
@@ -719,7 +736,7 @@ bool GenomeTrackFixedBin::read_intervals_sum_avg(const GInterval *intervals, uns
 						cached_idx = ebin - 1;
 						cached_val = bin_val(ebin - 1);
 						cache_valid = true;
-						slid = true;
+						slid = sum_exact || !sum_is_lost(sum, hi_exp, window);
 					}
 				}
 			}
@@ -794,6 +811,66 @@ bool GenomeTrackFixedBin::read_intervals_sum_avg(const GInterval *intervals, uns
 	return true;
 }
 
+// The smallest and the largest finite value of the num_bins (> 0) mapped bins from sbin, of the
+// functions that are registered (MIN, MAX), the first in bin order of equal ones (0 and -0 are
+// equal): NaN where there is none.
+//
+// A window that starts and ends no earlier than the last one, and of which at most a quarter is new
+// or gone, takes them from what is kept of that one: the values that no later value of the window
+// exceeds (or is below), whose first is the first of the equal extremes, as in a loop with a strict
+// comparison. Any other window is read whole (as misha's slide_single_extreme).
+void GenomeTrackFixedBin::window_extremes(int64_t sbin, int64_t num_bins, float &min_v, float &max_v)
+{
+	const float *const data = m_mmap_data;
+	const int64_t ebin = sbin + num_bins;
+	const int64_t drop = sbin - m_ext_sbin, add = ebin - m_ext_ebin;
+	const bool slide = m_ext_ebin > m_ext_sbin && drop >= 0 && add >= 0 && sbin <= m_ext_ebin &&
+		4 * (drop + add) <= num_bins;
+
+	auto extreme = [&](Extremes &e, float none, auto better) {
+		if (!slide) {
+			e.known = false;
+			float best = none;
+			bool found = false;
+			for (int64_t bin = sbin; bin < ebin; ++bin) {
+				const float v = data[bin];
+				if (std::isfinite(v)) {
+					if (better(v, best))
+						best = v;
+					found = true;
+				}
+			}
+			return found ? best : numeric_limits<float>::quiet_NaN();
+		}
+		auto push = [&](int64_t bin) {
+			const float v = data[bin];
+			if (!std::isfinite(v))
+				return;
+			while (!e.values.empty() && better(v, e.values.back().second))
+				e.values.pop_back();
+			e.values.emplace_back(bin, v);
+		};
+		if (!e.known) {
+			e.values.clear();
+			for (int64_t bin = m_ext_sbin; bin < m_ext_ebin; ++bin)
+				push(bin);
+			e.known = true;
+		}
+		while (!e.values.empty() && e.values.front().first < sbin)
+			e.values.pop_front();
+		for (int64_t bin = m_ext_ebin; bin < ebin; ++bin)
+			push(bin);
+		return e.values.empty() ? numeric_limits<float>::quiet_NaN() : e.values.front().second;
+	};
+
+	if (has_function(MIN))
+		min_v = extreme(m_ext_min, numeric_limits<float>::max(), [](float a, float b) { return a < b; });
+	if (has_function(MAX))
+		max_v = extreme(m_ext_max, -numeric_limits<float>::max(), [](float a, float b) { return a > b; });
+	m_ext_sbin = sbin;
+	m_ext_ebin = ebin;
+}
+
 void GenomeTrackFixedBin::read_interval(const GInterval &interval)
 {
 	if (has_function(WEIGHTED_SUM)) {
@@ -809,7 +886,7 @@ void GenomeTrackFixedBin::read_interval(const GInterval &interval)
 		return;
 	}
 
-	if (m_use_quantile)
+	if (m_use_quantile && !m_merging_parts)
 		m_sp.reset();
 
 	if (has_function(MIN_POS))
@@ -966,9 +1043,14 @@ void GenomeTrackFixedBin::read_interval(const GInterval &interval)
 		uint64_t num_vs = 0;
 		// the bins read_bins_bulk reads, clamped to the samples
 		const int64_t bins_read = sbin < 0 ? 0 : std::min(ebin - sbin, m_num_samples - sbin);
+		const bool extremes_only = m_fast_path_mode == 2 && bins_read > 0;
+		if (extremes_only) {
+			min_v = max_v = numeric_limits<float>::quiet_NaN();
+			window_extremes(sbin, bins_read, min_v, max_v);
+		}
 		if (bins_read > 0) {
 			const float *vals = m_mmap_data + sbin;
-			for (int64_t i = 0; i < bins_read; ++i) {
+			for (int64_t i = 0; i < bins_read && !extremes_only; ++i) {
 				const float v = vals[i];
 				if (std::isfinite(v)) {
 					sum_accum += v;
@@ -987,7 +1069,11 @@ void GenomeTrackFixedBin::read_interval(const GInterval &interval)
 			m_cur_coord = (sbin + bins_read) * m_bin_size;
 		}
 
-		if (num_vs > 0) {
+		if (extremes_only) {
+			m_last_min = min_v;
+			m_last_max = max_v;
+			m_last_avg = m_last_nearest = m_last_sum = numeric_limits<float>::quiet_NaN();
+		} else if (num_vs > 0) {
 			m_last_sum = (float)sum_accum;
 			m_last_avg = m_last_nearest = (float)(sum_accum / num_vs);
 			m_last_min = min_v;

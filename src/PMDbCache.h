@@ -61,16 +61,16 @@ struct ScanStamps {
     bool usable{true};
 };
 
+// The hidden name in the same directory that a writer builds the file path in before renaming it
+// into place, as _gdb_staging_name() in Python gives it: .<name>.tmp.<host>-<pid>.<random>
+std::string staging_name(const std::string &path);
+
 // R's serialize() of list(tracks, intervals), as R misha writes .db.cache (XDR, format version 2)
 std::string serialize_names(const Names &names);
 
 // The first two elements of an R-serialized list of character vectors (XDR, format version 2 or
 // 3), as .db.cache holds them. False if the data is not one.
 bool parse_names(const std::string &data, Names &names);
-
-// For tests: shifts this host's clock, as the cache's lock reads it, by ns against the file
-// system's clock
-void set_test_clock_shift(int64_t ns);
 
 // Whether the cache of the database at root is marked dirty (R misha's .gdb.cache_is_dirty)
 bool is_dirty(const std::string &root);

@@ -164,7 +164,7 @@ class TestGgenomeImplant:
         with pytest.raises(ValueError, match="holds the output file"):
             pm.ggenome_implant(intervals, ["TTTT"], str(newdb / "genome.fa"), genome_fasta=str(ref_fasta),
                                create_trackdb=True, trackdb_path=str(newdb), overwrite=True)
-        assert (newdb / "genome.fa").exists()
+        assert not newdb.exists()
 
     def test_implant_creates_trackdb(self, tmp_path):
         """create_trackdb=True should produce a working misha database."""
@@ -288,3 +288,21 @@ class TestGgenomeTransplant:
 
         seqs = _read_fasta_seqs(out)
         assert seqs["chrA"] == "GGGAAAAA"
+
+    @pytest.mark.parametrize("strand", [[-1, 1, 0], ["-", "+", "."], pd.Categorical(["-", "+", "*"])])
+    def test_strand_of_a_database_or_fasta_donor(self, tmp_path, strand):
+        """The reverse complement of the donor is written for a strand -1 row, as in R; it was ignored."""
+        source_db = _create_db(tmp_path, "source", ">chrA\nAACNGTTTACGTACGA\n")
+        ref_fasta = tmp_path / "target.fa"
+        ref_fasta.write_text(">chrA\n" + "T" * 16 + "\n")
+        intervals = pd.DataFrame({"chrom": "chrA", "start": [0, 8, 13], "end": [5, 12, 16], "strand": strand})
+        want = "CNGTT" "TTT" "ACGT" "T" "CGA"
+        out = tmp_path / "out.fa"
+        for call, source in ((pm.ggenome_implant, source_db), (pm.ggenome_transplant, source_db),
+                             (pm.ggenome_transplant, tmp_path / "source.fa")):
+            kw = {"genome_fasta" if call is pm.ggenome_implant else "target_genome": str(ref_fasta)}
+            call(intervals, str(source), str(out), overwrite=True, **kw)
+            assert _read_fasta_seqs(out)["chrA"] == want
+        # sequences given as a list are written as they are
+        pm.ggenome_implant(intervals, ["AACNG", "ACGT", "CGA"], str(out), genome_fasta=str(ref_fasta), overwrite=True)
+        assert _read_fasta_seqs(out)["chrA"] == "AACNG" "TTT" "ACGT" "T" "CGA"

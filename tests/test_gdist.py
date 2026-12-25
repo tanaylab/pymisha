@@ -202,3 +202,10 @@ def test_gdist_python_path_counts_are_float64():
     np.testing.assert_array_equal(py, cpp)
     empty = pm.gdist("dense_track * k", [5, 6], intervals=scope, vars={"k": 1})
     assert empty.dtype == np.float64
+
+
+def test_gdist_of_more_bins_than_64_bits_count_is_an_error():
+    """The product of the numbers of bins wrapped, to 0 here."""
+    breaks = np.arange(65537)
+    with pytest.raises(ValueError, match="Too many bins"):
+        pm.gdist(*["dense_track", breaks] * 4, intervals=pm.gintervals("chr1", 0, 1000))

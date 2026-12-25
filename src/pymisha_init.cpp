@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <string>
 #include "BufferedFile.h"
+#include "FileClock.h"
 #include "GenomeTrack.h"
 #include "PMDb.h"
 #include "pmutils.h"
@@ -217,6 +218,7 @@ PyObject *pm_set_create_dir_override(PyObject *self, PyObject *args);
 PyObject *pm_invalidate_dir_cache(PyObject *self, PyObject *args);
 PyObject *pm_test_set_mmap_idle(PyObject *self, PyObject *args);
 PyObject *pm_test_dbcache_clock_shift(PyObject *self, PyObject *args);
+PyObject *pm_test_file_settled(PyObject *self, PyObject *args);
 PyObject *pm_test_kept_mmaps(PyObject *self, PyObject *args);
 PyObject *pm_clear_dir_caches(PyObject *self, PyObject *args);
 PyObject *pm_readahead_stats(PyObject *self, PyObject *args);
@@ -232,6 +234,8 @@ PyObject *pm_read_df(PyObject *self, PyObject *args);
 PyObject *pm_vtrack_compute(PyObject *self, PyObject *args);
 PyObject *pm_find_neighbors(PyObject *self, PyObject *args);
 PyObject *pm_seq_extract(PyObject *self, PyObject *args);
+PyObject *pm_seq_complement(PyObject *self, PyObject *args);
+PyObject *pm_seq_kmer_dist(PyObject *self, PyObject *args);
 PyObject *pm_seq_onehot(PyObject *self, PyObject *args);
 PyObject *pm_seq_onehot_strings(PyObject *self, PyObject *args);
 PyObject *pm_seq_codes(PyObject *self, PyObject *args);
@@ -246,6 +250,7 @@ PyObject *pm_intervals_covered_bp(PyObject *self, PyObject *args);
 PyObject *pm_sample(PyObject *self, PyObject *args);
 PyObject *pm_cor(PyObject *self, PyObject *args);
 PyObject *pm_lookup(PyObject *self, PyObject *args);
+PyObject *pm_track_lookup(PyObject *self, PyObject *args);
 PyObject *pm_segment(PyObject *self, PyObject *args);
 PyObject *pm_wilcox(PyObject *self, PyObject *args);
 PyObject *pm_modify(PyObject *self, PyObject *args);
@@ -274,6 +279,8 @@ PyObject *pm_gvariants_reach(PyObject *self, PyObject *args);
 PyObject *pm_potts_score_codes_cmp(PyObject *self, PyObject *args);
 PyObject *pm_gextract_variants(PyObject *self, PyObject *args);
 PyObject *pm_kmer_count_strings(PyObject *self, PyObject *args);
+PyObject *pm_pwm_windows(PyObject *self, PyObject *args);
+PyObject *pm_pwm_score_roi(PyObject *self, PyObject *args);
 PyObject *pm_gseq_shuffle(PyObject *self, PyObject *args);
 PyObject *pm_crc64_update(PyObject *self, PyObject *args);
 PyObject *pm_crc64_finalize(PyObject *self, PyObject *args);
@@ -317,6 +324,9 @@ PyObject *pm_extract_2d_scanner(PyObject *self, PyObject *args);
 PyObject *pm_scan_2d_open(PyObject *self, PyObject *args);
 PyObject *pm_scan_2d_next(PyObject *self, PyObject *args);
 PyObject *pm_tsv_rows(PyObject *self, PyObject *args);
+PyObject *pm_r_strings(PyObject *self, PyObject *args);
+PyObject *pm_r_strings_bytes(PyObject *self, PyObject *args);
+PyObject *pm_names_text(PyObject *self, PyObject *args);
 PyObject *pm_liftover_aggregate(PyObject *self, PyObject *args);
 PyObject *pm_parse_chain_file(PyObject *self, PyObject *args);
 PyObject *pm_read_source_track_1d(PyObject *self, PyObject *args);
@@ -369,7 +379,8 @@ static PyMethodDef module_methods[] = {
     {"pm_track_create_expr", gcall<pm_track_create_expr>, METH_VARARGS, "Create track from expression in streaming mode"},
     {"pm_set_create_dir_override", gcall<pm_set_create_dir_override>, METH_VARARGS, "Set thread-local override path for next pm_track_create_*"},
     {"pm_invalidate_dir_cache", gcall<pm_invalidate_dir_cache>, METH_VARARGS, "Drop the memoised track index for one or more track directories"},
-    {"pm_test_dbcache_clock_shift", pm_test_dbcache_clock_shift, METH_VARARGS, "Test-only: shifts this host's clock, as the lock of a database's .db.cache reads it, by ns against the file system's clock"},
+    {"pm_test_dbcache_clock_shift", pm_test_dbcache_clock_shift, METH_VARARGS, "Test-only: shifts this host's clock, as the lock of a database's .db.cache and the stamps of files read it, by ns against the file systems' clocks"},
+    {"pm_test_file_settled", pm_test_file_settled, METH_VARARGS, "Test-only: whether the file at a path changed long enough ago for what is read of it to be kept between calls"},
     {"pm_test_set_mmap_idle", pm_test_set_mmap_idle, METH_VARARGS, "Test-only: the idle seconds after which the kept dense track mappings are dropped"},
     {"pm_test_kept_mmaps", pm_test_kept_mmaps, METH_VARARGS, "Test-only: the number of kept dense track mappings; with a number of ms, a thread holds their lock that long"},
     {"pm_clear_dir_caches", gcall<pm_clear_dir_caches>, METH_VARARGS, "Drop every memoised track index"},
@@ -384,6 +395,8 @@ static PyMethodDef module_methods[] = {
     {"pm_vtrack_compute", gcall<pm_vtrack_compute>, METH_VARARGS, "Compute virtual track values"},
     {"pm_find_neighbors", gcall<pm_find_neighbors>, METH_VARARGS, "Find nearest neighbor intervals"},
     {"pm_seq_extract", gcall<pm_seq_extract>, METH_VARARGS, "Extract DNA sequences for intervals"},
+    {"pm_seq_complement", gcall<pm_seq_complement>, METH_VARARGS, "Complements, or reverse complements, of a list of sequences"},
+    {"pm_seq_kmer_dist", gcall<pm_seq_kmer_dist>, METH_VARARGS, "Count the k-mers of the sequences of intervals"},
     {"pm_seq_onehot", gcall<pm_seq_onehot>, METH_VARARGS, "One-hot encode genomic windows into an array"},
     {"pm_seq_onehot_strings", gcall<pm_seq_onehot_strings>, METH_VARARGS, "One-hot encode strings into an array"},
     {"pm_seq_codes", gcall<pm_seq_codes>, METH_VARARGS, "Base codes of genomic windows into an array"},
@@ -391,6 +404,7 @@ static PyMethodDef module_methods[] = {
     {"pm_partition", gcall<pm_partition>, METH_VARARGS, "Partition track values into bins"},
     {"pm_dist", gcall<pm_dist>, METH_VARARGS, "Calculate distribution of track values over bins"},
     {"pm_lookup", gcall<pm_lookup>, METH_VARARGS, "Lookup table transform on binned track values"},
+    {"pm_track_lookup", gcall<pm_track_lookup>, METH_VARARGS, "Write a dense track of lookup table values in streaming mode"},
     {"pm_intervals_union", gcall<pm_intervals_union>, METH_VARARGS, "Union of two interval sets"},
     {"pm_intervals_intersect", gcall<pm_intervals_intersect>, METH_VARARGS, "Intersection of two interval sets"},
     {"pm_intervals_diff", gcall<pm_intervals_diff>, METH_VARARGS, "Difference of two interval sets"},
@@ -427,6 +441,8 @@ static PyMethodDef module_methods[] = {
     {"pm_potts_score_codes_cmp", gcall<pm_potts_score_codes_cmp>, METH_VARARGS, "Test only: score code windows with both Potts kernels"},
     {"pm_gvariants_reach", gcall<pm_gvariants_reach>, METH_VARARGS, "Sequence reach of each sequence vtrack in an expression"},
     {"pm_gextract_variants", gcall<pm_gextract_variants>, METH_VARARGS, "Evaluate an expression with one base substituted per row"},
+    {"pm_pwm_score_roi", gcall<pm_pwm_score_roi>, METH_VARARGS, "PSSM scores of strings with a region of interest, in double"},
+    {"pm_pwm_windows", gcall<pm_pwm_windows>, METH_VARARGS, "Window scores of a PSSM over strings, in double"},
     {"pm_kmer_count_strings", gcall<pm_kmer_count_strings>, METH_VARARGS, "Count k-mer occurrences in sequences"},
     {"pm_gseq_shuffle", gcall<pm_gseq_shuffle>, METH_VARARGS, "Shuffle sequences keeping their k-mer counts"},
     {"pm_crc64_update", gcall<pm_crc64_update>, METH_VARARGS, "CRC64-ECMA incremental update"},
@@ -482,6 +498,9 @@ static PyMethodDef module_methods[] = {
     {"pm_scan_2d_open", gcall<pm_scan_2d_open>, METH_VARARGS, "Open a scan of pm_extract_2d_scanner in one process, whose rows pm_scan_2d_next returns a part at a time"},
     {"pm_scan_2d_next", gcall<pm_scan_2d_next>, METH_VARARGS, "The next rows of a scan of pm_scan_2d_open, or None at its end"},
     {"pm_tsv_rows", gcall<pm_tsv_rows>, METH_VARARGS, "Rows of columns as tab-delimited text, as pandas' to_csv writes them with float_format=\"%.15g\""},
+    {"pm_r_strings", gcall<pm_r_strings>, METH_VARARGS, "The strings of a character vector in an R serialization"},
+    {"pm_r_strings_bytes", gcall<pm_r_strings_bytes>, METH_VARARGS, "The records of a character vector in an R serialization"},
+    {"pm_names_text", gcall<pm_names_text>, METH_VARARGS, "The strings names[codes] as the offsets and text buffers of an Arrow large_string array"},
     {"pm_extract_2d_scanner", gcall<pm_extract_2d_scanner>, METH_VARARGS,
      "Run the 2D scanner with an iterator policy. Args: policy_dict, intervals_dict, vars_list, colnames_list, band|None. Returns dict of per-colname value arrays plus _chrom1/_start1/_end1/_chrom2/_start2/_end2 coord arrays."},
     {"pm_import_mappedseq", gcall<pm_import_mappedseq>, METH_VARARGS, "Import mapped sequences (SAM/tab) into a sparse or dense track"},
@@ -526,6 +545,7 @@ PyMODINIT_FUNC PyInit__pymisha(void)
     static bool s_atfork_set = false;
     if (!s_atfork_set) {
         pthread_atfork(call_lock_before_fork, call_lock_after_fork_parent, call_lock_after_fork_child);
+        FileClock::register_fork_handlers();     // (before those of the lock that is taken outside its own)
         GenomeTrackFixedBin::register_mmap_fork_handlers();
         s_atfork_set = true;
     }

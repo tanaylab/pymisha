@@ -258,7 +258,7 @@ class _DenseWriter:
             covered[part] = lens[part]
         with np.errstate(invalid="ignore", divide="ignore"):
             vals = np.where(covered > 0, sums / np.where(covered > 0, covered, 1), np.nan).astype(np.float32)
-        vals.tofile(self.fh)
+        self.fh.write(vals)   # (tofile loses the errors of its last flush)
         self.next_bin = first + n
 
     def add(self, start: int, x: np.ndarray) -> None:
@@ -326,7 +326,7 @@ class _SparseWriter:
         if len(starts):
             rec = np.empty(len(starts), dtype=_SPARSE_RECORD)
             rec["start"], rec["end"], rec["value"] = starts, ends, vals
-            rec.tofile(self.fh)
+            self.fh.write(rec)
 
     def close(self) -> None:
         try:
@@ -537,6 +537,7 @@ def gtrack_import_figwig(
         _report_unknown_chroms,
         _target_root,
         _track_dir_for_create,
+        _trash_own_track,
         _validate_track_name,
         _write_created_attrs_at_path,
     )
@@ -608,7 +609,7 @@ def gtrack_import_figwig(
     root = _target_root()
     finals = [_track_dir_for_create(t) for t in new_tracks]
     staging = [f.parent / _gdb_staging_name(f.name) for f in finals]
-    created: list[tuple[str, Path]] = []
+    created: list[tuple[str, Path, os.stat_result]] = []
     try:
         for parent in dict.fromkeys(f.parent for f in finals):
             _gdb_trash_sweep_old(parent)
@@ -621,8 +622,9 @@ def gtrack_import_figwig(
             _fsync_tree(stage_dir)
             if final.exists():
                 raise ValueError(f"Refusing to overwrite existing {final}")
+            staged = stage_dir.lstat()
             os.rename(stage_dir, final)
-            created.append((track, final))
+            created.append((track, final, staged))
             _fsync_dir(final.parent)
             _shared._invalidate_dir_cache(final)
             _write_created_attrs_at_path(final, description, cb, {**md, **(attrs or {})})
@@ -635,8 +637,8 @@ def gtrack_import_figwig(
         for stage_dir in staging:
             if stage_dir.exists():
                 _gdb_trash(stage_dir, async_unlink=True)
-        for track, final in created:
-            if not _gdb_trash(final, async_unlink=True) and final.exists():
+        for track, final, staged in created:
+            if not _trash_own_track(final, staged):
                 warnings.warn(
                     f"Track {track} post-create cleanup left residue at {final}; manual cleanup required",
                     PymishaWarning,
@@ -644,7 +646,7 @@ def gtrack_import_figwig(
                 )
         if created:
             try:
-                _pm_dbreload(root, tracks=[track for track, _ in created])
+                _pm_dbreload(root, tracks=[track for track, *_ in created])
             except Exception:
                 _logger.warning("could not reload the database after removing %s", new_tracks, exc_info=True)
         raise

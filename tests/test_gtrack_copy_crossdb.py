@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 import pymisha as pm
-from pymisha import _pymisha
+from pymisha import _db_trash, _pymisha
 
 from _dbpath import TESTDB_ROOT
 TEST_DB = TESTDB_ROOT
@@ -87,7 +87,7 @@ class TestSplitIndexedKernel:
         )
         assert not (track_dir / "track.idx").exists()
         assert not (track_dir / "track.dat").exists()
-        after = sorted(p.name for p in track_dir.iterdir())
+        after = sorted(p.name for p in track_dir.iterdir() if p.name != _db_trash._TRACK_DATA_LOCK)
         assert after == files_before
         for f in files_before:
             assert (track_dir / f).read_bytes() == bytes_before[f]
@@ -111,7 +111,7 @@ class TestSplitIndexedKernel:
             True,
         )
 
-        after = sorted(p.name for p in track_dir.iterdir())
+        after = sorted(p.name for p in track_dir.iterdir() if p.name != _db_trash._TRACK_DATA_LOCK)
         assert after == files_before
         for f in files_before:
             assert (track_dir / f).read_bytes() == bytes_before[f]
@@ -351,6 +351,38 @@ class TestGtrackCopyCrossDb:
         pm.gdb_init(str(b))
         assert pm.gtrack_exists("t_attr_copy")
         assert pm.gtrack_attr_get("t_attr_copy", "experiment") == "foo"
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_the_attributes_kept_as_yaml_are_copied(self, tmp_path, restore_db, recwarn, indexed):
+        # .attributes.yaml was taken for a chromosome's file of an unknown chromosome and dropped
+        # by a copy that changes the format or the chromosome order
+        fastas = []
+        for chrom in ("chr1", "chr2"):
+            fastas.append(str(tmp_path / f"{chrom}.fa"))
+            (tmp_path / f"{chrom}.fa").write_text(f">{chrom}\n{'ACGT' * 100}\n")
+        a, b = tmp_path / "a", tmp_path / "b"
+        pm.gdb_create(str(a), fastas, db_format="per-chromosome")
+        pm.gdb_create(str(b), fastas if indexed else fastas[::-1], db_format="indexed" if indexed else "per-chromosome")
+        pm.gdb_init(str(a))
+        pm.gtrack_create_sparse("t", "src", pm.gintervals("chr1", 0, 100), [5.0])
+        pm.gtrack_var_set("t", "v", [1, 2])
+        track = a / "tracks" / "t.track"
+        (track / ".attributes").unlink()
+        (track / ".attributes.yaml").write_text("experiment: foo\n")
+        (track / ".colnames").write_text("x")
+        assert pm.gtrack_attr_get("t", "experiment") == "foo"
+
+        recwarn.clear()
+        pm.gtrack_copy("t", "t_copy", db=str(b))
+        assert not [w for w in recwarn if "dropped" in str(w.message)]
+
+        copy = b / "tracks" / "t_copy.track"
+        assert (copy / "track.idx").exists() == indexed
+        assert (copy / ".colnames").read_text() == "x"
+        pm.gdb_init(str(b))
+        assert pm.gtrack_attr_get("t_copy", "experiment") == "foo"
+        assert list(pm.gtrack_var_get("t_copy", "v")) == [1, 2]
+        assert pm.gextract("t_copy", pm.gintervals("chr1", 0, 100))["t_copy"].tolist() == [5.0]
 
     def test_same_src_and_dest_in_same_db_errors(self, tmp_path, restore_db):
         a = tmp_path / "a"

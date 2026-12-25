@@ -338,3 +338,43 @@ def test_overwriting_copy_completes_when_removing_the_replaced_track_fails(tmp_p
     assert pm.gextract("test_copy_dst", iv)["test_copy_dst"].tolist() == [1]
     aside = [n for n in os.listdir(Path(db) / "tracks") if n.startswith(".test_copy_dst.track.tmp.")]
     assert len(aside) == 1
+
+
+def test_copy_of_a_directory_of_many_files(tmp_path, monkeypatch):
+    """The files of a track of many chromosomes are copied several at a time: the copy holds
+    every file with its bytes, mode and modification time, subdirectories too, and not the
+    files of a writer; a file that comes out short is an error and removes the copy."""
+    src, dest = tmp_path / "src.track", tmp_path / "dest.track"
+    src.mkdir()
+    for i in range(70):
+        (src / f"chr{i}").write_bytes(bytes([i]) * (i * 1000 + 4))
+        os.utime(src / f"chr{i}", (1_600_000_000 + i, 1_600_000_000 + i))
+    (src / "chr3").chmod(0o640)
+    (src / ".attributes").write_bytes(b"description\x00d\x00")
+    (src / "vars").mkdir()
+    (src / "vars" / "v").write_bytes(b"var")
+    (src / ".attributes.lock").write_bytes(b"")
+
+    tracks_mod._copy_track_dir(src, dest)
+
+    kept = sorted(p.name for p in src.iterdir() if p.name != ".attributes.lock")
+    assert sorted(p.name for p in dest.iterdir()) == kept
+    for name in kept:
+        if name == "vars":
+            continue
+        assert (dest / name).read_bytes() == (src / name).read_bytes()
+        assert (dest / name).stat().st_mtime == (src / name).stat().st_mtime
+        assert (dest / name).stat().st_mode == (src / name).stat().st_mode
+    assert (dest / "vars" / "v").read_bytes() == b"var"
+
+    real = shutil.copy2
+
+    def short(a, b, **kwargs):
+        real(a, b, **kwargs)
+        if os.path.basename(a) == "chr50":
+            os.truncate(b, 10)
+
+    monkeypatch.setattr(shutil, "copy2", short)
+    with pytest.raises(ValueError, match="the copy of chr50 is incomplete"):
+        tracks_mod._copy_track_dir(src, tmp_path / "short.track")
+    assert not (tmp_path / "short.track").exists()

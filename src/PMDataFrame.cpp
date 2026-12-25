@@ -9,7 +9,7 @@ void PMDataFrame::init(size_t num_rows, size_t num_cols, const char *df_name)
     m_cols.resize(m_num_cols);
 
     npy_intp dims[1] = {(npy_intp)m_num_cols};
-    m_py_colnames.assign(PyArray_SimpleNew(1, dims, NPY_OBJECT), true);
+    m_py_colnames.assign(pm_new_array(1, dims, NPY_OBJECT), true);
 }
 
 void PMDataFrame::init(const PMPY &py_df, const char *df_name)
@@ -93,17 +93,17 @@ void PMDataFrame::init_col(size_t col, const char *name, Type type)
     npy_intp dims[1] = {(npy_intp)m_num_rows};
     switch (type) {
     case DOUBLE:
-        m_cols[col].py_double.assign(PyArray_SimpleNew(1, dims, NPY_DOUBLE), true);
+        m_cols[col].py_double.assign(pm_new_array(1, dims, NPY_DOUBLE), true);
         break;
     case LONG:
     case CAT:
-        m_cols[col].py_long.assign(PyArray_SimpleNew(1, dims, NPY_LONG), true);
+        m_cols[col].py_long.assign(pm_new_array(1, dims, NPY_LONG), true);
         break;
     case BOOL:
-        m_cols[col].py_bool.assign(PyArray_SimpleNew(1, dims, NPY_BOOL), true);
+        m_cols[col].py_bool.assign(pm_new_array(1, dims, NPY_BOOL), true);
         break;
     case STR:
-        m_cols[col].py_str.assign(PyArray_SimpleNew(1, dims, NPY_OBJECT), true);
+        m_cols[col].py_str.assign(pm_new_array(1, dims, NPY_OBJECT), true);
         break;
     }
     m_cols[col].type = type;
@@ -113,7 +113,7 @@ void PMDataFrame::cats(size_t col, const vector<string> &cats)
 {
     if (!m_cols[col].py_cats) {
         npy_intp dims[1] = {(npy_intp)cats.size()};
-        m_cols[col].py_cats.assign(PyArray_SimpleNew(1, dims, NPY_OBJECT), true);
+        m_cols[col].py_cats.assign(pm_new_array(1, dims, NPY_OBJECT), true);
         m_cols[col].num_cats = cats.size();
     }
 
@@ -160,11 +160,14 @@ PMPY PMDataFrame::construct_py(bool none_if_empty)
         PMPY py_obj;
 
         if (*m_cols[icol].py_cats) {
-            py_obj.assign(PyList_New(2), true);
+            // [categories, codes], or [names, codes, "plain"] (see _pymisha2df)
+            py_obj.assign(PyList_New(m_cols[icol].plain ? 3 : 2), true);
             m_cols[icol].py_cats.to_be_stolen();
             m_cols[icol].py_long.to_be_stolen();
             PyList_SetItem(py_obj, 0, m_cols[icol].py_cats);
             PyList_SetItem(py_obj, 1, m_cols[icol].py_long);
+            if (m_cols[icol].plain)
+                PyList_SetItem(py_obj, 2, PyUnicode_FromString("plain"));
         } else if (*m_cols[icol].py_double)
             py_obj = m_cols[icol].py_double;
         else if (*m_cols[icol].py_long)

@@ -137,3 +137,23 @@ def test_gintervals_summary_vtrack_interval_without_values():
         assert np.isnan(empty[col]), col
     assert res.iloc[0]["Total intervals"] == 3
     assert res.iloc[0]["Sum"] == pytest.approx(0.28)
+
+
+def test_sparse_avg_and_sum_are_rounded_to_float():
+    """The values of R misha 5.20.0 for 0.1, 0.2 and 0.4 (float) in one interval."""
+    starts = np.array([0, 10, 20])
+    pm.gtrack_create_sparse("test.sp3", "", pm.gintervals("chr1", starts, starts + 10), [0.1, 0.2, 0.4])
+    try:
+        for func in ("avg", "sum"):
+            pm.gvtrack_create(func, "test.sp3", func=func)
+        query = pm.gintervals("chr1", 0, 30)
+        values = np.float32([0.1, 0.2, 0.4]).astype(float)
+        for exprs in (["avg", "sum"], ["avg + 0", "sum + 0"]):
+            res = pm.gextract(exprs, query, iterator=query, colnames=["a", "s"]).iloc[0]
+            assert res["a"] == float(np.float32(values.sum() / 3)) == 0.23333333432674408
+            assert res["s"] == float(np.float32(values.sum()))
+        assert len(pm.gscreen("avg == test.sp3", query, iterator=query)) == 1
+    finally:
+        pm.gvtrack_rm("avg")
+        pm.gvtrack_rm("sum")
+        pm.gtrack_rm("test.sp3", force=True)

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from _chromdb_helpers import _CHROMDB
 
 import pymisha as pm
 from pymisha import _db_trash, tracks
@@ -260,3 +261,84 @@ def test_a_directory_backed_set_with_a_lock_still_loads_by_its_index(tmp_path):
     assert (big / ".iattr.lock").is_file()
     assert _intervset_is_indexed(big)
     assert pm.gintervals_load("big1d_idx").equals(before)
+
+
+_BIG_UPDATE_WORKER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import pymisha as pm
+import pymisha.intervals
+pymisha.intervals._BIG_INTERVALS_SIZE = 0   # a set of any size stays big
+pm.gdb_init(sys.argv[2])
+chrom = sys.argv[3]
+row = pm.gintervals_load("big1d", chrom=chrom).iloc[:1]
+print("ready", flush=True)
+sys.stdin.readline()
+for i in range(1, 13):
+    pm.gintervals_update("big1d", row.assign(start=0, end=i), chrom=chrom)
+    found = pm.gintervals_load("big1d", chrom=chrom)
+    assert found["end"].tolist() == [i], found
+"""
+
+
+def test_updates_of_a_big_set_by_processes_are_all_kept(tmp_path):
+    """Each reads, changes and writes the statistics of all the chromosomes, in .meta."""
+    root = tmp_path / "db"
+    shutil.copytree(_CHROMDB, root)
+    pm.gdb_init(str(root))
+    chroms = pm.gintervals_load("big1d")["chrom"].astype(str).unique().tolist()[:3]
+    assert len(chroms) > 1
+    others = pm.gintervals_load("big1d").query("chrom not in @chroms")
+    workers = [subprocess.Popen([sys.executable, "-c", _BIG_UPDATE_WORKER, str(REPO), str(root), c], text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE) for c in chroms]
+    for w in workers:
+        assert w.stdout.readline() == "ready\n"
+    for w in workers:
+        w.stdin.write("\n")
+        w.stdin.flush()
+    for w in workers:
+        w.communicate(timeout=100)
+        assert w.returncode == 0
+    assert (root / "tracks" / "big1d.interv").is_dir()
+    found = pm.gintervals_load("big1d")
+    assert found[found["chrom"].isin(chroms)]["end"].tolist() == [12] * len(chroms)
+    assert len(found) == len(chroms) + len(others)
+
+
+def test_an_update_of_a_big_set_waits_for_the_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(_db_trash, "_PUBLISH_WAIT", 0.2)
+    monkeypatch.setattr(pm.intervals, "_BIG_INTERVALS_SIZE", 0)
+    root = tmp_path / "db"
+    shutil.copytree(_CHROMDB, root)
+    pm.gdb_init(str(root))
+    before = pm.gintervals_load("big1d")
+    chrom = str(before["chrom"].iloc[0])
+    with open(root / "tracks" / ".iattr.lock", "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError, match="Another process keeps the lock of the attributes"):
+            pm.gintervals_update("big1d", None, chrom=chrom)
+    pd.testing.assert_frame_equal(pm.gintervals_load("big1d"), before)
+    pm.gintervals_update("big1d", None, chrom=chrom)
+    assert chrom not in set(pm.gintervals_load("big1d")["chrom"])
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes any file")
+@pytest.mark.parametrize("lock_file", [False, True])
+def test_a_big_set_is_converted_where_its_directory_cannot_be_written(tmp_path, lock_file):
+    """The lock of the sets of the directory cannot be taken there; that of the set itself is."""
+    root = tmp_path / "db"
+    shutil.copytree(_CHROMDB, root)
+    pm.gdb_init(str(root))
+    before = pm.gintervals_load("big1d")
+    tracks = root / "tracks"
+    mode = tracks.stat().st_mode
+    if lock_file:
+        (tracks / ".iattr.lock").touch(0o444)
+    tracks.chmod(0o555)
+    try:
+        pm.gintervals_convert_to_indexed("big1d", remove_old=True)
+    finally:
+        tracks.chmod(mode)
+    assert (tracks / "big1d.interv" / "intervals.idx").is_file()
+    assert (tracks / "big1d.interv" / ".iattr.lock").is_file()
+    pd.testing.assert_frame_equal(pm.gintervals_load("big1d"), before)

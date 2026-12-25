@@ -628,9 +628,10 @@ def _merge_chrom_aliases_tsv(groot: str | os.PathLike, alias_df: pd.DataFrame, c
     # as R's write.table(sep = "\t", quote = FALSE): the values as they are, under the database's
     # permissions (CONFIG["permissions_umask"], R's .gwith_umask), so that the other users of the
     # database read it too
+    from .._db_trash import _replaced_file
     from .._shared import _with_umask
 
     lines = ["\t".join(map(str, out.columns))]
     lines += ["\t".join(row) for row in out.astype(str).itertuples(index=False, name=None)]
-    with _with_umask(), open(path, "w", encoding="utf-8", newline="") as fh:
+    with _with_umask(), _replaced_file(path) as tmp, open(tmp, "w", encoding="utf-8", newline="") as fh:
         fh.write("".join(f"{line}\n" for line in lines))

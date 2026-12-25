@@ -172,27 +172,27 @@ private:
         npy_intp dims[1] = {static_cast<npy_intp>(n)};
 
         // Chromids as int32 (temporary, converted to strings in finalize)
-        m_py_chromids.assign(PyArray_SimpleNew(1, dims, NPY_INT32), true);
+        m_py_chromids.assign(pm_new_array(1, dims, NPY_INT32), true);
         m_p_chromids = static_cast<int32_t *>(PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(m_py_chromids))));
 
         // Starts
-        m_py_starts.assign(PyArray_SimpleNew(1, dims, NPY_LONG), true);
+        m_py_starts.assign(pm_new_array(1, dims, NPY_LONG), true);
         m_p_starts = static_cast<int64_t *>(PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(m_py_starts))));
 
         // Ends
-        m_py_ends.assign(PyArray_SimpleNew(1, dims, NPY_LONG), true);
+        m_py_ends.assign(pm_new_array(1, dims, NPY_LONG), true);
         m_p_ends = static_cast<int64_t *>(PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(m_py_ends))));
 
         // Expression values
         m_py_values.resize(m_num_expr_cols);
         m_p_values.resize(m_num_expr_cols);
         for (size_t i = 0; i < m_num_expr_cols; ++i) {
-            m_py_values[i].assign(PyArray_SimpleNew(1, dims, NPY_DOUBLE), true);
+            m_py_values[i].assign(pm_new_array(1, dims, NPY_DOUBLE), true);
             m_p_values[i] = static_cast<double *>(PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(m_py_values[i]))));
         }
 
         // IntervalID
-        m_py_interval_ids.assign(PyArray_SimpleNew(1, dims, NPY_LONG), true);
+        m_py_interval_ids.assign(pm_new_array(1, dims, NPY_LONG), true);
         m_p_interval_ids = static_cast<long *>(PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(m_py_interval_ids))));
     }
 
@@ -203,7 +203,7 @@ private:
 
         // Helper: allocate new array, memcpy old data, update pointer
         auto grow_array = [&](PMPY &py_arr, void *&ptr, int npy_type, size_t elem_size) {
-            PMPY py_new(PyArray_SimpleNew(1, dims, npy_type), true);
+            PMPY py_new(pm_new_array(1, dims, npy_type), true);
             void *new_ptr = PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(py_new)));
             std::memcpy(new_ptr, ptr, m_row * elem_size);
             py_arr = py_new;
@@ -253,7 +253,7 @@ private:
         npy_intp dims[1] = {static_cast<npy_intp>(m_row)};
 
         auto truncate_array = [&](PMPY &py_arr, void *&ptr, int npy_type, size_t elem_size) {
-            PMPY py_new(PyArray_SimpleNew(1, dims, npy_type), true);
+            PMPY py_new(pm_new_array(1, dims, npy_type), true);
             void *new_ptr = PyArray_DATA(reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(py_new)));
             std::memcpy(new_ptr, ptr, m_row * elem_size);
             py_arr = py_new;
@@ -317,7 +317,7 @@ private:
         }
 
         npy_intp dims[1] = {static_cast<npy_intp>(used.size())};
-        PMPY py_names(PyArray_SimpleNew(1, dims, NPY_OBJECT), true);
+        PMPY py_names(pm_new_array(1, dims, NPY_OBJECT), true);
         PyObject **names = static_cast<PyObject **>(PyArray_DATA(
             reinterpret_cast<PyArrayObject *>(static_cast<PyObject *>(py_names))));
         for (size_t i = 0; i < used.size(); ++i)
@@ -336,7 +336,7 @@ private:
     {
         size_t total_cols = 3 + m_num_expr_cols + 1;
         npy_intp dims[1] = {static_cast<npy_intp>(total_cols)};
-        PMPY py_colnames(PyArray_SimpleNew(1, dims, NPY_OBJECT), true);
+        PMPY py_colnames(pm_new_array(1, dims, NPY_OBJECT), true);
 
         auto set_name = [&](size_t idx, const char *name) {
             PyObject *py_name = PyUnicode_FromString(name);

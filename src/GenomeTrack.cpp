@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fstream>
+#include <string.h>
 #include <string>
 #include <stdlib.h>   // drand48, used for s_rnd_func below; see pmutils.h
 #include <unistd.h>
@@ -414,6 +415,7 @@ GenomeTrack::Type GenomeTrack::get_type(const ChromFiles &files, bool return_obs
 
 	// First, try to read from track.idx if it exists
 	std::string idx_path = std::string(track_dir) + "/track.idx";
+	std::string idx_error, idx2d_error;   // why an index that is there cannot be read
 	struct stat st;
 	if (stat(idx_path.c_str(), &st) == 0) {
 		// a cached index of a track.idx that another session replaced since is dropped here, where every
@@ -435,8 +437,11 @@ GenomeTrack::Type GenomeTrack::get_type(const ChromFiles &files, bool return_obs
 						break;
 				}
 			}
-		} catch (...) {
+		} catch (TGLException &e) {
 			// 1D index failed (likely wrong magic header) -- try 2D index
+			idx_error = e.msg();
+		} catch (...) {
+			idx_error = idx_path + " cannot be read";
 		}
 
 		// Try 2D index
@@ -448,8 +453,11 @@ GenomeTrack::Type GenomeTrack::get_type(const ChromFiles &files, bool return_obs
 					case MishaTrack2DType::POINTS: return POINTS;
 				}
 			}
-		} catch (...) {
+		} catch (TGLException &e) {
 			// Fall through to per-chromosome probing on any index error
+			idx2d_error = e.msg();
+		} catch (...) {
+			idx2d_error = idx_path + " cannot be read";
 		}
 	}
 
@@ -501,6 +509,17 @@ GenomeTrack::Type GenomeTrack::get_type(const ChromFiles &files, bool return_obs
 			// ignore files that cannot be read as track data (attributes, etc.)
 			continue;
 		}
+	}
+
+	// an indexed track whose index is damaged, not a track without data
+	if (!idx_error.empty() && !idx2d_error.empty()) {
+		char magic[8] = {};
+		if (FILE *fp = fopen(idx_path.c_str(), "rb")) {
+			if (fread(magic, 1, sizeof(magic), fp) != sizeof(magic))
+				memset(magic, 0, sizeof(magic));
+			fclose(fp);
+		}
+		TGLError<GenomeTrack>(BAD_FORMAT, "%s", (memcmp(magic, "MISHT2D", 7) ? idx_error : idx2d_error).c_str());
 	}
 
 	// If no valid track files found, treat as empty sparse track

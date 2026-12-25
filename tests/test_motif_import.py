@@ -558,3 +558,25 @@ class TestCrossFormat:
         npt.assert_allclose(
             m_simple.values, m_header.iloc[:4].values, atol=1e-10
         )
+
+
+_MEME = "MEME version 4\n\nALPHABET= ACGT\n\nMOTIF m\nletter-probability matrix: alength= 4 w= 2\n0.25 0.25 0.25 0.25\n"
+
+
+@pytest.mark.parametrize(("read", "text", "message"), [
+    (pm.gseq_read_meme, _MEME + "nan 0.5 0.25 0.25\n", "Non-numeric"),
+    (pm.gseq_read_meme, _MEME + "inf 0.5 0.25 0.25\n", "Non-numeric"),
+    (pm.gseq_read_homer, ">AC\tm\t5\n0.7\t0.1\t0.1\t0.1\nnan\t0.5\t0.25\t0.25\n", "Non-numeric"),
+    (pm.gseq_read_jaspar, ">m x\nA [ 1 nan ]\nC [ 1 2 ]\nG [ 1 2 ]\nT [ 1 2 ]\n", "Non-numeric"),
+    (pm.gseq_read_jaspar, "1 nan\n1 2\n1 2\n1 2\n", "Non-numeric"),
+    (pm.gseq_read_jaspar, ">m x\nA [ 1 2 ]\nA [ 1 2 ]\nG [ 1 2 ]\nC [ 1 2 ]\n", "Row A is repeated"),
+    (pm.gseq_read_jaspar, ">\nA [ 1 2 ]\nC [ 1 2 ]\nG [ 1 2 ]\nT [ 1 2 ]\n", "no ID"),
+    (pm.gseq_read_jaspar, ">m\n[ ]\nC [ 1 2 ]\nG [ 1 2 ]\nT [ 1 2 ]\n", "Unexpected row label"),
+    (pm.gseq_read_jaspar, ">m\nA [ ]\nC [ ]\nG [ ]\nT [ ]\n", "no positions"),
+])
+def test_a_malformed_motif_file_is_a_value_error(tmp_path, read, text, message):
+    """nan and inf were taken as numbers, the malformed JASPAR files gave KeyError or IndexError."""
+    path = tmp_path / "motifs.txt"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=message):
+        read(str(path))

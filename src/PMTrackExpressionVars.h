@@ -22,6 +22,7 @@
 #include "GenomeTrackArray.h"
 #include "GenomeSeqScorer.h"
 #include "PMIntervalsVtrack.h"
+#include "Filter.h"
 #include "PMSeqEdited.h"
 
 class PMTrackExpressionVars {
@@ -61,8 +62,8 @@ public:
         // Scorer (for sequence-based vtracks) — polymorphic
         std::unique_ptr<GenomeSeqScorer> scorer;
 
-        // Per-vtrack sequence fetcher (fork-safe: each vtrack owns its own)
-        std::unique_ptr<GenomeSeqFetch> seqfetch;
+        // The sequence reader: its own for a vtrack with edits, m_plain_seqfetch for the others
+        std::shared_ptr<GenomeSeqFetch> seqfetch;
         int scorer_chromid{-1};     // chrom of the last scored interval
 
         // For value-based vtracks with a physical track source
@@ -101,7 +102,7 @@ public:
 
         // The mask of gvtrack_filter (nullptr: none), and the unmasked parts of the interval
         // being evaluated
-        std::unique_ptr<Genome1DFilter> filter;
+        std::shared_ptr<const Genome1DFilter> filter;
         std::vector<GInterval> parts;
     };
 
@@ -254,6 +255,9 @@ private:
     bool m_mixed_track_types{false};  // dense + sparse mixed in one expression
     int64_t m_edit_row{-1};
     PMSharedRowEdits m_shared_row_edits;   // the row edits the sequence vtracks have in common
+    std::shared_ptr<GenomeSeqFetch> m_plain_seqfetch;   // the reader of the sequence vtracks without edits
+    // the masks of the filtered vtracks, by the object of the spec they were parsed from
+    std::unordered_map<PyObject *, std::shared_ptr<const Genome1DFilter>> m_filters;
 
     // Bins read by set_vars_bins
     std::vector<float> m_bin_vals;

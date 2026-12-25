@@ -40,7 +40,8 @@ def _write_db(path: Path, chrom_sizes: list[tuple[str, int]], seq_names: list[st
 def _state(db: str) -> dict:
     return {
         "chrom_sizes": (Path(db) / "chrom_sizes.txt").read_bytes(),
-        "seq": sorted(os.listdir(Path(db) / "seq")),
+        # (the lock file of a conversion is kept)
+        "seq": sorted(set(os.listdir(Path(db) / "seq")) - {".pymisha-publish.lock"}),
         "files": sorted(os.listdir(db)),
     }
 
@@ -141,7 +142,7 @@ def test_conversion_killed_leaves_a_database_the_next_run_converts(tmp_path, kil
 
     _convert_in_killed_child(db, kill_at)
 
-    assert "genome.idx.tmp" in os.listdir(seq_dir)
+    assert any(f.startswith(".genome.idx.tmp.") for f in os.listdir(seq_dir))
     assert not (seq_dir / "genome.idx").exists()
     chrom_sizes = (Path(db) / "chrom_sizes.txt").read_text()
     if kill_at == "import":
@@ -152,7 +153,7 @@ def test_conversion_killed_leaves_a_database_the_next_run_converts(tmp_path, kil
 
     pm.gdb_convert_to_indexed(groot=db, validate=False)
     assert (seq_dir / "genome.idx").exists()
-    assert not (seq_dir / "genome.idx.tmp").exists()
+    assert not any(".tmp" in f for f in os.listdir(seq_dir))
     pm.gdb_init(db)
     assert first_bases() == UNSORTED_BASES
 
@@ -383,7 +384,7 @@ def test_stops_when_genome_seq_is_not_the_size_of_chrom_sizes(tmp_path, monkeypa
     with pytest.raises(ValueError, match="genome.seq has 100 bytes"):
         pm.gdb_convert_to_indexed(groot=db, validate=False)
     assert (Path(db) / "chrom_sizes.txt").read_bytes() == before
-    assert not {"genome.seq", "genome.idx", "genome.idx.tmp"} & set(os.listdir(Path(db) / "seq"))
+    assert not [f for f in os.listdir(Path(db) / "seq") if "genome." in f]
 
 
 @pytest.mark.parametrize("backup", ["hard link", "copy"])

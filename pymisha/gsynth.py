@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib as _contextlib
 import logging as _logging
 import math as _math
+import operator as _operator
 import os as _os
 import sys as _sys
 import warnings as _warnings
@@ -18,6 +20,7 @@ import numpy as _numpy
 import pandas as _pd
 import yaml as _yaml  # type: ignore[import-untyped]
 
+from ._db_trash import _replaced_output
 from ._safe_pickle import restricted_load
 from ._shared import _checkroot, _config_limit, _df2pymisha, _map_forked, _pymisha
 from .extract import _maybe_load_intervals_set, gextract
@@ -91,6 +94,50 @@ def _check_not_db_file(output: str, output_format: str) -> None:
                 hit = _os.path.realpath(hit)
             raise ValueError(f"Cannot write the output to {output}: it would overwrite {hit}, a file of the "
                              "current database")
+
+
+@_contextlib.contextmanager
+def _output_files(output: str | None, output_format: str, index: bool = True) -> _Any:
+    """Where a gsynth function writes: yields (format code, output file, its .fai file), the files
+    under temporary names that are renamed when the block completes, so that a call that fails
+    leaves what was at *output* as it was. Without an output the format is "vector". The .fai name is
+    empty for a format other than "fasta", and with *index* False."""
+    if output is None or output_format == "vector":
+        yield _OUTPUT_FORMAT_CODES["vector"], "", ""
+        return
+    path = str(output)
+    parent = _os.path.dirname(path)
+    if parent:
+        _os.makedirs(parent, exist_ok=True)
+    with _replaced_output(path) as out:
+        try:
+            if output_format == "fasta" and index:
+                with _replaced_output(path + ".fai") as fai:
+                    try:
+                        yield _OUTPUT_FORMAT_CODES[output_format], out, fai
+                    except _pymisha.error as exc:
+                        exc.args = tuple(str(a).replace(fai, path + ".fai") for a in exc.args)
+                        raise
+            else:
+                yield _OUTPUT_FORMAT_CODES[output_format], out, ""
+        except _pymisha.error as exc:    # name the output, not its temporary name
+            exc.args = tuple(str(a).replace(out, path) for a in exc.args)
+            raise
+
+
+def _int_seed(seed: _Any) -> int | None:
+    """*seed* as an int of 64 bits (60427.0 is 60427), None as it is."""
+    if seed is None:
+        return None
+    try:
+        value = _operator.index(seed)
+    except TypeError:
+        if not isinstance(seed, (float, _numpy.floating)) or not float(seed).is_integer():
+            raise TypeError(f"seed must be an integer, got {seed!r}") from None
+        value = int(seed)
+    if not -2**63 <= value < 2**63:
+        raise ValueError(f"seed must be an integer of at most 64 bits, got {seed!r}")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -376,19 +423,8 @@ def gsynth_bin_map(breaks: list[float] | _numpy.ndarray, merge_ranges: list[dict
 # Sentinel passed to the C++ backend when no iterator constraint applies
 # (0D models, gsynth_random, legacy models). Equals INT64_MAX, which makes
 # `pos < bin_start + iter_size` true for every reachable position.
-_ITER_SIZE_NO_CONSTRAINT = 9223372036854775807
-
-
-def _resolve_iter_size(iterator: int | None) -> int:
-    """Resolve an iterator into a positive int suitable for the C backend.
-
-    The C side now requires the caller to pass the iterator value explicitly
-    instead of inferring it from ``iter_starts`` diffs (which is wrong when
-    intervals are not aligned to the iterator bin boundary). ``None`` means
-    "no constraint" and maps to the INT64_MAX sentinel.
-    """
-    if iterator is None:
-        return _ITER_SIZE_NO_CONSTRAINT
+def _resolve_iter_size(iterator: int) -> int:
+    """An iterator as the positive int it must be."""
     iter_int = int(iterator)
     if iter_int <= 0:
         raise ValueError(f"iterator must be a positive integer, got {iter_int}")
@@ -723,8 +759,14 @@ def gsynth_cell_merge(
 
 def _nan_cdf_bins(cdf_list: list[_numpy.ndarray]) -> _numpy.ndarray:
     """1-based flat bins whose CDF is NaN: the sparse bins, for gsynth_sample as for gsynth_score."""
-    return _numpy.array([b + 1 for b, c in enumerate(cdf_list) if _numpy.isnan(c[0, 0])],
-                        dtype=_numpy.int64)
+    return _numpy.array([b + 1 for b, c in enumerate(cdf_list) if _is_nan_cdf(c)], dtype=_numpy.int64)
+
+
+def _is_nan_cdf(cdf: _numpy.ndarray) -> bool:
+    """Whether every row of a bin's CDF is NaN. The last column is 1 also in a NaN row that
+    training left (with pseudocount=0, a context the bin does not have), and a bin that lacks
+    only some contexts is not sparse."""
+    return bool(_numpy.isnan(cdf[:, 0]).all())
 
 
 def _apply_cell_merge_to_cdf_list(
@@ -733,7 +775,8 @@ def _apply_cell_merge_to_cdf_list(
     bin_merge: list[_Any] | None,
     sparse: _numpy.ndarray,
 ) -> list[_numpy.ndarray]:
-    """Return the cdf_list to sample from: *sparse* bins uniform, then cell_merge redirects applied.
+    """Return the cdf_list to sample from: *sparse* bins uniform, contexts a bin does not have
+    marginal, then cell_merge redirects applied.
 
     Always returns a shallow copy of ``model.model_data["cdf"]`` so the model
     is never mutated.
@@ -753,6 +796,14 @@ def _apply_cell_merge_to_cdf_list(
         uniform = _numpy.tile([0.25, 0.5, 0.75, 1.0], (model.num_kmers, 1))
         for b in sparse:
             cdf_list[b - 1] = uniform
+    # A context a bin does not have (a NaN row, with pseudocount=0) is reached from the bases drawn
+    # without one: the base after it is drawn from the marginal too, else it would always be T
+    unseen = [_numpy.isnan(c).any(axis=1) for c in cdf_list]
+    if any(rows.any() for rows in unseen):
+        marginal = _marginal_cdf(model)
+        if marginal is None:
+            marginal = _numpy.array([0.25, 0.5, 0.75, 1.0])
+        cdf_list = [_numpy.where(rows[:, None], marginal, c) for rows, c in zip(unseen, cdf_list, strict=True)]
     if cell_merge is None:
         return cdf_list
 
@@ -927,6 +978,9 @@ def _extract_bin_data(
     for _i, dd in enumerate(dim_data):
         if len(dd["bin_idx"]) != n:
             raise ValueError("All dimensions must extract the same number of positions")
+        if not (_numpy.array_equal(dd["starts"], dim_data[0]["starts"])
+                and _numpy.array_equal(dd["ends"], dim_data[0]["ends"])):
+            raise ValueError("The expressions of the dimensions have different iterator intervals: give an iterator")
         idx_arr = dd["bin_idx"].astype(_numpy.int64, copy=False)
         valid = idx_arr >= 0
         global_valid &= valid
@@ -1022,7 +1076,8 @@ def _generate_chunk_seeds(seed: int | None, n_chunks: int) -> list[int]:
     """A seed for each chunk, drawn from *seed* or, when it is None, from numpy's global generator
     (which numpy.random.seed sets): the draws of a chunk do not depend on the process that runs
     it."""
-    rng = _numpy.random if seed is None else _numpy.random.RandomState(seed)
+    # (RandomState takes 32 bits; a seed of them is used as it is)
+    rng = _numpy.random if seed is None else _numpy.random.RandomState(seed % 2**32)
     return [int(rng.randint(0, 2**31 - 1)) for _ in range(n_chunks)]
 
 
@@ -1031,7 +1086,7 @@ def _worker_train_chunk(chunk_intervals: _pd.DataFrame, parsed_specs: list[dict[
                         k: int) -> dict[str, _Any]:
     """The k-mer counts and totals of one chunk of gsynth_train: a dict with 'counts',
     'total_kmers', 'per_bin_kmers', 'total_masked' and 'total_n'."""
-    bin_indices, iter_starts, iter_chroms, flat_breaks, bin_map, _, _, _ = \
+    bin_indices, iter_starts, iter_chroms, flat_breaks, bin_map, _, iter_ends, _ = \
         _extract_bin_data(parsed_specs, chunk_intervals, iterator)
 
     # The CDF computed here (with a uniform prior) is discarded: _merge_train_results computes it
@@ -1041,15 +1096,13 @@ def _worker_train_chunk(chunk_intervals: _pd.DataFrame, parsed_specs: list[dict[
         _df2pymisha(chunk_intervals),
         bin_indices,
         iter_starts,
+        iter_ends,
         iter_chroms,
         flat_breaks,
         bin_map,
         py_mask,
         float(pseudocount),
         int(k),
-        # 0D: one iter_start per interval, so no bin-size bound (as gsynth_sample); bounding it
-        # trained only the first bin of each interval (R misha 5.15 trains the whole scope)
-        _ITER_SIZE_NO_CONSTRAINT if not parsed_specs else _resolve_iter_size(iterator),
         "uniform",
         None,
     )
@@ -1242,7 +1295,8 @@ def _worker_sample_chunk(args: tuple[_Any, ...]) -> tuple[list[str], _numpy.ndar
         iter_ivids,
         _df2pymisha(chunk_intervals),
         py_mask_copy,
-        "",   # output_path empty -> vector mode
+        "",   # output_path and fai_path empty -> vector mode
+        "",
         2,    # fmt_code = vector
         int(n_samples),
         chunk_seed,
@@ -1477,7 +1531,7 @@ def gsynth_train(
             raise ValueError(f"Dimension spec {i + 1} must have an 'expr' element")
         if "breaks" not in spec:
             raise ValueError(f"Dimension spec {i + 1} must have a 'breaks' element")
-        breaks = _numpy.asarray(spec["breaks"], dtype=float)
+        breaks = _numpy.sort(_numpy.asarray(spec["breaks"], dtype=float))    # as R
         if len(breaks) < 2:
             raise ValueError(
                 f"Dimension spec {i + 1} breaks must have at least 2 elements"
@@ -1501,7 +1555,9 @@ def gsynth_train(
 
     # Without an iterator the bins are those the expressions imply (the bin size of their dense
     # tracks): the model keeps that bin size, which gsynth_sample and gsynth_score need
-    if iterator is None and parsed_specs:
+    if iterator is not None and parsed_specs:
+        iterator = _resolve_iter_size(iterator)
+    elif parsed_specs:
         iterator = _implicit_binsize([sp["expr"] for sp in parsed_specs])
 
     # Compute per-dimension bin_map for storage
@@ -1596,14 +1652,15 @@ def gsynth_sample(
     the k-mer statistics of the original genome within each bin.
 
     A base the chain cannot place from a context - the first k bases of an
-    interval, and a base less than k bases after an N - is drawn from the
+    interval, a base less than k bases after an N, and a base after a context
+    that its bin does not have (with ``pseudocount=0``) - is drawn from the
     model's marginal base distribution (the k-mer counts of every bin and
     context, summed per base). A model that holds no counts has no marginal,
     and those bases are drawn uniformly.
 
     The intervals are sampled in chunks of whole rows (see
     *max_chunk_size*), one after the other or in parallel processes, and the
-    sequences of the chunks are joined in genome order. With several chunks,
+    sequences of the chunks are joined. With several chunks,
     file output is written from the sequences held in memory.
 
     Parameters
@@ -1623,8 +1680,9 @@ def gsynth_sample(
         - ``"misha"`` -- misha binary ``.seq`` format. ``"seq"`` is
           accepted as a legacy alias.
         - ``"fasta"`` -- FASTA text format.
-        - ``"vector"`` -- return sequences as a Python list of strings
-          (does not write to file).
+        - ``"vector"`` -- return sequences as a Python list of strings, in the
+          order of the rows of *intervals*; the files are in genome order
+          (the ``"vector"`` format does not write to file).
     intervals : DataFrame, optional
         Genomic intervals to synthesise.  If ``None``, uses all chromosomes.
         The bins of each interval come from its own iterator windows, so the
@@ -1703,8 +1761,8 @@ def gsynth_sample(
         N=4, for example as the windows of :func:`gseq_extract_edited`.  The
         intervals must have one length and lie inside their chromosomes, and
         *output* must be ``None``.  The rows are in the order of the call
-        without *device* (genome order, the *n_samples* samples of an
-        interval one after the other) and follow the same rules: the bins,
+        without *device* (that of the rows of *intervals*, the *n_samples*
+        samples of an interval one after the other) and follow the same rules: the bins,
         *mask_copy*, *preserve_n* (an N or n of the reference is kept, as
         N), *bin_merge* and *cell_merge*.  The draws
         come from torch's generator seeded with *seed*, so they differ from
@@ -1788,6 +1846,7 @@ def gsynth_sample(
     >>> x.shape, x.dtype
     (torch.Size([6, 1000]), torch.uint8)
     """
+    seed = _int_seed(seed)
     if device is not None:
         return _sample_device(model, output, intervals, iterator, mask_copy, preserve_n, n_samples,
                               seed, bin_merge, cell_merge, device)
@@ -1834,7 +1893,6 @@ def gsynth_sample(
     chunks = _chunk_intervals(ordered, _max_chunk_bases(max_chunk_size, size_iter), size_iter)
 
     if len(chunks) > 1:
-        intervals = ordered
         n_workers = _n_workers(allow_parallel, num_cores, len(chunks))
         _logger.info("Sampling %s bases in %d chunks, %d at a time...",
                      f"{_compute_total_bases(intervals):,}", len(chunks), n_workers)
@@ -1854,38 +1912,22 @@ def gsynth_sample(
                           _numpy.concatenate([used for _, used in chunk_results]))
 
         # Handle output mode
-        if output is None:
-            return all_seqs
+        if output is None or output_format == "vector":
+            return _in_row_order(all_seqs, intervals)
 
         # ponytail: the sequences of all the chunks are held in memory before they are written;
         # append each chunk's to the file as it ends if that is too much
-        output_path = str(output)
-        parent = _os.path.dirname(output_path)
-        if parent:
-            _os.makedirs(parent, exist_ok=True)
-
-        if output_format == "fasta":
-            _write_fasta(output_path, intervals, all_seqs, n_samples)
-        elif output_format == "misha":
-            # the bytes of every sequence one after the other, as the C++ writer writes them
-            with open(output_path, "wb") as f:
-                for seq in all_seqs:
-                    f.write(seq.encode("latin-1"))
-        else:
-            return all_seqs
+        with _output_files(output, output_format) as (_, output_path, fai_path):
+            if output_format == "fasta":
+                _write_fasta(output_path, fai_path, ordered, all_seqs, n_samples)
+            else:
+                # the bytes of every sequence one after the other, as the C++ writer writes them
+                with open(output_path, "wb") as f:
+                    for seq in all_seqs:
+                        f.write(seq.encode("latin-1"))
         return None
 
     # One chunk: the C++ sampler writes the output itself, drawing from *seed* as is
-    if output is None:
-        fmt_code = _OUTPUT_FORMAT_CODES["vector"]
-        output_path = ""
-    else:
-        fmt_code = _OUTPUT_FORMAT_CODES[output_format]
-        output_path = str(output)
-        # Ensure parent directory exists
-        parent = _os.path.dirname(output_path)
-        if parent:
-            _os.makedirs(parent, exist_ok=True)
 
     # Extract bin data for model dimensions
     bin_indices, iter_starts, _, flat_breaks, _, _, iter_ends, iter_ivids = \
@@ -1897,30 +1939,32 @@ def gsynth_sample(
     py_mask_copy = _df2pymisha(mask_copy) if mask_copy is not None else None
 
     # Call C++ backend
-    _raw = _pymisha.pm_gsynth_sample(
-        cdf_list,
-        flat_breaks,
-        bin_indices,
-        iter_starts,
-        iter_ends,
-        iter_ivids,
-        _df2pymisha(intervals),
-        py_mask_copy,
-        output_path,
-        fmt_code,
-        int(n_samples),
-        seed,
-        int(model_k),
-        bool(preserve_n),
-        fallback_cdf,  # bases without a valid context or bin: the model's marginal
-    )
-    return list(_raw) if _raw is not None else None
+    with _output_files(output, output_format) as (fmt_code, output_path, fai_path):
+        _raw = _pymisha.pm_gsynth_sample(
+            cdf_list,
+            flat_breaks,
+            bin_indices,
+            iter_starts,
+            iter_ends,
+            iter_ivids,
+            _df2pymisha(intervals),
+            py_mask_copy,
+            output_path,
+            fai_path,
+            fmt_code,
+            int(n_samples),
+            seed,
+            int(model_k),
+            bool(preserve_n),
+            fallback_cdf,  # bases without a valid context or bin: the model's marginal
+        )
+    return _in_row_order(_raw, intervals) if _raw is not None else None
 
 
 def _sample_device(model: GsynthModel, output: str | None, intervals: _Any, iterator: int | None,
                    mask_copy: _Any, preserve_n: bool, n_samples: int, seed: int | None,
                    bin_merge: list[_Any] | None, cell_merge: _Any, device: _Any) -> _Any:
-    """gsynth_sample(device=...): the rows in genome order, sampled with torch (_gpu_synth)."""
+    """gsynth_sample(device=...): sampled with torch (_gpu_synth) in genome order, returned in row order."""
     from . import _gpu_synth
 
     if output is not None:
@@ -1933,11 +1977,12 @@ def _sample_device(model: GsynthModel, output: str | None, intervals: _Any, iter
     iv: _Any = gintervals_all() if intervals is None else _maybe_load_intervals_set(intervals)
     if len(set((iv["end"] - iv["start"]).tolist())) > 1:
         raise ValueError("device needs intervals of one length")
-    if len(iv) == 0:
-        from ._gpu import _device, _torch
+    from ._gpu import _device, _torch
 
+    if len(iv) == 0:
         return _torch().empty(0, 0, dtype=_torch().uint8, device=_device(device))
-    iv = _genome_order(iv)
+    order = _genome_rows(iv)
+    iv = iv.iloc[order].reset_index(drop=True)
     sizes = dict(zip(gintervals_all()["chrom"].astype(str), gintervals_all()["end"].astype(int), strict=True))
     from .intervals import _normalize_chroms
 
@@ -1956,23 +2001,44 @@ def _sample_device(model: GsynthModel, output: str | None, intervals: _Any, iter
         # checked by the converter the CPU sampler reads it with (and R): an infinite or missing
         # coordinate, or an interval outside its chromosome, is an error
         _pymisha.pm_intervals_covered_bp(_df2pymisha(mask_copy))
-    return _gpu_synth.sample(cdf_list, model.k, (bin_indices, iter_starts, iter_ends, iter_ivids), iv,
-                             mask_copy, preserve_n, max(1, int(n_samples)), seed, device,
-                             fallback_cdf=_marginal_cdf(model))
+    n_samples = max(1, int(n_samples))
+    codes = _gpu_synth.sample(cdf_list, model.k, (bin_indices, iter_starts, iter_ends, iter_ivids), iv,
+                              mask_copy, preserve_n, n_samples, seed, device,
+                              fallback_cdf=_marginal_cdf(model))
+    if (order[1:] > order[:-1]).all():
+        return codes
+    sampled = (_numpy.argsort(order)[:, None] * n_samples + _numpy.arange(n_samples)).ravel()
+    return codes[_torch().as_tensor(sampled, device=codes.device)]
 
 
-def _genome_order(intervals: _pd.DataFrame) -> _pd.DataFrame:
-    """*intervals* by chromosome, in the database's order, then by start (stable)."""
+def _genome_rows(intervals: _pd.DataFrame) -> _numpy.ndarray:
+    """The rows of *intervals* by chromosome, in the database's order, then by start (stable): the
+    order in which the C++ sampler and gsynth_replace_kmer go over them."""
     from .intervals import _normalize_chroms
 
     order = {c: i for i, c in enumerate(gintervals_all()["chrom"].astype(str))}
     chrom_ids = [order.get(c, len(order)) for c in _normalize_chroms(intervals["chrom"].tolist())]
-    keys = _pd.DataFrame({"c": chrom_ids, "s": intervals["start"].to_numpy()})
-    idx = keys.sort_values(["c", "s"], kind="mergesort").index
-    return intervals.iloc[idx].reset_index(drop=True)
+    rows: _numpy.ndarray = _numpy.lexsort((intervals["start"].to_numpy(), chrom_ids))
+    return rows
 
 
-def _write_fasta(output_path: str, intervals: _pd.DataFrame, sequences: list[str], n_samples: int) -> None:
+def _genome_order(intervals: _pd.DataFrame) -> _pd.DataFrame:
+    """*intervals* in the order of _genome_rows."""
+    return intervals.iloc[_genome_rows(intervals)].reset_index(drop=True)
+
+
+def _in_row_order(sequences: list[str], intervals: _pd.DataFrame) -> list[str]:
+    """*sequences*, which are in genome order, in the order of the rows of *intervals*: the samples
+    of a row, one or more, stay together."""
+    per_row = len(sequences) // max(1, len(intervals))
+    out = [""] * len(sequences)
+    for i, row in enumerate(_genome_rows(intervals)):
+        out[row * per_row:(row + 1) * per_row] = sequences[i * per_row:(i + 1) * per_row]
+    return out
+
+
+def _write_fasta(output_path: str, fai_path: str, intervals: _pd.DataFrame, sequences: list[str],
+                 n_samples: int) -> None:
     """Write sequences to a FASTA file and its .fai, as the C++ sampler writes them.
 
     *intervals* are in the order the sequences were sampled (genome order, see _genome_order);
@@ -2009,7 +2075,7 @@ def _write_fasta(output_path: str, intervals: _pd.DataFrame, sequences: list[str
                     line = seq[i:i + width] + b"\n"
                     f.write(line)
                     offset += len(line)
-    with open(output_path + ".fai", "w") as f:
+    with open(fai_path, "w") as f:
         f.writelines(fai)
 
 
@@ -2035,16 +2101,13 @@ def _build_log_p_from_cdf(
     """Convert per-bin cumulative CDFs to per-bin log-probability matrices
     and detect sparse bins.
 
-    A sparse bin (zero-count under the original ``min_obs`` filter, used in
-    the R training path) is represented as a CDF with all-NaN cells. We
-    detect it by checking the first cell only — full-bin NaN is the only
-    way the value can be NaN given pseudocount > 0.
+    A sparse bin (fewer than ``min_obs`` k-mers) has a NaN CDF (:func:`_is_nan_cdf`).
     """
     log_p_list: list[_numpy.ndarray] = []
     bin_is_sparse: list[bool] = []
     for cdf in cdf_list:
         cdf = _numpy.asarray(cdf, dtype=_numpy.float64)
-        sparse = bool(_numpy.isnan(cdf[0, 0]))
+        sparse = _is_nan_cdf(cdf)
         probs = _numpy.empty_like(cdf)
         probs[:, 0] = cdf[:, 0]
         probs[:, 1:] = _numpy.diff(cdf, axis=1)
@@ -2158,7 +2221,7 @@ def gsynth_score(
     >>> pm.gtrack_rm("seq_logp", force=True)
     """
     from .sequence import gseq_extract
-    from .tracks import gtrack_create_dense_direct, gtrack_rm
+    from .tracks import _stage_tracks, _write_dense_direct, gtrack_create_dense_direct
 
     if not isinstance(model, GsynthModel):
         raise TypeError("model must be a GsynthModel")
@@ -2282,7 +2345,10 @@ def gsynth_score(
     # Mask intervals per chrom (sorted).
     mask_per_chrom: dict[str, _numpy.ndarray] = {}
     if mask is not None and len(mask) > 0:
-        for c in mask["chrom"].astype(str).unique():
+        from .intervals import _normalize_chroms
+
+        mask = mask.assign(chrom=_normalize_chroms(mask["chrom"].tolist()))
+        for c in mask["chrom"].unique():
             mask_per_chrom[c] = _interval_lookup_arr(mask, c)
 
     # ----- Score per chromosome ----------------------------------------
@@ -2496,21 +2562,14 @@ def gsynth_score(
     out_intervals = _pd.concat(out_intervals_chunks, ignore_index=True)
     out_values = _numpy.concatenate(out_values_chunks)
 
+    if description is None:
+        description = f"gsynth_score({track})"
     if overwrite:
-        try:
-            gtrack_rm(track, force=True)
-        except _pymisha.error:
-            raise
-        except (FileNotFoundError, ValueError):
-            _logger.debug("no existing track %r to overwrite", track, exc_info=True)
-
-    gtrack_create_dense_direct(
-        track,
-        description if description is not None else f"gsynth_score({track})",
-        out_intervals,
-        out_values,
-        binsize=resolution,
-    )
+        # the track there is replaced once the new one is complete
+        with _stage_tracks([track], overwrite=True) as (stage_dir,):
+            _write_dense_direct(stage_dir, track, description, out_intervals, out_values, resolution, float("nan"))
+        return
+    gtrack_create_dense_direct(track, description, out_intervals, out_values, binsize=resolution)
 
 
 # ---------------------------------------------------------------------------
@@ -2559,7 +2618,8 @@ def gsynth_random(
         - ``"misha"`` -- misha binary ``.seq`` format. ``"seq"`` is
           accepted as a legacy alias.
         - ``"fasta"`` -- FASTA text format.
-        - ``"vector"`` -- return sequences as a Python list of strings.
+        - ``"vector"`` -- return sequences as a Python list of strings, in the
+          order of the rows of *intervals*; the files are in genome order.
     mask_copy : DataFrame, optional
         Intervals where the original reference sequence is preserved
         instead of being randomly generated.
@@ -2610,6 +2670,7 @@ def gsynth_random(
     output_format = _normalize_output_format(output_format)
     if output is not None and output_format != "vector":
         _check_not_db_file(str(output), output_format)
+    seed = _int_seed(seed)
     del iterator  # accepted for R parity; sampling is per-position regardless
 
     if intervals is None:
@@ -2641,6 +2702,12 @@ def gsynth_random(
             [by_base["A"], by_base["C"], by_base["G"], by_base["T"]],
             dtype=float,
         )
+        if not _numpy.isfinite(probs).all():
+            raise ValueError("nuc_probs values must be finite")
+        if (probs < 0).any():
+            raise ValueError("nuc_probs values must be non-negative")
+        if probs.sum() == 0:
+            raise ValueError("nuc_probs must have at least one positive value")
         probs = probs / probs.sum()
 
     cdf = _numpy.cumsum(probs)
@@ -2660,39 +2727,30 @@ def gsynth_random(
 
     flat_breaks = [0.0, 1.0]  # Single bin
 
-    # Output setup
-    if output is None:
-        fmt_code = _OUTPUT_FORMAT_CODES["vector"]
-        output_path = ""
-    else:
-        fmt_code = _OUTPUT_FORMAT_CODES[output_format]
-        output_path = str(output)
-        parent = _os.path.dirname(output_path)
-        if parent:
-            _os.makedirs(parent, exist_ok=True)
-
     py_mask_copy = _df2pymisha(mask_copy) if mask_copy is not None else None
 
     # The bases the Markov sampler fills without a context (the first k of an interval,
     # those after an N) are drawn from nuc_probs too
-    _raw2 = _pymisha.pm_gsynth_sample(
-        cdf_list,
-        flat_breaks,
-        bin_indices,
-        iter_starts,
-        iter_ends,
-        iter_ivids,
-        _df2pymisha(intervals),
-        py_mask_copy,
-        output_path,
-        fmt_code,
-        int(n_samples),
-        seed,
-        int(random_k),
-        bool(preserve_n),
-        cdf,
-    )
-    return list(_raw2) if _raw2 is not None else None
+    with _output_files(output, output_format) as (fmt_code, output_path, fai_path):
+        _raw2 = _pymisha.pm_gsynth_sample(
+            cdf_list,
+            flat_breaks,
+            bin_indices,
+            iter_starts,
+            iter_ends,
+            iter_ivids,
+            _df2pymisha(intervals),
+            py_mask_copy,
+            output_path,
+            fai_path,
+            fmt_code,
+            int(n_samples),
+            seed,
+            int(random_k),
+            bool(preserve_n),
+            cdf,
+        )
+    return _in_row_order(_raw2, intervals) if _raw2 is not None else None
 
 
 
@@ -2729,7 +2787,8 @@ def gsynth_replace_kmer(
         internally).
     replacement : str
         Replacement sequence.  Must be the same length as *target* and
-        different from it (ignoring case). It is written in upper case.
+        different from it (ignoring case).  It is written in upper case;
+        the bases that are not replaced keep the case of the genome.
     intervals : DataFrame, optional
         Genomic intervals to process.  If ``None``, uses all chromosomes.
     output : str, optional
@@ -2744,7 +2803,8 @@ def gsynth_replace_kmer(
         - ``"misha"`` -- misha binary ``.seq`` format. ``"seq"`` is
           accepted as a legacy alias.
         - ``"fasta"`` -- FASTA text format.
-        - ``"vector"`` -- return sequences as a Python list of strings.
+        - ``"vector"`` -- return sequences as a Python list of strings, in the
+          order of the rows of *intervals*; the files are in genome order.
     check_composition : bool, default True
         If ``True``, verify that *target* and *replacement* contain the
         same nucleotides (i.e., are anagrams).  Set to ``False`` to allow
@@ -2812,25 +2872,15 @@ def gsynth_replace_kmer(
 
     intervals = _maybe_load_intervals_set(intervals)
 
-    # Output setup
-    if output is None:
-        fmt_code = _OUTPUT_FORMAT_CODES["vector"]
-        output_path = ""
-    else:
-        fmt_code = _OUTPUT_FORMAT_CODES[output_format]
-        output_path = str(output)
-        parent = _os.path.dirname(output_path)
-        if parent:
-            _os.makedirs(parent, exist_ok=True)
-
-    _raw3 = _pymisha.pm_gsynth_replace_kmer(
-        target,
-        replacement,
-        _df2pymisha(intervals),
-        output_path,
-        fmt_code,
-    )
-    return list(_raw3) if _raw3 is not None else None
+    with _output_files(output, output_format, index=False) as (fmt_code, output_path, _):
+        _raw3 = _pymisha.pm_gsynth_replace_kmer(
+            target,
+            replacement,
+            _df2pymisha(intervals),
+            output_path,
+            fmt_code,
+        )
+    return _in_row_order(_raw3, intervals) if _raw3 is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -3145,24 +3195,23 @@ def gsynth_save(model: GsynthModel, path: str, *, compress: bool = False) -> Non
     counts_bytes = counts_arr.tobytes()  # C order by default
     cdf_bytes = cdf_arr.tobytes()
 
+    files = {"metadata.yaml": metadata_bytes, "counts.bin": counts_bytes, "cdf.bin": cdf_bytes}
+    if prior_bytes is not None:
+        files["prior.bin"] = prior_bytes
+
+    # The files are renamed into place once all are written: a failed save leaves a model
+    # already at path as it was
     if compress:
-        with _zipfile.ZipFile(path, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("metadata.yaml", metadata_bytes)
-            zf.writestr("counts.bin", counts_bytes)
-            zf.writestr("cdf.bin", cdf_bytes)
-            if prior_bytes is not None:
-                zf.writestr("prior.bin", prior_bytes)
+        with (_replaced_output(path) as tmp,
+              _zipfile.ZipFile(tmp, "w", compression=_zipfile.ZIP_DEFLATED) as zf):
+            for name, data in files.items():
+                zf.writestr(name, data)
     else:
         _os.makedirs(path, exist_ok=True)
-        with open(_os.path.join(path, "metadata.yaml"), "wb") as f:
-            f.write(metadata_bytes)
-        with open(_os.path.join(path, "counts.bin"), "wb") as f:
-            f.write(counts_bytes)
-        with open(_os.path.join(path, "cdf.bin"), "wb") as f:
-            f.write(cdf_bytes)
-        if prior_bytes is not None:
-            with open(_os.path.join(path, "prior.bin"), "wb") as f:
-                f.write(prior_bytes)
+        with _contextlib.ExitStack() as stack:
+            for name, data in files.items():
+                with open(stack.enter_context(_replaced_output(_os.path.join(path, name))), "wb") as f:
+                    f.write(data)
 
 
 def _load_legacy_pickle(path: str) -> GsynthModel:
@@ -3337,7 +3386,7 @@ def _r_scalar(model: dict[str, _Any], name: str, default: _Any = None) -> _Any:
     v = model.get(name)
     if v is None:
         return default
-    items = list(v) if isinstance(v, (list, _numpy.ndarray)) else [v]
+    items = list(v.flat) if isinstance(v, _numpy.ndarray) else v if isinstance(v, list) else [v]
     if len(items) != 1:
         raise ValueError(f"the field {name} of the model has {len(items)} values, not 1")
     x = items[0]
@@ -3394,7 +3443,7 @@ def _load_r_model(path: str) -> GsynthModel:
             "marginal_fallbacks": int(_r_scalar(model, "marginal_fallbacks", 0)),
         }
         if model.get("prior") is not None:   # a matrix of total_bins rows, column-major
-            prior = _numpy.asarray(model["prior"], dtype=_numpy.float64).ravel()
+            prior = _numpy.asarray(model["prior"], dtype=_numpy.float64).ravel(order="F")
             if prior.size != 4 * total_bins:
                 raise ValueError(f"the prior has {prior.size} values, not {4 * total_bins}")
             metadata["prior"] = prior.reshape(4, total_bins).T.tolist()
@@ -3412,7 +3461,7 @@ def _load_r_model(path: str) -> GsynthModel:
                 raise ValueError(f"the model has {len(mats)} {what} matrices, not {total_bins}")
             out = _numpy.empty((total_bins, num_kmers, 4), dtype=_numpy.float64)
             for i, m in enumerate(mats):
-                m = _numpy.asarray(m, dtype=_numpy.float64).ravel()
+                m = _numpy.asarray(m, dtype=_numpy.float64).ravel(order="F")
                 if m.size != 4 * num_kmers:
                     raise ValueError(f"the {what} of bin {i + 1} have {m.size} values, not {4 * num_kmers}")
                 out[i] = m.reshape(4, num_kmers).T

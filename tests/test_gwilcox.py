@@ -277,6 +277,34 @@ class TestGwilcoxScope:
         assert res["end"].iloc[0] == 500000
 
 
+def test_what2find_and_onetailed_select_the_hits():
+    """A track with a high region (100-110 kb) and a low one (300-310 kb)."""
+    track = "test_gwilcox_regions"
+    starts = np.arange(0, 500000, 50)
+    values = (starts * 7919 % 500009) / 500009
+    values = values + 10 * ((starts >= 100000) & (starts < 110000)) - 10 * ((starts >= 300000) & (starts < 310000))
+    pm.gtrack_create_dense(track, "gwilcox test", pm.gintervals(["1"] * len(starts), starts, starts + 50),
+                           values, 50, 0)
+
+    def hits(what2find, maxpval=1e-6, **kw):
+        res = pm.gwilcox(track, 100000, 2000, maxpval=maxpval, what2find=what2find, intervals=pm.gintervals(1), **kw)
+        return res[["start", "end"]].to_numpy()
+
+    try:
+        high, low, both = hits(1), hits(-1), hits(0)
+        assert len(high) == len(low) == 1
+        assert (abs(high[0] - [100000, 110000]) <= 2000).all()
+        assert (abs(low[0] - [300000, 310000]) <= 2000).all()
+        np.testing.assert_array_equal(both, np.concatenate([high, low]))
+        # the two-tailed test asks for half the P-value
+        for what2find in (-1, 0, 1):
+            two = hits(what2find, 0.02, onetailed=False)
+            np.testing.assert_array_equal(two, hits(what2find, 0.01))
+            assert (two[:, 1] - two[:, 0]).sum() < np.diff(hits(what2find, 0.02), axis=1).sum()
+    finally:
+        pm.gtrack_rm(track, force=True)
+
+
 @pytest.mark.parametrize(
     "pval, r_qnorm",
     [

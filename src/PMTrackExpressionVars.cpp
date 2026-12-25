@@ -243,15 +243,11 @@ bool vt_parse_pssm(PyObject *obj, DnaPSSM &pssm, double prior) {
 // The mask of a filtered vtrack, spec["filter"]: intervals as _df2pymisha gives them, canonic
 // (sorted, disjoint, touching intervals unified, as gvtrack_filter keeps them), or None (or no key)
 // for none
-std::unique_ptr<Genome1DFilter> parse_filter(PyObject *spec)
+std::shared_ptr<const Genome1DFilter> parse_filter(PyObject *py_filter)
 {
-    PyObject *py_filter = vt_dict_get(spec, "filter");
-    if (!py_filter || py_filter == Py_None)
-        return nullptr;
-
     std::vector<GInterval> intervs;
     convert_py_intervals(py_filter, intervs);
-    auto filter = std::make_unique<Genome1DFilter>();
+    auto filter = std::make_shared<Genome1DFilter>();
     filter->per_chrom.resize(g_pmdb->chromkey().get_num_chroms());
     for (const GInterval &interv : intervs)
         filter->per_chrom[interv.chromid].emplace_back(interv.chromid, interv.start, interv.end, 0);
@@ -1138,7 +1134,14 @@ PMTrackExpressionVars::VTrackVar &PMTrackExpressionVars::add_vtrack_var(
         params_obj = PyList_GetItem(params_obj, 0);
     }
     vvar.param = vt_obj_to_double(params_obj, std::numeric_limits<double>::quiet_NaN());
-    vvar.filter = parse_filter(spec);
+    // The mask: virtual tracks given the same object (one mask on many virtual tracks) share it
+    PyObject *py_filter = vt_dict_get(spec, "filter");
+    if (py_filter && py_filter != Py_None) {
+        std::shared_ptr<const Genome1DFilter> &filter = m_filters[py_filter];
+        if (!filter)
+            filter = parse_filter(py_filter);
+        vvar.filter = filter;
+    }
 
     // Determine vtrack type from func and src
     PyObject *py_src = vt_dict_get(spec, "src");
@@ -1159,10 +1162,9 @@ PMTrackExpressionVars::VTrackVar &PMTrackExpressionVars::add_vtrack_var(
         // reader (union of all funcs registered); this follower extracts its own
         // last_<func>() after the primary's read (set_vars evaluates vvars in
         // registration order, so the primary runs first for each interval).
-        // Plain "min"/"max" are excluded: they are computed only on the generic
-        // read path (not mask-gated) and register no func bit, so a reader whose
-        // other funcs are all sliding-compatible would take the sliding fast path
-        // (which leaves min/max NaN). Such vtracks stay standalone.
+        // Plain "min"/"max" are excluded: with another func on the reader neither
+        // that one's sliding window nor theirs (window_extremes) could be used.
+        // Such vtracks stay standalone.
         if (vvar.src_track_type == GenomeTrack::FIXED_BIN && !vvar.filter &&
             vvar.func != "min" && vvar.func != "max") {
             std::string key = vvar.src_track_name + "\x1f" +
@@ -1209,10 +1211,17 @@ void PMTrackExpressionVars::build_vtrack_scorer(VTrackVar &vvar, PyObject *spec)
 {
     const std::string &func = vvar.func;
 
-    // Create per-vtrack sequence fetcher
-    vvar.seqfetch = std::make_unique<GenomeSeqFetch>();
+    // The sequence reader: one for the virtual tracks that read the genome as it is, so that their
+    // reads of an iterator interval, which start at the same base, come from one read of the file;
+    // a virtual track with edits has its own, which holds them
+    vvar.seqfetch = std::make_shared<GenomeSeqFetch>();
     vvar.seqfetch->set_seqdir(g_pmdb->groot() + "/seq");
     pm_set_spec_edits(spec, g_pmdb->chromkey(), *vvar.seqfetch, &m_shared_row_edits);
+    if (!vvar.seqfetch->has_edits()) {
+        if (!m_plain_seqfetch)
+            m_plain_seqfetch = vvar.seqfetch;
+        vvar.seqfetch = m_plain_seqfetch;
+    }
 
     if (func.rfind("pwm", 0) == 0) {
         PyObject *py_pssm = vt_dict_get(spec, "pssm");
@@ -1447,6 +1456,8 @@ void PMTrackExpressionVars::register_value_funcs(GenomeTrack1D *t, const std::st
         if (func == "sum") t->register_function(GenomeTrack1D::SUM);
         if (func == "nearest") t->register_function(GenomeTrack1D::NEAREST);
         if (func == "lse") t->register_function(GenomeTrack1D::LSE);
+        if (func == "min") t->register_function(GenomeTrack1D::MIN);
+        if (func == "max") t->register_function(GenomeTrack1D::MAX);
     }
     // A sparse or array track computes lse in calc_vals, in float as R misha
     if ((type == GenomeTrack::ARRAYS || type == GenomeTrack::SPARSE) && func == "lse")
@@ -1620,8 +1631,8 @@ double PMTrackExpressionVars::eval_value_based_vtrack(VTrackVar &vvar, const GIn
             return std::numeric_limits<double>::quiet_NaN();
         }
 
-        if (func == "avg" || func == "mean") return result_sum / count;
-        if (func == "sum") return result_sum;
+        if (func == "avg" || func == "mean") return (float)(result_sum / count);   // as in R
+        if (func == "sum") return (float)result_sum;
         if (func == "min") return result_min;
         if (func == "max") return result_max;
         if (func == "size") return (double)count;

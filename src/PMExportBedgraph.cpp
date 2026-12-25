@@ -18,8 +18,11 @@
 #include <exception>
 #include <new>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
+#include "CpuCount.h"
 #include "pymisha.h"
 
 using namespace std;
@@ -185,6 +188,49 @@ void append_coord(string &out, int64_t v)
 	out.append(p, buf + sizeof(buf) - p);
 }
 
+// Rows formatted by one thread at least
+const int64_t MIN_ROWS_PER_THREAD = 50000;
+
+// The threads that format lines: the CPUs this process may run on, at most
+// CONFIG['max_processes'] and 8
+unsigned num_threads(const PyMisha &pymisha)
+{
+	return (unsigned)min<int64_t>({ process_cpu_count(), max<int64_t>(pymisha.max_processes(), 1), 8 });
+}
+
+// Appends to out the lines of rows [from, to) whose value is not NaN. A value equal to the one
+// before it (the same bits: a run of bins without signal, or of one value) reuses its text.
+// interruptible: in the calling thread, which checks for Ctrl-C.
+void format_lines(string &out, int64_t from, int64_t to, const int32_t *code, const vector<string> &chrom_names,
+                  const int64_t *start, const int64_t *end, const double *value, bool interruptible)
+{
+	string text;
+	double last = 0;
+	bool have_last = false;
+
+	out.reserve((to - from) * 40);
+	for (int64_t i = from; i < to; ++i) {
+		if (std::isnan(value[i]))
+			continue;
+		out += chrom_names[code[i]];
+		out += '\t';
+		append_coord(out, start[i]);
+		out += '\t';
+		append_coord(out, end[i]);
+		out += '\t';
+		if (!have_last || memcmp(&last, &value[i], sizeof(double))) {
+			text.clear();
+			append_value(text, value[i]);
+			last = value[i];
+			have_last = true;
+		}
+		out += text;
+		out += '\n';
+		if (interruptible && !(i % 100000))
+			check_interrupt();
+	}
+}
+
 }
 
 // pm_bedgraph_lines(chrom_codes, chrom_names, starts, ends, values) -> bytes
@@ -230,29 +276,54 @@ PyObject *pm_bedgraph_lines(PyObject *self, PyObject *args)
 		const int64_t *start = (const int64_t *)PyArray_DATA((PyArrayObject *)*starts);
 		const int64_t *end = (const int64_t *)PyArray_DATA((PyArrayObject *)*ends);
 		const double *value = (const double *)PyArray_DATA((PyArrayObject *)*values);
-		string out;
 
-		out.reserve(n * 40);
 		for (npy_intp i = 0; i < n; ++i) {
-			if (std::isnan(value[i]))
-				continue;
-			if (code[i] < 0 || code[i] >= (int32_t)chrom_names.size())
+			if (!std::isnan(value[i]) && (code[i] < 0 || code[i] >= (int32_t)chrom_names.size()))
 				verror("pm_bedgraph_lines: chromosome code %d out of range", code[i]);
-			out += chrom_names[code[i]];
-			out += '\t';
-			append_coord(out, start[i]);
-			out += '\t';
-			append_coord(out, end[i]);
-			out += '\t';
-			append_value(out, value[i]);
-			out += '\n';
-			if (!(i % 100000))
-				check_interrupt();
 		}
 
-		PMPY res(PyBytes_FromStringAndSize(out.data(), out.size()), true);
+		// The rows in consecutive parts, a thread each (formatting a value as R does takes most of
+		// the time of an export); the lines of the parts one after another are those of one pass
+		const unsigned num_parts = (unsigned)max<int64_t>(1, min<int64_t>(num_threads(pymisha), n / MIN_ROWS_PER_THREAD));
+		vector<string> parts(num_parts);
+		vector<exception_ptr> errors(num_parts);
+		auto format_part = [&](unsigned ipart) {
+			try {
+				format_lines(parts[ipart], n * ipart / num_parts, n * (ipart + 1) / num_parts, code, chrom_names,
+				             start, end, value, !ipart);
+			} catch (...) {
+				errors[ipart] = current_exception();
+			}
+		};
+		vector<thread> threads;
+		for (unsigned ipart = 1; ipart < num_parts; ++ipart) {
+			try {
+				threads.emplace_back(format_part, ipart);
+			} catch (const system_error &) {
+				break;   // no more threads: the calling thread formats the parts left
+			}
+		}
+		format_part(0);
+		for (unsigned ipart = threads.size() + 1; ipart < num_parts; ++ipart)
+			format_part(ipart);
+		for (thread &th : threads)
+			th.join();
+		for (const exception_ptr &error : errors) {
+			if (error)
+				rethrow_exception(error);
+		}
+
+		size_t size = 0;
+		for (const string &part : parts)
+			size += part.size();
+		PMPY res(PyBytes_FromStringAndSize(NULL, size), true);
 		if (!res)
 			verror("Out of memory");
+		char *out = PyBytes_AS_STRING(*res);
+		for (const string &part : parts) {
+			memcpy(out, part.data(), part.size());
+			out += part.size();
+		}
 		return_py(res);
 	} catch (TGLException &e) {
 		PyMisha::handle_error(e.msg());

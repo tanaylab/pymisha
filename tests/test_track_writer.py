@@ -37,6 +37,25 @@ def _hidden(root):
             if f.startswith(".") and f not in (".attributes", ".pymisha-publish.lock")]
 
 
+def test_sync_failure_prevents_publication_of_all_tracks(db, monkeypatch):
+    from pymisha import tracks
+
+    names = ["a", "b", "c", "d"]
+    original = tracks._fsync_tree
+
+    def fail_one(path):
+        if path.name.startswith(".b.track."):
+            raise OSError("sync failed")
+        original(path)
+
+    monkeypatch.setattr(tracks, "_fsync_tree", fail_one)
+    with pytest.raises(OSError, match="sync failed"), pm.gtrack_writer(names, binsize=10):
+        pass
+    pm._pymisha.pm_dbreload()
+    assert not any((db / "tracks" / (name + ".track")).exists() for name in names)
+    assert _hidden(db) == []
+
+
 def test_writes_tracks_bin_for_bin(db):
     rng = np.random.default_rng(60427)
     starts = {c: np.arange(0, s, 10) for c, s in SIZES.items()}
@@ -509,3 +528,22 @@ def test_mode_is_set_only_on_a_file_created_without_it(per_chromosome_db, monkey
     finally:
         os.umask(old)
     assert set(_chrom_file_modes(["s.a", "s.b", "t.a", "t.b", "u.a", "u.b"]).values()) == {0o660}
+
+
+def test_indexed_writer_places_chromosomes_by_id(db, monkeypatch):
+    if not (db / "seq" / "genome.idx").exists():
+        pytest.skip("indexed database only")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a complete indexed track was converted again")
+
+    monkeypatch.setattr(pm._pymisha, "pm_track_convert_to_indexed", unexpected)
+    try:
+        with pm.gtrack_writer("reverse", binsize=13) as writer:
+            writer.write("chr2", [0], [330], [2])
+            writer.write("chr1", [0], [1000], [1])
+        for chrom, value in [("chr1", 1), ("chr2", 2)]:
+            np.testing.assert_array_equal(_values("reverse", chrom, 13), value)
+    finally:
+        pm.gtrack_rm("reverse", force=True)
+        pm._pymisha.pm_dbreload()

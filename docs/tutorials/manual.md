@@ -963,7 +963,7 @@ Most functions that accept track expressions have an additional parameter named 
 
 A Rectangles or Points track used as the iterator, including as the implicit iterator of an expression of a 2D track (`pm.gextract("hic_track", region)`), reads in each chromosome pair only the parts of the track that hold objects the scope intervals of that pair meet. The rows and their order are those of reading the whole pair, but the time and memory follow the rows rather than the size of the pair, also when the intervals are far apart: 2,000 random 100 kb x 100 kb squares of chr19 of an hg38 Hi-C track (100 million points on the pair, 0.6 million in the squares) take 0.2 s and 0.2 GB.
 
-The objects are read one after another and are not collected first. `gextract(..., file=)`, `gquantiles`, `gsummary` and `gcis_decay` of a 2D track over whole chromosome pairs take the rows a million at a time: on that pair of 100 million points `gcis_decay` takes 9 s and 0.3 GB, and `gquantiles`, which keeps the 100 million values, 6 s and 1.1 GB. This holds for expressions that are a track or a virtual track of one; a `gextract` that returns a DataFrame, and an expression such as `track * 2`, hold all the rows.
+The objects are read one after another and are not collected first. `gextract(..., file=)`, `gquantiles`, `gsummary`, `gcis_decay`, `gdist`, `gscreen`, `gpartition` and `glookup` of a 2D track over whole chromosome pairs take the rows a million at a time: on that pair of 100 million points `gcis_decay` takes 9 s and 0.3 GB, and `gquantiles`, which keeps the 100 million values, 6 s and 1.1 GB; `gdist` of a pair of 52 million points takes 3 s and 0.3 GB. `gextract(..., file=)`, `gdist`, `gscreen`, `gpartition` and `glookup` read in the same way an expression of 2D tracks whose value for a row does not depend on the other rows, such as `track * 2` or `t1 > t2`. A `gextract` that returns a DataFrame holds its rows once, `gscreen`, `gpartition` and `glookup` the rows they return, and an expression such as `track - np.mean(track)` all the rows.
 
 Use `pm.giterator_intervals()` to retrieve the iterator intervals given a track expression, scope, and an iterator:
 
@@ -1165,6 +1165,8 @@ A row of `gextract` takes about 114 bytes and 16 more for each expression, an in
 
 The check counts this process and those it forks. It does not count other processes of the same job, nor calls that hold data other than their result, such as the import of a large bedGraph, bigWig or BED file or a liftover: such a job can still be killed. `max_mem_usage` is the setting that moves the check; `None` turns it off.
 
+Under a limit of the address space (`ulimit -v`), the memory in which the processes hand over their results is at most a quarter of what the session has left of it. A call whose result does not fit in that runs in one process, or, where the number of rows is not known in advance, is an error that names the limit; a warning says so once a session.
+
 Some functions such as `pm.gscreen()` or `pm.gextract()` consume memory proportional to `max_data_size` in multitasking mode.
 
 !!! tip
@@ -1180,7 +1182,7 @@ A multitasked call returns the same values as a call in one process, except the 
 
 ## Progress
 
-The functions with a `progress` argument (`gextract`, `gscreen`, `gsummary`, `gquantiles` and others) show their progress as that argument says, and by default as `pm.CONFIG['progress']` says: `True` for the bar of `pm.CONFIG['progress_style']` (`'rich'` by default), `'tqdm'`, `'rich'` or `'text'` for that style, or a function, which is called as `f(done, total, percent)`; another value in `pm.CONFIG['progress']` is an error. The other calls that scan print their progress as R misha does: `N%...` on stderr, about every 3 seconds once the scan has run for a second, also when it runs in several processes.
+The functions with a `progress` argument (`gextract`, `gscreen`, `gsummary`, `gquantiles` and others) show their progress as that argument says, and by default as `pm.CONFIG['progress']` says: `True` for the bar of `pm.CONFIG['progress_style']` (`'rich'` by default), `'tqdm'`, `'rich'` or `'text'` for that style, or a function, which is called as `f(done, total, percent)`; another value in `pm.CONFIG['progress']` is an error. The bar appears at the call's first report before its end (about 3 seconds into a scan), so a call that ends sooner shows none. The other calls that scan print their progress as R misha does: `N%...` on stderr, about every 3 seconds once the scan has run for a second, also when it runs in several processes.
 
 `pm.CONFIG['progress'] = False` turns off both, and `progress=False` does so for one call:
 

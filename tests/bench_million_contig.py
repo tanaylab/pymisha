@@ -1,6 +1,6 @@
-"""Bench + regression tests for million-contig perf items.
+"""Benchmarks of the million-contig perf items (the regression tests are in test_intervals_all.py).
 
-Benchmarks are marked ``@pytest.mark.benchmark`` and auto-skipped unless
+They are marked ``@pytest.mark.benchmark`` and auto-skipped unless
 ``pytest -m benchmark`` is passed (see tests/conftest.py).
 """
 from __future__ import annotations
@@ -84,54 +84,6 @@ def test_intervals_all_cache_invalidates_on_reload(tmp_path):
         pm.gdb_init(str(groot_b))
         df_b = _pymisha2df(_pymisha.pm_intervals_all())
         assert len(df_b) == 20
-    finally:
-        _restore_test_db()
-
-
-def test_intervals_all_basic_shape(tmp_path):
-    """Regression: pm_intervals_all returns chrom/start/end with right values."""
-    try:
-        from pymisha._shared import _pymisha2df
-
-        fa = tmp_path / "g.fa"
-        fa.write_text(">a\nACGT\n>b\nACGTACGT\n")
-        groot = tmp_path / "g"
-        pm.gdb_create(str(groot), str(fa), db_format="indexed", verbose=False)
-        pm.gdb_init(str(groot))
-
-        df = _pymisha2df(_pymisha.pm_intervals_all())
-        assert list(df.columns) == ["chrom", "start", "end"]
-        assert set(df["chrom"]) == {"a", "b"}
-        assert int(df.loc[df["chrom"] == "a", "end"].iloc[0]) == 4
-        assert int(df.loc[df["chrom"] == "b", "end"].iloc[0]) == 8
-        assert int(df.loc[df["chrom"] == "a", "start"].iloc[0]) == 0
-        assert int(df.loc[df["chrom"] == "b", "start"].iloc[0]) == 0
-    finally:
-        _restore_test_db()
-
-
-def test_intervals_all_calls_return_independent_arrays(tmp_path):
-    """Mutating the returned DataFrame must not corrupt subsequent calls.
-
-    Guards the design choice of caching vectors (not the PyObject): two
-    successive calls must yield independent numpy buffers.
-    """
-    try:
-        from pymisha._shared import _pymisha2df
-
-        fa = tmp_path / "g.fa"
-        fa.write_text(">a\nACGT\n>b\nACGTACGT\n")
-        groot = tmp_path / "g"
-        pm.gdb_create(str(groot), str(fa), db_format="indexed", verbose=False)
-        pm.gdb_init(str(groot))
-
-        df1 = _pymisha2df(_pymisha.pm_intervals_all())
-        df1.loc[:, "end"] = -1  # In-place poison
-
-        df2 = _pymisha2df(_pymisha.pm_intervals_all())
-        # df2 must reflect the true chrom sizes, not the poisoned values.
-        assert int(df2.loc[df2["chrom"] == "a", "end"].iloc[0]) == 4
-        assert int(df2.loc[df2["chrom"] == "b", "end"].iloc[0]) == 8
     finally:
         _restore_test_db()
 

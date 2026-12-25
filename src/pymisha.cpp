@@ -32,28 +32,15 @@
 
 using namespace std;
 
-// Semaphore locker helper class
-class SemLocker {
-public:
-    SemLocker(sem_t *sem) : m_sem(sem) { sem_wait(m_sem); }
-    ~SemLocker() { sem_post(m_sem); }
-private:
-    sem_t *m_sem;
-};
-
-struct sigaction         PyMisha::s_old_sigint_act;
-struct sigaction         PyMisha::s_old_sigalrm_act;
-struct sigaction         PyMisha::s_old_sigchld_act;
 int                      PyMisha::s_ref_count = 0;
 int                      PyMisha::s_sigint_fired = 0;
 bool                     PyMisha::s_sigalrm_fired = false;
 bool                     PyMisha::s_is_kid = false;
 PyObject                *PyMisha::s_kept_error = NULL;
 pid_t                    PyMisha::s_parent_pid = 0;
-sem_t                   *PyMisha::s_shm_sem = SEM_FAILED;
 int                      PyMisha::s_kid_index;
 uint64_t         PyMisha::s_kid_num_records = 0;
-vector<pid_t>            PyMisha::s_running_pids;
+vector<PyMisha::Kid>     PyMisha::s_running_kids;
 PyMisha::Shm            *PyMisha::s_shm = (PyMisha::Shm *)MAP_FAILED;
 char                   *PyMisha::s_res = (char *)MAP_FAILED;
 uint64_t                 PyMisha::s_res_size = 0;
@@ -61,6 +48,7 @@ uint64_t                 PyMisha::s_res_const_size = 0;
 uint64_t                 PyMisha::s_res_record_size = 0;
 unsigned                 PyMisha::s_res_num_results = 1;
 bool                    PyMisha::s_res_size_from_ram = false;
+bool                    PyMisha::s_res_size_from_space = false;
 bool                     PyMisha::s_multitasking_stdout = false;
 
 PyMisha *g_pymisha = NULL;
@@ -106,11 +94,10 @@ PyMisha::PyMisha(bool check_db)
         s_is_kid = false;
         s_kid_index = 0;
         s_parent_pid = getpid();
-        s_shm_sem = SEM_FAILED;
         s_shm = (Shm *)MAP_FAILED;
         s_res = (char *)MAP_FAILED;
         s_res_size = s_res_const_size = s_res_record_size = 0;
-        s_running_pids.clear();
+        s_running_kids.clear();
 
         PMPY module(PyImport_AddModule("__main__"));
         if (!module)
@@ -165,34 +152,24 @@ PyMisha::~PyMisha()
         if (!s_is_kid) {
             check_kids_state(true);
 
-            if (s_shm_sem != SEM_FAILED) {
-                SemLocker sl(s_shm_sem);
-                SigBlocker sb;
-
-                // kill all the remaining child processes
-                for (vector<pid_t>::const_iterator ipid = s_running_pids.begin(); ipid != s_running_pids.end(); ++ipid) {
-                    vdebug("Forcefully terminating process %d\n", *ipid);
-                    kill(*ipid, SIGTERM);
-                }
+            // Kill all the remaining child processes. Not with SIGTERM: a kid has the handler of the
+            // session, and one of Python's does nothing in it.
+            for (const Kid &kid : s_running_kids) {
+                vdebug("Forcefully terminating process %d\n", (int)kid.pid);
+                kill(kid.pid, SIGKILL);
             }
 
-            // After SIGTERM is sent to all the kids, wait till they are reaped. A kid that another
-            // waitpid() reaped is no longer ours and is dropped (check_kids_state), or the wait
-            // would not end. A kid still alive after 10 s gets SIGKILL; after 30 s the rest are
-            // given up on (as R misha 5.17).
+            // Wait till they are reaped. A kid that another waitpid() reaped is no longer ours and is
+            // dropped (check_kids_state), or the wait would not end. After 30 s the rest are given up on.
             struct timespec timeout;
             for (int waited_ms = 0;; waited_ms += 10) {
                 check_kids_state(true);
-                if (s_running_pids.empty())
+                if (s_running_kids.empty())
                     break;
 
-                vdebug("Waiting for %ld child processes to end\n", s_running_pids.size());
-                if (waited_ms == 10000) {
-                    for (vector<pid_t>::const_iterator ipid = s_running_pids.begin(); ipid != s_running_pids.end(); ++ipid)
-                        kill(*ipid, SIGKILL);
-                }
+                vdebug("Waiting for %ld child processes to end\n", s_running_kids.size());
                 if (waited_ms >= 30000) {
-                    s_running_pids.clear();
+                    s_running_kids.clear();
                     break;
                 }
 
@@ -200,10 +177,6 @@ PyMisha::~PyMisha()
                 timeout.tv_nsec = 10000000; // 10ms
                 nanosleep(&timeout, NULL);
             }
-
-            if (s_shm_sem != SEM_FAILED)
-                sem_close(s_shm_sem);
-            s_shm_sem = SEM_FAILED;
 
             if (s_shm != (Shm *)MAP_FAILED)
                 munmap(s_shm, sizeof(Shm));
@@ -230,13 +203,6 @@ void PyMisha::drop_call_after_fork()
     }
     s_ref_count = 0;
     g_pymisha = NULL;
-}
-
-string PyMisha::get_shm_sem_name()
-{
-    char buf[100];
-    snprintf(buf, sizeof(buf), "pymisha-shm-sem-%d", (int)getpid());
-    return buf;
 }
 
 // A fork copies the page tables of the parent's anonymous memory, one entry per page: the
@@ -368,15 +334,6 @@ void PyMisha::prepare4multitasking(unsigned num_kids)
     if (!pm::g_rng_loaded && !pm::g_rng_peeked)
         pm::rng_peek();
 
-    vdebug("Cleaning old semaphores\n");
-    if (s_shm_sem == SEM_FAILED) {
-        sem_unlink(get_shm_sem_name().c_str());
-        if ((s_shm_sem = sem_open(get_shm_sem_name().c_str(), O_CREAT | O_EXCL, 0644, 1)) == SEM_FAILED)
-            verror("sem_open failed: %s", strerror(errno));
-
-        sem_unlink(get_shm_sem_name().c_str());
-    }
-
     vdebug("Allocating shared memory for internal communication\n");
     if (s_shm == (Shm *)MAP_FAILED) {
         s_shm = (Shm *)mmap(NULL, sizeof(Shm), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -384,7 +341,7 @@ void PyMisha::prepare4multitasking(unsigned num_kids)
         if (s_shm == (Shm *)MAP_FAILED)
             verror("Failed to allocate shared memory: %s", strerror(errno));
 
-        s_shm->error_msg[0] = '\0';
+        s_shm->error_state = NO_ERROR_MSG;
         for (int i = 0; i < MAX_KIDS; ++i)
             s_shm->kid_progress[i] = 0;
     }
@@ -405,6 +362,64 @@ static void res_over_ram_error()
            limited ? "the job's memory limit allows" : "can be mapped", limited ? "memory limit" : "RAM");
 }
 
+// The limit of the process's address space (ulimit -v); 0 for none
+static uint64_t address_space_limit()
+{
+    struct rlimit lim;
+    return getrlimit(RLIMIT_AS, &lim) || lim.rlim_cur == RLIM_INFINITY ? 0 : (uint64_t)lim.rlim_cur;
+}
+
+// What is left of a limited address space (limit: address_space_limit())
+static uint64_t address_space_left(uint64_t limit)
+{
+    unsigned long pages = 0;
+    if (FILE *fp = fopen("/proc/self/statm", "r")) {
+        if (fscanf(fp, "%lu", &pages) != 1)
+            pages = 0;
+        fclose(fp);
+    }
+    const uint64_t used = (uint64_t)pages * (uint64_t)max(sysconf(_SC_PAGESIZE), 0L);
+    return limit > used ? limit - used : 0;
+}
+
+// The share of the address space left that the results of the kids may take. Once the kids are done
+// the parent holds, beside the arena, their results as vectors and then as the arrays it returns:
+// glookup's take most, 96 bytes for each 36 of the arena
+static const uint64_t ARENA_SPACE_SHARE = 4;
+
+// Tells the caller, once a session each, that the address space limits the arena, or that the call
+// runs in one process
+static void warn_of_address_space(uint64_t limit, uint64_t arena, bool one_process)
+{
+    static bool s_warned[2] = {false, false};
+    if (s_warned[one_process])
+        return;
+    char msg[600], what[300];
+    if (one_process)
+        snprintf(what, sizeof(what), "the call runs in one process, since the results that several would hand over "
+                 "(%.3g GB) do not fit beside their copy in this one", arena / 1e9);
+    else
+        snprintf(what, sizeof(what), "the processes of a call can hand over %.3g GB of results, where "
+                 "CONFIG['max_data_size'] allows more", arena / 1e9);
+    snprintf(msg, sizeof(msg), "The address space of this process is limited to %.3g GB (ulimit -v): %s. "
+             "This warning is shown once per session.", limit / 1e9, what);
+    s_warned[one_process] = true;
+    if (PyErr_WarnEx(PyExc_RuntimeWarning, msg, 1) < 0) {
+        PyErr_Clear();   // warnings turned into errors
+        verror("%s", msg);
+    }
+}
+
+// The error for results of the kids that do not fit into an arena limited by the address space
+static void res_over_space_error(uint64_t arena)
+{
+    verror("Result size exceeded the maximal allowed.\n"
+           "Try to bound the scope of the function.\n"
+           "Note: the address space of the process is limited to %.3g GB (ulimit -v), which leaves %.3g GB for the\n"
+           "results of several processes. Raise that limit, or set CONFIG['multitasking'] to False.",
+           address_space_limit() / 1e9, arena / 1e9);
+}
+
 uint64_t PyMisha::ram_shm_size()
 {
     // Half the RAM: once the kids are done the parent copies their results out of the arena into
@@ -419,9 +434,9 @@ uint64_t PyMisha::ram_shm_size()
 }
 
 bool PyMisha::prepare4multitasking(unsigned num_kids, uint64_t res_const_size, uint64_t res_record_size,
-                                   uint64_t max_records, unsigned num_results)
+                                   uint64_t max_records, unsigned num_results, uint64_t est_records)
 {
-    if (!s_running_pids.empty())
+    if (!s_running_kids.empty())
         verror("Multitasking: the kids of a previous step are still running");
 
     if (s_res != (char *)MAP_FAILED) {
@@ -451,6 +466,28 @@ bool PyMisha::prepare4multitasking(unsigned num_kids, uint64_t res_const_size, u
     s_res_size_from_ram = g_pymisha->memory_limit() && size > ram_size && const_size <= ram_size;
     if (s_res_size_from_ram)
         size = ram_size;
+
+    // In a limited address space an arena that takes it all leaves no room to compute in: it takes a
+    // share of what is left. The call runs in one process if the results that it is known to make
+    // (est_records, or at most max_records), or the kids' fixed-size parts, do not fit in that.
+    s_res_size_from_space = false;
+    if (const uint64_t space = address_space_limit()) {
+        const uint64_t fits = max(address_space_left(space) / ARENA_SPACE_SHARE, (uint64_t)8);
+        if (size > fits) {
+            const bool known = est_records || max_records;
+            uint64_t need = known ? size : const_size;
+            if (est_records)
+                need = min(need, const_size + min(est_records, cap / max(res_record_size, (uint64_t)1)) * res_record_size);
+            const bool one_process = need > fits;
+            if (one_process || !known)
+                warn_of_address_space(space, one_process ? need : fits, one_process);
+            if (one_process)
+                return false;
+            size = fits;
+            s_res_size_from_ram = false;
+            s_res_size_from_space = true;
+        }
+    }
     s_res = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (s_res == (char *)MAP_FAILED) {
         // No limit, or a limit larger than can be mapped: map one sized from the RAM instead, if
@@ -464,7 +501,15 @@ bool PyMisha::prepare4multitasking(unsigned num_kids, uint64_t res_const_size, u
         // Not even that: the caller runs in one process. R misha reports an error here, except in
         // gextract and gscreen, which then run in one process too.
         if (s_res == (char *)MAP_FAILED) {
-            vdebug("Failed to allocate shared memory for %u kids: %s\n", num_kids, strerror(errno));
+            static bool s_warned = false;
+            char msg[300];
+            snprintf(msg, sizeof(msg), "The call runs in one process: the memory shared by several could not be "
+                     "allocated (%s). This warning is shown once per session.", strerror(errno));
+            if (!s_warned && PyErr_WarnEx(PyExc_RuntimeWarning, msg, 1) < 0) {
+                PyErr_Clear();   // warnings turned into errors
+                verror("%s", msg);
+            }
+            s_warned = true;
             return false;
         }
     }
@@ -509,19 +554,15 @@ void *PyMisha::allocate_res(uint64_t num_records)
     res_size &= ~(uint64_t)7;   // rounded up to 8 bytes, so that every kid's result starts aligned
 
     uint64_t offset = 0;
-    {
-        SemLocker sl(s_shm_sem);
-        if (!overflow) {
-            offset = s_shm->res_offset;
+    if (!overflow) {
+        offset = s_shm->res_offset;
+        do {
             overflow = res_size > s_res_size - min(offset, s_res_size);
-            if (!overflow) {
-                s_shm->kid_res_offset[s_kid_index] = offset;
-                s_shm->res_offset = offset + res_size;
-            }
-        }
+        } while (!overflow && !s_shm->res_offset.compare_exchange_weak(offset, offset + res_size));
+        if (!overflow)
+            s_shm->kid_res_offset[s_kid_index] = offset;
     }
 
-    // reported once the lock is released: a kid's error takes it too
     if (overflow) {
         // an arena sized by the limit overflows when the kids' records exceed it: the error the
         // parent gives for that, whoever comes first
@@ -533,6 +574,8 @@ void *PyMisha::allocate_res(uint64_t num_records)
         g_pymisha->verify_memory(total);
         if (s_res_size_from_ram)
             res_over_ram_error();
+        if (s_res_size_from_space)
+            res_over_space_error(s_res_size);
         verror("Result size exceeded the maximal allowed.\n"
                "Try to bound the scope of the function.\n"
                "Note: the maximum data size is controlled via CONFIG['max_data_size'].");
@@ -604,21 +647,16 @@ void pm::rng_load()
 
 pid_t PyMisha::launch_process()
 {
-    if (s_shm_sem == SEM_FAILED || s_shm == (Shm *)MAP_FAILED)
+    if (s_shm == (Shm *)MAP_FAILED)
         verror("Not ready for multitasking");
 
     if (s_kid_index >= MAX_KIDS)
         verror("Too many child processes");
 
-    vdebug("SemLock\n");
-
     check_interrupt();
 
-    {
-        SemLocker sl(s_shm_sem);
-        if (s_shm->error_msg[0])
-            verror("%s", s_shm->error_msg);
-    }
+    raise_kids_error();
+    s_shm->kid_done[s_kid_index] = false;
 
     // Within one random stream of several calls, the kids of every call must draw numbers of their
     // own: they seed from the stream's state, which each fork then advances
@@ -649,15 +687,12 @@ pid_t PyMisha::launch_process()
         // Release locks acquired by PyOS_BeforeFork()
         PyOS_AfterFork_Parent();
         vdebug("%d: child process %d has been launched\n", getpid(), pid);
-        s_running_pids.push_back(pid);
+        s_running_kids.push_back({pid, s_kid_index});
         ++s_kid_index;
         if (pm::g_rng_stream)
             drand48();
     } else {   // a child process
-        // A kid dies with its parent. A kid whose parent was killed would otherwise run on to a
-        // result nobody reads, or wait forever for the shared memory lock when the kid that held it
-        // was killed with the parent.
-        // ponytail: Linux only; elsewhere such a kid still hangs - a getppid() poll in its waits would cover it
+        // A kid dies with its parent (on Linux; elsewhere it runs on to a result nobody reads)
 #ifdef __linux__
         prctl(PR_SET_PDEATHSIG, SIGKILL);
 #endif
@@ -677,9 +712,12 @@ pid_t PyMisha::launch_process()
         // code runs in every kid as it starts, though its scan does not call into Python.
         PyOS_AfterFork_Child();
 
-        sigaction(SIGINT, &s_old_sigint_act, NULL);
-        sigaction(SIGALRM, &s_old_sigalrm_act, NULL);
-        sigaction(SIGCHLD, &s_old_sigchld_act, NULL);
+        // A Ctrl-C ends the kids, unless the session ignores it
+        struct sigaction act;
+        if (sigaction(SIGINT, NULL, &act) || act.sa_handler != SIG_IGN)
+            signal(SIGINT, SIG_DFL);
+        signal(SIGALRM, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
 
         if (!s_multitasking_stdout) {
             if (!freopen("/dev/null", "w", stdout))
@@ -696,29 +734,53 @@ pid_t PyMisha::launch_process()
     return pid;
 }
 
-// Drops from s_running_pids the kids that are already gone: one that ended is reaped here, and one
+void PyMisha::end_kid()
+{
+    s_shm->kid_done[s_kid_index] = true;
+    // _exit() instead of exit(): Python/C++ destructors can corrupt ZMQ sockets in Jupyter notebooks
+    _exit(0);
+}
+
+void PyMisha::raise_kids_error()
+{
+    if (s_shm->error_state == ERROR_MSG_SET)
+        verror("%s", s_shm->error_msg);
+}
+
+// Drops from s_running_kids the kids that are already gone: one that ended is reaped here, and one
 // that someone else reaped (waitpid gives ECHILD) is no longer ours - its pid may even belong to
 // another process by now, which must not be signaled. Only these pids are waited for: a
 // waitpid(-1) would reap the other children of the Python session too (a subprocess.Popen's), whose
 // exit status their owner then never gets.
+// A kid that is gone without having called end_kid() is an error, whether or not there is an exit
+// status to tell why: there is none where the session ignores SIGCHLD or another thread reaps its
+// children.
 void PyMisha::check_kids_state(bool ignore_errors)
 {
-    for (size_t i = 0; i < s_running_pids.size();) {
+    for (size_t i = 0; i < s_running_kids.size();) {
         int status;
-        pid_t pid = s_running_pids[i];
-        pid_t res = waitpid(pid, &status, WNOHANG);
-        if (res != pid && !(res < 0 && errno == ECHILD)) {
+        const Kid kid = s_running_kids[i];
+        const pid_t res = waitpid(kid.pid, &status, WNOHANG);
+        if (res != kid.pid && !(res < 0 && errno == ECHILD)) {
             ++i;
             continue;
         }
-        s_running_pids[i] = s_running_pids.back();
-        s_running_pids.pop_back();
-        if (res == pid && !ignore_errors) {
-            if (WIFSIGNALED(status))
-                verror("Child process %d ended unexpectedly (signal %d)", (int)pid, WTERMSIG(status));
-            if (!WIFEXITED(status))
-                verror("Child process %d ended unexpectedly", (int)pid);
+        s_running_kids[i] = s_running_kids.back();
+        s_running_kids.pop_back();
+        if (ignore_errors || s_shm->kid_done[kid.index])
+            continue;
+
+        // an error of its own, or of another kid that is writing it just now (unless that one was
+        // killed as it wrote)
+        for (int waited_ms = 0; s_shm->error_state == WRITING_ERROR_MSG && waited_ms < 1000; ++waited_ms) {
+            struct timespec timeout = {0, 1000000};
+            nanosleep(&timeout, NULL);
         }
+        raise_kids_error();
+        check_interrupt();   // a Ctrl-C ends the kids too
+        if (res == kid.pid && WIFSIGNALED(status))
+            verror("Child process %d ended unexpectedly (signal %d)", (int)kid.pid, WTERMSIG(status));
+        verror("Child process %d ended unexpectedly", (int)kid.pid);
     }
 }
 
@@ -732,11 +794,7 @@ bool PyMisha::wait_for_kids(int millisecs)
         check_interrupt();
         check_kids_state(false);
 
-        {
-            SemLocker sl(s_shm_sem);
-            if (s_shm->error_msg[0])
-                verror("%s", s_shm->error_msg);
-        }
+        raise_kids_error();
 
         // the records of all the kids together, against CONFIG['max_data_size'] (each kid checks
         // its own)
@@ -749,14 +807,16 @@ bool PyMisha::wait_for_kids(int millisecs)
             // cgroup's memory limit they are stopped once the arena cannot take them
             if (s_res_size_from_ram && g_pymisha->memory_limit() && num_records > s_res_size / s_res_record_size)
                 res_over_ram_error();
+            if (s_res_size_from_space && num_records > s_res_size / s_res_record_size)
+                res_over_space_error(s_res_size);
         }
 
-        if (s_running_pids.empty()) {
+        if (s_running_kids.empty()) {
             vdebug("No more running child processes\n");
             return false;
         }
 
-        vdebug("still running %ld child processes (%d, ...)\n", s_running_pids.size(), s_running_pids.front());
+        vdebug("still running %ld child processes (%d, ...)\n", s_running_kids.size(), (int)s_running_kids.front().pid);
 
         if (nanosleep(&timeout, &remaining))
             timeout = remaining;
@@ -843,12 +903,19 @@ PyObject *thread_progress_cb()
 
 void PyMisha::handle_error(const char *msg)
 {
+    // an allocation that failed where the address space is limited did so for that, most likely
+    char why[200];
+    if (!strcmp(msg, "Out of memory") && address_space_limit()) {
+        snprintf(why, sizeof(why), "Out of memory: the address space of the process is limited to %.3g GB (ulimit -v)",
+                 address_space_limit() / 1e9);
+        msg = why;
+    }
     if (s_is_kid) {
-        {
-            SemLocker sl(s_shm_sem);
-            if (!s_shm->error_msg[0]) {
-                snprintf(s_shm->error_msg, sizeof(s_shm->error_msg), "%s", msg);
-            }
+        // the first error is the one reported
+        int state = NO_ERROR_MSG;
+        if (s_shm->error_state.compare_exchange_strong(state, WRITING_ERROR_MSG)) {
+            snprintf(s_shm->error_msg, sizeof(s_shm->error_msg), "%s", msg);
+            s_shm->error_state = ERROR_MSG_SET;
         }
         // Use _exit() instead of exit() to avoid running Python/C++ destructors
         // which can corrupt ZMQ sockets in Jupyter notebooks
@@ -1202,18 +1269,6 @@ void vemsg(const char *fmt, ...)
     // 432 call sites already assume; the s_ref_count == 0 branch was the odd one
     // out. See handle_error(), still used from those catch blocks.
     TGLError("%s", buf);
-}
-
-void vwarning(const char *fmt, ...)
-{
-    va_list ap;
-    char buf[1000];
-
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-
-    PyErr_WarnExplicit(PyExc_Warning, buf, "pymisha", 0, NULL, NULL);
 }
 
 void vdebug(const char *fmt, ...)

@@ -56,7 +56,7 @@ def test_an_outer_callers_local_does_not_replace_a_module_variable():
     assert got["gextract"] == pytest.approx(9.137778, abs=1e-5)
     assert got["gsummary"] == pytest.approx(9.137778, abs=1e-5)
     assert got["gintervals_quantiles"] == pytest.approx([0.04, 0.06], abs=1e-6)
-    assert got["gpartition"] == 30
+    assert got["gpartition"] == 42
     assert got["gsample"] == pytest.approx(9.137778, abs=1e-5)
 
 

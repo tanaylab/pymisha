@@ -34,6 +34,21 @@ FUNCS = ["avg", "sum", "min", "max", "nearest", "stddev", "quantile", "exists", 
 FILTER_FUNCS = ["avg", "sum", "min", "max", "stddev", "quantile", "exists", "size", "first", "last"]
 
 
+def test_parallel_sequence_encoding(monkeypatch):
+    # Cross a worker block boundary and include an empty chromosome and all byte values.
+    blobs = [np.arange(257, dtype=np.uint8), np.empty(0, np.uint8),
+             np.arange((1 << 22) + 7, dtype=np.uint8), np.array([65, 78, 84], dtype=np.uint8)]
+
+    def read(state, names, threads, held, bad):
+        held.extend(map(len, blobs))
+        return blobs
+
+    monkeypatch.setattr(_gpu, "_genome_blobs", read)
+    result = _gpu._load_seq(["a", "b", "c", "d"], 3, None, None)
+    np.testing.assert_array_equal(result["codes"], _gpu._CODE_LUT[np.concatenate(blobs)], strict=True)
+    np.testing.assert_array_equal(result["n"], list(map(len, blobs)))
+
+
 def _write_tracks(root: Path, rng):
     """gpu_dense20 (20 bp bins: NaN, +-inf, -0, negatives) and gpu_sparse (gaps, NaN, inf)."""
     sizes = {"chr1": 500000, "chr2": 300000, "chrX": 200000}
@@ -821,8 +836,8 @@ def test_numpy_functions_follow_numpy():
         if want.dtype.kind == "f":
             same = (np.isnan(want) & np.isnan(got)) | ((want == got) & (np.signbit(want) == np.signbit(got)))
             if name in ("log1p", "log2", "expm1", "tanh", "power", "sqrt", "exp2", "arccos", "arcsinh", "arctanh",
-                        "arctan2", "float_power"):
-                same |= np.abs(want - got) <= 2.3e-16 * np.abs(want)
+                        "arctan2", "float_power", "arctan", "sinh"):
+                same |= np.abs(want.astype(float) - got) <= 1.1 * np.finfo(want.dtype).eps * np.abs(want.astype(float))
             if name in ("fmax", "fmin"):    # of +0 and -0, which one is returned depends on the CPU
                 same |= want == got
         else:

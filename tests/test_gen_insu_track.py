@@ -359,3 +359,35 @@ def test_indexed_database(tracks, tmp_path):
     finally:
         pm.gdb_init(prev)
     np.testing.assert_array_equal(got, exp)
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_an_infinite_contact_changes_only_the_bins_whose_windows_hold_it(width):
+    """Its value was added and then taken back, which left NaN in every later bin."""
+    size, res, scale = int(pm.gintervals_all().iloc[0]["end"]), 500, 1000
+    chrom = pm.gintervals_all().iloc[0]["chrom"]
+    rng = np.random.default_rng(60427)
+    x = np.unique(rng.integers(0, size // 2 - 1000, 20000)) * 2
+    y = x + 2 * rng.integers(10, 450, len(x))
+    rows = pd.DataFrame({"chrom1": chrom, "start1": x, "end1": x + width, "chrom2": chrom,
+                         "start2": y, "end2": y + width})
+
+    def insulation(values):
+        pm.gtrack_2d_create("test.insu_inf", "", rows, values)
+        try:
+            pm.gtrack_2d_gen_insu_track("test.insu_inf", scale, res, 5, new_track=OUT)
+            return pm.gextract(OUT, pm.gintervals_all().iloc[:1], iterator=res)[OUT].to_numpy()
+        finally:
+            for name in ("test.insu_inf", OUT):
+                if pm.gtrack_exists(name):
+                    pm.gtrack_rm(name, force=True)
+
+    values = np.ones(len(x))
+    finite = insulation(values)
+    at = len(x) // 3
+    for inf in (np.inf, -np.inf):
+        values[at] = inf
+        got = insulation(values)
+        near = np.abs((np.arange(len(got)) + 0.5) * res - x[at]) < 3 * scale
+        np.testing.assert_array_equal(got[~near], finite[~near])
+        assert not np.isfinite(got[near]).all()

@@ -9,6 +9,8 @@
 #define BINSMANAGER_H_
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <vector>
 #include <string>
 
@@ -25,10 +27,7 @@ public:
     void init(const std::vector<std::vector<double>>& breaks_list, bool include_lowest);
 
     // Returns -1 if any of the values does not fall into a bin
-    int vals2idx(const std::vector<double>& vals) const;
-
-    // Convert flat index back to N-dimensional bin indices
-    std::vector<int> idx2bins(int idx) const;
+    int64_t vals2idx(const std::vector<double>& vals) const;
 
     bool             get_include_lowest() const { return m_include_lowest; }
     uint64_t         get_total_bins() const { return m_totalbins; }
@@ -67,14 +66,17 @@ inline void BinsManager::init(const std::vector<std::vector<double>>& breaks_lis
         m_bin_finders.push_back(BinFinder());
         m_bin_finders.back().init(breaks, m_include_lowest);
 
-        m_totalbins *= m_bin_finders.back().get_numbins();
+        // the index of a bin and the size of its counts are kept in 64 bits
+        if (__builtin_mul_overflow(m_totalbins, (uint64_t)m_bin_finders.back().get_numbins(), &m_totalbins) ||
+            m_totalbins > (uint64_t)std::numeric_limits<int64_t>::max() / sizeof(double))
+            TGLError<BinsManager>("Too many bins: the product of the numbers of bins of the %d break sets", (int)num_break_sets);
         m_track_mult[i] = (i == 0) ? 1 : m_track_mult[i - 1] * m_bin_finders[i - 1].get_numbins();
     }
 }
 
-inline int BinsManager::vals2idx(const std::vector<double>& vals) const
+inline int64_t BinsManager::vals2idx(const std::vector<double>& vals) const
 {
-    int res = 0;
+    int64_t res = 0;
 
     for (size_t i = 0; i < vals.size(); ++i) {
         if (std::isnan(vals[i]))
@@ -89,19 +91,6 @@ inline int BinsManager::vals2idx(const std::vector<double>& vals) const
     }
 
     return res;
-}
-
-inline std::vector<int> BinsManager::idx2bins(int idx) const
-{
-    std::vector<int> bins(m_bin_finders.size());
-
-    // Reverse of vals2idx: extract each dimension's bin from flat index
-    for (int i = (int)m_bin_finders.size() - 1; i >= 0; --i) {
-        unsigned numbins = m_bin_finders[i].get_numbins();
-        bins[i] = (idx / m_track_mult[i]) % numbins;
-    }
-
-    return bins;
 }
 
 inline std::vector<std::string> BinsManager::get_bin_labels(unsigned dim) const

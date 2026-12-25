@@ -77,9 +77,11 @@ def test_seed(dev, model_2d):
     a = pm.gsynth_sample(model_2d, intervals=iv, device=dev)
     np.random.seed(SEED)
     assert torch.equal(a, pm.gsynth_sample(model_2d, intervals=iv, device=dev))
-    # rows in genome order, the samples of an interval one after the other, as without device
-    two = pm.gsynth_sample(model_2d, intervals=iv.iloc[::-1], seed=SEED, n_samples=3, device=dev)
+    # in the order of the rows, the samples of an interval one after the other, as without device
+    two = pm.gsynth_sample(model_2d, intervals=iv, seed=SEED, n_samples=3, device=dev)
+    reverse = pm.gsynth_sample(model_2d, intervals=iv.iloc[::-1], seed=SEED, n_samples=3, device=dev)
     assert two.shape == (60, 500)
+    assert torch.equal(reverse, two.reshape(20, 3, 500).flip(0).reshape(60, 500))
 
 
 @pytest.mark.parametrize("dev", DEVICES)

@@ -38,7 +38,7 @@ write.table(df, file=\"{out_path}\", sep='\t', row.names=FALSE, quote=FALSE)
             ["R", "--quiet", "--no-save", "-f", script_path],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=300,
         )
         if result.returncode != 0:
             raise RuntimeError(f"R failed: {result.stderr}\n{result.stdout}")

@@ -8,7 +8,7 @@ import hashlib
 import os
 import shutil
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,18 @@ def _chrom_sizes_hash(root: str) -> str:
     return h.hexdigest()
 
 
+def _walk_tracks(tracks_dir: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+    """os.walk() of a tracks/ that also looks into linked directories, as the listing of the
+    database (scan_names in PMDb.cpp) and R misha do; not into one that it is in already."""
+    for cur_dir, dirs, files in os.walk(tracks_dir, followlinks=True):
+        yield cur_dir, dirs, files
+        for d in [d for d in dirs if os.path.islink(os.path.join(cur_dir, d))]:
+            target = os.path.realpath(os.path.join(cur_dir, d))
+            above = [Path(cur_dir), *Path(cur_dir).parents]
+            if any(os.path.realpath(p) == target for p in above[:above.index(tracks_dir) + 1]):
+                dirs.remove(d)
+
+
 def _scan_tracks(root: str) -> set[str]:
     tracks_dir = Path(root) / "tracks"
     if not tracks_dir.exists():
@@ -58,7 +70,7 @@ def _scan_tracks(root: str) -> set[str]:
 
     track_names: set[str] = set()
 
-    for cur_dir, dirs, _ in os.walk(tracks_dir):
+    for cur_dir, dirs, _ in _walk_tracks(tracks_dir):
         # Skip hidden dirs and non-track dotted dirs
         pruned = []
         for d in dirs:
@@ -91,7 +103,7 @@ def _scan_intervals(root: str) -> set[str]:
     # (bigset dir), `.trash.*` or other dotted dir, none of which holds sets.
     # Walking into the `.track` dirs listed every chromosome file of every
     # track: half an hour on a 55k-track database over NFS.
-    for cur_dir, dirs, files in os.walk(tracks_dir):
+    for cur_dir, dirs, files in _walk_tracks(tracks_dir):
         rel_dir = Path(cur_dir).relative_to(tracks_dir)
         # An interval set is either a `.interv` file (small) or dir (bigset).
         for entry in dirs + files:
@@ -680,37 +692,41 @@ def gdataset_save(
         interval_pairs.append((src, dst))
 
     out_path.mkdir(parents=True)
-    (out_path / "tracks").mkdir()
+    try:
+        (out_path / "tracks").mkdir()
 
-    root = Path(_shared._GROOT)
-    shutil.copy2(root / "chrom_sizes.txt", out_path / "chrom_sizes.txt")
+        root = Path(_shared._GROOT)
+        shutil.copy2(root / "chrom_sizes.txt", out_path / "chrom_sizes.txt")
 
-    if copy_seq:
-        shutil.copytree(root / "seq", out_path / "seq")
-    else:
-        os.symlink(root / "seq", out_path / "seq", target_is_directory=True)
+        if copy_seq:
+            _copy_or_link(root / "seq", out_path / "seq", symlinks=False)
+        else:
+            os.symlink(root / "seq", out_path / "seq", target_is_directory=True)
 
-    for src, dst in track_pairs:
-        _copy_or_link(src, dst, symlinks=symlinks)
+        for src, dst in track_pairs:
+            _copy_or_link(src, dst, symlinks=symlinks)
 
-    for src, dst in interval_pairs:
-        _copy_or_link(src, dst, symlinks=symlinks)
-        # a small set's attributes are in a file next to it (a big set's are inside its directory)
-        src_attr = src.with_suffix(".iattr")
-        if not src.is_dir() and src_attr.exists():
-            _copy_or_link(src_attr, dst.with_suffix(".iattr"), symlinks=symlinks)
+        for src, dst in interval_pairs:
+            _copy_or_link(src, dst, symlinks=symlinks)
+            # a small set's attributes are in a file next to it (a big set's are inside its directory)
+            src_attr = src.with_suffix(".iattr")
+            if not src.is_dir() and src_attr.exists():
+                _copy_or_link(src_attr, dst.with_suffix(".iattr"), symlinks=symlinks)
 
-    metadata = {
-        "description": description,
-        "author": _getpass.getuser(),
-        "created": _datetime.datetime.now(_datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "original_db": str(root),
-        "misha_version": "pymisha",
-        "track_count": len(track_names),
-        "interval_count": len(interval_names),
-        "genome": _chrom_sizes_hash(str(root)),
-    }
-    _write_dataset_metadata(out_path / "misha.yaml", metadata)
+        metadata = {
+            "description": description,
+            "author": _getpass.getuser(),
+            "created": _datetime.datetime.now(_datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "original_db": str(root),
+            "misha_version": "pymisha",
+            "track_count": len(track_names),
+            "interval_count": len(interval_names),
+            "genome": _chrom_sizes_hash(str(root)),
+        }
+        _write_dataset_metadata(out_path / "misha.yaml", metadata)
+    except BaseException:
+        shutil.rmtree(out_path, ignore_errors=True)   # not a dataset with part of its files
+        raise
 
     return str(out_path)
 

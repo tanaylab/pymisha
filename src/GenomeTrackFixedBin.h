@@ -17,6 +17,7 @@
 #include <vector>
 #include <deque>
 #include <memory>
+#include <utility>
 
 #include "GenomeTrack1D.h"
 #include "MmapFile.h"
@@ -122,7 +123,7 @@ protected:
 		(1u << AVG) | (1u << NEAREST) | (1u << SUM) |
 		(1u << LSE) | (1u << EXISTS) | (1u << SIZE);
 
-	int       m_fast_path_mode{0};   // 0=unclassified, 1=sliding reducers, -1=generic
+	int       m_fast_path_mode{0};   // 0=unclassified, 1=sliding reducers, 2=MIN and/or MAX alone, -1=generic
 	bool      m_sliding_disabled{false};
 	RunningLogSumExp m_running_lse;
 	std::deque<float> m_lse_window_bins;   // raw window values incl. NaN placeholders
@@ -139,7 +140,20 @@ protected:
 	int       m_sum_hi_exp{INT_MIN};
 	bool      m_sum_exact{false};
 
+	// MIN and MAX alone, over a mapped track: the bins of the last window and, once a window continued
+	// it, the values that can still become the minimum or the maximum of a later one, in bin order:
+	// those that no later value is below, or above (window_extremes)
+	struct Extremes {
+		std::deque<std::pair<int64_t, float>> values;
+		bool known{false};
+	};
+	int64_t   m_ext_sbin{0};
+	int64_t   m_ext_ebin{0};               // m_ext_sbin: no window
+	Extremes  m_ext_min;
+	Extremes  m_ext_max;
+
 	void classify_fast_path_mode();
+	void window_extremes(int64_t sbin, int64_t num_bins, float &min_v, float &max_v);
 	void read_interval_reducers_only(const GInterval &interval);
 	void read_interval_weighted_sum(const GInterval &interval);
 	bool sliding_step(int64_t sbin, int64_t ebin, int64_t &drop, int64_t &add) const;
@@ -147,6 +161,7 @@ protected:
 	void start_sum_range() { m_sum_lo_exp = INT_MAX; m_sum_hi_exp = INT_MIN; }
 	static bool add_to_exp_range(float v, int &lo_exp, int &hi_exp);
 	static bool sums_exact(int lo_exp, int hi_exp, int64_t num_vals);
+	static bool sum_is_lost(double sum, int hi_exp, int64_t num_vals);
 
 	inline void kahan_add_to_sliding_sum(double value) {
 		double y = value - m_sliding_sum_comp;
@@ -166,6 +181,7 @@ protected:
 		m_running_lse_initialized = false;
 		m_sum_exact = false;
 		start_sum_range();
+		m_ext_sbin = m_ext_ebin = 0;
 	}
 
 	// Reusable scratch buffers for multi-bin path (avoids per-call allocation)

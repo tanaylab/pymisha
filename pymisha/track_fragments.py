@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ._log import user_stacklevel
-from ._shared import _checkroot, _import_chrom_lines, _pymisha
+from ._shared import _check_bgzf_end, _checkroot, _import_chrom_lines, _pymisha
 from .intervals import gintervals_all
 from .tracks import _writer_binsize, gtrack_writer
 
@@ -28,6 +28,8 @@ def _fragment_blocks(path: str) -> Iterator[bytes]:
     """The file in blocks of whole lines, decompressed, without ``#`` lines."""
     with open(path, "rb") as probe:
         gzipped = probe.read(2) == b"\x1f\x8b"   # gzip and bgzip, whatever the extension
+    if gzipped:
+        _check_bgzf_end(path)
     carry = b""
     with (gzip.open(path, "rb") if gzipped else open(path, "rb")) as fh:
         while True:

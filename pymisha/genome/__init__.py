@@ -23,11 +23,7 @@ import time
 import warnings
 from pathlib import Path
 
-from .._log import get_logger
 from ._redb import gdb_install_redb
-
-_logger = get_logger(__name__)
-
 
 # the interval sets gdb_install_intervals installs
 _SET_NAMES = ("genes", "rmsk", "cgi", "cytoband", "blacklist")
@@ -207,8 +203,9 @@ def gdb_install_intervals(
         Order in which to try GTF sources under UCSC's ``bigZips/genes/``.
     overwrite : bool, default False
         If True, pre-existing interval sets with the to-be-created names
-        are deleted before installation. A set for which the source has no
-        interval any more is deleted too, and not written.
+        are replaced, once the file they are made from has been read; a file
+        that cannot be read leaves them as they were. A set for which the
+        source has no interval any more is deleted too, and not written.
     registry : str, optional
         Explicit registry YAML path forwarded to ``_resolve_genome``.
     target_chroms, target_lengths : list, optional
@@ -254,7 +251,6 @@ def gdb_install_intervals(
     >>> pm.gdb_install_intervals(  # doctest: +SKIP
     ...     "/data/hg38", "hg38", sets=("genes", "rmsk", "blacklist"), naming="tgdb")
     """
-    import _pymisha
     import pandas as pd
 
     import pymisha as pm
@@ -351,6 +347,7 @@ def gdb_install_intervals(
             header=None,
             names=["name", "length"],
             dtype={"name": str, "length": int},
+            keep_default_na=False,   # a contig may be named NA
             quoting=csv.QUOTE_NONE,
         )
         groot_chroms = chrom_sizes["name"].tolist()
@@ -387,51 +384,33 @@ def gdb_install_intervals(
         "tss": "tss", "exons": "exons", "utr3": "utr3", "utr5": "utr5",
     }
 
-    def _maybe_remove(names: list[str]) -> None:
-        if not overwrite:
-            return
-        for name in names:
-            try:
-                if pm.gintervals_exists(name):
-                    pm.gintervals_rm(name)
-            except (_pymisha.error, OSError, RuntimeError, ValueError):
-                # Best-effort: don't let a failed pre-delete block install.
-                # It does mean overwrite=True may not have overwritten, so say so.
-                _logger.warning("could not remove the existing interval set %r before "
-                                "installing over it", name, exc_info=True)
-
     installed: dict[str, int] = {}
 
     if "genes" in available:
-        gene_names = [f"{prefix}{v}" for v in gene_set_map.values()]
-        _maybe_remove(gene_names)
         installed.update(
             _install_genes(
                 assets["genes"], translator,
-                gene_sets=gene_set_map, prefix=prefix,
+                gene_sets=gene_set_map, prefix=prefix, overwrite=overwrite,
             )
         )
 
     if "rmsk" in available:
         installed.update(
-            _install_rmsk(assets["rmsk"], translator, prefix=prefix, remove=_maybe_remove if overwrite else None)
+            _install_rmsk(assets["rmsk"], translator, prefix=prefix, overwrite=overwrite)
         )
 
     if "cgi" in available:
-        _maybe_remove([f"{prefix}cgi"])
         installed.update(
-            _install_cgi(assets["cgi"], translator, prefix=prefix)
+            _install_cgi(assets["cgi"], translator, prefix=prefix, overwrite=overwrite)
         )
 
     if "cytoband" in available:
-        _maybe_remove([f"{prefix}cytoband"])
         installed.update(
-            _install_cytoband(assets["cytoband"], translator, prefix=prefix)
+            _install_cytoband(assets["cytoband"], translator, prefix=prefix, overwrite=overwrite)
         )
 
     if blacklist_rows is not None:
-        _maybe_remove([blacklist_name])
-        installed.update(_install_blacklist(blacklist_rows, blacklist_name))
+        installed.update(_install_blacklist(blacklist_rows, blacklist_name, overwrite=overwrite))
 
     # 10. Provenance file under <groot>/tracks/.misha_install.json (atomic).
     tracks_dir = Path(groot) / "tracks"
@@ -520,7 +499,7 @@ def gdb_install_gc_track(groot: str, track: str = "seq.G_or_C", *, overwrite: bo
                     pos = np.flatnonzero(np.isin(bases, np.frombuffer(b"GCgc", dtype=np.uint8))) + start
                     rec = np.empty(len(pos), dtype=_SPARSE_RECORD)
                     rec["start"], rec["end"], rec["value"] = pos, pos + 1, 1
-                    rec.tofile(fh)
+                    fh.write(rec)
                     total += len(pos)
         _tracks._write_created_attrs_at_path(
             stage_dir,

@@ -168,7 +168,7 @@ size_t split_ws(char *buf, char *out_tokens[], size_t max_tokens)
 // The lines of a Python binary file object, read a block at a time
 class LineReader {
 public:
-    explicit LineReader(PyObject *stream) : m_stream(stream) {}
+    LineReader(PyObject *stream, const char *path) : m_stream(stream), m_path(path) {}
 
     // The next line, NUL-terminated in place without its line end; nullptr past the last one
     char *next()
@@ -203,6 +203,7 @@ private:
     static constexpr Py_ssize_t BLOCK_SIZE = 1 << 20;
 
     PyObject         *m_stream;
+    const char       *m_path;
     std::vector<char> m_buf;
     size_t            m_pos{0};    // the first byte not returned yet
     size_t            m_scan{0};   // where the search for the next newline goes on
@@ -219,6 +220,10 @@ private:
 
         if (!block || PyBytes_AsStringAndSize(block, &data, &size) < 0)
             throw_py_error();
+        // a write that failed on a network file system leaves a stretch of them; a line that starts
+        // with one would be taken for an empty line
+        if (memchr(data, 0, size))
+            not_wig("Invalid format of WIG file %s: it has NUL bytes", m_path);
 
         // the partial line goes to the front; one byte stays free for the NUL of the last line
         size_t left = m_end - m_pos;
@@ -396,7 +401,7 @@ private:
 
 static void parse_wig(PyObject *stream, const char *path, WigChecker &records)
 {
-    LineReader reader(stream);
+    LineReader reader(stream, path);
     Mode mode = MODE_NONE;
     int64_t cur_step = 1;
     int64_t cur_span = 1;
@@ -451,7 +456,9 @@ static void parse_wig(PyObject *stream, const char *path, WigChecker &records)
         char *toks[16];
         size_t ntok = split_ws(l, toks, 16);
 
-        if (ntok >= 4) {
+        if (ntok > 4)
+            not_wig("Invalid format of WIG file %s, line %lld: more than 4 fields", path, lineno);
+        if (ntok == 4) {
             // BedGraph: chrom start end value. As in misha, a bedGraph line is one whatever
             // section it follows, and it ends that section.
             int64_t s_i = wig_coord(toks[1], 0, "BedGraph start", path, lineno);

@@ -28,10 +28,12 @@ Returned shapes mirror what callers expect:
 
 from __future__ import annotations
 
+import io
 import struct
 from pathlib import Path
 from typing import Any, BinaryIO
 
+import _pymisha
 import numpy as _numpy
 
 from ._shared import _with_umask, _write_file
@@ -53,6 +55,10 @@ _ALTREP_SXP = 238  # added in R 3.5 for compact sequences / wrappers
 
 _NA_INT = -2147483648  # R's NA_INTEGER sentinel
 _NA_LOGICAL = -2147483648
+_NA_REAL_BITS = 0x7FF00000000007A2  # R's NA_REAL: a NaN with the payload 1954
+
+# A character vector of at least this many strings is read in one pass by the extension
+_MIN_BULK_STRINGS = 16
 
 # R attributes consumed/handled structurally elsewhere; presence of anything
 # else on an atomic vector triggers preserving the full attribute dict.
@@ -105,6 +111,15 @@ def _read_strsxp_items(fh: BinaryIO, length: int) -> list[str | None]:
     """
     if length == 0:
         return []
+
+    if type(fh) is io.BytesIO and length >= _MIN_BULK_STRINGS:
+        # the whole vector in one pass of the buffer; None when it is not made of plain CHARSXPs
+        with fh.getbuffer() as view:
+            bulk = _pymisha.pm_r_strings(view, fh.tell(), length)
+        if bulk is not None:
+            items: list[str | None] = bulk[0]
+            fh.seek(bulk[1])
+            return items
 
     out: list[str | None] = [None] * length
     unpack_from = _UNPACK_INT_FROM
@@ -170,8 +185,9 @@ def _read_header(fh: BinaryIO) -> None:
             _read_bytes(fh, encoding_len)
 
 
-def _read_item(fh: BinaryIO, ref_table: list[Any]) -> Any:
-    flags = _read_int(fh)
+def _read_item(fh: BinaryIO, ref_table: list[Any], flags: int | None = None) -> Any:
+    if flags is None:
+        flags = _read_int(fh)
     type_code = flags & 0xFF
     has_attr = bool(flags & (1 << 9))
     has_tag = bool(flags & (1 << 10))
@@ -268,10 +284,10 @@ def _read_altrep(fh: BinaryIO, ref_table: list[Any]) -> Any:
     We support the common cases:
     - ``compact_intseq`` / ``compact_realseq``: state is ``c(length, start, step)``
     - ``wrap_integer`` / ``wrap_real`` / ``wrap_logical`` / ``wrap_string``:
-      state is ``list(data, ...)`` - we take the first element as the
-      underlying vector.
-    - ``deferred_string``: state is ``list(payload, sep)``; we coerce
-      payload to strings.
+      state is a pairlist cell of the underlying vector whose tail is the
+      metadata; the vector is taken.
+    - ``deferred_string``: the same, of the numbers and the ``scipen`` option;
+      the numbers are written as ``as.character()`` writes them.
 
     Other ALTREP classes raise ``NotImplementedError`` with the class
     name so the user knows what to file a bug for.
@@ -303,6 +319,8 @@ def _read_altrep(fh: BinaryIO, ref_table: list[Any]) -> Any:
         )
 
     decoded = _decode_altrep_state(cls_name, state)
+    if isinstance(attrs, dict) and "levels" in attrs and str(getattr(decoded, "dtype", "")) == "Int32":
+        decoded = decoded.to_numpy(dtype=_numpy.int32, na_value=_NA_INT)   # the codes of a factor
     return _apply_attributes(decoded, attrs) if isinstance(attrs, dict) else decoded
 
 
@@ -329,14 +347,23 @@ def _decode_altrep_state(cls_name: str, state: Any) -> Any:
             return state[0]
         return state
     if cls_name == "deferred_string" and isinstance(state, list) and state:
-        payload = state[0]
-        if isinstance(payload, _numpy.ndarray):
-            return [str(v) for v in payload.tolist()]
-        return payload
+        return _as_character(state[0])
     raise NotImplementedError(
         f"ALTREP class {cls_name!r} is not supported by pymisha's reader. "
         "Open an issue with a sample file if you hit this."
     )
+
+
+def _as_character(numbers: Any) -> list[str | None]:
+    """The strings R's as.character() gives for an integer or a double vector."""
+    from .tracks import _r_num
+
+    if getattr(numbers, "dtype", None) != _numpy.float64:
+        return [str(v) if isinstance(v, int) else None for v in numbers.tolist()]
+    # NA is the NaN with 1954 in its low word
+    na = _numpy.isnan(numbers) & ((numbers.view(_numpy.uint64) & 0xFFFFFFFF) == 1954)
+    return [None if m else "NaN" if v != v else _r_num(v)  # noqa: PLR0124 - only NaN differs from itself
+            for v, m in zip(numbers.tolist(), na.tolist(), strict=True)]
 
 
 def _read_pairlist(
@@ -356,21 +383,26 @@ def _read_pairlist_any(
 ) -> Any:
     """Read a LISTSXP chain and return either a dict (if every cell is
     tagged) or a positional list (otherwise)."""
-    cells = _read_pairlist_cells(fh, ref_table, flags)
+    cells = _read_pairlist_cells(fh, ref_table, flags, dotted=True)
     if cells and all(tag is not None for tag, _ in cells):
         return dict(cells)  # type: ignore[arg-type]
     return [val for _, val in cells]
 
 
 def _read_pairlist_cells(
-    fh: BinaryIO, ref_table: list[Any], flags: int
+    fh: BinaryIO, ref_table: list[Any], flags: int, dotted: bool = False
 ) -> list[tuple[str | None, Any]]:
+    """The (tag, value) cells of a chain; *dotted* takes a tail that is not a pairlist, as the
+    states of ALTREP vectors have, for a last cell."""
     cells: list[tuple[str | None, Any]] = []
     while True:
         type_code = flags & 0xFF
         if type_code == _NILVALUE_SXP:
             return cells
         if type_code != _LISTSXP:
+            if dotted and cells:
+                cells.append((None, _read_item(fh, ref_table, flags)))
+                return cells
             raise ValueError(f"expected LISTSXP in pairlist, got {type_code}")
         has_attr = bool(flags & (1 << 9))
         has_tag = bool(flags & (1 << 10))
@@ -456,6 +488,22 @@ def _decode_integer(int_arr: _numpy.ndarray) -> Any:
     return _IntArr(int_arr, na_mask.astype(_numpy.bool_, copy=False))
 
 
+def _as_matrix(value: Any, dim: Any) -> Any:
+    """A vector of R with a ``dim`` attribute as an array of these dimensions, filled column by column as
+    R stores it. An integer NA is NaN in an array of floats; strings, lists and logicals with NA (None)
+    make an array of objects."""
+    shape = tuple(int(n) for n in dim)
+    if not isinstance(value, _numpy.ndarray):
+        if str(getattr(value, "dtype", "")) == "Int32":
+            value = value.to_numpy(dtype=_numpy.float64, na_value=_numpy.nan)
+        else:
+            items = value if isinstance(value, list) else value.to_numpy(dtype=object, na_value=None)
+            value = _numpy.empty(len(items), dtype=object)
+            for i, x in enumerate(items):
+                value[i] = x
+    return value.reshape(shape, order="F")
+
+
 def _apply_attributes(
     value: Any,
     attrs: dict[str, Any],
@@ -468,6 +516,7 @@ def _apply_attributes(
     - ``names`` on an atomic vector -> set ``.names`` (a Python list[str]).
     - ``names`` on a list -> dict (zip(names, list)).
     - ``class == "data.frame"`` on a list -> ``pandas.DataFrame``.
+    - ``dim`` (a matrix or an array) -> an ndarray of that shape; ``dimnames`` are not kept.
     """
     names = attrs.get("names")
     cls = attrs.get("class")
@@ -514,6 +563,9 @@ def _apply_attributes(
     if _atomic_kind is not None:
         value = _finalize_raw_atomic(value, _atomic_kind)
 
+    if attrs.get("dim") is not None:
+        value = _as_matrix(value, attrs["dim"])
+
     if isinstance(value, list):
         # A VECSXP. If names are present, materialize a dict.
         if isinstance(names, list):
@@ -533,7 +585,7 @@ def _apply_attributes(
     # R attribute we want to preserve (e.g. the `breaks`/`minval`/`maxval` on a
     # track's pv.percentiles table, used by global.percentile virtual tracks).
     # Structural attributes (dim/dimnames/class/...) are handled elsewhere or
-    # not needed, so a plain matrix/vector baseline stays a plain ndarray.
+    # not needed, so a plain matrix or vector stays a plain ndarray.
     if isinstance(value, _numpy.ndarray):
         extra = set(attrs) - _STRUCTURAL_ATTRS
         if isinstance(names, list) or extra:
@@ -546,8 +598,11 @@ def _apply_attributes(
 
 
 def _ndarray_or_passthrough(v: Any) -> Any:
-    if isinstance(v, list) and all(isinstance(x, str) or x is None for x in v):
-        return v
+    """A data.frame's column as pandas gets it: a character vector of no strings (an empty list)
+    as strings, not as the numbers pandas takes it for."""
+    if isinstance(v, list) and not v:
+        import pandas as _pd
+        return _pd.Series(["a"]).iloc[:0]
     return v
 
 
@@ -589,17 +644,20 @@ def read(path: str | Path) -> Any:
 
 
 def _read(path: str | Path) -> Any:
-    import importlib
-    import io
-
     with open(path, "rb") as fh:
-        head = fh.read(6)
-        fh.seek(0)
-        for magic, module in _COMPRESSIONS:
-            if head.startswith(magic):
-                data = importlib.import_module(module).decompress(fh.read())
-                return read_stream(io.BytesIO(data))
-        return read_stream(fh)
+        return read_bytes(fh.read())
+
+
+def read_bytes(data: bytes) -> Any:
+    """`read` for the bytes of an R-serialize file. (From memory: a character vector is then read
+    in one pass, see _read_strsxp_items.)"""
+    import importlib
+
+    for magic, module in _COMPRESSIONS:
+        if data.startswith(magic):
+            data = importlib.import_module(module).decompress(data)
+            break
+    return read_stream(io.BytesIO(data))
 
 
 def read_stream(fh: BinaryIO) -> Any:
@@ -707,19 +765,26 @@ def _write_strsxp(
     # CHARSXPs into a single bytes buffer in a tight Python loop and
     # write once to disk; one fh.write() is many times faster than N
     # small writes through Python.
-    import io
-    buf = io.BytesIO()
-    head_no_payload = struct.pack(">i", _CHARSXP | (8 << 12))
-    for s in items:
-        if s is None:
-            buf.write(struct.pack(">i", _CHARSXP))
-            buf.write(struct.pack(">i", -1))
-            continue
-        raw = s.encode("utf-8")
-        buf.write(head_no_payload)
-        buf.write(struct.pack(">i", len(raw)))
-        buf.write(raw)
-    fh.write(buf.getvalue())
+    packed = None
+    if type(items) is _CodedStrings:
+        packed = _pymisha.pm_r_strings_bytes(items.names, items.codes)
+    elif type(items) is list and len(items) >= _MIN_BULK_STRINGS:
+        packed = _pymisha.pm_r_strings_bytes(items)
+    if packed is not None:
+        fh.write(packed)
+    else:
+        buf = io.BytesIO()
+        head_no_payload = struct.pack(">i", _CHARSXP | (8 << 12))
+        for s in items:
+            if s is None:
+                buf.write(struct.pack(">i", _CHARSXP))
+                buf.write(struct.pack(">i", -1))
+                continue
+            raw = s.encode("utf-8")
+            buf.write(head_no_payload)
+            buf.write(struct.pack(">i", len(raw)))
+            buf.write(raw)
+        fh.write(buf.getvalue())
 
     if attrs:
         _write_pairlist_attrs(fh, attrs)
@@ -830,12 +895,7 @@ def _write_value(
             _write_realsxp(fh, value)
             return
         if value.dtype == object:
-            # Treat as character vector if all elements are strings.
-            _write_strsxp(
-                fh,
-                [None if x is None else str(x) for x in value],
-                ref_table=ref_table,
-            )
+            _write_strsxp(fh, _str_list(value), ref_table=ref_table)
             return
     # Pandas types are handled by write_dataframe; if we see them here it's
     # an unexpected nested case.
@@ -852,7 +912,8 @@ def _write_value(
 def _series_to_r_column(series: Any, factors: bool = False) -> tuple[str, Any]:
     """Convert a pandas Series to (kind, payload) where kind is one of
     integer, double, logical, character, and with *factors* factor (a
-    Categorical's 1-based codes and levels).
+    Categorical's 1-based codes and levels). A missing value is R's NA of the
+    kind, except a NaN of a numpy float column, which stays NaN.
 
     Without *factors*, Categorical columns are converted to character so the
     on-disk layout matches what pyreadr.write_rds() produced (and what
@@ -868,23 +929,86 @@ def _series_to_r_column(series: Any, factors: bool = False) -> tuple[str, Any]:
         codes[codes == 0] = _NA_INT
         return ("factor", (codes, [str(v) for v in dt.categories]))
     if isinstance(dt, _pd.CategoricalDtype):
-        # Flatten factor -> character to match pyreadr semantics.
-        return ("character", [str(v) for v in series.astype(str).to_numpy()])
+        # Flatten factor -> character to match pyreadr semantics; a missing value has code -1.
+        each = _pd.Series(_pd.Categorical.from_codes(_numpy.arange(len(dt.categories)), dtype=dt))
+        names = _str_list(each.astype(str).to_numpy(dtype=object))
+        return ("character", _CodedStrings(names, series.cat.codes.to_numpy().astype(_numpy.int64)))
+    # pandas' nullable and pyarrow-backed numbers and booleans: the missing ones, None for numpy's
+    missing = series.isna().to_numpy() if isinstance(dt, _pd.api.extensions.ExtensionDtype) else None
     if _pd.api.types.is_bool_dtype(dt):
+        if missing is not None:
+            flags = series.to_numpy(dtype=_numpy.bool_, na_value=False).astype(_numpy.int32)
+            flags[missing] = _NA_LOGICAL
+            return ("logical", flags)
         return ("logical", series.to_numpy(dtype=_numpy.bool_))
     if _pd.api.types.is_integer_dtype(dt):
-        # R has no int64; widen to double if we'd lose precision.
-        arr = series.to_numpy()
-        if arr.dtype.itemsize > 4:
-            arr64 = arr.astype(_numpy.int64, copy=False)
-            if (arr64.min(initial=0) < _NA_INT + 1) or (arr64.max(initial=0) > 2_147_483_647):
-                return ("double", arr64.astype(_numpy.float64))
-        return ("integer", arr.astype(_numpy.int32, copy=False))
+        # R has no int64; widen to double if we'd lose precision, or if a value is the one
+        # that R's integer vectors hold for NA.
+        if missing is not None:
+            arr = series.to_numpy(dtype=_numpy.uint64 if dt.kind == "u" else _numpy.int64, na_value=0)
+        else:
+            arr = series.to_numpy()
+        if arr.dtype.itemsize >= 4 and (arr.min(initial=0) <= _NA_INT or arr.max(initial=0) > 2_147_483_647):
+            return ("double", _real_with_na(arr.astype(_numpy.float64), missing))
+        arr = arr.astype(_numpy.int32, copy=False)
+        if missing is not None:   # (arr is a copy: it was 64-bit)
+            arr[missing] = _NA_INT
+        return ("integer", arr)
     if _pd.api.types.is_float_dtype(dt):
+        if missing is not None:
+            return ("double", _real_with_na(series.to_numpy(dtype=_numpy.float64, na_value=_numpy.nan, copy=True),
+                                            missing))
         return ("double", series.to_numpy(dtype=_numpy.float64))
+    if _pd.api.types.is_object_dtype(dt) and _pd.api.types.infer_dtype(series, skipna=True) == "boolean":
+        return _series_to_r_column(series.astype("boolean"))   # True and False, and missing values
     # Strings: convert to a list[str], with None for NAs.
-    raw = series.to_numpy(dtype=object)
-    return ("character", [None if (v is None or (isinstance(v, float) and _numpy.isnan(v))) else str(v) for v in raw])
+    if isinstance(dt, _pd.StringDtype) and len(series) >= _MIN_CODED_STRINGS:
+        # a column that repeats few strings (judged by its first rows) is written from them
+        head = series.iloc[:_MIN_CODED_STRINGS]
+        if head.nunique(dropna=False) * 4 <= len(head):
+            codes, uniques = _pd.factorize(series)
+            if len(uniques) * 4 <= len(series):
+                return ("character", _CodedStrings(uniques.tolist(), codes.astype(_numpy.int64, copy=False)))
+    return ("character", _str_list(series.to_numpy(dtype=object)))
+
+
+def _real_with_na(arr: _numpy.ndarray, missing: _numpy.ndarray | None) -> _numpy.ndarray:
+    """The float64 array *arr*, its *missing* elements set to R's NA_real_."""
+    if missing is not None:
+        arr.view(_numpy.uint64)[missing] = _NA_REAL_BITS
+    return arr
+
+
+# From this many rows a column of strings may be written as _CodedStrings
+_MIN_CODED_STRINGS = 4096
+
+
+class _CodedStrings:
+    """A character vector as its distinct strings (a list of str) and the code of each
+    element's string, a negative code for NA; iterates as the vector (None for NA)."""
+
+    __slots__ = ("codes", "names")
+
+    def __init__(self, names: list[str], codes: _numpy.ndarray) -> None:
+        self.names = names
+        self.codes = codes
+
+    def __len__(self) -> int:
+        return len(self.codes)
+
+    def __iter__(self) -> Any:
+        names = self.names
+        return (None if c < 0 else names[c] for c in self.codes.tolist())
+
+
+def _str_list(values: _numpy.ndarray) -> list[Any]:
+    """The values as a list of str, None for a missing one (None, NaN, NaT or pandas.NA)."""
+    import pandas as _pd
+
+    if values.dtype == object and _pd.api.types.infer_dtype(values, skipna=False) == "string":
+        strings: list[Any] = values.tolist()   # all are strings
+        return strings
+    return [None if na else str(v) for v, na in zip(values, _pd.isna(values), strict=True)]
 
 
 def _write_dataframe_sexp(fh: BinaryIO, columns: list[tuple[Any, str, Any]], nrows: int) -> None:
@@ -940,7 +1064,8 @@ def write_dataframe(path: str | Path, df: Any, factors: bool = False) -> None:
     character, or written as a factor with *factors*, as the files of a
     big intervals set hold them), bool (-> logical), integer (-> integer
     or double if it overflows int32), float (-> numeric), object/string
-    (-> character). Row names are written as the compact-integer sequence
+    (-> character), and pandas' nullable and pyarrow-backed forms of these;
+    missing values are R's NA. Row names are written as the compact-integer sequence
     ``c(NA_integer_, -nrow)`` which is how R stores trivial 1..nrow row
     indices.
 

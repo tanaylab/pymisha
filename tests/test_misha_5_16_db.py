@@ -724,7 +724,7 @@ def test_forced_2d_reconversion_refuses_when_only_some_pairs_have_a_file(tmp_pat
     pm.gtrack_2d_create("partial", "", pm.gintervals_2d(["chr1", "chr2"], 0, 100, ["chr1", "chrX"], 0, 100), [1, 2])
     pm.gtrack_2d_convert_to_indexed("partial", remove_old=False, force=True)
     d = Path(pm.gtrack_path("partial"))
-    pair_files = sorted(set(os.listdir(d)) - {"track.dat", "track.idx", ".attributes", ".attributes.lock"})
+    pair_files = sorted(f for f in os.listdir(d) if f[0] != "." and f not in ("track.dat", "track.idx"))
     assert len(pair_files) == 2
     (d / pair_files[0]).unlink()
     dat_before = (d / "track.dat").read_bytes()

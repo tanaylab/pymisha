@@ -9,6 +9,7 @@ same bytes for the same input; keep the two in step.
 from __future__ import annotations
 
 import math
+import os
 import re
 import warnings
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,8 @@ from typing import Any
 
 import numpy as _numpy
 import pandas as _pandas
+
+from ._db_trash import _replaced_output
 
 _ACGT = ("A", "C", "G", "T")
 
@@ -77,7 +80,7 @@ def _fmt_count(x: float) -> str:
 
 
 def _write_lines(lines: list[str], file) -> None:
-    with open(file, "w", encoding="utf-8", newline="\n") as fh:
+    with _replaced_output(os.fsdecode(file)) as tmp, open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")
 
 

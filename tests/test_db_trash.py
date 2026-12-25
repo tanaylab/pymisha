@@ -19,7 +19,7 @@ import pytest
 from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
-from pymisha import extract, figwig
+from pymisha import _db_trash, extract, figwig
 from pymisha import tracks as _tracks
 from pymisha._db_trash import _gdb_staging_name, _gdb_trash, _gdb_trash_sweep_old, _owned_by_current_user
 from pymisha.extract import _host_tag
@@ -335,9 +335,10 @@ def _aged(directory: Path, names) -> None:
 
 
 class TestSweepTmpOrphans:
-    def test_only_the_names_r_misha_takes_for_staging_directories(self, tmp_path):
+    def test_only_the_names_r_misha_takes_for_staging_directories(self, tmp_path, monkeypatch):
         """R misha's .gdb.trash_sweep_old: a hidden name ending in .tmp.<token>.<rest>, the token of
         letters, digits, _ and -, the rest without a dot."""
+        monkeypatch.setattr(_db_trash, "_staging_owner_alive", lambda name: None)   # as on another host
         swept = [".x.track.tmp.n104-123.abc", ".x.tmp.123.abc", ".a.b.track.tmp.my_host_2-9.f0", ".x.tmp.a-b.c"]
         kept = [".notes.tmp.txt", ".a.tmp.b", ".a.tmp.b.c.d", ".a.tmp.b.", ".a.tmp..c", ".a.tmp.b c.d", ".a.tmp.b+c.d",
                 "x.tmp.1.a"]
@@ -347,6 +348,7 @@ class TestSweepTmpOrphans:
 
     @pytest.mark.parametrize("host", ["n104", "unknown", "my_host_2"])
     def test_every_name_of_gdb_staging_name_is_swept(self, tmp_path, monkeypatch, host):
+        monkeypatch.setattr(_db_trash, "_staging_owner_alive", lambda name: None)   # as on another host
         monkeypatch.setattr(extract, "_host_tag", lambda: host)
         names = [_gdb_staging_name(base) for base in ("t.track", "a_b.track", "X1.track", "dense_track.track")]
         _aged(tmp_path, names)
@@ -384,6 +386,8 @@ class TestSweepTmpOrphans:
         left = tmp_path / "left"
         left.mkdir()
         _aged(left, made)
+        assert _gdb_trash_sweep_old(left, max_age_hours=24) == 0   # this process, their owner, runs
+        monkeypatch.setattr(_db_trash, "_staging_owner_alive", lambda name: None)   # as on another host
         assert _gdb_trash_sweep_old(left, max_age_hours=24) == len(made)
         assert os.listdir(left) == []
 

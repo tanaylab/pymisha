@@ -128,6 +128,8 @@ def _parse_hub_chrom_alias(text: str) -> pd.DataFrame:
         header=None,
         names=header_cols,
         dtype=str,
+        keep_default_na=False,   # a contig may be named NA; only an empty cell is missing
+        na_values=[""],
         comment=None,
         quoting=csv.QUOTE_NONE,
     )
@@ -141,6 +143,7 @@ def _parse_chrom_sizes(text: str) -> pd.DataFrame:
         header=None,
         names=["name", "length"],
         dtype={"name": str, "length": int},
+        keep_default_na=False,   # a contig may be named NA
         quoting=csv.QUOTE_NONE,
     )
 

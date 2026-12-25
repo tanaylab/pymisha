@@ -41,6 +41,7 @@ from ._shared import (
     _check_intervals_strand,
     _checkroot,
     _chrom_names,
+    _chrom_sort_keys,
     _import_fields,
     _pm_dbreload,
     _pymisha,
@@ -2065,9 +2066,10 @@ def gintervals_liftover(
     -------
     pandas.DataFrame
         Lifted intervals, in the order of the source intervals sorted by
-        chromosome name and start, the pieces of one source interval in the
-        order of the chain; with *canonic*, by ``intervalID``, ``chain_id``
-        and target; with *value_col*, by target coordinates. The columns:
+        chromosome (in the order the chain first names them) and start, the
+        pieces of one source interval in the order of the chain; with
+        *canonic*, by ``intervalID``, ``chain_id`` (a missing one first) and
+        target; with *value_col*, by target coordinates. The columns:
 
         - ``chrom`` (str) -- target chromosome.
         - ``start`` (int) -- target start (0-based, inclusive).
@@ -2154,15 +2156,15 @@ def gintervals_liftover(
     chain_df = _apply_chain_policies(given, src_overlap_policy, tgt_overlap_policy)
 
     if "chrom1" in intervals.columns:
-        return _liftover_2d(intervals, chain_df)
+        return _liftover_2d(intervals, chain_df, given)
 
     # intervals on chromosomes the chain does not have map nowhere; none at all
     # on one is more likely a naming mismatch, which R warns about (for the chain
     # as given, before its overlaps are resolved)
-    no_src_chrom = bool(len(intervals)) and not set(intervals["chrom"].astype(str)) & set(
-        given["chromsrc"].astype(str))
+    no_src_chrom = bool(len(intervals)) and not set(intervals["chrom"].astype(str).unique()) & set(
+        given["chromsrc"].astype(str).unique())
     if no_src_chrom:
-        _warn_no_source_chrom(given)
+        _warn_no_source_chrom(given, "intervals'")
 
     if chain_df.empty or no_src_chrom:
         cols = ["chrom", "start", "end", "intervalID", "chain_id"]
@@ -2207,41 +2209,49 @@ def gintervals_liftover(
     if helper_cols:
         result = result.drop(columns=helper_cols)
 
+    drop_ids = effective_tgt_policy == "agg"    # after aggregation, as R
     if value_col is not None:
         result = _aggregate_lifted(
             result, value_col, multi_target_agg, na_rm, min_n, nth, include_metadata,
-            drop_ids=effective_tgt_policy == "agg",
+            drop_ids=drop_ids and not canonic,
         )
 
     # Canonic merging: merge adjacent target blocks from same intervalID + chain_id
     if canonic:
         # R's canonic pass leaves the rows by intervalID, chain_id, target
-        result = _canonic_merge(result, include_metadata, value_col)
+        result = _canonic_merge(result)
+        if value_col is not None and drop_ids:
+            result = result.drop(columns=["intervalID", "chain_id"], errors="ignore")
     elif value_col is not None:
         # R's aggregation sweeps each target chromosome
         result = _sort_by_chrom(result, ["chrom", "start", "end"])
     else:
-        result = _r_mapping_order(result, intervals)
+        result = _r_mapping_order(result, intervals, given)
     # R's intervalID is 1-based
     if "intervalID" in result.columns:
         result["intervalID"] = result["intervalID"] + 1
     return result.reset_index(drop=True)
 
 
-def _liftover_2d(intervals: pd.DataFrame, chain_df: pd.DataFrame) -> pd.DataFrame:
+def _src_chrom_ids(chain: pd.DataFrame) -> dict[str, int]:
+    """R's numbers of the source chromosomes: the order in which the chain, as given to the
+    liftover (before its overlaps are resolved), names them."""
+    return {c: i for i, c in enumerate(chain["chromsrc"].astype(str).unique())}
+
+
+def _liftover_2d(intervals: pd.DataFrame, chain_df: pd.DataFrame, given: pd.DataFrame) -> pd.DataFrame:
     """R's 2D gintervals.liftover: each side mapped on its own, every target piece of
     side 1 paired with every one of side 2. Rows on a chromosome the chain does not
     map are dropped; the rest are walked in R's order (sorted by source chromosome
     pair) and each one's pieces in chain order. No aggregation, metadata or
-    canonic merging, as in R."""
+    canonic merging, as in R. given: the chain before its overlaps were resolved."""
     cols = ["chrom1", "start1", "end1", "chrom2", "start2", "end2"]
-    # R numbers the source chromosomes in the order the chain names them
-    src_id = {c: i for i, c in enumerate(dict.fromkeys(chain_df["chromsrc"].astype(str)))}
+    src_id = _src_chrom_ids(given)
     c1 = intervals["chrom1"].astype(str).map(src_id).to_numpy(dtype=float)
     c2 = intervals["chrom2"].astype(str).map(src_id).to_numpy(dtype=float)
     rows = np.flatnonzero(~np.isnan(c1) & ~np.isnan(c2))
     if len(intervals) and not len(rows):
-        _warn_no_source_chrom(chain_df)
+        _warn_no_source_chrom(given, "intervals'")
     rows = rows[_pymisha.pm_r_2d_sort_order(c1[rows].astype(np.int64), c2[rows].astype(np.int64))]
     n = len(rows)
 
@@ -2272,76 +2282,76 @@ def _liftover_2d(intervals: pd.DataFrame, chain_df: pd.DataFrame) -> pd.DataFram
     }, columns=[*cols, "intervalID"])
 
 
-def _warn_no_source_chrom(chain_df: pd.DataFrame) -> None:
-    """R's warning when none of the intervals is on a source chromosome of the chain."""
+def _warn_no_source_chrom(chain_df: pd.DataFrame, whose: str) -> None:
+    """R's warning when none of the intervals (or of the source track's chromosomes) is on a
+    source chromosome of the chain. whose: "intervals'" or "source track's"."""
     example = "the chain is empty" if chain_df.empty else f"for example {chain_df['chromsrc'].iloc[0]}"
     warnings.warn(
-        f"None of the intervals' chromosomes is a source chromosome of the chain ({example}); "
+        f"None of the {whose} chromosomes is a source chromosome of the chain ({example}); "
         "the result is empty",
         stacklevel=user_stacklevel(),
     )
 
 
-def _r_mapping_order(result: pd.DataFrame, intervals: pd.DataFrame) -> pd.DataFrame:
+def _lacks_source_chroms(src_track_dir: str, chain: pd.DataFrame, is_2d: bool = False) -> bool:
+    """Whether the chain names none of the chromosomes of a source track, as is or with the "chr"
+    prefix toggled: those of its database for an indexed track, else those its files are named by.
+    False for a track without files."""
+    names = set(chain["chromsrc"].astype(str))
+    names |= {c[3:] if c.startswith("chr") else f"chr{c}" for c in names}
+    db_chroms = _indexed_source_db_chroms(src_track_dir)
+    if db_chroms is not None:
+        return names.isdisjoint(db_chroms)
+    files = [f.name for f in os.scandir(src_track_dir) if not f.name.startswith(".") and f.is_file()]
+    if not is_2d:
+        return bool(files) and names.isdisjoint(files)
+    # a file per chromosome pair, named "chrom1-chrom2"; a chromosome name can hold a "-" too
+    return bool(files) and not any(
+        f[:i] in names and f[i + 1:] in names for f in files for i, ch in enumerate(f) if ch == "-")
+
+
+def _r_mapping_order(result: pd.DataFrame, intervals: pd.DataFrame, chain: pd.DataFrame) -> pd.DataFrame:
     """Rows in the order R's gintervals.liftover maps them: the source intervals
-    sorted (source chromosome, then start), each one's pieces in chain order."""
+    sorted (source chromosome in the order of the chain as given, then start) by R's
+    std::sort, equal ones included, each one's pieces in chain order."""
     if len(result) < 2:
         return result
-    iid = result["intervalID"].to_numpy(np.int64)
-    src_chrom = intervals["chrom"].astype(str).to_numpy()[iid]
-    src_start = intervals["start"].to_numpy(np.int64)[iid]
-    src_chrom_rank = pd.Index(sorted(set(src_chrom))).get_indexer(src_chrom)
-    # stable: within one source interval, the mapper already gives R's chain order
-    order = np.lexsort((iid, src_start, src_chrom_rank))
-    return result.iloc[order]
+    ids = intervals["chrom"].astype(str).map(_src_chrom_ids(chain)).to_numpy(dtype=float)
+    rows = np.flatnonzero(~np.isnan(ids))   # R drops the others before it sorts
+    starts = np.unique(intervals["start"].to_numpy(np.int64)[rows], return_inverse=True)[1]
+    rank = np.zeros(len(intervals), dtype=np.int64)
+    rank[rows[_pymisha.pm_r_2d_sort_order(ids[rows].astype(np.int64), starts)]] = np.arange(len(rows))
+    return result.iloc[np.argsort(rank[result["intervalID"].to_numpy(np.int64)], kind="stable")]
 
 
-def _canonic_merge(
-    df: pd.DataFrame,
-    include_metadata: bool,
-    value_col: str | None,
-) -> pd.DataFrame:
-    """Merge adjacent target blocks from same intervalID and chain_id.
-
-    Uses vectorized numpy operations for group detection and aggregation.
-    """
-    if df.empty or "intervalID" not in df.columns or "chain_id" not in df.columns:
+def _canonic_merge(df: pd.DataFrame) -> pd.DataFrame:
+    """Merge adjacent target blocks of the same intervalID and chain_id, and leave the rows
+    in R's order: by intervalID, chain_id, target chromosome (by its place in the database)
+    and start. A missing id (the aggregate of several intervals or chains) comes first, and
+    its blocks are not merged: they can hold different values."""
+    if df.empty or not {"intervalID", "chain_id"} & set(df.columns):
         return df
 
-    # Sort by intervalID, chain_id, chrom, start
-    df = df.sort_values(["intervalID", "chain_id", "chrom", "start"]).reset_index(drop=True)
-    n = len(df)
-    if n <= 1:
-        return df
-
-    interval_ids = df["intervalID"].to_numpy()
-    chain_ids = df["chain_id"].to_numpy()
+    # the smallest integer for a missing id, as R's NA; a column that was dropped has only missing ones
+    na = np.iinfo(np.int64).min
+    iid, cid = (df[c].to_numpy(dtype=np.int64, na_value=na) if c in df.columns else np.full(len(df), na)
+                for c in ("intervalID", "chain_id"))
+    order = np.lexsort((df["start"].to_numpy(np.int64), *_chrom_sort_keys(df["chrom"]), cid, iid))
+    df, iid, cid = df.iloc[order], iid[order], cid[order]
     chroms = df["chrom"].to_numpy()
-    starts = df["start"].to_numpy(dtype=np.int64, copy=False)
-    ends = df["end"].to_numpy(dtype=np.int64, copy=False)
+    starts = df["start"].to_numpy(np.int64)
+    ends = df["end"].to_numpy(np.int64)
 
-    # A new merge group starts where any key changes or blocks aren't adjacent
-    new_group = np.ones(n, dtype=bool)
-    new_group[1:] = (
-        (interval_ids[1:] != interval_ids[:-1])
-        | (chain_ids[1:] != chain_ids[:-1])
+    # a new block starts where any key changes, is missing, or the pieces do not touch
+    first = np.ones(len(df), dtype=bool)
+    first[1:] = (
+        (iid[1:] != iid[:-1]) | (iid[1:] == na)
+        | (cid[1:] != cid[:-1]) | (cid[1:] == na)
         | (chroms[1:] != chroms[:-1])
         | (starts[1:] != ends[:-1])
     )
-
-    group_starts_idx = np.flatnonzero(new_group)
-    n_groups = len(group_starts_idx)
-
-    # For each group: start = first block's start, end = last block's end
-    group_ends_idx = np.empty(n_groups, dtype=np.intp)
-    group_ends_idx[:-1] = group_starts_idx[1:] - 1
-    group_ends_idx[-1] = n - 1
-
-    # Build merged DataFrame — take all columns from first row of each group,
-    # then fix "end" from the last row.
-    merged = df.iloc[group_starts_idx].copy()
-    merged["end"] = ends[group_ends_idx]
-
+    merged = df[first].copy()
+    merged["end"] = ends[np.r_[first[1:], True]]
     return merged.reset_index(drop=True)
 
 
@@ -3257,7 +3267,9 @@ def gtrack_liftover(
     Rectangles or Points) in the current database. An array track is refused
     as a source, as in R misha.
 
-    Source data that no chain covers is left out without a warning. On a Dense
+    Source data that no chain covers is left out without a warning. If the chain
+    names none of the source track's chromosomes (with or without the "chr"
+    prefix), there is a warning and the new track has no values. On a Dense
     track every source bin that lands in a target bin counts once in the
     aggregation, however small the part of it that does: ``"mean"`` is the
     plain mean of these bins, not weighted by the overlap (as in R misha).
@@ -3426,9 +3438,9 @@ def gtrack_liftover(
         raise TypeError("chain must be a file path string or a chain DataFrame")
     else:
         chain = _preloaded_chain(chain, min_score)   # an alias names the database's chromosome
-    chain = _chain_from_r(chain)
-    _refuse_cluster_policy(chain, tgt_overlap_policy)
-    chain = _apply_chain_policies(chain, src_overlap_policy, tgt_overlap_policy)
+    given = _chain_from_r(chain)
+    _refuse_cluster_policy(given, tgt_overlap_policy)
+    chain = _apply_chain_policies(given, src_overlap_policy, tgt_overlap_policy)
 
     chain_dict = {
         "chrom":     chain["chrom"].to_numpy(dtype=object),
@@ -3443,6 +3455,8 @@ def gtrack_liftover(
         "score":     chain["score"].to_numpy(dtype=np.float64),
     }
     tgt_chrom_sizes = _get_db_chrom_sizes()
+    if _lacks_source_chroms(str(src_track_dir), given):
+        _warn_no_source_chrom(given, "source track's")
     result = _pymisha.pm_liftover_track(
         str(src_track_dir), chain_dict, tgt_chrom_sizes,
         "", multi_target_agg, bool(na_rm),
@@ -3534,16 +3548,19 @@ def _gtrack_liftover_python(
         chain = _preloaded_chain(chain, min_score)
     else:
         raise TypeError("chain must be a file path string or a chain DataFrame")
-    chain = _chain_from_r(chain)
-    _refuse_cluster_policy(chain, tgt_overlap_policy)
-    chain = _apply_chain_policies(chain, src_overlap_policy, tgt_overlap_policy)
+    given = _chain_from_r(chain)
+    _refuse_cluster_policy(given, tgt_overlap_policy)
+    chain = _apply_chain_policies(given, src_overlap_policy, tgt_overlap_policy)
 
     # Read source track
     src_type, src_data = _read_source_track(src_track_dir)
 
     created_by = f'gtrack.liftover("{track}", description, "{src_track_dir}", chain)'
 
-    if len(src_data) == 0 or len(chain) == 0:
+    no_src_chrom = _lacks_source_chroms(str(src_track_dir), given)
+    if no_src_chrom:
+        _warn_no_source_chrom(given, "source track's")
+    if no_src_chrom or len(src_data) == 0 or len(chain) == 0:
         _create_empty_lifted_track(track, description, created_by, src_type,
                                    _detect_source_bin_size(src_track_dir) if src_type == "dense" else 0)
         return
@@ -3695,9 +3712,9 @@ def _gtrack_liftover_2d(
         raise TypeError("chain must be a file path string or a chain DataFrame")
     else:
         chain = _preloaded_chain(chain, min_score)   # an alias names the database's chromosome
-    chain = _chain_from_r(chain)
-    _refuse_cluster_policy(chain, tgt_overlap_policy)
-    chain = _apply_chain_policies(chain, src_overlap_policy, tgt_overlap_policy)
+    given = _chain_from_r(chain)
+    _refuse_cluster_policy(given, tgt_overlap_policy)
+    chain = _apply_chain_policies(given, src_overlap_policy, tgt_overlap_policy)
 
     effective_tgt_policy = chain.attrs.get("tgt_overlap_policy", tgt_overlap_policy)
     chain_dict = {
@@ -3710,9 +3727,12 @@ def _gtrack_liftover_2d(
         "endsrc":    chain["endsrc"].to_numpy(dtype=np.int64),
         "chain_id":  chain["chain_id"].to_numpy(dtype=np.int64),
         "score":     chain["score"].to_numpy(dtype=np.float64),
+        "src_chroms": list(_src_chrom_ids(given)),
     }
     tgt_chrom_sizes = _get_db_chrom_sizes()
     src_db_chroms = _indexed_source_db_chroms(str(src_track_dir))
+    if _lacks_source_chroms(str(src_track_dir), given, is_2d=True):
+        _warn_no_source_chrom(given, "source track's")
 
     with _atomic_track_create(track) as track_dir:
         with _shared._with_umask():

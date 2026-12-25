@@ -8,6 +8,7 @@
 #include "pymisha.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -35,16 +36,26 @@ struct FaiEntry {
 
 } // anonymous namespace
 
+// Raises the OSError of errno err (EIO if 0) for path
+static void set_os_error(int err, const char *path)
+{
+    errno = err ? err : EIO;
+    PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
+}
+
 /*
- * pm_ggenome_implant(genome_fasta, output, chroms, starts, ends, donors, line_width)
+ * pm_ggenome_implant(genome_fasta, output, fai, chroms, starts, ends, donors, line_width)
  *
  * genome_fasta : str — path to reference FASTA
- * output       : str — path for output FASTA
+ * output       : str — path for output FASTA (not the file genome_fasta is)
+ * fai          : str — path for its .fai index
  * chroms       : list[str] — perturbation chromosomes
  * starts       : list[int] — perturbation starts (0-based)
  * ends         : list[int] — perturbation ends (0-based, exclusive)
  * donors       : list[str] — donor sequences (uppercased by caller)
  * line_width   : int — bases per FASTA line
+ *
+ * On an error the files at output and fai may be partial: the caller removes them.
  *
  * Returns: list of tuples [(name, length, offset, linebases, linewidth), ...]
  */
@@ -52,14 +63,15 @@ PyObject *pm_ggenome_implant(PyObject *self, PyObject *args)
 {
     const char *genome_fasta = nullptr;
     const char *output_path = nullptr;
+    const char *fai_path = nullptr;
     PyObject *py_chroms = nullptr;
     PyObject *py_starts = nullptr;
     PyObject *py_ends = nullptr;
     PyObject *py_donors = nullptr;
     int line_width = 80;
 
-    if (!PyArg_ParseTuple(args, "ssOOOOi",
-                          &genome_fasta, &output_path,
+    if (!PyArg_ParseTuple(args, "sssOOOOi",
+                          &genome_fasta, &output_path, &fai_path,
                           &py_chroms, &py_starts, &py_ends,
                           &py_donors, &line_width)) {
         return nullptr;
@@ -126,9 +138,9 @@ PyObject *pm_ggenome_implant(PyObject *self, PyObject *args)
 
         FILE *fout = fopen(output_path, "w");
         if (!fout) {
+            int open_errno = errno;
             fclose(fin);
-            PyErr_Format(PyExc_IOError,
-                "Cannot open output file: %s", output_path);
+            set_os_error(open_errno, output_path);
             return nullptr;
         }
 
@@ -207,36 +219,59 @@ PyObject *pm_ggenome_implant(PyObject *self, PyObject *args)
         while (fgets(line.data(), LINE_BUF, fin)) {
             if (line[0] == '>') {
                 flush_chrom();
-                if (had_error) break;
+                if (had_error || ferror(fout)) break;
 
+                // the name of the record: the blanks after '>' are skipped, as samtools and
+                // gdb.create read it, and a record without one is an error (its bases went to the
+                // record after it)
                 char *name_start = line.data() + 1;
+                while (*name_start == ' ' || *name_start == '\t') name_start++;
                 char *p = name_start;
                 while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+                if (p == name_start) {
+                    had_error = true;
+                    char buf[512];
+                    snprintf(buf, sizeof(buf), "A FASTA record of %s has no name", genome_fasta);
+                    error_msg = buf;
+                    break;
+                }
                 current_chrom.assign(name_start, p - name_start);
             } else {
+                if (current_chrom.empty() && *line.data() && *line.data() != '\n' && *line.data() != '\r') {
+                    had_error = true;
+                    char buf[512];
+                    snprintf(buf, sizeof(buf), "%s has bases before its first record", genome_fasta);
+                    error_msg = buf;
+                    break;
+                }
                 for (char *p = line.data(); *p && *p != '\n' && *p != '\r'; p++) {
                     seq.push_back((char)toupper((unsigned char)*p));
                 }
             }
         }
-        if (!had_error) flush_chrom();
+        int read_errno = ferror(fin) ? (errno ? errno : EIO) : 0;
+        if (!had_error && !read_errno && !ferror(fout)) flush_chrom();
 
         fclose(fin);
 
+        // the last buffer is written by fclose: a full disk may show only there
+        int write_errno = ferror(fout) ? (errno ? errno : EIO) : 0;
+        if (fclose(fout) && !write_errno)
+            write_errno = errno ? errno : EIO;
+
         if (had_error) {
-            fclose(fout);
-            remove(output_path);
             PyErr_SetString(PyExc_ValueError, error_msg.c_str());
+            return nullptr;
+        }
+        if (read_errno || write_errno) {
+            set_os_error(read_errno ? read_errno : write_errno, read_errno ? genome_fasta : output_path);
             return nullptr;
         }
 
         // --- write .fai ---
-        string fai_path = string(output_path) + ".fai";
-        FILE *ffai = fopen(fai_path.c_str(), "w");
+        FILE *ffai = fopen(fai_path, "w");
         if (!ffai) {
-            fclose(fout);
-            PyErr_Format(PyExc_IOError,
-                "Cannot open .fai file: %s", fai_path.c_str());
+            set_os_error(errno, fai_path);
             return nullptr;
         }
         for (const auto &e : fai_entries) {
@@ -244,8 +279,13 @@ PyObject *pm_ggenome_implant(PyObject *self, PyObject *args)
                     e.name.c_str(), e.length, e.offset,
                     e.linebases, e.linewidth);
         }
-        fclose(ffai);
-        fclose(fout);
+        write_errno = ferror(ffai) ? (errno ? errno : EIO) : 0;
+        if (fclose(ffai) && !write_errno)
+            write_errno = errno ? errno : EIO;
+        if (write_errno) {
+            set_os_error(write_errno, fai_path);
+            return nullptr;
+        }
 
         // --- return FAI as list of tuples ---
         Py_ssize_t n = (Py_ssize_t)fai_entries.size();

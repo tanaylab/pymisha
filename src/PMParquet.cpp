@@ -604,7 +604,7 @@ void run_kids(int num_kids, const function<void(int)> &work)
 	for (int kid = 0; kid < num_kids; ++kid) {
 		if (!PyMisha::launch_process()) {
 			work(kid);
-			_exit(0);
+			PyMisha::end_kid();
 		}
 	}
 	while (PyMisha::wait_for_kids(100))
@@ -647,7 +647,8 @@ PyObject *pm_parquet_columns(PyObject *self, PyObject *args)
 		const vector<ParquetColumn> &cols = reader.columns();
 		PMPY res(PyList_New(cols.size()), true);
 		for (size_t i = 0; i < cols.size(); ++i)
-			PyList_SET_ITEM(*res, i, Py_BuildValue("(ss)", cols[i].name.c_str(), parquet_type_name(cols[i], reader.metadata(), i)));
+			PyList_SET_ITEM(*res, i, Py_BuildValue("(Ns)", PyUnicode_DecodeUTF8(cols[i].name.data(), cols[i].name.size(), "backslashreplace"),
+			                                       parquet_type_name(cols[i], reader.metadata(), i)));
 		return_py(res);
 	} catch (TGLException &e) {
 		PyMisha::handle_error(e.msg());
@@ -665,7 +666,7 @@ static PyObject *import_result(const ParquetImport &import, const string &clip_m
 	const vector<string> &chrom_names = import.chrom_names();
 	PMPY py_chroms(PyList_New(chrom_names.size()), true);
 	for (size_t i = 0; i < chrom_names.size(); ++i)
-		PyList_SET_ITEM(*py_chroms, i, PyUnicode_FromString(chrom_names[i].c_str()));
+		PyList_SET_ITEM(*py_chroms, i, import_chrom_name(chrom_names[i]));
 	return Py_BuildValue("(Oss)", *py_chroms, import.has_unknown() ? import.unknown_chroms_files().c_str() : "", clip_message.c_str());
 }
 

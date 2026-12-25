@@ -9,9 +9,6 @@ where m = max(x_i).
 
 import numpy as np
 import pandas as pd
-import pytest
-
-logsumexp = pytest.importorskip("scipy.special", reason="scipy required for LSE reference tests").logsumexp
 
 import pymisha as pm
 
@@ -26,7 +23,7 @@ def _lse(x):
     x = x[~np.isnan(x)]
     if len(x) == 0:
         return np.nan
-    return float(logsumexp(x))
+    return float(np.logaddexp.reduce(x))
 
 
 def _manual_lse_for_sparse(track_name, chrom, start, end):

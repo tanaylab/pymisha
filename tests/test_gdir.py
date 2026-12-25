@@ -175,6 +175,63 @@ class TestGdirRm:
         # Should not raise
         pm.gdir_rm("this_does_not_exist_xyz", force=True)
 
+    @pytest.mark.parametrize("name", ["alias", "alias/"])
+    @pytest.mark.parametrize("recursive", [False, True])
+    @pytest.mark.parametrize("outside", [False, True])
+    def test_rm_of_a_link_removes_the_link_only(self, tmp_path, outside, recursive, name):
+        """R: gdir.rm of a link leaves what it leads to, inside tracks/ or elsewhere."""
+        db = tmp_path / "db"
+        shutil.copytree(TEST_DB, db)
+        real = tmp_path / "elsewhere" if outside else db / "tracks" / "real"
+        shutil.copytree(db / "tracks" / "dense_track.track", real / "a.track")
+        files = sorted(p.name for p in (real / "a.track").iterdir())
+        (db / "tracks" / "alias").symlink_to(real)
+        pm.gdb_init(str(db))
+        try:
+            assert "alias.a" in pm.gtrack_ls()
+            pm.gdir_rm(name, recursive=recursive)
+            assert not (db / "tracks" / "alias").is_symlink()
+            assert sorted(p.name for p in (real / "a.track").iterdir()) == files
+            assert "alias.a" not in pm.gtrack_ls() and ("real.a" in pm.gtrack_ls()) != outside
+            (db / "tracks" / "gone").symlink_to(tmp_path / "missing")
+            with pytest.raises(FileNotFoundError):
+                pm.gdir_rm("gone")
+        finally:
+            pm.gdb_init(str(TEST_DB))
+
+    def test_rm_of_a_directory_with_tracks_needs_force(self, tmp_path):
+        """R refuses it (not in an interactive session) without force = TRUE."""
+        db = tmp_path / "db"
+        shutil.copytree(TEST_DB, db)
+        pm.gdb_init(str(db))
+        try:
+            with pytest.raises(ValueError, match="contains tracks or interval sets"):
+                pm.gdir_rm("subdir", recursive=True)
+            assert "subdir.dense_track2" in pm.gtrack_ls()
+            pm.gdir_rm("subdir", recursive=True, force=True)
+            assert "subdir.dense_track2" not in pm.gtrack_ls()
+        finally:
+            pm.gdb_init(str(TEST_DB))
+
+    def test_removing_a_linked_track_or_set_leaves_what_the_link_leads_to(self, tmp_path):
+        db, real = tmp_path / "db", tmp_path / "real"
+        shutil.copytree(TEST_DB, db)
+        shutil.copytree(db / "tracks" / "dense_track.track", real / "t.track")
+        (real / "s.interv").mkdir()
+        (real / "s.interv" / "chr1").write_bytes(b"x")
+        for name in ("t.track", "s.interv"):
+            (db / "tracks" / name).symlink_to(real / name)
+        before = sorted(p.name for p in (real / "t.track").iterdir())
+        pm.gdb_init(str(db))
+        try:
+            pm.gtrack_rm("t", force=True)
+            pm.gintervals_rm("s")
+            assert not [n for n in ("t.track", "s.interv") if (db / "tracks" / n).is_symlink()]
+            assert sorted(p.name for p in (real / "t.track").iterdir()) == before
+            assert (real / "s.interv" / "chr1").read_bytes() == b"x"
+        finally:
+            pm.gdb_init(str(TEST_DB))
+
     def test_rm_relative_to_cwd(self):
         """gdir_rm is relative to the current working directory."""
         dirname = "test_gdir_rm_cwd"

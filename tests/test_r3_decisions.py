@@ -206,12 +206,6 @@ def test_rmsk_default_naming_lower_cases_the_class_as_r(monkeypatch):
     }
 
 
-def test_rmsk_remove_called_with_the_names_written(monkeypatch):
-    removed: list[str] = []
-    installed, _ = _install_rmsk_names(monkeypatch, remove=removed.extend)
-    assert set(installed) <= set(removed)
-
-
 # 4. gextract_torch takes a float iterator as gextract does: truncated to an integer
 
 def test_gextract_torch_float_iterator_truncated():

@@ -24,25 +24,29 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <time.h>
 #include <cstdint>
 #include <cstddef>
 #include <string>
+
+#include "FileClock.h"
 
 // What tells a file from another one put at its path since: its device, inode and size, and the
 // times of its last modification and status change (a write or a rename changes them).
 //
 // A change made within the same tick of the file system's clock as the last one before the stamp
 // was taken leaves the times as they are, so a stamp tells nothing about later changes while its
-// times are within SETTLE_NS of when it was taken (settled()): what was read then is to be read
-// again.
+// times are within SETTLE_NS of when it was taken (settled()), by the clock of the file system
+// (FileClock): what was read then is to be read again.
 struct FileStamp {
     static constexpr int64_t SETTLE_NS = 2000000000;   // above the 1 s of the coarsest clocks in use
 
     int64_t dev{0}, ino{0}, size{-1}, mtime{0}, ctime{0};
-    int64_t taken{0};   // when the stamp was read (the system's clock)
+    int64_t taken{0};   // when the stamp was read (this host's clock)
 
-    bool settled() const { return (mtime > ctime ? mtime : ctime) + SETTLE_NS < taken; }
+    bool settled() const {
+        const int64_t changed = mtime > ctime ? mtime : ctime;
+        return changed + SETTLE_NS < taken + FileClock::ahead_ns(dev, changed, taken);
+    }
 
     bool operator==(const FileStamp &o) const {
         return dev == o.dev && ino == o.ino && size == o.size && mtime == o.mtime && ctime == o.ctime;
@@ -59,9 +63,7 @@ struct FileStamp {
         size = st.st_size;
         mtime = (int64_t)mt.tv_sec * 1000000000 + mt.tv_nsec;
         ctime = (int64_t)ct.tv_sec * 1000000000 + ct.tv_nsec;
-        struct timespec now;
-        clock_gettime(CLOCK_REALTIME, &now);
-        taken = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+        taken = FileClock::now_ns();
     }
 
     // false if there is no such file

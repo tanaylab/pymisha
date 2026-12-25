@@ -1,5 +1,6 @@
 """Tests for gseq_pwm function."""
 
+import itertools
 import math
 
 import numpy as np
@@ -508,6 +509,32 @@ class TestGseqPwmNeutralChars:
             neutral_chars=["N"], neutral_chars_policy="na"
         )
         assert np.isnan(result[0])
+
+    @pytest.mark.parametrize("mode", ["lse", "max", "pos", "count"])
+    @pytest.mark.parametrize("strand", [0, 1, -1])
+    def test_na_policy_at_every_position(self, mode, strand):
+        """With "na" the neutral character is found wherever it is in the window, also after a
+        character that cannot be scored; the other policies score such a window -inf."""
+        pssm = np.array([[0.7, 0.1, 0.1, 0.1], [0.1, 0.7, 0.1, 0.1], [0.1, 0.1, 0.7, 0.1]])
+        kw = {"mode": mode, "bidirect": strand == 0, "strand": strand or 1, "neutral_chars": ["N"]}
+        if mode == "count":
+            kw["score_thresh"] = -20.0
+        windows = ["".join(x) for x in itertools.product("ARNn", repeat=3)]
+        neutral = np.array(["N" in x.upper() for x in windows])
+        unscorable = np.array(["R" in x for x in windows])
+        got = pm.gseq_pwm(windows, pssm, neutral_chars_policy="na", **kw)
+        plain = pm.gseq_pwm(windows, pssm, **{**kw, "neutral_chars": None})
+        np.testing.assert_array_equal(got[~neutral], plain[~neutral])
+        assert np.isnan(got[neutral]).all()
+        for policy in ("average", "log_quarter"):
+            other = pm.gseq_pwm(windows, pssm, neutral_chars_policy=policy, **kw)
+            np.testing.assert_array_equal(
+                other[unscorable], {"pos": np.nan, "count": 0}.get(mode, -np.inf))
+        # one such window makes the sequence NaN, as NAR does; a region without it does not
+        got = pm.gseq_pwm(["ACGACGNAR", "ACGACGRAN"], pssm, neutral_chars_policy="na", **kw)
+        assert np.isnan(got).all()
+        got = pm.gseq_pwm(["ACGACGNAR", "ACGACGRAN"], pssm, neutral_chars_policy="na", start_pos=1, end_pos=6, **kw)
+        assert np.isfinite(got).all()
 
     def test_neutral_log_quarter_policy(self):
         """neutral_chars_policy='log_quarter' uses log(0.25) for neutral chars."""
@@ -1368,3 +1395,134 @@ def test_gseq_pwm_pos_ties_and_na_strand_match_r(policy):
     res = pm.gseq_pwm(seqs, pssm, mode="pos", bidirect=True, return_strand=True)
     np.testing.assert_array_equal(res["pos"], [4, 1, 6, np.nan])
     assert res["strand"].tolist()[:3] == [-1, -1, -1]
+
+
+class TestGseqPwmBatchIsNumpy:
+    """Without a region of interest the window scores are the sums numpy gives for the same
+    terms, to the last bit, and the log-sum-exp over the windows is numpy's."""
+
+    @staticmethod
+    def _windows(seq, log_pssm, neutral, policy):
+        """Forward and reverse-strand scores of each window of a sequence."""
+        w = len(log_pssm)
+        seq = seq.upper()
+        code = np.array(["ACGT".find(c) for c in seq])
+        fwd = np.full(len(seq) - w + 1, -np.inf)
+        rev = fwd.copy()
+        for i in range(len(fwd)):
+            c = code[i:i + w]
+            if any(ch not in "ACGT" and ch not in neutral for ch in seq[i:i + w]):
+                continue
+            if (c >= 0).all():
+                fwd[i] = log_pssm[np.arange(w), c].sum()
+                rev[i] = log_pssm[::-1][np.arange(w), 3 - c].sum()
+                continue
+            unknown = log_pssm.mean(axis=1) if policy == "average" else np.full(w, np.log(0.25))
+            f = r = 0.0
+            for j in range(w):
+                f += unknown[j] if c[j] < 0 else log_pssm[j, c[j]]
+                r += unknown[w - 1 - j] if c[j] < 0 else log_pssm[w - 1 - j, 3 - c[j]]
+            fwd[i], rev[i] = f, r
+        return fwd, rev
+
+    @pytest.mark.parametrize("w", [1, 5, 8, 13, 20, 140])
+    @pytest.mark.parametrize("neutral,policy", [(None, "average"), (["N"], "average"), (["N"], "log_quarter")])
+    def test_bits(self, w, neutral, policy):
+        rng = np.random.default_rng(60427)
+        pssm = rng.dirichlet([0.3] * 4, size=w)
+        seqs = ["".join(rng.choice(list("ACGTacgtN"), n, p=[0.12] * 8 + [0.04])) for n in
+                [0, w - 1, w, w + 1, 200, 200, 200, 77, 300, 300]]
+        seqs += ["".join(rng.choice(list("ACGT"), n)) for n in [200, 200, 150, 150, 150, 260]]
+        seqs.append("ACGTX" * 60)
+        p = pssm / pssm.sum(axis=1, keepdims=True) + 0.01
+        log_pssm = np.log(p / p.sum(axis=1, keepdims=True))
+
+        expected = {m: np.full(len(seqs), np.nan) for m in ("lse", "max", "count", "pos", "lse_fwd", "max_rev")}
+        strands = np.zeros(len(seqs))
+        thresh = -1.3 * w
+        for i, seq in enumerate(seqs):
+            if len(seq) < w:
+                continue
+            fwd, rev = self._windows(seq, log_pssm, neutral or [], policy)
+            both = np.logaddexp(fwd, rev)
+
+            def lse(v):
+                v = v[np.isfinite(v)]
+                return float(v.max() + np.log(np.sum(np.exp(v - v.max())))) if v.size else -np.inf
+
+            expected["lse"][i] = lse(both)
+            expected["lse_fwd"][i] = lse(fwd)
+            expected["max"][i] = both.max()
+            expected["max_rev"][i] = rev.max()
+            expected["count"][i] = (both >= thresh).sum()
+            best = max(fwd.max(), rev.max())
+            if np.isfinite(best):
+                at_f = int(np.argmax(fwd)) if fwd.max() == best else len(fwd)
+                at_r = int(np.argmax(rev)) if rev.max() == best else len(rev)
+                expected["pos"][i] = min(at_f, at_r) + 1
+                strands[i] = 1 if at_f <= at_r else -1
+
+        kw = {"neutral_chars": neutral, "neutral_chars_policy": policy}
+        for mode in ("lse", "max"):
+            got = pm.gseq_pwm(seqs, pssm, mode=mode, **kw)
+            assert got.tobytes() == expected[mode].tobytes(), mode
+        got = pm.gseq_pwm(seqs, pssm, mode="count", score_thresh=thresh, **kw)
+        np.testing.assert_array_equal(got, expected["count"])
+        got = pm.gseq_pwm(seqs, pssm, bidirect=False, strand=1, **kw)
+        assert got.tobytes() == expected["lse_fwd"].tobytes()
+        got = pm.gseq_pwm(seqs, pssm, mode="max", bidirect=False, strand=-1, **kw)
+        assert got.tobytes() == expected["max_rev"].tobytes()
+        got = pm.gseq_pwm(seqs, pssm, mode="pos", return_strand=True, **kw)
+        np.testing.assert_array_equal(got["pos"], expected["pos"])
+        np.testing.assert_array_equal(got["strand"].fillna(0).to_numpy(dtype=float), strands)
+
+
+class TestGseqPwmRegionKernel:
+    """With a region of interest, extension, gap characters or the "na" policy the scores are
+    those of the window-by-window Python scorer, to the last bit."""
+
+    @pytest.mark.parametrize("mode", ["lse", "max", "pos", "count"])
+    @pytest.mark.parametrize("case", [
+        {"start_pos": 5, "end_pos": 60},
+        {"extend": True},
+        {"start_pos": 3, "end_pos": 40, "extend": 4, "gap_chars": ["-", "N"]},
+        {"neutral_chars": ["N"], "neutral_chars_policy": "na", "extend": True},
+        {"start_pos": 10, "spat_factor": [0.5, 2.0, 0.0, 1.5], "spat_bin": 9, "spat_min": 3, "spat_max": 70},
+        {"bidirect": False, "strand": -1, "end_pos": 50, "neutral_chars": ["N", "*"],
+         "neutral_chars_policy": "log_quarter"},
+    ])
+    def test_bits(self, mode, case):
+        from pymisha import sequence as seqmod
+
+        rng = np.random.default_rng(60427)
+        w = 7
+        pssm = rng.dirichlet([0.3] * 4, size=w)
+        seqs = ["".join(rng.choice(list("ACGTacgtN-*"), n, p=[0.11] * 8 + [0.05, 0.04, 0.03]))
+                for n in rng.integers(0, 120, 60)]
+        kw = dict(case, mode=mode)
+        if mode == "count":
+            kw["score_thresh"] = -9.0
+        got = pm.gseq_pwm(seqs, pssm, return_strand=mode == "pos", **kw)
+
+        p = pssm / pssm.sum(axis=1, keepdims=True) + 0.01
+        log_pssm = np.log(p / p.sum(axis=1, keepdims=True))
+        bidirect = case.get("bidirect", True)
+        spat = case.get("spat_factor")
+        gaps = frozenset(case.get("gap_chars", ["-", "."]))
+        expected = [
+            seqmod._pwm_score_sequence(
+                s.upper(), len(s), log_pssm, log_pssm.mean(axis=1), w, mode, bidirect or case["strand"] == 1,
+                bidirect or case["strand"] == -1, kw.get("score_thresh", 0.0), case.get("start_pos"),
+                case.get("end_pos"),
+                case.get("extend", False), True, gaps, frozenset(case.get("neutral_chars", [])),
+                case.get("neutral_chars_policy", "average"), mode == "pos",
+                spat_log_factors=None if spat is None else np.log(np.maximum(spat, 1e-30)),
+                spat_bin=case.get("spat_bin", 1), spat_min=case.get("spat_min"), spat_max=case.get("spat_max"),
+            )
+            for s in seqs
+        ]
+        if mode == "pos":
+            np.testing.assert_array_equal(got["pos"], [e[0] for e in expected])
+            np.testing.assert_array_equal(got["strand"].fillna(0).to_numpy(dtype=int), [e[1] for e in expected])
+        else:
+            assert np.asarray(got, dtype=float).tobytes() == np.array(expected, dtype=float).tobytes()

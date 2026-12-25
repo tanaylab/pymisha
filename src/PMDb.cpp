@@ -20,6 +20,8 @@
 
 #include "PMDb.h"
 #include "PMDbCache.h"
+#include "FileClock.h"
+#include "IOThreads.h"
 #include "GenomeTrackFixedBin.h"
 #include "PMDataFrame.h"
 #include "TGLException.h"
@@ -867,159 +869,262 @@ std::string PMDb::track_attrs_path(const std::string &track_name) const {
 
 namespace {
 
-// The type of an entry of a directory, as stat() gives it (following a symbolic link): from the
-// directory's listing where the file system gives it, so that a scan of a tracks/ tree looks at
-// no other file than the links in it. With stamps, notes what a link led to. False if there is
-// no such file (a link to nothing).
-bool entry_type(const std::string &path, const std::string &rel, const struct dirent *entry, mode_t &type,
-                DbCache::ScanStamps *stamps) {
-    struct stat st;
-#ifdef DT_DIR
-    if (entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN) {
-        type = entry->d_type == DT_DIR ? S_IFDIR : entry->d_type == DT_REG ? S_IFREG : S_IFIFO;
-        return true;
-    }
-    bool link = entry->d_type == DT_LNK;
-#else
-    bool link = true;
-#endif
-    if (!link) {
-        if (lstat(path.c_str(), &st) != 0)
-            return false;
-        link = S_ISLNK(st.st_mode);
-        type = st.st_mode & S_IFMT;
-    }
-    if (link) {
-        const bool found = stat(path.c_str(), &st) == 0;
-        if (stamps) {
-            const int link_type = !found ? DbCache::ScanStamps::MISSING : S_ISDIR(st.st_mode) ? DbCache::ScanStamps::DIR
-                : S_ISREG(st.st_mode) ? DbCache::ScanStamps::REG : DbCache::ScanStamps::OTHER;
-            stamps->links.push_back({rel, link_type});
-        }
-        if (!found)
-            return false;
-        type = st.st_mode & S_IFMT;
-    }
-    return true;
+const std::string SUFFIX_2D = ".interv2d";
+const std::string SUFFIX_1D = ".interv";
+const std::string SUFFIX_TRACK = ".track";
+
+// What the listing of one directory of a scan found, in the order of the listing
+struct DirListing {
+    // An entry of the directory that may be a track, an interval set or a directory to look into
+    struct Listed {
+        std::string name;
+        bool typed;      // whether type is set: by the listing, or by look_at
+        bool link;       // the listing says it is a symbolic link
+        bool found;      // false: there is no such file (a link to nothing)
+        mode_t type;     // as stat() gives it (following a symbolic link)
+        int link_type;   // what a link led to (DbCache::ScanStamps), -1 for an entry that is not a link
+    };
+    struct Entry {
+        enum Kind { TRACK, INTERV, R_TRACK, R_INTERV, LINK, SUBDIR } kind;
+        std::string name;   // the name listed; of a LINK, its path from the top of the scan
+        int link_type;      // LINK: what it led to
+        size_t subdir;      // SUBDIR: which of subdirs
+    };
+
+    std::string dir;      // its path
+    std::string rel;      // its path from the top of the scan
+    std::string prefix;   // its name: the path with dots
+    // the file system and inode of the directories the scan is in when it comes to this one
+    std::vector<std::pair<dev_t, ino_t>> ancestors;
+
+    bool stated{false};   // whether stamp and id are set
+    std::pair<dev_t, ino_t> id;
+    DbCache::ScanStamps::Dir stamp;
+    bool cut_short{false};   // the listing may miss names
+    std::vector<Listed> listed;
+    std::vector<Entry> entries;
+    std::vector<DirListing> subdirs;   // the directories under it to look into, not listed yet
+};
+
+bool ends_with(const std::string &name, const std::string &suffix) {
+    return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// Lists the tracks (<name>.track directories) and the interval sets (<name>.interv or
-// <name>.interv2d, a file or a directory) under dir, named by their path from it with dots;
-// directories whose names have no dot are looked into. rel is the path of dir from the top of
-// the scan, prefix its name. With r_names, also lists the names R misha's scan finds there
-// (gfind_tracks_n_intervals: <name>.track and <name>.interv entries of any type, for a name
-// without a dot), which are those .db.cache holds. With stamps, notes the stamp of every
-// directory listed (before it is listed) and what every link followed led to
-// (DbCache::ScanStamps). A directory that is one of those the scan is in (reached through a link:
-// a cycle) is not looked into, as R misha's scan (fts with FTS_LOGICAL) does not; ancestors holds
-// the file system and inode of the directories the scan is in.
-void scan_names(const std::string &dir, const std::string &rel, const std::string &prefix, DbCache::Names &names,
-                DbCache::Names *r_names, DbCache::ScanStamps *stamps,
-                std::vector<std::pair<dev_t, ino_t>> *ancestors = nullptr) {
-    std::vector<std::pair<dev_t, ino_t>> top;
-    if (!ancestors)
-        ancestors = &top;
+// Reads the names in the directory d that may be those of a track (<name>.track), of an interval
+// set (<name>.interv or <name>.interv2d) or of a directory to look into (a name without a dot),
+// with the type of each where the file system gives it in the listing: a scan of a tracks/ tree
+// then looks at no other file than the links in it. The stamp of the directory is read before it
+// is listed. A directory that is one of those the scan is in (reached through a link: a cycle) is
+// not looked into, as R misha's scan (fts with FTS_LOGICAL) does not.
+void list_dir(DirListing &d) {
     struct stat st;
-    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(d.dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     const int open_errno = errno;
     // (a directory that cannot be read lists nothing until its stamp changes, as in a scan; one
     // that could not be opened for another reason may hold names)
-    const bool stated = fd >= 0 ? fstat(fd, &st) == 0 : open_errno == EACCES && stat(dir.c_str(), &st) == 0;
-    if (stamps) {
-        // (also of a directory that closes a cycle: its stamp is that of the one it is, as long
-        // as the link leads there)
-        if (stated) {
-            FileStamp stamp;
-            stamp.set(st);
-            stamps->dirs.push_back({rel, stamp.ino, stamp.size, stamp.mtime, stamp.ctime, stamp.dev});
-        } else
-            stamps->usable = false;
+    d.stated = fd >= 0 ? fstat(fd, &st) == 0 : open_errno == EACCES && stat(d.dir.c_str(), &st) == 0;
+    // (also of a directory that closes a cycle: its stamp is that of the one it is, as long as
+    // the link leads there)
+    if (d.stated) {
+        FileStamp stamp;
+        stamp.set(st);
+        d.stamp = {d.rel, stamp.ino, stamp.size, stamp.mtime, stamp.ctime, stamp.dev};
+        d.id = {st.st_dev, st.st_ino};
     }
     if (fd < 0)
         return;
-    const std::pair<dev_t, ino_t> id{st.st_dev, st.st_ino};
-    if (stated && std::find(ancestors->begin(), ancestors->end(), id) != ancestors->end()) {
+    if (d.stated && std::find(d.ancestors.begin(), d.ancestors.end(), d.id) != d.ancestors.end()) {
         close(fd);
         return;
     }
-    DIR *d = fdopendir(fd);
-    if (!d) {
+    DIR *dirp = fdopendir(fd);
+    if (!dirp) {
         close(fd);
-        if (stamps)
-            stamps->usable = false;
+        d.cut_short = true;
         return;
     }
-    std::unique_ptr<DIR, int (*)(DIR *)> guard(d, closedir);
-    if (stated)
-        ancestors->push_back(id);
+    std::unique_ptr<DIR, int (*)(DIR *)> guard(dirp, closedir);
 
-    static const std::string suffix2d = ".interv2d";
-    static const std::string suffix1d = ".interv";
-    static const std::string track_suffix = ".track";
     for (;;) {
         errno = 0;
-        struct dirent *entry = readdir(d);
+        struct dirent *entry = readdir(dirp);
         if (!entry) {
             // a listing cut short by an error may miss names
-            if (errno && stamps)
-                stamps->usable = false;
+            if (errno)
+                d.cut_short = true;
             break;
         }
-        const std::string name(entry->d_name);
-
         // Skip hidden files and special entries
-        if (name[0] == '.')
+        if (entry->d_name[0] == '.')
             continue;
+        DirListing::Listed e{entry->d_name, false, false, true, 0, -1};
+        // (names with dots other than these are not looked at)
+        if (!ends_with(e.name, SUFFIX_2D) && !ends_with(e.name, SUFFIX_1D) && !ends_with(e.name, SUFFIX_TRACK) &&
+            e.name.find('.') != std::string::npos)
+            continue;
+#ifdef DT_DIR
+        if (entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN) {
+            e.type = entry->d_type == DT_DIR ? S_IFDIR : entry->d_type == DT_REG ? S_IFREG : S_IFIFO;
+            e.typed = true;
+        }
+        e.link = entry->d_type == DT_LNK;
+#endif
+        d.listed.push_back(std::move(e));
+    }
+}
 
-        auto ends_with = [&name](const std::string &suffix) {
-            return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
-        };
-        auto prefixed = [&prefix](const std::string &base) { return prefix.empty() ? base : prefix + "." + base; };
+// The type of an entry whose type the listing did not give: of the file itself, or of the file a
+// symbolic link leads to
+void look_at(const std::string &dir, DirListing::Listed &e) {
+    const std::string path = dir + "/" + e.name;
+    struct stat st;
+    e.typed = true;
+    if (!e.link) {
+        if (lstat(path.c_str(), &st) != 0) {
+            e.found = false;
+            return;
+        }
+        e.type = st.st_mode & S_IFMT;
+        e.link = S_ISLNK(st.st_mode);
+    }
+    if (e.link) {
+        e.found = stat(path.c_str(), &st) == 0;
+        e.link_type = !e.found ? DbCache::ScanStamps::MISSING : S_ISDIR(st.st_mode) ? DbCache::ScanStamps::DIR
+            : S_ISREG(st.st_mode) ? DbCache::ScanStamps::REG : DbCache::ScanStamps::OTHER;
+        if (e.found)
+            e.type = st.st_mode & S_IFMT;
+    }
+}
 
+// Lists the tracks (<name>.track directories) and the interval sets (<name>.interv or
+// <name>.interv2d, a file or a directory) among the entries of d, named by their path from the
+// top of the scan with dots, and the directories among them whose names have no dot, which the
+// scan looks into. With r_names, also lists the names R misha's scan finds there
+// (gfind_tracks_n_intervals: <name>.track and <name>.interv entries of any type, for a name
+// without a dot), which are those .db.cache holds. With links, notes what every link led to.
+void sort_entries(DirListing &d, bool r_names, bool links) {
+    auto prefixed = [&d](const std::string &base) { return d.prefix.empty() ? base : d.prefix + "." + base; };
+    for (const auto &e : d.listed) {
+        const std::string &name = e.name;
         if (r_names) {
-            const std::string *suffix = ends_with(track_suffix) ? &track_suffix : ends_with(suffix1d) ? &suffix1d : nullptr;
+            const std::string *suffix = ends_with(name, SUFFIX_TRACK) ? &SUFFIX_TRACK
+                : ends_with(name, SUFFIX_1D) ? &SUFFIX_1D : nullptr;
             if (suffix) {
                 const std::string base = name.substr(0, name.size() - suffix->size());
                 if (base.find('.') == std::string::npos)
-                    (suffix == &track_suffix ? r_names->tracks : r_names->intervs).push_back(prefixed(base));
+                    d.entries.push_back({suffix == &SUFFIX_TRACK ? DirListing::Entry::R_TRACK : DirListing::Entry::R_INTERV,
+                                         prefixed(base), 0, 0});
             }
         }
 
         // Interval-set names (.interv2d / .interv) are a single binary file or a per-chromosome
         // directory (legacy layout, e.g. .../rmsk.interv/chr1, chr2, ...). Check .interv2d before
         // .interv since .interv is a prefix of it. Other names are of directories: a track, or a
-        // subdirectory (track set) if the name has no dot; names with dots are not looked at.
+        // subdirectory (track set) if the name has no dot.
         std::string interv_base;
-        if (ends_with(suffix2d))
-            interv_base = name.substr(0, name.size() - suffix2d.size());
-        else if (ends_with(suffix1d))
-            interv_base = name.substr(0, name.size() - suffix1d.size());
-        const bool is_track = interv_base.empty() && ends_with(track_suffix);
-        const bool is_subdir = interv_base.empty() && !is_track && name.find('.') == std::string::npos;
-        if (interv_base.empty() && !is_track && !is_subdir)
-            continue;
+        if (ends_with(name, SUFFIX_2D))
+            interv_base = name.substr(0, name.size() - SUFFIX_2D.size());
+        else if (ends_with(name, SUFFIX_1D))
+            interv_base = name.substr(0, name.size() - SUFFIX_1D.size());
+        const bool is_track = interv_base.empty() && ends_with(name, SUFFIX_TRACK);
 
-        const std::string full_path = dir + "/" + name;
-        const std::string entry_rel = rel.empty() ? name : rel + "/" + name;
-        mode_t type;
-        if (!entry_type(full_path, entry_rel, entry, type, stamps))
+        const std::string entry_rel = d.rel.empty() ? name : d.rel + "/" + name;
+        if (links && e.link_type >= 0)
+            d.entries.push_back({DirListing::Entry::LINK, entry_rel, e.link_type, 0});
+        if (!e.found)
             continue;
 
         if (!interv_base.empty()) {
             // Don't recurse into per-chrom interv dirs.
-            if (type == S_IFREG || type == S_IFDIR)
-                names.intervs.push_back(prefixed(interv_base));
+            if (e.type == S_IFREG || e.type == S_IFDIR)
+                d.entries.push_back({DirListing::Entry::INTERV, prefixed(interv_base), 0, 0});
             continue;
         }
-        if (type != S_IFDIR)
+        if (e.type != S_IFDIR)
             continue;
         if (is_track)
-            names.tracks.push_back(prefixed(name.substr(0, name.size() - track_suffix.size())));
-        else
-            scan_names(full_path, entry_rel, prefixed(name), names, r_names, stamps, ancestors);
+            d.entries.push_back({DirListing::Entry::TRACK, prefixed(name.substr(0, name.size() - SUFFIX_TRACK.size())), 0, 0});
+        else {
+            d.entries.push_back({DirListing::Entry::SUBDIR, std::string(), 0, d.subdirs.size()});
+            d.subdirs.emplace_back();
+            DirListing &sub = d.subdirs.back();
+            sub.dir = d.dir + "/" + name;
+            sub.rel = entry_rel;
+            sub.prefix = prefixed(name);
+            sub.ancestors = d.ancestors;
+            if (d.stated)
+                sub.ancestors.push_back(d.id);
+        }
     }
-    if (stated)
-        ancestors->pop_back();
+    d.listed.clear();
+    d.listed.shrink_to_fit();
+}
+
+// Puts what the listings of d and of the directories under it found in names, r_names and stamps,
+// in the order of a scan that looks into each directory where it comes to it
+void collect_listing(const DirListing &d, DbCache::Names &names, DbCache::Names *r_names, DbCache::ScanStamps *stamps) {
+    if (stamps) {
+        if (d.stated)
+            stamps->dirs.push_back(d.stamp);
+        if (!d.stated || d.cut_short)
+            stamps->usable = false;
+    }
+    for (const auto &e : d.entries) {
+        switch (e.kind) {
+        case DirListing::Entry::TRACK:
+            names.tracks.push_back(e.name);
+            break;
+        case DirListing::Entry::INTERV:
+            names.intervs.push_back(e.name);
+            break;
+        case DirListing::Entry::R_TRACK:
+            r_names->tracks.push_back(e.name);
+            break;
+        case DirListing::Entry::R_INTERV:
+            r_names->intervs.push_back(e.name);
+            break;
+        case DirListing::Entry::LINK:
+            stamps->links.push_back({e.name, e.link_type});
+            break;
+        case DirListing::Entry::SUBDIR:
+            collect_listing(d.subdirs[e.subdir], names, r_names, stamps);
+            break;
+        }
+    }
+}
+
+// Lists the tracks and the interval sets under dir, named by their path from it with dots;
+// directories whose names have no dot are looked into. With r_names, also lists the names R
+// misha's scan finds. With stamps, notes the stamp of every directory listed and what every
+// link followed led to (DbCache::ScanStamps). The directories at the same depth are listed
+// together, and so are the entries among them that have to be looked at (the links, and all of
+// them where the file system gives no types in its listings); the names and the stamps come in
+// the order of a scan of one directory after another.
+void scan_names(const std::string &dir, DbCache::Names &names, DbCache::Names *r_names, DbCache::ScanStamps *stamps) {
+    DirListing top;
+    top.dir = dir;
+    std::vector<DirListing *> level{&top};
+    while (!level.empty()) {
+        for_each_on_io_threads(level.size(), 4, [&level](size_t i) { list_dir(*level[i]); });
+        std::vector<std::pair<DirListing *, size_t>> untyped;
+        for (auto *d : level) {
+            for (size_t i = 0; i < d->listed.size(); ++i) {
+                if (!d->listed[i].typed)
+                    untyped.push_back({d, i});
+            }
+        }
+        for_each_on_io_threads(untyped.size(), 8, [&untyped](size_t i) {
+            look_at(untyped[i].first->dir, untyped[i].first->listed[untyped[i].second]);
+        });
+        std::vector<DirListing *> below;
+        for (auto *d : level) {
+            sort_entries(*d, r_names != nullptr, stamps != nullptr);
+            for (auto &sub : d->subdirs)
+                below.push_back(&sub);
+        }
+        level.swap(below);
+    }
+    collect_listing(top, names, r_names, stamps);
 }
 
 }  // namespace
@@ -1038,13 +1143,14 @@ void PMDb::add_root(const std::string &root, bool rescan, bool use_cache) {
     if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
         return;  // Directory doesn't exist, skip
     }
+    FileClock::add_database(root);
 
     DbCache::Names names;
     if (!use_cache)
-        scan_names(dir, "", "", names, nullptr, nullptr);
+        scan_names(dir, names, nullptr, nullptr);
     else if (rescan || !DbCache::read(root, names))
         DbCache::rescan(root, [&dir](DbCache::Names &found, DbCache::Names &r_found, DbCache::ScanStamps &stamps) {
-            scan_names(dir, "", "", found, &r_found, &stamps);
+            scan_names(dir, found, &r_found, &stamps);
         }, names);
     add_names(names, root);
 }
@@ -1120,7 +1226,7 @@ void PMDb::rebuild_track_cache(bool rescan)
     // as in R misha)
     if (m_gwd_subdir) {
         DbCache::Names names;
-        scan_names(m_gwd, "", "", names, nullptr, nullptr);
+        scan_names(m_gwd, names, nullptr, nullptr);
         add_names(names, "");
         return;
     }

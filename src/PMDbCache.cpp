@@ -51,16 +51,7 @@ const int WRITER_R_VERSION = 0x00040301, READER_R_VERSION = 0x00020300;
 
 std::string path_of(const std::string &root, const std::string &name) { return root + "/" + name; }
 
-// (for tests: a shift of this host's clock against the file system's, as between a client and a
-// file server whose clocks disagree)
-std::atomic<int64_t> g_clock_shift_ns{0};
-
-int64_t now_ns()
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + g_clock_shift_ns.load();
-}
+using FileClock::now_ns;
 
 int64_t mtime_ns(const struct stat &st)
 {
@@ -262,24 +253,13 @@ bool break_lock(const std::string &path, int64_t mtime)
     return true;
 }
 
-// How far the clock of the file system that holds root is ahead of this host's: the modification
-// time of a file made there for the purpose (and removed at once) less this host's time. False if
-// no file can be made there.
+// How far the clock of the file system that holds root is ahead of this host's (FileClock::measure).
+// False if no file can be made there.
 bool fs_clock_offset(const std::string &root, int64_t &offset)
 {
-    const std::string path =
-        path_of(root, std::string(LOCK_FILE) + ".clock." + host_tag() + "-" + std::to_string(getpid()) + "-" + random_hex());
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    if (fd < 0)
-        return false;
-    close(fd);
-    struct stat st;
-    const bool made = stat(path.c_str(), &st) == 0;
-    const int64_t now = now_ns();
-    unlink(path.c_str());
-    if (made)
-        offset = mtime_ns(st) - now;
-    return made;
+    return FileClock::measure(
+        path_of(root, std::string(LOCK_FILE) + ".clock." + host_tag() + "-" + std::to_string(getpid()) + "-" + random_hex()),
+        offset);
 }
 
 // R misha's .gdb.cache_lock(): the lock of the cache, <root>/.db.cache.lock, created exclusively
@@ -693,6 +673,13 @@ void write_stamps(const std::string &root, const Names &names, const ScanStamps 
 
 }  // namespace
 
+std::string staging_name(const std::string &path)
+{
+    const size_t base = path.rfind('/') + 1;   // 0 if there is none
+    return path.substr(0, base) + "." + path.substr(base) + ".tmp." + host_tag() + "-" + std::to_string(getpid()) +
+        "." + random_hex();
+}
+
 std::string serialize_names(const Names &names)
 {
     size_t size = 2 + 3 * 4 + 2 * 4;
@@ -741,8 +728,6 @@ bool parse_names(const std::string &data, Names &names)
         return false;
     return get_strings(c, names.tracks) && get_strings(c, names.intervs);
 }
-
-void set_test_clock_shift(int64_t ns) { g_clock_shift_ns = ns; }
 
 bool is_dirty(const std::string &root) { return !dirty_files(root).empty(); }
 

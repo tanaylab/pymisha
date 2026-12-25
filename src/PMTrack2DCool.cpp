@@ -165,6 +165,12 @@ PyObject *pm_track_2d_cool_open(PyObject *, PyObject *args)
 // ("sum", "min" or "max"), in double. sizes: the number of points of each pixel, in double, or None if
 // the argument is false. integral: every value combined is a whole number. num_points: the points the pairs held in the strip, those skipped included. x0 must be a
 // multiple of binsize, and x1 too unless it is the size of the chromosome.
+//
+// With max_points (a seventh argument, not 0) the strip is first narrowed, a half of its rows at a
+// time down to one row, until the pairs hold at most max_points points in it by the statistics of
+// their trees: a strip sized by the points of the one before it would otherwise hold tens of
+// millions of points where a dense region follows an empty one. The end of the strip that was read
+// is returned as a seventh value.
 PyObject *pm_track_2d_cool_read(PyObject *, PyObject *args)
 {
     try {
@@ -173,14 +179,28 @@ PyObject *pm_track_2d_cool_read(PyObject *, PyObject *args)
         long long x0, x1;
         const char *op_name;
         int ones, with_sizes;
-        if (!PyArg_ParseTuple(args, "OLLspp", &capsule, &x0, &x1, &op_name, &ones, &with_sizes))
+        unsigned long long max_points = 0;
+        if (!PyArg_ParseTuple(args, "OLLspp|K", &capsule, &x0, &x1, &op_name, &ones, &with_sizes, &max_points))
             return nullptr;
         const CoolOp op = cool_op_of(op_name);
         CoolReader *r = cool_reader_of(capsule);
         const int64_t binsize = r->binsize;
         if (x0 < 0 || x1 <= x0 || x1 > r->length1 || x0 % binsize || (x1 % binsize && x1 != r->length1))
             verror("Invalid cooler reader strip [%lld, %lld)", x0, x1);
-        const int64_t nrows = (x1 - x0 + binsize - 1) / binsize;
+        int64_t nrows = (x1 - x0 + binsize - 1) / binsize;
+        while (max_points && nrows > 1) {
+            uint64_t held = 0;
+            for (const auto &pair : r->pairs) {
+                const int64_t rect[4] = {x0, pair.cis ? x0 : 0, x1, pair.length2};
+                const quadtree::BatchQueryStats stats = pair.track->query_stats_batch(rect, 1, nullptr);
+                held += (uint64_t)stats.occupied_area[0];     // a point has an area of 1
+            }
+            if (held <= max_points)
+                break;
+            nrows /= 2;
+            x1 = x0 + nrows * binsize;
+            check_interrupt();
+        }
         if (nrows > (int64_t)UINT32_MAX)
             verror("Invalid cooler reader strip [%lld, %lld)", x0, x1);
 
@@ -253,8 +273,10 @@ PyObject *pm_track_2d_cool_read(PyObject *, PyObject *args)
         if (with_sizes)
             py_sizes = numpy_array(sizes, NPY_FLOAT64);
         PMPY py_points(PyLong_FromUnsignedLongLong(num_points), true);
-        PMPY res(PyTuple_Pack(6, (PyObject *)*py_bin1, (PyObject *)*py_bin2, (PyObject *)*py_count,
-                              with_sizes ? (PyObject *)*py_sizes : Py_None, integral ? Py_True : Py_False, (PyObject *)*py_points), true);
+        PMPY py_x1(PyLong_FromLongLong(x1), true);
+        PMPY res(PyTuple_Pack(7, (PyObject *)*py_bin1, (PyObject *)*py_bin2, (PyObject *)*py_count,
+                              with_sizes ? (PyObject *)*py_sizes : Py_None, integral ? Py_True : Py_False,
+                              (PyObject *)*py_points, (PyObject *)*py_x1), true);
         if (!res)
             verror("Out of memory");
         return_py(res);

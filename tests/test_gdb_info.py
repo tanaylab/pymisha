@@ -213,3 +213,20 @@ class TestBriefTrackInfo:
                 pm.gvtrack_create("brief_vt2", "dense_track", func="area")
         finally:
             pm.gvtrack_rm("brief_vt")
+
+
+def test_a_contig_named_as_a_missing_value_is_kept(tmp_path):
+    from pymisha.genome._hub import _parse_chrom_sizes, _parse_hub_chrom_alias
+    from pymisha.genome._ucsc import _parse_chrom_alias_tsv
+
+    (tmp_path / "x.fa").write_text(">chr1\nACGT\n>NA\nACGTACGT\n>nan\nAC\n")
+    pm.gdb_create(str(tmp_path / "db"), str(tmp_path / "x.fa"))
+    info = pm.gdb_info(str(tmp_path / "db"))
+    assert info["num_chromosomes"] == 3
+    assert set(info["chromosomes"]["chrom"]) == {"chr1", "NA", "nan"}
+
+    assert _parse_chrom_sizes("chr1\t10\nNA\t5\n")["name"].tolist() == ["chr1", "NA"]
+    wide = "# a\tb\nchr1\t1\nNA\t\n"
+    for df in (_parse_hub_chrom_alias(wide), _parse_chrom_alias_tsv(wide)):
+        assert df.iloc[1, 0] == "NA" and df.iloc[:, 1].isna().tolist() == [False, True]
+    assert "NA" in _parse_chrom_alias_tsv("1\tchr1\tens\nx\tNA\tens\n")["chrom"].tolist()

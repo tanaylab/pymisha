@@ -528,7 +528,6 @@ void read_source_track_1d_cpp(
             for (const auto &e : idx_entries) {
                 if (e.length == 0) continue;
                 if (e.chrom_id >= chrom_names.size()) {
-                    fclose(dat_fp);
                     char buf[1024];
                     snprintf(buf, sizeof(buf),
                         "Indexed source track has chrom_id=%u not present in source chrom_sizes.txt",
@@ -536,7 +535,6 @@ void read_source_track_1d_cpp(
                     throw std::invalid_argument(buf);
                 }
                 if (fseek(dat_fp, (long)e.offset, SEEK_SET) != 0) {
-                    fclose(dat_fp);
                     char buf[1024];
                     snprintf(buf, sizeof(buf),
                         "Failed to seek in %s", dat_path.c_str());
@@ -545,7 +543,6 @@ void read_source_track_1d_cpp(
                 std::vector<char> payload((size_t)e.length);
                 size_t got = fread(payload.data(), 1, payload.size(), dat_fp);
                 if (got != payload.size()) {
-                    fclose(dat_fp);
                     char buf[1024];
                     snprintf(buf, sizeof(buf),
                         "Failed to read %llu bytes for chrom_id=%u from %s",
@@ -649,6 +646,20 @@ void read_source_track_1d_cpp(
         }
     }
 
+    // the chain names none of the track's chromosomes: the type and the bin size of any of its files
+    for (size_t i = 0; track_type.empty() && i < per_chrom_files.size(); ++i) {
+        int32_t sig = 0;
+        FILE *fp = fopen((src_track_dir + "/" + per_chrom_files[i]).c_str(), "rb");
+        if (!fp) continue;
+        const size_t n = fread(&sig, sizeof(sig), 1, fp);
+        fclose(fp);
+        if (n != 1) continue;
+        if (sig > 0) {
+            track_type = "dense";
+            prev_bin_size = sig;
+        } else if (sig == -1)
+            track_type = "sparse";
+    }
     if (track_type.empty()) track_type = "sparse";
     out_type = track_type;
     out_bin_size = (prev_bin_size > 0) ? (int64_t)prev_bin_size : 0;
