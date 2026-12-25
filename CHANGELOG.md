@@ -1,5 +1,181 @@
 # Changelog
 
+## v0.39.0 (2026-12-25)
+
+### Performance
+
+Results and files are unchanged, except where a line says so. Times are of hg38, before and after.
+
+Small calls and metadata:
+
+* A call that ends before its first progress report draws no progress bar; a longer one shows it as before, about 3 seconds into a scan. With `CONFIG['progress']` on, as by default, `gsummary` of one interval takes 0.4 ms instead of 1.5 ms.
+* `gextract` of one interval takes 0.7 ms instead of 3.4 ms, and of 100 intervals 2.7 ms instead of 6.8 ms.
+* `gintervals` of a few intervals takes 0.2 ms instead of 0.7 ms, and the other interval constructors are 1.4 to 3 times faster; many intervals are made 5 to 11 times faster.
+* `gtrack_ls()` of 68,000 tracks takes 0.2 ms instead of 14 ms, and `gtrack_info` of a track kept as one file per chromosome 1.3 ms instead of 5 ms.
+* `gdb_reload`, and a `gdb_init` or `gsetroot` that has to scan the database, list the directories of the tracks on several threads: several times faster on a network file system.
+* `gtrack_attr_export`, and `gtrack_ls` with attribute filters, read the attributes of many tracks on several threads: over 10 times faster on a network file system for tracks not read before.
+* `gtrack_attr_set`, `gtrack_var_set`, `gintervals_attr_set` and `gseq_extract` of one interval make fewer calls to the file server.
+
+Scans:
+
+* `gextract`, `gscreen`, `glookup` and `gpartition` put their result together without copies: `gextract` of 64 million rows takes 1.0 s instead of 1.9 s, and `glookup` of 3.4 million 0.14 s instead of 0.53 s.
+* A track expression of arithmetic, comparisons, `&`, `|`, `~`, `np.where`, `np.isnan`, `np.isinf`, `np.isfinite` and `np.nan_to_num` is evaluated in C++ in one process too, as it was in several: `gsummary("track > 1")` in one process takes 1.4 s instead of 3.4 s.
+* `gsummary`, `gquantiles`, `gcor`, `gpartition`, `gscreen` and `gintervals_summary` in one process are 1.2 to 2 times faster: they check for Ctrl-C once a buffer of values, not at every value.
+* `gextract` with a DataFrame iterator is 1.6 to 2 times faster for 300,000 intervals, and so is `gextract_matrix`.
+* `gbins_summary` and `gbins_quantiles` are twice as fast in one process and 1.6 times in several.
+* `gextract(file=)` of a tab-delimited file takes 40% less CPU time.
+
+Virtual tracks:
+
+* `min` and `max` of a dense track with windows wider than the iterator's step are computed from the previous window: 7 to 8 times faster for a 10 kb window over 20 bp bins.
+* `pwm.edit_distance.lse` and `pwm.edit_distance.lse.pos` are 6 to 15 times faster on 20 bp bins and 80 times on 200 bp intervals with `max_edits=2`, and `pwm.edit_distance` with `direction="below"` and `bidirect=True` is 1.1 to 2 times faster.
+* `kmer.count` and `kmer.frac` are 3 to 8 times faster; `masked.count` and `masked.frac` are faster too.
+* The sequence virtual tracks of a call (pwm, edit distance, potts, kmer, masked) read each interval of the genome once, not once per virtual track.
+* Virtual tracks that share one mask (`gvtrack_filter`) convert and canonicalize it once, not once each: small calls with 30 filtered virtual tracks are over 10 times faster. `gvtrack_info` returns a copy of the mask.
+* `gvtrack_create` with a large DataFrame source is about 1.4 times faster.
+
+Sequences:
+
+* `gseq_kmer_dist` is 7 to 16 times faster (1 million intervals of 200 bp: 2.1 s instead of 22 s; twice for `k=10`), and holds one sequence in memory instead of all of them.
+* `gseq_pwm` is 7 to 13 times faster, and 50 to 100 times with `start_pos`, `end_pos`, `extend`, gap characters or `neutral_chars_policy="na"`, with the same scores to the last bit (but see Behavior changes for `"na"`).
+* `gsynth_train` is 4 to 9 times faster (chr1: 0.8 s instead of 7.4 s), `gsynth_sample` and `gsynth_random` 3 to 5 times with the same sequences for a seed, and `gsynth_replace_kmer` 40 times.
+* `gseq_revcomp` and `gseq_comp` of a list are nearly 3 times faster, `gseq_kmer` of strings 1.4 to 1.7 times, and `gseq_extract(pad=True)` 1.4 times.
+
+Interval sets:
+
+* `gintervals_load` and `gintervals_save` are 3 to 7 times faster, most for sets with string columns: 5.5 million repeat-masker intervals load in 1.8 s instead of 8.7 s, with less memory.
+* `gintervals_neighbors`, its upstream, downstream and directional forms, and `gintervals_annotate` are 1.7 to 3.6 times faster on large sets, and take less memory.
+* `gintervals_union`, `gintervals_intersect`, `gintervals_diff`, `gintervals_canonic`, `gintervals_covered_bp` and `gintervals_mark_overlaps` are 1.2 to 2 times faster on large sets, `gintervals_force_range` 5 times and `gintervals_normalize` 13 times.
+* `gintervals_liftover` is 2 to 2.7 times faster, and `gintervals_import_bed`, `gintervals_import_gff` and `gintervals_import_vcf` 1.3 times on large files.
+
+Creating, copying and exporting tracks:
+
+* `gtrack_lookup` writes a Dense track as it scans the genome, in several processes: a 20 bp track takes seconds instead of minutes and 0.25 GB instead of 30 GB, and no longer depends on `CONFIG['max_data_size']`.
+* `gtrack_create`, `gtrack_lookup` and `gtrack_copy` handle the files of a track kept as one file per chromosome several at a time and ask the file server for less.
+* `gtrack_writer` and `gtrack_create_from_model` write the tracks of an indexed database in its format at once, instead of converting them after, and prepare and sync many tracks on several threads.
+* `gtrack_export_bedgraph` formats its lines on several threads (up to 8, within `CONFIG['max_processes']`): 2 to 2.5 times faster where the disk is not the limit. A `.gz` file is compressed at level 6, the default of `gzip` and of R, instead of 9: over 3 times faster, the file about 2% larger, its content unchanged.
+
+2D tracks:
+
+* `gdist`, `gscreen`, `gpartition` and `glookup` of a 2D track, and `gextract(file=)` of an expression of 2D tracks, read the track a part at a time instead of holding all its contacts: `gdist` of 52 million contacts takes 3.3 s and 0.3 GB instead of 10.4 s and 9.7 GB.
+* `gextract`, `gscreen` and `glookup` hold their result once instead of twice and build it 2 to 3 times faster; a `gextract` of a small 2D interval takes 2.6 ms instead of 6.7 ms.
+* 2D virtual tracks over a grid of cells are 1.2 to 2 times faster, and `gextract_2d_to_npy` is faster too; `exists` and `size` of a points track are read from its statistics.
+* `gtrack_2d_create` checks its rectangles for overlaps in C++: 6.8 million rectangles take 29 s instead of 5.8 minutes.
+* `gtrack_2d_export_cool` takes about a quarter of the memory.
+
+On a GPU:
+
+* `GpuWindows` over the genome is set up in 5.7 s instead of 14.5 s, and counting k-mers takes a quarter of the memory.
+* `gtrack_create_from_model` writes each scored batch while the next one is scored: for 110 tracks of one chromosome, 2.5 s outside the model instead of 15 to 20 s. It holds a batch in memory instead of a chromosome, for a model that returns float32 NumPy arrays, without `intervals`, `staging` or another `binsize`.
+
+### Behavior changes
+
+* `gdir_rm(recursive=True)` of a directory that holds tracks or interval sets needs `force=True`, as in R misha.
+* `gsegment` segments each interval of the scope on its own, so a scope of many short intervals, such as the result of `gscreen`, gives at least one segment for each; it gave a few that covered the gaps too (see the fix below).
+* `gseq_pwm(neutral_chars_policy="na")` gives NaN for a window with a neutral character anywhere in it. After a character that cannot be scored it was not seen: with `neutral_chars=["N"]`, `RAN` scored -inf and `NAR` NaN. Only calls with this policy on sequences that also hold other characters than A, C, G and T change; the default and the policies `"average"` and `"log_quarter"` do not.
+* `gsynth_random`, `gsynth_replace_kmer` and `gsynth_sample` return sequences in memory (no `output`, `output_format="vector"`, or `device=`) in the order of the rows of `intervals`. Calls with unsorted intervals return another order than before (genome order). For a seed each interval keeps its sequence, and files stay in genome order.
+* `gsynth_replace_kmer` keeps the case of the bases it does not replace, as R misha does; it returned and wrote everything in upper case. The replacement is in upper case as before.
+* `gtrack_var_get` returns a matrix or array that R misha stored as an array of the same shape, `x[i, j]` being R's `x[i + 1, j + 1]`; it was a flat array of the values, column after column (R's `x[i + 1, j + 1]` at `i + j * nrow`). `dimnames` are not kept, as before.
+* The average of a 2D track, and `avg` and `sum` virtual tracks of a sparse track, are rounded to single precision, as in R misha, on a device too.
+* `gintervals_liftover` returns its rows in R misha's order: source chromosomes in the order the chain names them (they were sorted by name), and with `canonic=True` target chromosomes in the database's order and missing ids first. `gtrack_liftover` of a 2D track with `multi_target_agg="first"`, `"last"` or `"nth"` takes them in the order a chain given as a DataFrame names them; it went by where their blocks lie.
+* `avg` and `sum` of a sliding window over a dense track are 1 to 4% slower, for the fix below.
+* The conversions of tracks and interval sets to the indexed format leave small hidden lock files in the directories.
+* Now an error:
+  * A WIG or bedGraph file with NUL bytes or more than four fields in a line, and a tab-delimited file with a row of too few fields or a coordinate that is not a whole number, in `gtrack_import`. It dropped or misread those records without a message.
+  * A value or coordinate of a tab-delimited file that is `NA` or other text pandas takes for missing (`null`, `None`, `n/a`), in `gtrack_import`, as in R misha: it dropped the row without a message. The error names the file and the line. A value that is empty or `NaN` is still a missing value.
+  * An output of `ggenome_implant` or `ggenome_transplant` that is a file they read or a file of the current database.
+  * A seed of `gsynth_sample` or `gsynth_random` that is not a whole number or does not fit 64 bits (it was ignored), and `nuc_probs` that are negative, infinite or all zero.
+  * Floats for a column of integers in `gintervals_update` of a big interval set: R could no longer load the set.
+  * An interval that is not valid or is past the end of its chromosome in `gintervals_normalize`.
+  * An empty attribute name in `gtrack_attr_set`: it made the track's attributes unreadable.
+  * `nan` and `inf` in the motif files of `gseq_read_meme`, `gseq_read_jaspar` and `gseq_read_homer`.
+  * A track whose `track.idx` is damaged: `gtrack_info` said it was sparse, and `gtrack_copy` copied it.
+
+### Fixes
+
+Wrong results and lost data, with what to run again:
+
+* **Edit distances:** `pwm.edit_distance`, `pwm.edit_distance.pos` and `pwm.max.edit_distance` with `max_edits` of 5 or more gave NaN for most windows that need 5 or more substitutions, and without `max_edits` too small counts for motifs of about 85 columns and more. Run such calls again; calls with `max_indels` were right.
+* **Modified tracks:** `gtrack_modify` over several chromosomes of a track in an indexed database changed only the first of adjacent chromosomes, without its last bins, with no error. Run such modifications again.
+* **Two calls on one track:** of two `gtrack_modify` calls at once on a track of an indexed database one could be lost. Now the second waits for the first.
+* **Missing values in saved sets:** `gintervals_save`, and `gintervals_update` in all the rows it rewrites, turned a missing value of nullable integers into -9.2e18 and one of strings or categories into the text `<NA>` or `nan`; also in sets loaded from R misha and saved again. They are written as R's `NA`. Save such sets again from their source.
+* **BED imports:** with pandas 3, `gtrack_import` and `gtrack_import_set` of a BED file put the records whose chromosome field is empty or a word that pandas reads as missing (`NA`, `N/A`, `null`, `None`, `nan`) on another chromosome of the file. They are skipped, like any unknown name. Import again the tracks that 0.38.0 or 0.38.1 on pandas 3 made of a BED file with such records; other formats and pandas 2 did not misplace records.
+* **Strand of windows:** `gextract_windows` of a list or dict of interval sets of which some have a `strand` column and some do not (such as stranded peaks with the background of `gsample_matched`) read the minus-strand rows as plus strand, in both `x` and `y`. Extract again what such calls gave: models trained on it saw the minus-strand windows unreversed. `ml.WindowDataset` was not affected.
+* **Signals of shifted windows:** `ml.WindowDataset.read` of a table of windows with a nonzero `shift`, on a dataset made without `shift_max` (such as the windows of a training dataset read by a validation dataset), returned every track moved by the shift from the table's `signal_start`. Read them again. Reading by sample index and iterating were not affected. With `targets`, a shift that moves `shift_tracks` by part of a bin is now an error; it returned the bins of a nearby position.
+* **Values at a break** are always counted in the bin that ends at it, `(x1, x2]`. With evenly spaced breaks that have fractional steps or a fractional first break (0.1, 0.2, ..., 1; `np.linspace(0, 1, 11)`), `gdist`, `gpartition`, `glookup`, `gtrack_lookup`, `gbins_summary`, `gbins_quantiles`, `gcis_decay` and `global.percentile` virtual tracks could count such a value in the next bin. With far outer breaks at equal distances (-1e9, 0.1, 1e9) a value next to a break could fall on the wrong side of it. Run such calls again on tracks of rounded values; other values, whole-number breaks and unevenly spaced breaks were right.
+* **Segments:** `gsegment` over several intervals of a chromosome stretched a segment over the gap to the next interval when that interval had no boundary in it: scope intervals 0-1000 and 5000-6000 could give one segment 0-6000. Run it again for such scopes.
+* **Filtered quantiles:** a `quantile` virtual track with a filter did not weigh all the unmasked values the same when a part of the window held more than `CONFIG['max_data_size']` of them. Run such calls again.
+* **Synthetic genomes:** `gsynth_train` on a sparse track without `iterator=` counted the bases between the track's intervals as well. Train such models again. `gsynth_score` ignored a `mask` that names chromosomes by an alias, such as `1` for `chr1`, and `gsynth_sample` of a model trained with `pseudocount=0` drew uniformly from a bin with one unseen context: score and sample again. `gsynth_random` and `gsynth_sample` drew, about once in 30 million bases, a T whose probability is 0; for a seed only that base changes (in `gsynth_sample` also the bases drawn with it in their context).
+* **Implanted sequences:** `ggenome_implant` and `ggenome_transplant` honour a `strand` column for a donor that is a database or a FASTA file, as R misha does: rows of strand -1 are reverse complemented. The column was ignored. Make again the genomes of such calls.
+* **Contacts by distance:** `gcis_decay` with 1D `intervals` on an indexed 2D track returned zeros. Run it again.
+* **Sliding windows:** `avg` and `sum` virtual tracks of a dense track stayed wrong to the end of the chromosome after a value over 10^12 times larger than the others left the window.
+* **Infinite values:** `gtrack_smooth` of an expression with an infinite value, such as `log2` of 0, made NaN many bins outside its window, and `gtrack_2d_gen_insu_track` lost every later bin of a chromosome after a contact of infinite value. Make such tracks again.
+* **Rows of the "tracks" strategy:** `gextract` with `CONFIG['multitasking_strategy'] = 'tracks'` and no iterator could put values on the wrong rows when the expressions have different iterators.
+* **Killed processes:** a process of a multitasking call that is killed is an error also in a session that ignores `SIGCHLD` or whose other threads reap child processes. There `gextract` and `gcor` returned wrong values, and `gtrack_create` and `gtrack_smooth` left a cut track.
+* **Many bins:** `gdist` counts all the values when its table has more than 2^31 bins, and breaks whose bins do not fit 64 bits are an error; counts were lost.
+* `pwm.edit_distance.lse` and `pwm.edit_distance.lse.pos` with `direction="below"` returned NaN or too few edits when the threshold is far below the score (about 30 log units or more, or a sharp PSSM with `prior=0`).
+* A `score_thresh` equal to the motif's best possible score (its lowest, with `direction="below"`) asks for the best base in every column, in the `pwm.edit_distance` virtual tracks, `pwm.n_mutations` and `gseq_pwm_edits`. Rounding decided before: many windows were NaN, and others with than without `max_edits`.
+* `pwm.max.edit_distance` with a filter was NaN where the first unmasked part of an interval is shorter than the motif, in an expression evaluated in Python.
+* `^` of a negative number and an infinite exponent, and of -Inf and an exponent that is not whole, is NaN as in R.
+* `ggenome_implant` stops on a FASTA record whose header has no name (`> chr1`) or on bases before the first record; their bases were added to the record after them, which moved every coordinate of that chromosome.
+* `gsynth_train` counts only the bases that a chromosome's sequence file holds, when the file is shorter than `chrom_sizes.txt` says; it read past the end of its buffer. It sorts unsorted `breaks`.
+* `gsample_tiles` and `gsample_matched` keep a window whose fraction of N is exactly `max_n_frac`; some such windows were dropped.
+* `gtrack_liftover` of a 2D track whose file was cut short is an error; it made a track of a part of the contacts. So is a read error in the middle of an input file of `gtrack_2d_import` or `gtrack_2d_import_contacts`, which was taken for the end of the file.
+
+Files that were deleted, damaged or left partial:
+
+* Conversions to the indexed format take turns, also with those of R misha for a genome's sequence. Two at once of one database, track or interval set, with the old files removed, could lose its sequence, values or intervals. The second waits for the first: without a limit for a track, whose conversion also waits for `gtrack_modify`, and up to a minute for a sequence or an interval set.
+* Processes that update different chromosomes of one big interval set at once with `gintervals_update` all keep their rows; `gintervals_load` could leave out those of one of them.
+* `gdir_rm` of a symbolic link removes the link; it deleted the directory the link leads to, with its tracks.
+* `ggenome_implant` and `ggenome_transplant` with an output that is their reference emptied and then deleted it; this is refused.
+* `gtrack_import_set` never removes a track that was there before the call: when a worker process was killed, those named like its files were deleted. `gtrack_create_pwm_energy` that fails no longer deletes a loaded dataset's track of the same name.
+* `gtrack_lookup` that fails because another session created a track of the same name meanwhile leaves that session's track; it deleted it. So do `gtrack_import_parquet`, `gtrack_import_figwig` and `gtrack_copy` that fail after their track was in place, and `gtrack_copy` without `overwrite=True`, which replaced that track.
+* `gtrack_mv` is an error when another session creates the destination track meanwhile; the source ended up inside that track. A move to another file system that fails leaves no partial track.
+* `gdb_install_intervals(overwrite=True)` keeps the existing sets when a downloaded file is cut short or is not what it should be, or the new sets cannot be saved.
+* `ggenome_implant`, `gsynth_sample`, `gsynth_random`, `gsynth_replace_kmer`, `gsynth_save`, `gsynth_score(overwrite=True)`, `gtrack_export_bedgraph`, the motif writers and the calls with `file=` of tab-delimited text replace an existing file only once the new one is complete. A failed write (a full disk, a quota) is always an error, and the old file stays.
+* A disk or quota error that the file system reports only when the data reaches the disk is an error of the call that creates the track; it could succeed and leave a track with wrong values.
+* `gdataset_save` leaves no partial dataset when it fails, and `gdb_create_linked` no longer removes a directory that another process made meanwhile.
+* The unfinished track of a process that still runs is no longer removed after 24 hours.
+* `gtrack_attr_import(remove_others=True)` keeps an attribute whose cell in the table is missing, as documented, and changing an attribute of a track keeps the bytes of its other attributes that are not UTF-8.
+* `gtrack_copy` keeps the attributes of a track that holds them in `.attributes.yaml` when the copy changes the format or the chromosome order.
+
+Reading and importing:
+
+* `gtrack_import`, `gtrack_import_mappedseq`, `gtrack_import_fragments` and the importers of BED, GFF and VCF intervals warn about a bgzipped file that does not end with the BGZF end-of-file block: it may be a copy cut short, which was imported without a message.
+* Vectors that R misha saved after `sort()` or `as.character()` of numbers can be read, in interval sets and track variables.
+* `gintervals_load` reads a set whose `strand` column holds labels such as `+`, and `gintervals_update` of a big set takes one with a character column or with missing integers.
+* `gintervals_import_gff` reads GFF3 files with strand `?` (loaded as 0) and with sequences after a `##FASTA` line.
+* `gintervals_from_bed` reads `.gz` files and skips `track` and `browser` lines, as `gintervals_import_bed` does.
+* A Parquet import whose chromosome names are not UTF-8 takes them for unknown names; it ended with a `SystemError`.
+* A malformed JASPAR file is a `ValueError` that says what is wrong; it was a `KeyError` or an `IndexError`.
+* `gseq_onehot(seq=)` and the other `seq=` readers read a FASTA again when its `.fai` index changes, not only when the FASTA itself does.
+* `gtrack_liftover` warns when the chain names none of the source track's chromosomes, and the empty track of a dense source kept as one file per chromosome is dense; it was sparse.
+* `gdb_info` and `gdb_install_intervals` keep a contig named `NA` or `nan`; its name was read as a missing value.
+* `gdataset_load` and `gdataset_info` see the tracks and interval sets below a linked directory of the dataset, so that a name the working database has too is refused.
+* `gdb_export_fasta` gives its file the permissions of the umask; only the owner could read it.
+* What is kept between calls about a track's files is dated by the file server's clock. Where that is ahead of the node's, a new track was listed and mapped anew at every call for as long; where it is behind, a change made just after a track was read could be missed.
+
+Intervals:
+
+* `gintervals_union` and `gintervals_diff` with an empty set, and `gintervals_intersect` of 2D intervals, save the result to `intervals_set_out`; they returned it instead. `gintervals_normalize` saves all the columns there.
+* `gintervals_neighbors(na_if_notfound=True)` and `gintervals_annotate` keep a neighbor whose value in the first column of the second set is missing, and blank all the columns of a query without one also when that column holds integers. They take a missing string that is `None`, as pandas 2 keeps those of a loaded set, and a set with a boolean column (an error on pandas 3), which becomes pandas' nullable `boolean` and is saved as R's logical.
+* `gintervals_window` takes arrays and Series: one center for several chromosomes was multiplied by their number.
+* `gintervals_force_range` cuts an infinite end at the end of the chromosome and drops an interval with a missing start, which it took as 0.
+* `gintervals`, `gintervals_2d` and `gintervals_window` take numpy scalars, as in `gintervals("chr1", np.int64(5), np.int64(10))`, and `giterator_intervals` no longer ignores `partial_bins` for an iterator that is one.
+* A missing value in a chromosome column of categories is an invalid interval on pandas 2 too, not a chromosome named "nan".
+
+Other errors and crashes:
+
+* `gextract` of a 2D track given twice returns both columns, the second with a `_` as in 1D, and no two columns of a 2D result share memory.
+* `gvtrack_create` checks the parameters of a pwm function whose name is in upper case, and `gvtrack_info` returns copies of the source and the PSSM.
+* A very large `max_edits` in the edit distance virtual tracks (such as 1 billion) means no limit; it was an error.
+* An expression that divides by zero among plain numbers, such as `"track + 1 / 0"`, is Python's error with several processes too; it gave infinity there.
+* `gtrack_create_from_model` and the model virtual tracks no longer fail when a model returns NumPy arrays for some batches and tensors for others: a CUDA tensor after arrays lost the chromosome, and an array after any tensor ended the call.
+* When a multitasking call stops, its processes end at once also in a session with a `SIGTERM` handler of its own (it took 10 seconds), and a Ctrl-C that the session ignores no longer ends them.
+* Where the address space is limited (`ulimit -v`), calls use several processes: they ran in one without a word, or ended with a bare "Out of memory". A warning says when the limit bounds the results or keeps a call in one process, and errors name it.
+* `gquantiles` and `gintervals_quantiles` of a sample raise their warning where warnings are errors; they failed with unrelated errors.
+* These no longer crash Python: a result that memory cannot hold, a column name that is not valid Unicode text, `gtrack_liftover` of an indexed track whose `track.dat` was cut short, and a damaged 2D track file whose tree points back at itself. Each is an error.
+
 ## v0.38.1 (2026-12-24)
 
 ### Fixes

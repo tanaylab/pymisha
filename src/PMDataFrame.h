@@ -44,6 +44,9 @@ public:
     void val_bool(size_t row, size_t col, bool val);
     void val_str(size_t row, size_t col, const char *val);
     void cats(size_t col, const vector<string> &cats);
+    // A CAT column is given as a plain column of its categories' names (as a STR column gives), not
+    // as a categorical: without a str object per row
+    void plain(size_t col) { m_cols[col].plain = true; }
 
     // Returns PMPY that represents the data frame.
     // The returned value should be passed to _pymisha2df function to construct pandas::DataFrame.
@@ -64,6 +67,7 @@ private:
         PMPY   py_str;
         PMPY   py_cats;
         size_t num_cats{0};
+        bool   plain{false};
     };
 
     string m_df_name;
@@ -111,7 +115,12 @@ inline const char *PMDataFrame::col_name(size_t col) const
     if (!PyUnicode_Check(PMOBJ(m_py_colnames, col)))
         TGLError("%s (%d)", bad_df_msg().c_str(), __LINE__);
 
-    return PyUnicode_AsUTF8(PMOBJ(m_py_colnames, col));
+    const char *name = PyUnicode_AsUTF8(PMOBJ(m_py_colnames, col));
+    if (!name) {
+        PyErr_Clear();
+        TGLError("%s: the name of column %ld is not valid Unicode text", bad_df_msg().c_str(), (long)col + 1);
+    }
+    return name;
 }
 
 inline PMDataFrame::Type PMDataFrame::col_type(size_t col) const
@@ -216,7 +225,7 @@ inline const char *PMDataFrame::val_str(size_t row, size_t col)
         PyObject *py_val = PMOBJ(m_cols[col].py_str, row);
         if (PyUnicode_Check(py_val))
             return PyUnicode_AsUTF8(py_val);
-        if (PyFloat_Check(py_val) && std::isnan(PyFloat_AsDouble(py_val)))
+        if (py_val == Py_None || (PyFloat_Check(py_val) && std::isnan(PyFloat_AsDouble(py_val))))
             return NULL;   // NA string
         TGLError("%s: column %s must consist of string values (%d)", m_df_name.c_str(), col_name(col), __LINE__);
     }

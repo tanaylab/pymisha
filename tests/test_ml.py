@@ -23,7 +23,7 @@ def gc_ref(iv):
     seqs = [s.upper() for s in pm.gseq_extract(iv)]
     acgt = np.array([sum(s.count(b) for b in "ACGT") for s in seqs])
     gc = np.array([s.count("G") + s.count("C") for s in seqs])
-    return gc / np.where(acgt == 0, np.nan, acgt), 1 - acgt / len(seqs[0])
+    return gc / np.where(acgt == 0, np.nan, acgt), (len(seqs[0]) - acgt) / len(seqs[0])
 
 
 # ----------------------------------------------------------------------------- splits
@@ -120,6 +120,17 @@ def test_tiles_exclude(tmp_path):
     assert set(t["chrom"]) == {"chr1"}
     assert len(t) == 500 - 3  # tiles 1 (1000-2000), 4 (4000-5000) and 5 (5000-6000)
     assert not t["start"].isin([1000, 4000, 5000]).any() and t["start"].isin([0, 2000, 3000, 6000]).sum() == 4
+
+
+@pytest.mark.parametrize("width", [3, 100, 1000])
+def test_the_n_fraction_of_a_window_is_exact(monkeypatch, width):
+    """A window of k N bases is kept by max_n_frac = k / width: the fraction was rounded up."""
+    iv = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [width]})
+    for k in range(width + 1):
+        x = np.zeros((1, 4, width), dtype=np.uint8)
+        x[0, 0, k:] = 1
+        monkeypatch.setattr(ml, "gseq_onehot", lambda *args, **kwargs: x)
+        assert ml._base_fractions(iv)[0][0] <= k / width, k
 
 
 def test_tiles_max_n_frac():

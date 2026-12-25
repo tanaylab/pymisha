@@ -306,9 +306,8 @@ def test_gpartition_vtrack_merges_overlapping_scope():
 
 
 def test_gpartition_vtrack_equal_width_breaks_bin_as_the_cpp_path():
-    """With equal-width breaks the C++ BinFinder computes the bin from the width
-    instead of searching the breaks; a value on a break whose quotient rounds up
-    (0.30000000000000004 / 0.1) lands in the next bin, on both paths."""
+    """With equal-width breaks a value on a break is in the bin that ends at it, on both
+    paths, also where the division by the width rounds up (0.30000000000000004 / 0.1)."""
     breaks = list(np.linspace(0, 1, 11))  # breaks[3] == 0.30000000000000004
     scope = pm.gintervals("1", 0, 1000)
     pm.gvtrack_create("gpartition_v", "dense_track", func="avg")
@@ -317,5 +316,5 @@ def test_gpartition_vtrack_equal_width_breaks_bin_as_the_cpp_path():
         got = pm.gpartition("gpartition_v * 0 + 0.30000000000000004", breaks, scope, iterator=50)
     finally:
         pm.gvtrack_rm("gpartition_v")
-    assert expected["bin"].tolist() == [4]
+    assert expected["bin"].tolist() == [3]
     pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True), check_dtype=False)

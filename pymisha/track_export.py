@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._db_trash import _replaced_output
 from ._log import get_logger, user_stacklevel
 from ._shared import _checkroot, _pymisha
 from .extract import gextract
@@ -180,9 +181,11 @@ def _export_bedgraph(
             )
 
     # Write output
+    # gzip at level 6, the default of zlib, of the gzip command and of R's gzfile(): on bedGraph
+    # text, 3 times the speed of level 9 (Python's default) for a file 2% larger
     use_gz = file.endswith(".gz")
-    opener = gzip.open if use_gz else open
-    with opener(file, "wb") as f:
+    with (_replaced_output(file, keep_name=True) as tmp,
+          gzip.open(tmp, "wb", compresslevel=6) if use_gz else open(tmp, "wb") as f):
         if header:
             f.write(f'track type=bedGraph name="{name}"\n'.encode())
         if data is not None:

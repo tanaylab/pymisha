@@ -2554,3 +2554,52 @@ class TestNeighborCountIsInclusive:
         np.testing.assert_array_equal(got["nc"].to_numpy(), np.array(expected, dtype=float))
         # and the nearest source is counted whenever distance.edge is at most dist
         assert ((np.abs(got["de"].to_numpy()) <= dist) == (got["nc"].to_numpy() > 0)).all()
+
+
+def test_sequence_vtracks_of_one_call_equal_each_extracted_alone():
+    # The sequence vtracks of a call read the genome through one reader, those with edits through
+    # their own: patterns of different lengths, strands, extend, shifts and a filter, over bins and
+    # over intervals out of genome order on several chromosomes
+    rng = np.random.default_rng(60427)
+    pm.gvtrack_clear()
+    names = []
+
+    def vt(name, func, shift=None, mask=None, **kw):
+        pm.gvtrack_create(name, None, func, **kw)
+        if shift:
+            pm.gvtrack_iterator(name, sshift=shift[0], eshift=shift[1])
+        if mask is not None:
+            pm.gvtrack_filter(name, mask)
+        names.append(name)
+
+    mask = pm.gintervals(["chr1", "chr1", "chr2"], [1000, 30000, 500], [1500, 30400, 9000])
+    edits = pm.gseq_edit_implant(pm.gintervals(["chr1", "chr2"], [1200, 700], [1206, 706]), ["ACGTAC", "TTTTTT"])
+    try:
+        for i, length in enumerate((4, 9, 15)):
+            m = rng.dirichlet([0.4] * 4, size=length)
+            pssm = pd.DataFrame(m, columns=list("ACGT"))
+            best = float(np.log(m.max(axis=1)).sum())
+            vt(f"pwm{i}", "pwm", pssm=pssm, bidirect=i != 1, **({"strand": -1} if i == 1 else {}))
+            vt(f"max{i}", "pwm.max", pssm=pssm, bidirect=True, shift=(-20 * i, 10 * i))
+            vt(f"pos{i}", "pwm.max.pos", pssm=pssm, bidirect=True, extend=i != 2)
+            vt(f"cnt{i}", "pwm.count", pssm=pssm, bidirect=True, score_thresh=best - 8, mask=mask)
+            vt(f"ed{i}", "pwm.edit_distance", pssm=pssm, bidirect=True, score_thresh=best - 4, max_edits=2)
+            vt(f"maxe{i}", "pwm.max", pssm=pssm, bidirect=True, edits=edits)
+        for i, kmer in enumerate(("CG", "GATA", "ACGTTGCAAC")):
+            vt(f"kc{i}", "kmer.count", kmer=kmer, strand=(1, -1, 1)[i], extend=i != 1)
+            vt(f"kf{i}", "kmer.frac", kmer=kmer, strand=1, shift=(-7 * i, 3 * i), mask=mask if i else None)
+        vt("mc", "masked.count")
+        vt("mf", "masked.frac", shift=(-50, 50))
+        vt("kce", "kmer.count", kmer="TA", strand=1, edits=edits)
+
+        scattered = pm.gintervals(["chr2", "chr1", "chrX", "chr1", "chr2", "chr1"],
+                                  [600, 29900, 10, 1100, 8990, 499000], [900, 30600, 90, 1300, 9100, 500000])
+        for scope, iterator in ((pm.gintervals(["chr1", "chr2"], [900, 400], [2100, 1300]), 20),
+                                (scattered, scattered)):
+            together = pm.gextract(names, scope, iterator=iterator)
+            assert len(together) > 5
+            for name in names:
+                alone = pm.gextract(name, scope, iterator=iterator)
+                np.testing.assert_array_equal(together[name].to_numpy(), alone[name].to_numpy(), err_msg=name)
+    finally:
+        pm.gvtrack_clear()

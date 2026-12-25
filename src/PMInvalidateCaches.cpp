@@ -22,8 +22,8 @@
 
 #include <string>
 
+#include "FileClock.h"
 #include "GenomeTrack.h"
-#include "PMDbCache.h"
 #include "GenomeTrackFixedBin.h"
 #include "PMDb.h"
 #include "TrackIndex2D.h"
@@ -96,16 +96,30 @@ PyObject *pm_clear_dir_caches(PyObject *self, PyObject *args)
 }
 
 
-// Test-only: shifts this host's clock, as the lock of a database's .db.cache reads it, by ns
-// against the file system's clock (DbCache::set_test_clock_shift); 0 undoes it
+// Test-only: shifts this host's clock, as the lock of a database's .db.cache and the stamps of
+// files read it, by ns against the file systems' clocks (FileClock::set_test_shift); 0 undoes it
 PyObject *pm_test_dbcache_clock_shift(PyObject *self, PyObject *args)
 {
     (void)self;
     long long ns;
     if (!PyArg_ParseTuple(args, "L", &ns))
         return NULL;
-    DbCache::set_test_clock_shift((int64_t)ns);
+    FileClock::set_test_shift((int64_t)ns);
     Py_RETURN_NONE;
+}
+
+// Test-only: whether the file or directory at a path last changed long enough ago for what is read of
+// it now to be kept (FileStamp::settled)
+PyObject *pm_test_file_settled(PyObject *self, PyObject *args)
+{
+    (void)self;
+    const char *path;
+    if (!PyArg_ParseTuple(args, "s", &path))
+        return NULL;
+    FileStamp stamp;
+    if (!stamp.read(path))
+        return PyErr_SetFromErrnoWithFilename(PyExc_OSError, path);
+    return PyBool_FromLong(stamp.settled());
 }
 
 // Test-only: the idle spell, in seconds, after which the mapped dense track files kept between

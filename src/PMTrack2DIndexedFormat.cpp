@@ -20,6 +20,7 @@
 #include <Python.h>
 
 #include "PMDb.h"
+#include "PMDbCache.h"
 #include "GenomeTrack.h"
 #include "TrackIndex2D.h"
 #include "CRC64.h"
@@ -226,8 +227,8 @@ PyObject *pm_track2d_convert_to_indexed(PyObject *self, PyObject *args)
         }
 
         // Create tmp files
-        dat_path_tmp = track_dir + "/track.dat.tmp";
-        idx_path_tmp = track_dir + "/track.idx.tmp";
+        dat_path_tmp = DbCache::staging_name(track_dir + "/track.dat");
+        idx_path_tmp = DbCache::staging_name(track_dir + "/track.idx");
 
         FILE *dat_fp = fopen(dat_path_tmp.c_str(), "wb");
         if (!dat_fp) {

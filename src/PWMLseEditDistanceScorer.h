@@ -74,6 +74,7 @@ protected:
 private:
     DnaPSSM m_pssm;
     float m_threshold;
+    double m_target = 0.0;  // the threshold of the search at hand (edit_search_threshold() for a single window)
     int m_max_edits;
     Mode m_mode;
     Direction m_direction;
@@ -162,12 +163,32 @@ private:
     // the weight of a window holding a zero is 0, yet finite: substituting the zero away gives the window
     // its score back. Scores of LOG_ZERO / 2 or less stand for -Inf.
     static constexpr double LOG_ZERO = -1e6;
+
+    // Z less a change that leaves this part of it or less is mostly the rounding error of the
+    // subtraction: the weights are summed anew instead. Not where more is left: the order in which
+    // the search makes the edits, and so the position it reports, would differ from R misha's.
+    static constexpr double MIN_Z_LEFT = 1e-6;
     bool m_has_zeros = false;
 
     // F once base y is substituted at q, or its highest window score if no window has a weight then (a
     // value <= LOG_ZERO / 2, which still tells edit sets that leave fewer zeros from others)
     double edited_F(int q, int y, const std::vector<int>& seq_bases, const std::vector<double>& S_p,
                     const std::vector<double>& A_p, double Z, double m, double dz, int N, int L) const;
+
+    // exp and expm1 of what substituting base y (0-3) for base cur (0-4) adds to the score of a window that
+    // reads the position in column col, at sub_idx(col, cur, y). Empty for a PSSM with zeros, whose
+    // searches go through the scores.
+    std::vector<double> m_sub_exp;
+    std::vector<double> m_sub_expm1;
+    static inline size_t sub_idx(int col, int cur, int y) { return (static_cast<size_t>(col) * 5 + cur) * 4 + y; }
+
+    // The index of that entry for window w and a substitution of y for cur at sequence position q: a
+    // reverse-strand window reads the complements
+    inline size_t sub_idx_of(int w, int q, int cur, int y, int N, int L) const {
+        if (w < N)
+            return sub_idx(q - w, cur, y);
+        return sub_idx(L - 1 - (q - (w - N)), cur == 4 ? 4 : 3 - cur, 3 - y);
+    }
 
     // Score of window w at sequence position q holding base b
     inline double win_score(int w, int q, int b, int N, int L) const {
@@ -218,12 +239,14 @@ private:
 
     /**
      * Apply an edit: update seq_bases, A_p, Z, S_p
+     * @param[in,out] Z_peak The highest Z since it was last summed over the windows: its rounding error
+     *                is relative to that. Where little of it is left, everything is computed from S_p anew.
      */
     void apply_edit(int q, int y_idx,
                     std::vector<int>& seq_bases,
                     std::vector<double>& S_p,
                     std::vector<double>& A_p,
-                    double& Z, double& m,
+                    double& Z, double& Z_peak, double& m,
                     int N, int L);
 
     /**

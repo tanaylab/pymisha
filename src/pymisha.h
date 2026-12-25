@@ -5,11 +5,12 @@
 #define NO_IMPORT_ARRAY
 #define PY_ARRAY_UNIQUE_SYMBOL pymisha_ARRAY_API
 
+#include <atomic>
+#include <new>
 #include <string>
 #include <set>
 #include <vector>
 #include <pthread.h>
-#include <semaphore.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,6 +28,28 @@ using namespace std;
 
 // Throws exception if the command is interrupted.
 inline void check_interrupt();
+
+// PyArray_SimpleNew that throws std::bad_alloc, with no Python error left, when there is no memory
+// for the array (a new reference)
+inline PyObject *pm_new_array(int nd, const npy_intp *dims, int npy_type)
+{
+    PyObject *arr = PyArray_SimpleNew(nd, dims, npy_type);
+    if (!arr) {
+        PyErr_Clear();
+        throw std::bad_alloc();
+    }
+    return arr;
+}
+
+// The name of a data frame's column (a str), to compare with the names looked for: "" for one that
+// UTF-8 cannot hold (with a lone surrogate, as errors="surrogateescape" reads one)
+inline const char *py_column_name(PyObject *name)
+{
+    const char *s = PyUnicode_AsUTF8(name);
+    if (!s)
+        PyErr_Clear();
+    return s ? s : "";
+}
 
 // The bytes of a Python str holding a sequence, as R's C code reads a string's
 // bytes: one byte per character (Latin-1) when every character is at most
@@ -78,8 +101,6 @@ bool is_time_elapsed(int64_t delay_msec, const struct timespec &start_time);
 // caller then kept running with a Python error set and invalid state, which is how
 // pm_interv_register() before gdb_init() reached a null g_pmdb and segfaulted.
 [[noreturn, gnu::format(printf, 1, 2)]] void verror(const char *fmt, ...);
-
-[[gnu::format(printf, 1, 2)]] void vwarning(const char *fmt, ...);
 
 [[gnu::format(printf, 1, 2)]] void vdebug(const char *fmt, ...);
 
@@ -301,15 +322,19 @@ public:
     // record, and the records of all the kids together are at most max_records (0 or more than
     // CONFIG['max_data_size']: max_data_size). Where that much cannot be mapped (no limit, or more
     // than the RAM and swap), or it is more than the memory limit of the process's cgroup allows,
-    // ram_shm_size() bytes are mapped. False if not
-    // even that can be mapped: the call then runs in one process. Otherwise the kids must be
-    // forked right after, and all of them waited for before their results are read.
+    // ram_shm_size() bytes are mapped. In a limited address space (ulimit -v) the memory is at most
+    // a share of what is left of it, which a warning says unless the caller knows that its records
+    // fit (est_records: how many it will have, 0 if not known). False if not even that can be mapped,
+    // or if est_records or max_records do not fit in that share: the call then runs in one process,
+    // which a warning says too. Otherwise the kids must be forked right after, and all of them waited for before
+    // their results are read.
     // num_results: the records are those of this many results (gcor's pairs), each of which
     // CONFIG['max_data_size'] limits on its own, as in one process; the arena holds num_results
     // times the limit, and the kids' records together are checked against that. The caller checks
     // each result once the kids are done.
     static bool prepare4multitasking(unsigned num_kids, uint64_t res_const_size, uint64_t res_record_size,
-                                     uint64_t max_records = 0, unsigned num_results = 1);
+                                     uint64_t max_records = 0, unsigned num_results = 1,
+                                     uint64_t est_records = 0);
     // In a kid: the memory for its result of num_records records (an error if it does not fit)
     static void *allocate_res(uint64_t num_records);
     // In the parent, once wait_for_kids() returned false: the result of kid i (0-based, in the order
@@ -348,6 +373,10 @@ public:
 
     static pid_t launch_process();
 
+    // Ends a kid whose work is done: its result is in the shared memory, or its files are written and
+    // flushed. The parent takes a kid that ended in any other way as an error.
+    [[noreturn]] static void end_kid();
+
     // returns false if all the child processes have ended or true if the timeout has elapsed
     static bool wait_for_kids(int millisecs);
 
@@ -378,33 +407,25 @@ public:
     }
 
 protected:
+    // No lock guards the memory shared with the kids: one held by a kid that is killed is never released
     struct Shm {
+        std::atomic<int> error_state;             // of error_msg (NO_ERROR_MSG, ...)
         char          error_msg[10000];
+        std::atomic<bool> kid_done[MAX_KIDS];     // whether the kid finished its work (end_kid())
         unsigned char kid_progress[MAX_KIDS];     // a kid's progress, in percent
         unsigned      num_kids;                   // the kids of the step that maps the result arena
-        uint64_t      res_offset;                 // the first free byte of the result arena
+        std::atomic<uint64_t> res_offset;         // the first free byte of the result arena
         uint64_t      kid_res_offset[MAX_KIDS];   // where a kid's result starts (NO_RES: not allocated)
         uint64_t      kid_res_num_records[MAX_KIDS];
     };
     static const uint64_t NO_RES = ~(uint64_t)0;
+    enum { NO_ERROR_MSG, WRITING_ERROR_MSG, ERROR_MSG_SET };
 
-    struct SigBlocker {
-        SigBlocker() {
-            sigemptyset(&sigset);
-            sigaddset(&sigset, SIGCHLD);
-            sigaddset(&sigset, SIGINT);
-            sigprocmask(SIG_BLOCK, &sigset, &oldsigset);
-        }
-
-        ~SigBlocker() { sigprocmask(SIG_UNBLOCK, &sigset, NULL); }
-
-        sigset_t sigset;
-        sigset_t oldsigset;
+    struct Kid {
+        pid_t pid;
+        int   index;   // its s_kid_index
     };
 
-    static struct sigaction     s_old_sigint_act;
-    static struct sigaction     s_old_sigalrm_act;
-    static struct sigaction     s_old_sigchld_act;
     static int                  s_ref_count;
     static int                  s_sigint_fired;
     static bool                 s_sigalrm_fired;
@@ -412,10 +433,9 @@ protected:
     static bool                 s_is_kid;
     static PyObject            *s_kept_error;        // the exception of keep_py_error(), or NULL
     static pid_t                s_parent_pid;
-    static sem_t               *s_shm_sem;
     static int                  s_kid_index;
     static uint64_t             s_kid_num_records;   // in a kid: report_res_data_size()
-    static vector<pid_t>        s_running_pids;
+    static vector<Kid>          s_running_kids;
     static Shm                 *s_shm;
     static char                *s_res;               // the result arena (MAP_FAILED: none)
     static uint64_t             s_res_size;
@@ -423,6 +443,7 @@ protected:
     static uint64_t             s_res_record_size;
     static unsigned             s_res_num_results;
     static bool                 s_res_size_from_ram;
+    static bool                 s_res_size_from_space;
 
     PMPY                        m_gdict;
     PMPY                        m_c_module_dict;
@@ -462,11 +483,12 @@ protected:
     void limit_records();
     [[noreturn]] void memory_error(uint64_t num_records) const;
 
-    static string  get_shm_sem_name();
     static void    sigint_handler(int);
     static void    sigalrm_handler(int);
     static void    sigchld_handler(int);
     static void    check_kids_state(bool ignore_errors);
+    // In the parent: raises the error a kid reported, if any
+    static void    raise_kids_error();
     // The kids' records together, num_records, against CONFIG['max_data_size'] (see num_results)
     static void    verify_kids_records(uint64_t num_records);
 

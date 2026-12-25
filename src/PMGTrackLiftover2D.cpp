@@ -654,7 +654,8 @@ void get_strings(PyObject *obj, const char *what, std::vector<std::string> &out)
 // pm_liftover_track_2d(src_track_dir, chain, track_dir, tgt_chroms, tgt_sizes, tgt_overlap_policy,
 //                      multi_target_agg, na_rm, min_n, nth_index) -> "points" | "rects" | ""
 //
-// chain: dict of chain columns (gintervals_load_chain). track_dir: the (staging) directory
+// chain: dict of chain columns (gintervals_load_chain), and "src_chroms", the names of the source chromosomes
+// in the order they are read. track_dir: the (staging) directory
 // of the new track, which must exist; the pair files are written there. tgt_chroms,
 // tgt_sizes: the chromosomes of the current database in chrom id order. min_n < 0: none.
 // Returns the type of the source, or "" if no chromosome pair of it was read.
@@ -742,29 +743,19 @@ PyObject *pm_liftover_track_2d(PyObject *self, PyObject *args)
             c.chromid_src = -1;
         }
 
-        // The source chromosomes are numbered in the order they first appear in the chain,
-        // which R's gintervals.load_chain returns sorted by target. That numbering is the
-        // order in which the source pairs are read, and so the order first / last / nth follow.
-        std::vector<size_t> tgt_order(num_chain);
-        for (size_t i = 0; i < num_chain; ++i)
-            tgt_order[i] = i;
-        std::stable_sort(tgt_order.begin(), tgt_order.end(), [&](size_t a, size_t b) {
-            const ChainInterval &x = chain_intervs[a], &y = chain_intervs[b];
-            if (x.chromid != y.chromid)
-                return x.chromid < y.chromid;
-            if (x.start != y.start)
-                return x.start < y.start;
-            return x.end < y.end;
-        });
+        // The source chromosomes are numbered in the order the chain given to the liftover names them (before
+        // its overlaps are resolved), as in R misha. That is the order in which the source pairs are read, and
+        // so the order first / last / nth follow.
         std::vector<std::string> src_id2chrom;
+        get_strings(PyDict_GetItemString(chain_dict, "src_chroms"), "chain key 'src_chroms'", src_id2chrom);
         {
             std::unordered_map<std::string, int> src_chrom2id;
-            for (size_t i : tgt_order) {
+            for (size_t i = 0; i < src_id2chrom.size(); ++i)
+                src_chrom2id.emplace(src_id2chrom[i], (int)i);
+            for (size_t i = 0; i < num_chain; ++i) {
                 auto ichrom = src_chrom2id.find(chromsrc[i]);
-                if (ichrom == src_chrom2id.end()) {
-                    ichrom = src_chrom2id.emplace(chromsrc[i], (int)src_id2chrom.size()).first;
-                    src_id2chrom.push_back(chromsrc[i]);
-                }
+                if (ichrom == src_chrom2id.end())
+                    verror("Chain source chromosome %s is not in src_chroms", chromsrc[i].c_str());
                 chain_intervs[i].chromid_src = ichrom->second;
             }
         }

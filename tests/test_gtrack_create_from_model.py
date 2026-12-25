@@ -757,3 +757,154 @@ def test_heads_as_a_dict_name_the_tracks():
     for kw in ({"prefix": "p_"}, {"suffix": "_s"}):
         with pytest.raises(ValueError, match="prefix and suffix do not go with it"):
             pm.gtrack_create_from_model(model, heads={"gc": "t"}, **kw)
+
+
+def test_model_columns_preserve_bits_across_tiles():
+    dense = np.random.default_rng(60427).integers(0, 2**32, size=(4099, 37), dtype=np.uint32)
+    for j, column in enumerate(_model_score._track_columns(dense.view(np.float32), 32, 32, len(dense) * 32)):
+        assert column.flags.c_contiguous
+        np.testing.assert_array_equal(column.view(np.uint32), dense[:, j])
+    assert j == dense.shape[1] - 1
+
+
+def test_batch_writer_reopens_columns_beyond_fd_budget(monkeypatch):
+    import resource
+
+    names = ["limit_a", "limit_b", "limit_c", "limit_d"]
+    values = np.arange(5 * len(names), dtype=np.float32).reshape(5, -1)
+    files = {}
+    with pm.gtrack_writer(names, binsize=100000) as writer, monkeypatch.context() as m:
+        m.setattr(resource, "getrlimit", lambda kind: (4, 4))
+        writer._write_batch("chr1", _model_score._contiguous_columns(values[:2]), files, 0, True, False)
+        assert len(files) == 2
+        writer._write_batch("chr1", _model_score._contiguous_columns(values[2:]), files, 2, False, True)
+        assert not files
+    try:
+        got = pm.gextract(names, pm.gintervals("chr1"), iterator=100000)
+        np.testing.assert_array_equal(got[names].to_numpy(), values)
+    finally:
+        for name in names:
+            pm.gtrack_rm(name, force=True)
+        _pymisha.pm_dbreload()
+
+
+class _BatchModel:
+    seq_len, bin_size, batch_size = 4096, 32, 16
+    track_names = ["first", "second"]
+
+    def __init__(self):
+        self.data = np.empty((self.batch_size, 2, 128), dtype=np.float32)
+        self.calls = 0
+
+    def score(self, codes):
+        self.calls += 1
+        self.data.fill(self.calls)
+        self.data[:, 1, ::2] = -np.inf
+        return self.data[:len(codes)].transpose(0, 2, 1)
+
+
+def test_batch_writer_overlaps_score_and_promotes_suffix(monkeypatch):
+    saved = threading.Event()
+    original = _TrackWriter._write_batch
+    model = _BatchModel()
+    _model_vt.model_geometry(model, "probe")
+    model.calls = 0
+
+    def write(self, chrom, columns, files, start, first, last):
+        original(self, chrom, columns, files, start, first, last)
+        assert (chrom in self._written) == last
+        if first and not last:
+            saved.set()
+
+    real = model.score
+
+    def score(codes):
+        out = real(codes)
+        if model.calls == 2:
+            assert saved.wait(10)
+            return np.full(out.shape, 2**62 + 2**38 + 1, dtype=np.int64)
+        if model.calls == 3:
+            return out.astype(np.float64)
+        return out
+
+    monkeypatch.setattr(_TrackWriter, "_write_batch", write)
+    monkeypatch.setattr(model, "score", score)
+    names = pm.gtrack_create_from_model(model, prefix="batch_", offset=32)
+    try:
+        got = pm.gextract(names, pm.gintervals("chr1"), iterator=32)
+        x = got[names[0]].to_numpy()
+        assert np.isnan(x[0])
+        assert (x[1:2049] == 1).all()
+        assert (x[2049:4097] == np.float32(2**62)).all()
+        assert (x[4097:6145] == 3).all()
+        assert np.isnan(got[names[1]].to_numpy()[1:2049:2]).all()
+    finally:
+        for name in names:
+            pm.gtrack_rm(name, force=True)
+        _pymisha.pm_dbreload()
+
+
+@pytest.mark.parametrize("arrays_first", [True, False])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_model_that_returns_both_arrays_and_tensors(device, arrays_first, monkeypatch):
+    """Arrays and tensors in one run, in either order and whatever the tensor's device."""
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    model = _BatchModel()
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda codes: (real(codes) if (model.calls >= 3) != arrays_first
+                                                       else torch.as_tensor(real(codes)).to(device)))
+    plain = _BatchModel()
+    tag = f"{device}_{arrays_first}_".lower()
+    names = pm.gtrack_create_from_model(model, prefix="mixed_" + tag)
+    want = pm.gtrack_create_from_model(plain, prefix="plain_" + tag)
+    try:
+        assert model.calls > 4      # several batches of each kind
+        for got, expected in zip(names, want, strict=True):
+            iv = pm.gintervals_all()
+            np.testing.assert_array_equal(pm.gextract(got, iv, iterator=32)[got].to_numpy(),
+                                          pm.gextract(expected, iv, iterator=32)[expected].to_numpy())
+    finally:
+        for name in names + want:
+            pm.gtrack_rm(name, force=True)
+        _pymisha.pm_dbreload()
+
+
+@pytest.mark.parametrize("fault", ["score", "write", "interrupt"])
+def test_partial_chromosome_rolls_back(monkeypatch, fault):
+    model = _BatchModel()
+    _model_vt.model_geometry(model, "probe")
+    model.calls = 0
+    saved = threading.Event()
+    original = _TrackWriter._write_batch
+    handles = []
+    stages = []
+
+    def write(self, chrom, columns, files, start, first, last):
+        if not first and fault == "write":
+            raise OSError("partial write")
+        original(self, chrom, columns, files, start, first, last)
+        handles.extend(files.values())
+        stages.extend(self._staging)
+        assert chrom not in self._written
+        saved.set()
+
+    real = model.score
+
+    def score(codes):
+        if model.calls == 1 and fault != "write":
+            assert saved.wait(10)
+            if fault == "interrupt":
+                raise KeyboardInterrupt
+            raise OSError("partial score")
+        return real(codes)
+
+    monkeypatch.setattr(_TrackWriter, "_write_batch", write)
+    monkeypatch.setattr(model, "score", score)
+    with pytest.raises(KeyboardInterrupt if fault == "interrupt" else OSError):
+        pm.gtrack_create_from_model(model, prefix="partial_")
+    _pymisha.pm_dbreload()
+    assert handles and all(f.closed for f in handles)
+    assert all(not path.exists() for path in stages)
+    assert not any(t.startswith("partial_") for t in pm.gtrack_ls())

@@ -358,7 +358,7 @@ def test_created_tracks_keep_only_the_indexed_files_on_an_indexed_database(array
     pm.gtrack_create("c_10", "", "dn * 2", iterator=10)
     pm.gtrack_smooth("c_sm", "", "dn", 30)
     for track in ["c_sp", "c_10", "c_sm"]:
-        files = set(os.listdir(db / "tracks" / f"{track}.track")) - {".attributes.lock"}
+        files = {f for f in os.listdir(db / "tracks" / f"{track}.track") if not f.endswith(".lock")}
         assert files == {".attributes", "track.dat", "track.idx"}
     assert pm.gextract("c_sp", pm.gintervals_all())["c_sp"].tolist() == [2]
     assert pm.gextract("c_10", pm.gintervals("chr1", 0, 20))["c_10"].tolist() == [2, 2]

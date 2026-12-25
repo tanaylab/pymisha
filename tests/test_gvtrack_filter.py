@@ -1471,3 +1471,67 @@ def test_params_of_one_element_in_any_container():
     assert not np.isnan(got[0]).all()
     for g in got[1:]:
         np.testing.assert_array_equal(g, got[0])
+
+
+def test_one_mask_on_many_vtracks_and_masks_that_change_between_calls():
+    # The mask of a call is converted and parsed once per distinct mask, and the mask given to
+    # gvtrack_filter is canonicalized once while it stays the same; each virtual track must still
+    # read its own mask as it is at the time
+    pm.gvtrack_clear()
+    try:
+        scope = pm.gintervals(["chr1", "chr2"], [0, 0], [40000, 20000])
+
+        def one(name, mask):
+            """name's values when it alone is defined with mask (None: no filter)."""
+            pm.gvtrack_create("alone", "dense_track", "avg")
+            pm.gvtrack_iterator("alone", sshift=-100, eshift=100)
+            if mask is not None:
+                pm.gvtrack_filter("alone", mask.copy())
+            out = pm.gextract("alone", scope, iterator=500)["alone"].to_numpy()
+            pm.gvtrack_rm("alone")
+            return out
+
+        mask = pm.gintervals(["chr1", "chr1", "chr2"], [300, 9000, 100], [2500, 12000, 7000])
+        expected = one("alone", mask)
+        unfiltered = one("alone", None)
+        assert not np.array_equal(expected, unfiltered, equal_nan=True)
+
+        names = [f"m{i}" for i in range(12)]
+        for name in names:
+            pm.gvtrack_create(name, "dense_track", "avg")
+            pm.gvtrack_iterator(name, sshift=-100, eshift=100)
+            pm.gvtrack_filter(name, mask)     # the same DataFrame every time
+        got = pm.gextract(names, scope, iterator=500)
+        for name in names:
+            np.testing.assert_array_equal(got[name].to_numpy(), expected, err_msg=name)
+        assert len({pm.gvtrack_info(name)["filter_key"] for name in names}) == 1
+
+        # what gvtrack_info hands out is not the definition's own mask
+        info = pm.gvtrack_info("m0")["filter"]
+        info["end"] = info["start"] + 1
+        np.testing.assert_array_equal(pm.gextract("m0", scope, iterator=500)["m0"].to_numpy(), expected)
+
+        # the DataFrame changed in place: virtual tracks filtered from now on read the new rows,
+        # the earlier ones keep theirs
+        mask.loc[0, "end"] = 5000
+        expected2 = one("alone", mask)
+        assert not np.array_equal(expected, expected2, equal_nan=True)
+        pm.gvtrack_filter("m1", mask)
+        pm.gvtrack_filter("m2", None)
+        got = pm.gextract(names, scope, iterator=500)
+        np.testing.assert_array_equal(got["m0"].to_numpy(), expected)
+        np.testing.assert_array_equal(got["m1"].to_numpy(), expected2)
+        np.testing.assert_array_equal(got["m2"].to_numpy(), unfiltered)
+        np.testing.assert_array_equal(got["m3"].to_numpy(), expected)
+
+        # more distinct masks in one call than are kept converted between calls
+        masks = [pm.gintervals("chr1", 1000 * i, 1000 * i + 700) for i in range(1, 12)]
+        for name, m in zip(names[1:], masks, strict=True):
+            pm.gvtrack_filter(name, m)
+        for _ in range(2):
+            got = pm.gextract(names, scope, iterator=500)
+            np.testing.assert_array_equal(got["m0"].to_numpy(), expected)
+            for name, m in zip(names[1:], masks, strict=True):
+                np.testing.assert_array_equal(got[name].to_numpy(), one("alone", m), err_msg=name)
+    finally:
+        pm.gvtrack_clear()

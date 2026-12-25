@@ -155,9 +155,9 @@ def test_a_later_batch_the_fast_parser_does_not_read(tmp_path, monkeypatch):
 
 
 def test_chromosomes_that_look_like_numbers(tmp_path):
-    """The row without a chromosome made pandas read the others as 1.0, a chromosome no database has."""
+    """The row with an empty chromosome made pandas read the others as 1.0, a chromosome no database has."""
     tsv = tmp_path / "x.tsv"
-    tsv.write_text("v\tstart\tend\tchrom\n5\t0\t10\t1\n6\t10\t20\n7\t20\t30\t1\n")
+    tsv.write_text("v\tstart\tend\tchrom\n5\t0\t10\t1\n6\t10\t20\t\n7\t20\t30\t1\n")
     want = tmp_path / "want.tsv"
     want.write_text("v\tstart\tend\tchrom\n5\t0\t10\tchr1\n7\t20\t30\tchr1\n")
     assert _imported(tsv, 0) == _imported(want, 0)

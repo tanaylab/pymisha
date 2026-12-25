@@ -16,8 +16,12 @@ flushed or closed. The limit is per process and inherited by forked children.
 
 import contextlib
 import errno
+import gzip
+import io
+import os
 import re
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -26,10 +30,11 @@ from pathlib import Path
 
 import _pymisha
 import numpy as np
+import pandas as pd
 import pytest
 
 import pymisha as pm
-from pymisha import db_attrs
+from pymisha import db_attrs, ml
 
 _SAVED_LIMIT = resource.getrlimit(resource.RLIMIT_FSIZE)
 _SAVED_SIGXFSZ = signal.getsignal(signal.SIGXFSZ)
@@ -331,3 +336,186 @@ def test_failed_attribute_write_keeps_the_old_file(write_db, monkeypatch, tmp_pa
         assert exc.value.filename == str(path)
     assert path.read_bytes() == old
     assert sorted(p.name for p in path.parent.iterdir()) == names  # no temporary file is left
+
+
+# A file system can report a failed write only when the data is written back: fsync (or, on NFS, the
+# close) returns the error, once. This library makes that of one file fail so, and leaves a hole there.
+_FAILED_WRITE_BACK = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int hit(int fd, const char *at) {
+    static int done;
+    const char *name = getenv("FAIL_FILE");
+    char link[64], path[4096];
+    struct stat st;
+    if (done || strcmp(getenv("FAIL_AT"), at) || (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) return 0;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof path - 1);
+    if (n < 0) return 0;
+    path[n] = 0;
+    if (!strstr(path, name) || fstat(fd, &st) || st.st_size < 16384) return 0;
+    done = 1;
+    if (truncate(path, 8192) || truncate(path, st.st_size)) abort();
+    return 1;
+}
+int fsync(int fd) {
+    int (*real)(int) = dlsym(RTLD_NEXT, "fsync");
+    if (hit(fd, "fsync")) { errno = EDQUOT; return -1; }
+    return real(fd);
+}
+int fclose(FILE *fp) {
+    int (*real)(FILE *) = dlsym(RTLD_NEXT, "fclose");
+    if (!strcmp(getenv("FAIL_AT"), "close")) {
+        fflush(fp);
+        if (hit(fileno(fp), "close")) { real(fp); errno = EDQUOT; return EOF; }
+    }
+    return real(fp);
+}
+int close(int fd) {
+    int (*real)(int) = dlsym(RTLD_NEXT, "close");
+    int failed = hit(fd, "close"), rc = real(fd);
+    if (failed) { errno = EDQUOT; return -1; }
+    return rc;
+}
+"""
+
+_WRITE_BACK_CALLS = """
+import sys
+import numpy as np, pandas as pd
+import pymisha as pm
+root, case = sys.argv[1:]
+pm.gdb_init(root)
+starts = np.arange(0, 500000, 20)
+df = pd.DataFrame({"chrom": "chr1", "start": starts, "end": starts + 20})
+ones = np.ones(len(df))
+try:
+    if case == "create_dense":
+        pm.gtrack_create_dense("t", "", df, ones, 20)
+    elif case == "create_sparse":
+        pm.gtrack_create_sparse("t", "", df, ones)
+    elif case == "convert":
+        pm.gtrack_create("t", "", "START * 0 + 1", iterator=20)
+    elif case == "direct":
+        pm.gtrack_create_dense_direct("t", "", df, ones, 20, reload=True)
+    else:
+        with pm.gtrack_writer("t", 20) as w:
+            w.write("chr1", starts, starts + 20, ones)
+except Exception as e:
+    print("reported:", e)
+pm.gdb_reload()
+if pm.gtrack_exists("t"):
+    print("wrong values:", (pm.gextract("t", pm.gintervals("chr1", 0, 500000), iterator=20)["t"] != 1).sum())
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not shutil.which("gcc"), reason="needs LD_PRELOAD and gcc")
+@pytest.mark.parametrize("case, db_format, at, file", [
+    ("create_dense", "indexed", "fsync", "track.dat.tmp"),
+    ("create_sparse", "indexed", "fsync", "track.dat.tmp"),
+    ("convert", "indexed", "fsync", "track.dat.tmp"),
+    ("writer", "indexed", "close", "track.dat"),
+    ("writer", "per-chromosome", "close", "/chr1"),
+    ("direct", "per-chromosome", "close", "/chr1"),
+])
+def test_failed_write_back_is_reported(fasta_db, tmp_path, case, db_format, at, file):
+    root = fasta_db({"chr1": 500000, "chr2": 1000}, db_format)
+    (tmp_path / "fail.c").write_text(_FAILED_WRITE_BACK)
+    subprocess.run(["gcc", "-shared", "-fPIC", "-o", tmp_path / "fail.so", tmp_path / "fail.c", "-ldl"], check=True)
+    out = subprocess.run(
+        [sys.executable, "-c", _WRITE_BACK_CALLS, root, case], capture_output=True, text=True,
+        env={**os.environ, "LD_PRELOAD": str(tmp_path / "fail.so"), "FAIL_AT": at, "FAIL_FILE": file,
+             "PYTHONPATH": str(Path(pm.__file__).parents[1])},
+    )
+    assert out.returncode == 0, out.stderr
+    assert "reported:" in out.stdout
+    assert os.strerror(errno.EDQUOT) in out.stdout
+    # (a conversion that fails leaves the per-chromosome track, which is whole)
+    assert out.stdout.endswith("wrong values: 0\n") if case == "convert" else "wrong values" not in out.stdout
+
+
+def test_no_file_is_written_with_ndarray_tofile():
+    """numpy's tofile writes through a C stream of its own and ignores what its fclose returns."""
+    package = Path(pm.__file__).parent
+    assert [str(f) for f in package.rglob("*.py") if ".tofile(" in f.read_text(encoding="utf-8")] == []
+
+
+def test_damaged_count_in_an_array_track_is_an_error(write_db):
+    root = write_db({"chr1": 400})
+    pm.gtrack_array_create("t", "", pm.gintervals("chr1", [0, 20], [10, 30]), np.arange(4.0).reshape(2, 2), ["a", "b"])
+    file = root / "tracks" / "t.track" / "chr1"
+    raw = file.read_bytes()
+    pos = int.from_bytes(raw[4:12], "little")   # of the number of intervals
+    for at in (slice(pos + 6, pos + 8), slice(14, 16)):   # its high bytes, those of the first value count
+        damaged = bytearray(raw)
+        damaged[at] = b"\x10\x10"
+        file.write_bytes(damaged)
+        pm.gdb_init(str(root))
+        with pytest.raises(_pymisha.error, match="Invalid format"):
+            pm.gextract("t", pm.gintervals("chr1", 0, 400), iterator=10)
+
+
+_MOTIF = pd.DataFrame({"A": [0.97, 0.01], "C": 0.01, "G": 0.01, "T": [0.01, 0.97]})
+_TEXT_WRITERS = {
+    "gextract.tsv": lambda f: pm.gextract("dense_track", pm.gintervals("chr1", 0, 5000), file=f),
+    "gextract.tsv.gz": lambda f: pm.gextract("dense_track", pm.gintervals("chr1", 0, 50000), file=f),
+    "array.tsv": lambda f: pm.gtrack_array_extract("array_track", file=f),
+    "t.bedgraph": lambda f: pm.gtrack_export_bedgraph("dense_track", f, pm.gintervals("chr1", 0, 5000)),
+    "t.bedgraph.gz": lambda f: pm.gtrack_export_bedgraph("dense_track", f, pm.gintervals("chr1", 0, 50000)),
+    "m.meme": lambda f: pm.gseq_write_meme({"m": _MOTIF}, f),
+    "m.jaspar": lambda f: pm.gseq_write_jaspar({"motif_with_a_long_name" * 5: _MOTIF}, f),
+    "m.homer": lambda f: pm.gseq_write_homer({"motif_with_a_long_name" * 5: _MOTIF}, f),
+    "spec.json": lambda f: ml._Spec(a="x" * 200).to_json(f),
+}
+
+
+@pytest.mark.parametrize("name", list(_TEXT_WRITERS))
+def test_a_failed_text_output_keeps_the_file_there(tmp_path, name):
+    """They truncated the file at the path before they wrote it."""
+    file, write = tmp_path / name, _TEXT_WRITERS[name]
+    file.write_text("old")
+    file.chmod(0o640)
+    with file_size_limit(60), pytest.raises(OSError):
+        write(str(file))
+    assert file.read_text() == "old"
+    assert os.listdir(tmp_path) == [name]      # no temporary file is left
+    link = tmp_path / f"link_{name}"
+    link.symlink_to(file)
+    write(str(link))
+    assert link.is_symlink() and file.stat().st_mode & 0o777 == 0o640
+    assert sorted(os.listdir(tmp_path)) == sorted([name, link.name])
+    raw = file.read_bytes()
+    if name.endswith(".gz"):
+        assert raw[10:].startswith(name[:-3].encode() + b"\0")    # the name in the header, not a temporary one
+        raw = gzip.decompress(raw)
+    assert len(raw) > 60 and b"old" not in raw
+
+
+def test_a_failed_expression_keeps_the_text_output_of_gextract(tmp_path):
+    file = tmp_path / "x.tsv"
+    file.write_text("old")
+    with pytest.raises(Exception):
+        pm.gextract("dense_track + no_such_track", pm.gintervals("chr1", 0, 5000), file=str(file))
+    assert file.read_text() == "old"
+
+
+def test_text_output_to_a_stream_and_to_a_file_of_a_read_only_directory(tmp_path):
+    scope = pm.gintervals("chr1", 0, 500)
+    file = tmp_path / "x.tsv"
+    pm.gextract("dense_track", scope, file=str(file))
+    buffer = io.StringIO()
+    pm.gextract("dense_track", scope, file=buffer)
+    assert buffer.getvalue() == file.read_text()
+    file.write_text("old")
+    tmp_path.chmod(0o500)
+    try:
+        pm.gextract("dense_track", scope, file=str(file))
+    finally:
+        tmp_path.chmod(0o700)
+    assert buffer.getvalue() == file.read_text()

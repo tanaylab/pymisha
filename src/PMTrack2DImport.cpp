@@ -99,7 +99,8 @@ struct ImportArgs {
     const GenomeChromKey    *chromkey;
 };
 
-// strutil.cpp split_line(BufferedFile &, ...): returns the number of lines read; fields is empty at EOF
+// strutil.cpp split_line(BufferedFile &, ...): returns the number of lines read; fields is empty at EOF.
+// A read error raises: it is not the end of the file.
 int split_line(BufferedFile &in, vector<string> &fields, char delim)
 {
     int num_lines = 0;
@@ -109,10 +110,8 @@ int split_line(BufferedFile &in, vector<string> &fields, char delim)
     while (1) {
         int c = in.getc();
 
-        if (in.error()) {
-            fields.clear();
-            break;
-        }
+        if (in.error())
+            verror("Error while reading file %s: %s", in.file_name().c_str(), strerror(errno));
 
         if (c == '\r')
             continue;
@@ -428,7 +427,7 @@ vector<char> run_kids(int num_kids, const function<char(int)> &work)
     for (int kid = 0; kid < num_kids; ++kid) {
         if (!PyMisha::launch_process()) {
             kids_res[kid] = work(kid);
-            _exit(0);
+            PyMisha::end_kid();
         }
     }
 
@@ -918,9 +917,6 @@ unsigned read_header(BufferedFile &file, const char *fname, const char *ftype, c
     split_line(file, fields, '\t');
     if (fields.empty())
         verror("Invalid format of %s file %s", ftype, fname);
-
-    if (file.error())
-        verror("Error while reading %s file %s: %s", ftype, fname, strerror(errno));
 
     for (int i = 0; i < num_cols; ++i) {
         for (vector<string>::const_iterator ifield = fields.begin(); ifield != fields.end(); ++ifield) {

@@ -169,17 +169,11 @@ class TestGsegmentRParity:
             pm.gsegment("rects_track", 10000, maxpval=0.000001)
 
     def test_gsegment_modified_expr_golden(self):
-        """Port of: gsegment with modified test.fixedbin — golden-master."""
+        """Port of: gsegment with modified test.fixedbin. No scope interval has a boundary in it, so each
+        is a segment (misha 5.24.0 joined those of a chromosome over the gaps between them)."""
         intervs = pm.gscreen("dense_track > 0.2", pm.gintervals([1, 2], 0, -1))
         result = pm.gsegment("dense_track*2", 10000, maxpval=0.000001, intervals=intervs)
-        assert isinstance(result, pd.DataFrame)
-        assert len(result) == 2
-        assert result.iloc[0]["chrom"] == "chr1"
-        assert result.iloc[0]["start"] == 250
-        assert result.iloc[0]["end"] == 460850
-        assert result.iloc[1]["chrom"] == "chr2"
-        assert result.iloc[1]["start"] == 2100
-        assert result.iloc[1]["end"] == 299900
+        pd.testing.assert_frame_equal(result, intervs[["chrom", "start", "end"]], check_dtype=False)
 
     def test_gsegment_sparse_with_iterator_and_intervals_set_out(self):
         """Port of: gsegment with data size option and sampling for test.sparse."""
@@ -206,3 +200,18 @@ def test_two_tailed_halves_maxpval():
     two = pm.gsegment("dense_track", 5000, maxpval=0.01, onetailed=False)
     pd.testing.assert_frame_equal(two, pm.gsegment("dense_track", 5000, maxpval=0.005))
     assert len(two) < len(one)
+
+
+class TestGsegmentScope:
+    """The segments of a scope interval do not reach into the gap before the next one."""
+
+    @pytest.mark.parametrize("maxpval", [1e-9, 0.01, 0.4])
+    @pytest.mark.parametrize("minsegment", [500, 2000])
+    def test_scope_intervals_are_segmented_on_their_own(self, minsegment, maxpval):
+        scope = pm.gintervals(["1", "1", "1", "2", "2"], [0, 100_000, 203_000, 1000, 150_000],
+                              [90_000, 101_000, 260_000, 100_000, 200_000])
+        got = pm.gsegment("dense_track", minsegment, maxpval=maxpval, intervals=scope)
+        alone = [pm.gsegment("dense_track", minsegment, maxpval=maxpval, intervals=scope.iloc[[i]])
+                 for i in range(len(scope))]
+        pd.testing.assert_frame_equal(got, pd.concat(alone, ignore_index=True))
+        assert (got["end"] - got["start"]).sum() == (scope["end"] - scope["start"]).sum()

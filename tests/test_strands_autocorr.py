@@ -272,10 +272,36 @@ class TestComputeStrandsAutocorr:
             min_coord=0, max_coord=10000,
         )
 
-        # Only 1 forward and 1 reverse read on chrom "1"
-        # With tiny range, forward_mean should be very small
-        assert isinstance(stats["forward_mean"], float)
-        assert isinstance(stats["reverse_mean"], float)
+        # 1 forward and 1 reverse read of chr1, in the bins maxread / binsize = 2 to 97
+        assert stats["forward_mean"] == pytest.approx(1 / 95)
+        assert stats["reverse_mean"] == pytest.approx(1 / 95)
+
+    def test_values_are_those_of_a_direct_computation(self, tmp_path):
+        """The reads of several chromosomes, and of both strands, against numpy."""
+        rng = np.random.default_rng(60427)
+        n, binsize, maxread, lo, hi = 20000, 100, 700, 5000, 90000
+        chroms = rng.choice(["chr1", "chr2"], n)
+        coords = rng.choice(rng.integers(0, 100000, 3000), n) + rng.integers(0, 300, n)
+        strands = rng.choice(["+", "-"], n)
+        lens = rng.integers(20, 40, n)
+        reads_file = str(tmp_path / "reads.tsv")
+        _write_reads_file(reads_file, [("A" * k, c, x, s) for k, c, x, s in zip(lens, chroms, coords, strands,
+                                                                                strict=True)])
+        stats, bins = pm.gcompute_strands_autocorr(reads_file, "1", binsize=binsize, maxread=maxread,
+                                                   min_coord=lo, max_coord=hi)
+        used = (chroms == "chr1") & (coords >= lo) & (coords <= hi)
+        cov = {}
+        for strand, at in (("+", coords), ("-", coords + lens)):
+            cov[strand] = np.minimum(np.bincount(at[used & (strands == strand)] // binsize, minlength=1200), 10)
+        off = maxread // binsize
+        i = np.arange(off + lo // binsize, hi // binsize - off - 1)
+        f, r = cov["+"][i], cov["-"][i]
+        assert f.max() == 10    # the cap is reached
+        assert stats["forward_mean"] == pytest.approx(f.mean())
+        assert stats["reverse_mean"] == pytest.approx(r.mean())
+        want = [((f * cov["-"][i + k]).mean() - f.mean() * r.mean()) / (f.std() * r.std()) for k in range(-off, off)]
+        assert bins["bin"].tolist() == list(range(-off, off))
+        np.testing.assert_allclose(bins["corr"], want, rtol=1e-9)
 
     def test_strand_f_r_notation(self, tmp_path):
         """F and R strand notations work like + and -."""

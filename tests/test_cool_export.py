@@ -104,14 +104,14 @@ def _pixels(group):
     return pd.DataFrame({"bin1_id": p["bin1_id"][:], "bin2_id": p["bin2_id"][:], "count": p["count"][:]})
 
 
-def _assert_matches(group, ref):
+def _assert_matches(group, ref, rtol=1e-9):
     px = _pixels(group)
     assert np.array_equal(px["bin1_id"], ref["bin1_id"])
     assert np.array_equal(px["bin2_id"], ref["bin2_id"])
     if px["count"].dtype.kind == "i":
         assert np.array_equal(px["count"], ref["count"])
     else:
-        np.testing.assert_allclose(px["count"], ref["count"], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(px["count"], ref["count"], rtol=rtol, atol=1e-9)
 
 
 def _assert_cooler(group, binsize, tracks):
@@ -218,7 +218,8 @@ def test_func_is_that_of_the_virtual_track(tracks, tmp_path, monkeypatch, func):
         with h5py.File(f, "r") as h5:
             for binsize in sizes:
                 group = h5[f"resolutions/{binsize}"]
-                _assert_matches(group, _func_reference(names, binsize, func))
+                # the avg of a virtual track is rounded to float, the export's is not
+                _assert_matches(group, _func_reference(names, binsize, func), 1e-6 if func == "avg" else 1e-9)
                 integral = func in ("area", "size", "exists") or (func in whole and TRACKS[1] not in names)
                 assert group["pixels/count"].dtype == (np.int32 if integral else np.float64)
                 assert group.attrs["sum"] == pytest.approx(group["pixels/count"][:].sum())
@@ -282,6 +283,34 @@ def test_strips_do_not_change_the_file(tracks, tmp_path, monkeypatch):
             assert len(pa) and pa.equals(pb)
             for name in ("indexes/bin1_offset", "indexes/chrom_offset", "bins/start"):
                 assert np.array_equal(a[f"resolutions/{binsize}/{name}"][:], b[f"resolutions/{binsize}/{name}"][:])
+
+
+def test_strip_is_narrowed_to_its_points(tracks):
+    """A strip that holds more points than asked for is narrowed, a half of its rows at a time, and
+    the strips that are read give the pixels of the whole chromosome."""
+    genome = pm.gintervals_all()
+    lengths = genome["end"].to_numpy(dtype=np.int64)
+    binsize = 1000
+    offsets = np.concatenate([[0], np.cumsum(-(-lengths // binsize))])
+    names = [TRACKS[0]] * len(lengths)
+    reader, num_objs = _shared._pymisha.pm_track_2d_cool_open(
+        names, 0, list(range(len(lengths))), [int(o) for o in offsets[:-1]], binsize, 0, False)
+    assert num_objs > 100
+    length = int(lengths[0])
+    read = _shared._pymisha.pm_track_2d_cool_read
+    whole = read(reader, 0, length, "sum", False, False)
+    assert whole[6] == length and whole[5] > 100
+    assert read(reader, 0, length, "sum", False, False, int(whole[5]))[6] == length
+    parts, x0, widths = [], 0, set()
+    while x0 < length:
+        part = read(reader, x0, length, "sum", False, False, 50)
+        assert x0 < part[6] <= length and (part[5] <= 50 or part[6] - x0 <= binsize)
+        widths.add(part[6] - x0)
+        parts.append(part)
+        x0 = part[6]
+    assert len(parts) > 3 and len(widths) > 1
+    for k in range(3):
+        assert np.array_equal(np.concatenate([part[k] for part in parts]), whole[k])
 
 
 def test_contacts_are_counted_once(tracks, tmp_path):

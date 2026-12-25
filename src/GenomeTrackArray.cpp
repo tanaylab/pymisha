@@ -111,6 +111,9 @@ void GenomeTrackArray::read_intervals_map()
         TGLError<GenomeTrackArray>("Invalid format of array track file %s", m_bfile.file_name().c_str());
     }
 
+    // a damaged count is an error, not the size of an allocation
+    if (num_intervals > (uint64_t)(m_bfile.file_size() - m_bfile.tell()) / (3 * sizeof(int64_t)))
+        TGLError<GenomeTrackArray>("Invalid format of array track file %s", m_bfile.file_name().c_str());
     if (g_pymisha && num_intervals > m_intervals.capacity())
         g_pymisha->hold_memory((num_intervals - m_intervals.capacity()) * (sizeof(GInterval) + sizeof(int64_t)));
     m_intervals.resize(num_intervals);
@@ -157,6 +160,8 @@ void GenomeTrackArray::read_array_vals(uint64_t idx)
     if (m_bfile.read(&num_vals, sizeof(num_vals)) != sizeof(num_vals))
         TGLError<GenomeTrackArray>("Invalid format of array track file %s", m_bfile.file_name().c_str());
 
+    if (num_vals > (uint64_t)(m_bfile.file_size() - m_bfile.tell()) / sizeof(ArrayVal))
+        TGLError<GenomeTrackArray>("Invalid format of array track file %s", m_bfile.file_name().c_str());
     m_array_vals.resize(num_vals);
     if (num_vals > 0) {
         size_t total_bytes = (size_t)num_vals * sizeof(ArrayVal);
@@ -437,7 +442,7 @@ void GenomeTrackArray::read_interval(const GInterval &interval)
     m_last_lse = m_last_sample = std::numeric_limits<float>::quiet_NaN();
     m_last_sample_pos = std::numeric_limits<double>::quiet_NaN();
     m_last_weighted_sum = std::numeric_limits<double>::quiet_NaN();
-    if (m_use_quantile)
+    if (m_use_quantile && !m_merging_parts)
         m_sp.reset();
 
     if (!m_loaded)

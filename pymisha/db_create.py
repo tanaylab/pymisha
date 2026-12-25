@@ -34,7 +34,7 @@ from ._crc64 import (
 from ._crc64 import (
     crc64_init as _crc64_init,
 )
-from ._db_trash import _is_writer_file
+from ._db_trash import _gdb_staging_name, _gdb_trash_sweep_old, _genome_lock, _is_writer_file
 from ._log import get_logger
 from ._shared import _checkroot, _map_forked, _pymisha, _with_umask
 
@@ -396,27 +396,29 @@ def _other_database_of(path: Path, db_root: Path) -> Path | None:
     return None
 
 
-def _convert_genome_setup(db_root: Path) -> dict[str, Any]:
-    """The chromosomes of a per-chromosome database to convert, as R's
-    gdb.convert_to_indexed sets them up: names and sizes by chrom id, as gdb_init gives
-    them (the database keeps them, so its indexed tracks and interval sets stay keyed
-    right), and their .seq files. Stops for a seq/ or chrom_sizes.txt of another
-    database, a chromosome whose .seq file is seq/genome.seq, and a .seq file whose
-    length differs from chrom_sizes.txt, before anything is written."""
-    from ._shared import _pymisha
-
-    seq_dir = db_root / "seq"
-    chrom_sizes_path = db_root / "chrom_sizes.txt"
+def _refuse_linked_genome(db_root: Path) -> None:
+    """Stops the conversion of a database whose seq/ or chrom_sizes.txt is another database's."""
     # The conversion writes seq/ and rewrites chrom_sizes.txt. In a dataset saved without
     # copy_seq, or a database made by gdb_create_linked(), they are links into another
     # database (a directory with tracks/, seq/ or chrom_sizes.txt besides them), which the
     # conversion would change for every database that shares it. A seq/ or chrom_sizes.txt
     # linked to storage of its own elsewhere is converted there.
-    for path in (seq_dir, chrom_sizes_path):
+    for path in (db_root / "seq", db_root / "chrom_sizes.txt"):
         owner = _other_database_of(path, db_root)
         if owner is not None:
             raise ValueError(f"{path} is in the database {owner}: convert that database instead.")
 
+
+def _convert_genome_setup(db_root: Path) -> dict[str, Any]:
+    """The chromosomes of a per-chromosome database to convert, as R's
+    gdb.convert_to_indexed sets them up: names and sizes by chrom id, as gdb_init gives
+    them (the database keeps them, so its indexed tracks and interval sets stay keyed
+    right), and their .seq files. Stops for a chromosome whose .seq file is seq/genome.seq,
+    and a .seq file whose length differs from chrom_sizes.txt, before anything is written."""
+    from ._shared import _pymisha
+
+    seq_dir = db_root / "seq"
+    chrom_sizes_path = db_root / "chrom_sizes.txt"
     _read_chrom_sizes_rows(chrom_sizes_path)  # validates the file
     names, sizes, _, _ = _pymisha.pm_gdb_chrom_order(str(db_root))
     seq_files = [_resolve_seq_file(seq_dir, name)[0] for name in names]
@@ -476,26 +478,28 @@ def _convert_genome_to_indexed(
     into place last, after chrom_sizes.txt holds the new order: a database with
     genome.idx and genome.seq counts as converted, so a conversion stopped before that
     leaves a per-chromosome database that the next run converts again. A failure or
-    interrupt after chrom_sizes.txt was replaced puts the original back."""
+    interrupt after chrom_sizes.txt was replaced puts the original back, and removes no
+    file but those this conversion wrote. Called under _genome_lock."""
     seq_dir = db_root / "seq"
     genome_seq = seq_dir / "genome.seq"
     genome_idx = seq_dir / "genome.idx"
-    seq_tmp = seq_dir / "genome.seq.tmp"
-    idx_tmp = seq_dir / "genome.idx.tmp"
+    seq_tmp = seq_dir / _gdb_staging_name("genome.seq")
+    idx_tmp = seq_dir / _gdb_staging_name("genome.idx")
     # through a link, where chrom_sizes.txt is stored
     cs_target = Path(os.path.realpath(db_root / "chrom_sizes.txt"))
     names, sizes, seq_files = setup["names"], setup["sizes"], setup["seq_files"]
 
-    # Files of an interrupted conversion: a genome.idx left next to the genome.seq written
-    # below would be read with it, so it goes first
-    for path in (genome_idx, idx_tmp, genome_seq):
-        with contextlib.suppress(OSError):
-            path.unlink()
+    # Files of an interrupted conversion: its temporary files, and a genome.idx, which would be
+    # read with the genome.seq written below
+    _gdb_trash_sweep_old(seq_dir)
+    with contextlib.suppress(OSError):
+        genome_idx.unlink()
 
     original = cs_target.stat()
     backup: Path | None = _keep_copy(cs_target)
     cs_tmp: Path | None = None
     replaced = False
+    written = [seq_tmp, idx_tmp]
     try:
         entries: list[dict[str, Any]] = []
         offset = 0
@@ -504,6 +508,8 @@ def _convert_genome_to_indexed(
                 length = _copy_binary_file(seq_path, merged_fh, chunk_size)
                 entries.append({"chromid": len(entries), "name": chrom, "offset": offset, "length": length})
                 offset += length
+            merged_fh.flush()
+            os.fsync(merged_fh.fileno())   # before the .seq files are removed
         if seq_tmp.stat().st_size != sum(sizes):
             raise ValueError(
                 f"genome.seq has {seq_tmp.stat().st_size} bytes, not the {sum(sizes)} of chrom_sizes.txt"
@@ -523,6 +529,7 @@ def _convert_genome_to_indexed(
             os.chown(cs_tmp, -1, original.st_gid)
         os.chmod(cs_tmp, stat.S_IMODE(original.st_mode))
 
+        written = [genome_idx, genome_seq, seq_tmp, idx_tmp]
         os.replace(seq_tmp, genome_seq)
         os.replace(cs_tmp, cs_target)
         cs_tmp = None
@@ -534,10 +541,9 @@ def _convert_genome_to_indexed(
     except BaseException as exc:
         # genome.idx before genome.seq, since the two count as indexed, and the original
         # chrom_sizes.txt back if it was replaced
-        for leftover in (genome_idx, idx_tmp, genome_seq, seq_tmp, cs_tmp):
-            if leftover is not None:
-                with contextlib.suppress(OSError):
-                    leftover.unlink()
+        for leftover in (*written, *([cs_tmp] if cs_tmp is not None else [])):
+            with contextlib.suppress(OSError):
+                leftover.unlink()
         if replaced and backup is not None:
             try:
                 os.replace(backup, cs_target)
@@ -876,8 +882,9 @@ def gdb_create_linked(path: str, parent: str) -> bool:
     if target_path.exists():
         raise FileExistsError(f"Directory already exists: {target_path}")
 
+    # (outside the block that removes it: a directory another process has made meanwhile is an error)
+    target_path.mkdir(parents=True)
     try:
-        target_path.mkdir(parents=True)
         (target_path / "tracks").mkdir()
 
         os.symlink(str(parent_chrom_sizes), str(target_path / "chrom_sizes.txt"))
@@ -921,7 +928,10 @@ def gdb_convert_to_indexed(
     seq/genome.seq, and when seq/ or chrom_sizes.txt is in another database
     (a :func:`gdb_create_linked` database, a dataset saved without
     ``copy_seq``): convert that database. A failure or interrupt leaves a
-    database the next run converts. The session loaded before is put back; a
+    database the next run converts. A conversion of a database that another
+    process (of pymisha or R misha) is converting waits up to a minute for it to
+    end, and stops with an error, changing nothing, if it does not. The session
+    loaded before is put back; a
     loaded dataset that the conversion changed is unloaded, with a warning.
 
     Parameters
@@ -962,6 +972,8 @@ def gdb_convert_to_indexed(
     FileNotFoundError
         If the database directory, ``seq/`` directory, or
         ``chrom_sizes.txt`` does not exist.
+    BlockingIOError
+        If another process is still converting the genome after a minute.
 
     See Also
     --------
@@ -1129,15 +1141,19 @@ def _gdb_convert_to_indexed_steps(
     if not already_indexed:
         if verbose:
             print(f"Converting database to indexed format: {db_root}")
-        setup = _convert_genome_setup(db_root)
-        _convert_genome_to_indexed(db_root, setup, validate=validate, chunk_size=chunk_size)
-        state["changed"] = True
-        if remove_old_files:
-            for seq_path in dict.fromkeys(setup["seq_files"]):
-                try:
-                    seq_path.unlink()
-                except FileNotFoundError:
-                    _logger.debug("old sequence file %s was already gone", seq_path, exc_info=True)
+        _refuse_linked_genome(db_root)
+        with _genome_lock(db_root / "seq"):
+            # not when another process converted it while this one waited for the lock
+            if not all((db_root / "seq" / f).exists() for f in ("genome.idx", "genome.seq")):
+                setup = _convert_genome_setup(db_root)
+                _convert_genome_to_indexed(db_root, setup, validate=validate, chunk_size=chunk_size)
+                state["changed"] = True
+                if remove_old_files:
+                    for seq_path in dict.fromkeys(setup["seq_files"]):
+                        try:
+                            seq_path.unlink()
+                        except FileNotFoundError:
+                            _logger.debug("old sequence file %s was already gone", seq_path, exc_info=True)
 
     # A step counts as a change from its start, as an error or interrupt partway leaves
     # what it converted; one that had nothing to convert does not.

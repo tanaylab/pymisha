@@ -18,7 +18,6 @@ from ._shared import (
     _df2pymisha,
     _no_max_data_size,
     _numpy,
-    _pm_dbreload,
     _preprocess_intervals_iterator,
     _progress_context,
     _pymisha,
@@ -32,7 +31,9 @@ from .extract import (
     _check_empty_scope_iterator,
     _check_scope_arg,
     _is_2d_intervals,
+    _Kept2DRows,
     _maybe_load_intervals_set,
+    _scan_2d_parts,
     gextract,
 )
 from .intervals import _whole_genome_2d, gintervals_all
@@ -277,6 +278,35 @@ def _glookup_python(
     from .summary import _bin_values
 
     cols = [f"_glookup{i}" for i in range(len(exprs))]
+
+    def looked_up(columns: list[Any], n_values: int) -> np.ndarray:
+        valid = _numpy.ones(n_values, dtype=bool)
+        bin_indices = []
+        for col, breaks in zip(columns, breaks_list, strict=True):
+            values = _numpy.asarray(col, dtype=float)
+            indices = _bin_values(values, breaks, include_lowest).astype(_numpy.int64)
+            if force_binning:
+                unbinned = (indices < 0) & ~_numpy.isnan(values)
+                indices[unbinned & (values <= breaks[0])] = 0
+                indices[unbinned & (values > breaks[0])] = len(breaks) - 2
+            valid &= indices >= 0
+            bin_indices.append(indices)
+        output_values = _numpy.full(n_values, _numpy.nan, dtype=float)
+        if valid.any():
+            flat = _numpy.ravel_multi_index([idx[valid] for idx in bin_indices], lookup_table.shape)
+            output_values[valid] = lookup_table.reshape(-1)[flat]
+        return output_values
+
+    # the objects of a 2D track: looked up a part of the scan at a time
+    rows = (_scan_2d_parts(exprs, intervals, iterator, cols, band)
+            if isinstance(intervals, pd.DataFrame) and _is_2d_intervals(intervals) else None)
+    if rows is not None:
+        kept = _Kept2DRows()
+        for part in rows:
+            kept.add(part, value=looked_up([part[col] for col in cols], len(part["_start1"])))
+        _check_result_size(kept.rows)    # as R
+        return kept.frame(["value"])
+
     extract_result = gextract(exprs, intervals, iterator=iterator, band=band, colnames=cols,
                               progress=progress, progress_desc=progress_desc)
     if extract_result is None or len(extract_result) == 0:
@@ -289,22 +319,7 @@ def _glookup_python(
         raise ValueError("Unsupported extract result schema returned by gextract")
 
     n_values = len(extract_result)
-    valid = _numpy.ones(n_values, dtype=bool)
-    bin_indices = []
-    for col, breaks in zip(cols, breaks_list, strict=True):
-        values = extract_result[col].to_numpy(dtype=float)
-        indices = _bin_values(values, breaks, include_lowest).astype(_numpy.int64)
-        if force_binning:
-            unbinned = (indices < 0) & ~_numpy.isnan(values)
-            indices[unbinned & (values <= breaks[0])] = 0
-            indices[unbinned & (values > breaks[0])] = len(breaks) - 2
-        valid &= indices >= 0
-        bin_indices.append(indices)
-
-    output_values = _numpy.full(n_values, _numpy.nan, dtype=float)
-    if valid.any():
-        flat = _numpy.ravel_multi_index([idx[valid] for idx in bin_indices], lookup_table.shape)
-        output_values[valid] = lookup_table.reshape(-1)[flat]
+    output_values = looked_up([extract_result[col].to_numpy(dtype=float) for col in cols], n_values)
 
     _check_result_size(n_values)    # as R; the internal gextract above is not limited
     # as R: the coordinates, the value, then intervalID
@@ -312,6 +327,54 @@ def _glookup_python(
     result["value"] = output_values
     result["intervalID"] = extract_result["intervalID"].to_numpy()
     return result
+
+
+class _NotBins(Exception):
+    """The scan of _track_lookup_scanned is not one of bins of the size expected."""
+
+
+def _lookup_created_by(track: str, exprs: list[str], breaks_list: list[np.ndarray], iterator: Any) -> str:
+    """The created.by attribute of a track of gtrack_lookup, as R words it."""
+    exprs_str = ", ".join(
+        f'"{e}", c({", ".join(str(v) for v in b)})' for e, b in zip(exprs, breaks_list, strict=False)
+    )
+    return f'gtrack.lookup("{track}", description, lookup_table, {exprs_str}, iterator={iterator!r})'
+
+
+def _track_lookup_scanned(track: str, description: str, lookup_table: np.ndarray, exprs: list[str],
+                          breaks_list: list[np.ndarray], args: tuple[Any, ...], scope: pd.DataFrame, iterator: Any,
+                          include_lowest: bool, force_binning: bool) -> bool:
+    """gtrack_lookup's Dense track over a 1D genome, written by the C++ scan that computes its
+    values (as gtrack_create writes a track), when glookup would compute them in C++: the track
+    that gtrack_create_dense makes of glookup's table over the genome, without the table. False,
+    with nothing done, when it does not apply. The checks are glookup's, in its order."""
+    from . import tracks as _tracks
+
+    binsize = _lookup_binsize(exprs, iterator)
+    if binsize <= 0:
+        return False
+    _vt_edits.refuse_rows(*args)
+    scope = _check_empty_scope_iterator(exprs, scope, iterator, None)
+    scope, cpp_iterator, _ = _preprocess_intervals_iterator(scope, iterator)
+    _tracks._check_computed_tracks(exprs)
+    if lookup_table.ndim != len(exprs) or any(_find_vtracks_in_expr(e) for e in exprs) or _is_2d_intervals(scope):
+        return False
+
+    try:
+        with _tracks._removed_if_fails(track):
+            with _tracks._atomic_track_create(track):
+                written = _pymisha.pm_track_lookup(
+                    track, exprs, [b.tolist() for b in breaks_list],
+                    _numpy.ascontiguousarray(lookup_table.ravel(order="F")), _df2pymisha(scope), cpp_iterator,
+                    include_lowest, force_binning, CONFIG, binsize,
+                )
+                if not written:     # not a scan of bins of that size: nothing was written
+                    raise _NotBins
+            _tracks._gtrack_create_finish(track, description, _lookup_created_by(track, exprs, breaks_list, iterator),
+                                          binsize)
+    except _NotBins:
+        return False
+    return True
 
 
 def _resolve_lookup_dimensions(exprs: list[str], iterator: Iterator | str) -> set[int]:
@@ -476,12 +539,10 @@ def gtrack_lookup(
             raise ValueError(f"lookup_table dimension {i} has size {n} but {expected} bins expected")
 
     # Lazy imports to avoid circular dependency
-    import shutil
 
     from .tracks import (
         _ensure_track_absent,
-        _target_root,
-        _track_dir_for_create,
+        _removed_if_fails,
         _validate_track_name,
         gtrack_create_dense,
         gtrack_create_sparse,
@@ -503,6 +564,12 @@ def gtrack_lookup(
     scope_intervals = (
         _whole_genome_2d() if use_2d_scope else gintervals_all()
     )
+
+    # A dense track whose values glookup computes in C++ is written as the genome is scanned,
+    # without the table of all its bins
+    if not use_2d_scope and _track_lookup_scanned(track, description, lookup_table, exprs, breaks_list, args,
+                                                   scope_intervals, iterator, include_lowest, force_binning):
+        return
 
     # Compute lookup values using glookup over the whole genome
     # iterator may be a str (track expression) which glookup handles via gextract
@@ -533,9 +600,7 @@ def gtrack_lookup(
     # expressions' Dense tracks with no iterator), a Sparse one for any other 1D iterator
     binsize = 0 if is_2d_result else _lookup_binsize(exprs, iterator)
 
-    track_dir = _track_dir_for_create(track)
-    created_new = not track_dir.exists()
-    try:
+    with _removed_if_fails(track):
         if is_2d_result:
             from .tracks import gtrack_2d_create
 
@@ -545,19 +610,9 @@ def gtrack_lookup(
         else:
             gtrack_create_sparse(track, description, intervals_df, values)
 
-        # Build created.by string matching R convention
-        exprs_str = ", ".join(
-            f'"{e}", c({", ".join(str(v) for v in b)})' for e, b in zip(exprs, breaks_list, strict=False)
-        )
-        created_by = f'gtrack.lookup("{track}", description, lookup_table, {exprs_str}, iterator={iterator!r})'
+        created_by = _lookup_created_by(track, exprs, breaks_list, iterator)
         # Bypass readonly check for internal track creation
         from .tracks import _changed_track_attributes
 
         with _changed_track_attributes(track) as attrs:
             attrs["created.by"] = created_by
-
-    except Exception:
-        if created_new and track_dir.exists():
-            shutil.rmtree(track_dir, ignore_errors=True)
-            _pm_dbreload(_target_root(), tracks=[track])
-        raise

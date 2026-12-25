@@ -143,19 +143,23 @@ def gseq_extract(intervals: _pandas.DataFrame | str, pad: bool = False, *,
 
     _checkroot()
 
-    intervals = _maybe_load_intervals_set(intervals)
-    if (
-        isinstance(intervals, _pandas.DataFrame)
-        and "strand" in intervals.columns
-        and isinstance(intervals["strand"].dtype, _pandas.CategoricalDtype)
-    ):
-        # a categorical strand is read by its labels, as R reads a factor
-        intervals = intervals.assign(strand=intervals["strand"].astype(object))
+    intervals = _strand_labels(_maybe_load_intervals_set(intervals))
 
     out = _gseq_extract_padded(intervals) if pad else list(_pymisha.pm_seq_extract(_df2pymisha(intervals), CONFIG))
     if mask is not None:
         out = _mask_seqs(intervals, out, mask)
     return out
+
+
+def _strand_labels(intervals: _pandas.DataFrame | str) -> _pandas.DataFrame | str:
+    """*intervals* with a categorical strand column as its labels, as R reads a factor."""
+    if (
+        isinstance(intervals, _pandas.DataFrame)
+        and "strand" in intervals.columns
+        and isinstance(intervals["strand"].dtype, _pandas.CategoricalDtype)
+    ):
+        return intervals.assign(strand=intervals["strand"].astype(object))
+    return intervals
 
 
 def _mask_seqs(intervals: _pandas.DataFrame, seqs: list[str], mask: _pandas.DataFrame) -> list[str]:
@@ -202,13 +206,14 @@ def _gseq_extract_padded(intervals: _pandas.DataFrame | str) -> list[str]:
         return read(intervals)
 
     from .intervals import _normalize_chroms, gintervals_all
+    from .windows import _unique_inverse
 
     chrom_col = intervals["chrom"]
     if isinstance(chrom_col.dtype, _pandas.CategoricalDtype):
         chrom_col = chrom_col.astype(object)
     starts = intervals["start"].to_numpy(dtype=_numpy.float64)
     ends = intervals["end"].to_numpy(dtype=_numpy.float64)
-    uchroms, inverse = _numpy.unique(chrom_col.astype(str).to_numpy(), return_inverse=True)
+    uchroms, inverse = _unique_inverse(chrom_col.astype(str).to_numpy())
     sizes = gintervals_all()
     size_of = dict(zip(sizes["chrom"].astype(str), sizes["end"].to_numpy(dtype=_numpy.float64), strict=True))
     # an unknown chromosome is the same error as without pad
@@ -343,6 +348,10 @@ def gseq_comp(seq: str | list[str]) -> str | list[str]:
     """
     if isinstance(seq, str):
         return seq.translate(_COMPLEMENT)
+    if isinstance(seq, list):
+        out: list[str] | None = _pymisha.pm_seq_complement(seq, False)
+        if out is not None:
+            return out
     return [s.translate(_COMPLEMENT) for s in seq]
 
 
@@ -374,6 +383,10 @@ def gseq_revcomp(seq: str | list[str]) -> str | list[str]:
     """
     if isinstance(seq, str):
         return seq[::-1].translate(_COMPLEMENT)
+    if isinstance(seq, list):
+        out: list[str] | None = _pymisha.pm_seq_complement(seq, True)
+        if out is not None:
+            return out
     return [s[::-1].translate(_COMPLEMENT) for s in seq]
 
 
@@ -701,9 +714,17 @@ def gseq_kmer(
     if isinstance(seqs, str):
         seqs = [seqs]
     # one character per byte, as the C++ side reads them (Latin-1)
-    seqs = [_seq_bytes(x) if isinstance(x, str) else x for x in seqs]
-    n = len(seqs)
-    lengths = _numpy.array([len(x) if isinstance(x, str) else 0 for x in seqs], dtype=_numpy.int64)
+    try:
+        ascii_strs = isinstance(seqs, list) and all(map(str.isascii, seqs))
+    except TypeError:   # a sequence that is not a str
+        ascii_strs = False
+    if ascii_strs:
+        n = len(seqs)
+        lengths = _numpy.fromiter(map(len, seqs), dtype=_numpy.int64, count=n)
+    else:
+        seqs = [_seq_bytes(x) if isinstance(x, str) else x for x in seqs]
+        n = len(seqs)
+        lengths = _numpy.array([len(x) if isinstance(x, str) else 0 for x in seqs], dtype=_numpy.int64)
     roi_start = (_numpy.ones(n, dtype=_numpy.int64) if start_pos is None
                  else _numpy.resize(_numpy.asarray(start_pos, dtype=_numpy.int64), n))
     roi_end = (lengths if end_pos is None
@@ -748,8 +769,6 @@ def _unify_overlaps(intervals: _pandas.DataFrame | str) -> _pandas.DataFrame | s
     out["end"] = group_end.astype(df["end"].dtype)
     return out
 
-
-_KMER_DIST_WINDOWS = 1 << 22    # the k-mers gseq_kmer_dist codes at a time
 
 
 def gseq_kmer_dist(
@@ -807,105 +826,32 @@ def gseq_kmer_dist(
     # a k-mer that crosses from one into the next is not counted, as before.
     intervals = _unify_overlaps(intervals)
 
-    # The sequences, and for one of them at a time a few arrays of its length (computed: 6 bytes a base,
-    # and 33 for the mask's positions)
+    # One sequence at a time is held, and with a mask a byte a base more
     if isinstance(intervals, _pandas.DataFrame) and len(intervals):
         lens = intervals["end"].to_numpy() - intervals["start"].to_numpy()
-        _check_memory("gseq_kmer_dist", lens.sum() + (6 if mask is None else 39) * lens.max(), 1, "bytes", False)
+        _check_memory("gseq_kmer_dist", (1 if mask is None else 2) * lens.max(), 1, "bytes", False)
 
-    # Extract sequences for the intervals
-    seqs = gseq_extract(intervals)
     _check_intervals_strand(mask)
 
-    # A k-mer is left out when any of its bases is masked, as in R: masked
-    # positions per interval, from the mask intervals of its chromosome.
-    masked_pos: list[_numpy.ndarray | None] = [None] * len(seqs)
+    # A k-mer is left out when any of its bases is masked, as in R. Per chromosome: the mask
+    # starts, sorted, and the furthest end reached by any mask starting at or before each of them.
+    by_chrom = None
     if mask is not None:
         from .intervals import _normalize_chroms
-
-        assert isinstance(intervals, _pandas.DataFrame)  # loaded above
 
         m = _pandas.DataFrame({
             "chrom": _normalize_chroms(mask["chrom"].tolist()),
             "start": mask["start"].to_numpy(dtype=_numpy.int64),
             "end": mask["end"].to_numpy(dtype=_numpy.int64),
         }).sort_values("start", kind="mergesort")
-        # Per chromosome: the mask starts, sorted, and the furthest end reached
-        # by any mask starting at or before each of them.
-        by_chrom = {
-            c: (g["start"].to_numpy(), _numpy.maximum.accumulate(g["end"].to_numpy()))
+        by_chrom = [
+            (str(c), g["start"].to_numpy(), _numpy.maximum.accumulate(g["end"].to_numpy()))
             for c, g in m.groupby("chrom", sort=False)
-        }
-        iv_chrom = _normalize_chroms(intervals["chrom"].tolist())
-        iv_start = intervals["start"].to_numpy(dtype=_numpy.int64)
-        if "strand" in intervals.columns:
-            iv_strand = intervals["strand"].fillna(0).to_numpy(dtype=_numpy.int64)
-        else:
-            iv_strand = _numpy.zeros(len(intervals), dtype=_numpy.int64)
-        for i, seq in enumerate(seqs):
-            if iv_chrom[i] not in by_chrom:
-                continue
-            ms, me = by_chrom[iv_chrom[i]]
-            pos = iv_start[i] + _numpy.arange(len(seq), dtype=_numpy.int64)
-            j = _numpy.searchsorted(ms, pos, side="right") - 1
-            masked = (j >= 0) & (pos < me[_numpy.maximum(j, 0)])
-            # A minus-strand interval is read reverse complemented, so its first base is the
-            # interval's last genomic base: the mask follows the sequence.
-            masked_pos[i] = masked[::-1] if iv_strand[i] == -1 else masked
+        ]
 
-    num_kmers = 4**k
-    counts = _numpy.zeros(num_kmers, dtype=_numpy.int64)
-
-    # Pre-compute powers of 4 for the rolling hash
-    powers = _numpy.int64(4) ** _numpy.arange(k - 1, -1, -1, dtype=_numpy.int64)
-
-    for seq, masked in zip(seqs, masked_pos, strict=True):
-        if not seq or len(seq) < k:
-            continue
-
-        # one byte per character, as gseq_extract returns them (Latin-1)
-        raw = _numpy.frombuffer(seq.encode("latin-1"), dtype=_numpy.uint8)
-        codes = _DNA_CODE_TABLE[raw]
-        # a masked base breaks the runs as an N does
-        valid = codes >= 0 if masked is None else (codes >= 0) & ~masked
-        if not valid.any():
-            continue
-
-        # Process only contiguous valid A/C/G/T runs to skip N/invalid chars.
-        valid_i8 = valid.view(_numpy.int8)
-        padded = _numpy.empty(len(valid_i8) + 2, dtype=_numpy.int8)
-        padded[0] = 0
-        padded[-1] = 0
-        padded[1:-1] = valid_i8
-        transitions = _numpy.diff(padded)
-        starts = _numpy.flatnonzero(transitions == 1)
-        ends = _numpy.flatnonzero(transitions == -1)
-
-        # the k-mers of a run, _KMER_DIST_WINDOWS at a time: each takes 20 bytes or so here
-        for start, n_windows in ((a + first, min(b - k + 1 - a - first, _KMER_DIST_WINDOWS))
-                                 for a, b in zip(starts.tolist(), ends.tolist(), strict=True)
-                                 for first in range(0, b - a - k + 1, _KMER_DIST_WINDOWS)):
-            segment = codes[start:start + n_windows + k - 1].astype(_numpy.int64, copy=False)
-
-            # Rolling base-4 hash: use dot product with pre-computed powers.
-            # For small k, this is faster than the multiply-accumulate loop.
-            if k <= 8:
-                # Sliding window via stride tricks
-                strides = segment.strides
-                window_view = _numpy.lib.stride_tricks.as_strided(
-                    segment,
-                    shape=(n_windows, k),
-                    strides=(strides[0], strides[0]),
-                )
-                window_codes = window_view @ powers
-            else:
-                # For larger k, use the rolling multiply-accumulate
-                window_codes = _numpy.zeros(n_windows, dtype=_numpy.int64)
-                for j in range(k):
-                    window_codes *= 4
-                    window_codes += segment[j : j + n_windows]
-
-            counts += _numpy.bincount(window_codes, minlength=num_kmers)
+    # The sequences are read as gseq_extract reads them (a strand -1 interval reverse
+    # complemented) and counted as they are read
+    counts = _pymisha.pm_seq_kmer_dist(_df2pymisha(_strand_labels(intervals)), k, by_chrom, CONFIG)
 
     nonzero_idx = _numpy.flatnonzero(counts)
     if nonzero_idx.size == 0:
@@ -924,16 +870,6 @@ def gseq_kmer_dist(
 # ---------------------------------------------------------------------------
 # PWM scoring helpers
 # ---------------------------------------------------------------------------
-
-# Base encoding for vectorized PWM scoring
-_PWM_FWD_CODE = _numpy.full(256, -1, dtype=_numpy.int8)
-_PWM_RC_CODE = _numpy.full(256, -1, dtype=_numpy.int8)
-for _b, _f, _r in ((ord("A"), 0, 3), (ord("C"), 1, 2), (ord("G"), 2, 1), (ord("T"), 3, 0)):
-    _PWM_FWD_CODE[_b] = _f
-    _PWM_FWD_CODE[_b + 32] = _f  # lowercase
-    _PWM_RC_CODE[_b] = _r
-    _PWM_RC_CODE[_b + 32] = _r
-
 
 def _numpy_logsumexp(arr: _numpy.ndarray) -> float:
     """Numerically stable logsumexp over a 1-D array (finite values only)."""
@@ -961,6 +897,10 @@ def _pos_strand_frame(pos: object, strand: object) -> _pandas.DataFrame:
     return _pandas.DataFrame({"pos": p, "strand": s})
 
 
+# the window scores _pwm_score_batch_vectorized holds at a time, in bytes
+_PWM_BATCH_BYTES = 1 << 26
+
+
 def _pwm_score_batch_vectorized(
     seqs: list[str],
     log_pssm: _numpy.ndarray,
@@ -976,215 +916,77 @@ def _pwm_score_batch_vectorized(
     neutral_policy: str = "average",
     neutral_set: frozenset[str] | None = None,
 ) -> _numpy.ndarray | tuple[_numpy.ndarray, _numpy.ndarray]:
-    """Vectorized PWM scoring for a batch of sequences (no ROI/gaps).
+    """PWM scores of a batch of sequences (no ROI, no gaps), in double.
 
-    Replaces the per-window Python loop with numpy stride-tricks-based
-    matrix indexing for ~10-50x speedup on typical workloads.
+    A window's score on a strand is the sum of its log-probabilities in the order
+    numpy's sum adds them. A window holding a character of ``neutral_set`` adds
+    its terms from the left, with the column mean (``"average"``) or log(1/4)
+    (``"log_quarter"``) for that character; one holding any other character that
+    is not A, C, G or T scores -inf (R charges the neutral rate only for the
+    characters the caller listed). Under bidirect the two strands are two
+    readings of the same window, so every mode but "pos" joins them per window by
+    log-sum-exp before reducing over windows, as the pwm, pwm.max and pwm.count
+    virtual tracks do; "pos" maximises across the strands, because it has to name
+    one: the higher score, then the earlier start, then the forward strand, as
+    R's gseq.pwm.
     """
     n = len(seqs)
+    for seq in seqs:
+        if not isinstance(seq, str):
+            # not a sequence: the error of reading it as one
+            _numpy.frombuffer(_seq_upper(seq).encode("latin-1"), dtype=_numpy.uint8)
+            raise TypeError("sequences must be strings")
+    bad = None
+    if neutral_set is not None:
+        bad_byte = _numpy.ones(256, dtype=bool)
+        bad_byte[_numpy.frombuffer(b"ACGTacgt", dtype=_numpy.uint8)] = False
+        for ch in neutral_set:  # upper-cased as the sequence (_seq_upper)
+            bb = ch.encode("latin-1", "ignore")
+            if len(bb) == 1:
+                bad_byte[bb[0]] = False
+        bad = bad_byte.tobytes()
+    spat = spat_log_factors if spat_log_factors is not None and len(spat_log_factors) > 0 else None
+    args = (
+        _numpy.ascontiguousarray(log_pssm, dtype=_numpy.float64),
+        _numpy.ascontiguousarray(avg_log, dtype=_numpy.float64),
+        None if neutral_policy == "average" else _LOG_QUARTER,
+        bad, int(scan_fwd), int(scan_rev), spat, int(spat_bin),
+    )
+
+    if mode != "lse":
+        r = _pymisha.pm_pwm_windows(seqs, None, *args, mode, float(score_thresh), None)
+        if mode == "pos":
+            pos_strand: tuple[_numpy.ndarray, _numpy.ndarray] = r
+            return pos_strand if return_strand else pos_strand[0]
+        reduced: _numpy.ndarray = r
+        return reduced
+
+    # The log-sum-exp over a sequence's windows is numpy's, a block of sequences of one
+    # length at a time. A sequence shorter than the motif has no window: NaN.
     results = _numpy.full(n, _numpy.nan, dtype=float)
-    strand_results = _numpy.zeros(n, dtype=_numpy.int64) if return_strand else None
-    use_spat = spat_log_factors is not None and len(spat_log_factors) > 0
-    n_spat = len(spat_log_factors) if spat_log_factors is not None else 0
-
-    # Pre-compute reversed log_pssm for RC scoring
-    # RC scoring at position j uses pssm[w-1-j, comp_code]
-    # which equals reversed_pssm[j, comp_code]
-    log_pssm_rev = log_pssm[::-1]  # reversed row order
-
-    for i, seq in enumerate(seqs):
-        seq_upper = _seq_upper(seq)
-        L = len(seq_upper)
-        if w > L:   # no window: NaN in every mode, count included
-            continue
-
-        # Encode sequence to base codes
-        raw = _numpy.frombuffer(seq_upper.encode("latin-1"), dtype=_numpy.uint8)
-        fwd_codes = _PWM_FWD_CODE[raw]  # A=0,C=1,G=2,T=3, other=-1
-        rc_codes = _PWM_RC_CODE[raw]  # A=3,C=2,G=1,T=0, other=-1
-
-        # A code of -1 says "not ACGT"; it does NOT say "neutral". R charges
-        # the neutral rate only for characters the caller listed and returns
-        # -Inf for anything else, so a window holding an unlisted character
-        # must score -Inf rather than the column mean. Without this the two
-        # packages disagreed on a plain "X": -9.77 here against R's -Inf.
-        if neutral_set is None:
-            bad_byte = _numpy.zeros(256, dtype=bool)   # every non-ACGT is neutral
-        else:
-            bad_byte = _numpy.ones(256, dtype=bool)
-            bad_byte[_numpy.frombuffer(b"ACGTacgt", dtype=_numpy.uint8)] = False
-            for ch in neutral_set:  # upper-cased as the sequence (_seq_upper)
-                bb = ch.encode("latin-1", "ignore")
-                if len(bb) == 1:
-                    bad_byte[bb[0]] = False
-        is_bad = bad_byte[raw]
-
-        n_windows = L - w + 1
-
-        # Create sliding window views of codes: shape (n_windows, w)
-        fwd_windows = _numpy.lib.stride_tricks.as_strided(
-            fwd_codes,
-            shape=(n_windows, w),
-            strides=(fwd_codes.strides[0], fwd_codes.strides[0]),
-        )
-        rc_windows = _numpy.lib.stride_tricks.as_strided(
-            rc_codes,
-            shape=(n_windows, w),
-            strides=(rc_codes.strides[0], rc_codes.strides[0]),
-        )
-
-        # Position indices for PSSM columns: [0, 1, ..., w-1]
-        pos_idx = _numpy.arange(w)
-
-        all_scores = []
-
-        # Windows holding a character that is not ACGT and not listed neutral
-        bad_windows = (
-            _numpy.lib.stride_tricks.as_strided(
-                is_bad, shape=(n_windows, w),
-                strides=(is_bad.strides[0], is_bad.strides[0]),
-            ).any(axis=1)
-            if is_bad.any()
-            else _numpy.zeros(n_windows, dtype=bool)
-        )
-
-        if scan_fwd:
-            # Check for bases with code == -1 (neutral chars like N, *)
-            has_unknown = _numpy.any(fwd_windows == -1, axis=1) & ~bad_windows
-
-            # Score fully-valid windows via vectorized fancy indexing
-            fwd_scores = _numpy.full(n_windows, -_numpy.inf)
-            # A bad window keeps the -inf it was filled with. It must not fall
-            # into `valid`: a -1 code there would index log_pssm's LAST column
-            # and score a confident wrong number instead of -inf.
-            valid = ~has_unknown & ~bad_windows
-            if valid.any():
-                valid_wins = fwd_windows[valid]
-                fwd_scores[valid] = log_pssm[pos_idx, valid_wins].sum(axis=1)
-
-            # Handle windows with neutral chars (code -1) using avg_log
-            # In the fast path (no gaps), -1 codes come from neutral chars
-            if has_unknown.any() and neutral_policy == "average":
-                for wi in _numpy.flatnonzero(has_unknown):
-                    win = fwd_windows[wi]
-                    s = 0.0
-                    for j in range(w):
-                        if win[j] == -1:
-                            s += avg_log[j]
-                        else:
-                            s += log_pssm[j, win[j]]
-                    fwd_scores[wi] = s
-            elif has_unknown.any() and neutral_policy == "log_quarter":
-                for wi in _numpy.flatnonzero(has_unknown):
-                    win = fwd_windows[wi]
-                    s = 0.0
-                    for j in range(w):
-                        if win[j] == -1:
-                            s += _LOG_QUARTER
-                        else:
-                            s += log_pssm[j, win[j]]
-                    fwd_scores[wi] = s
-
-            if use_spat:
-                assert spat_log_factors is not None
-                offsets = _numpy.arange(n_windows)
-                bins = _numpy.clip(offsets // spat_bin, 0, n_spat - 1)
-                spat = spat_log_factors[bins]
-                finite_mask = _numpy.isfinite(fwd_scores)
-                fwd_scores[finite_mask] += spat[finite_mask]
-
-            all_scores.append((_numpy.ones(n_windows, dtype=_numpy.int8), fwd_scores))
-
-        if scan_rev:
-            has_unknown_rc = _numpy.any(rc_windows == -1, axis=1) & ~bad_windows
-            rc_scores = _numpy.full(n_windows, -_numpy.inf)
-            valid_rc = ~has_unknown_rc & ~bad_windows
-            if valid_rc.any():
-                valid_wins_rc = rc_windows[valid_rc]
-                rc_scores[valid_rc] = log_pssm_rev[pos_idx, valid_wins_rc].sum(axis=1)
-
-            if has_unknown_rc.any() and neutral_policy == "average":
-                for wi in _numpy.flatnonzero(has_unknown_rc):
-                    win = rc_windows[wi]
-                    s = 0.0
-                    for j in range(w):
-                        if win[j] == -1:
-                            s += avg_log[w - 1 - j]
-                        else:
-                            s += log_pssm_rev[j, win[j]]
-                    rc_scores[wi] = s
-            elif has_unknown_rc.any() and neutral_policy == "log_quarter":
-                for wi in _numpy.flatnonzero(has_unknown_rc):
-                    win = rc_windows[wi]
-                    s = 0.0
-                    for j in range(w):
-                        if win[j] == -1:
-                            s += _LOG_QUARTER
-                        else:
-                            s += log_pssm_rev[j, win[j]]
-                    rc_scores[wi] = s
-
-            if use_spat:
-                assert spat_log_factors is not None
-                offsets = _numpy.arange(n_windows)
-                bins = _numpy.clip(offsets // spat_bin, 0, n_spat - 1)
-                spat = spat_log_factors[bins]
-                finite_mask_rc = _numpy.isfinite(rc_scores)
-                rc_scores[finite_mask_rc] += spat[finite_mask_rc]
-
-            all_scores.append((-_numpy.ones(n_windows, dtype=_numpy.int8), rc_scores))
-
-        if not all_scores:
-            if mode == "count":
-                results[i] = 0
-            continue
-
-        # Under bidirect the forward and reverse-complement matches are two
-        # readings of the SAME window, so every mode but "pos" combines them
-        # per window by log-sum-exp before reducing over windows - the union
-        # the pwm, pwm.max and pwm.count virtual tracks take, and the one the
-        # C++ fast path above already takes. "pos" still maximises across the
-        # strands, because it has to name one; that asymmetry is the pwm
-        # family's own (pwm.max combines, pwm.max.pos does not).
-        union = (_numpy.logaddexp(all_scores[0][1], all_scores[1][1])
-                 if len(all_scores) == 2 else all_scores[0][1])
-
-        # Aggregate scores by mode
-        if mode == "lse":
-            results[i] = _numpy_logsumexp(union)
-
-        elif mode == "max":
-            non_nan = union[~_numpy.isnan(union)]
-            if non_nan.size > 0:
-                results[i] = non_nan.max()
-
-        elif mode == "pos":
-            # R's gseq.pwm (GseqString.cpp): the higher score, then the
-            # earlier start, then the forward strand.
-            best = None
-            for dirs, scores in all_scores:
-                finite_mask = _numpy.isfinite(scores)
-                if not finite_mask.any():
-                    continue
-                idx = int(_numpy.argmax(scores))  # earliest best window on this strand
-                key = (-scores[idx], idx, -int(dirs[0]))
-                if best is None or key < best:
-                    best = key
-            best_pos = _numpy.nan if best is None else float(best[1] + 1)  # 1-based
-            best_strand = 0 if best is None else -best[2]
-            results[i] = best_pos
-            if strand_results is not None:
-                strand_results[i] = best_strand
-
-        elif mode == "count":
-            # One window is at most one hit: the strands are combined before
-            # the threshold, not thresholded apart, so a window whose reverse
-            # complement also matches is not counted twice.
-            results[i] = float(_numpy.sum(union >= score_thresh))
-
-    if return_strand and mode == "pos":
-        assert strand_results is not None
-        return results, strand_results
+    lens = _numpy.fromiter(map(len, seqs), dtype=_numpy.int64, count=n)
+    order = _numpy.argsort(lens, kind="stable")
+    order = order[_numpy.searchsorted(lens[order], w):]
+    sorted_lens = lens[order]
+    cuts = _numpy.flatnonzero(sorted_lens[1:] != sorted_lens[:-1]) + 1
+    for group in _numpy.split(order, cuts) if order.size else []:
+        n_windows = int(lens[group[0]]) - w + 1
+        rows = max(1, _PWM_BATCH_BYTES // (8 * n_windows))
+        for first in range(0, group.size, rows):
+            idx = group[first:first + rows]
+            scores: _numpy.ndarray = _numpy.empty((idx.size, n_windows), dtype=_numpy.float64)
+            _pymisha.pm_pwm_windows(seqs, idx, *args, mode, float(score_thresh), scores)
+            finite = _numpy.isfinite(scores).all(axis=1)
+            if not finite.all():
+                for i in _numpy.flatnonzero(~finite):
+                    results[idx[i]] = _numpy_logsumexp(scores[i])
+                idx = idx[finite]
+                scores = scores[finite]
+            if idx.size:
+                top = scores.max(axis=1)
+                scores -= top[:, None]
+                _numpy.exp(scores, out=scores)
+                results[idx] = top + _numpy.log(scores.sum(axis=1))
     return results
 
 
@@ -1216,8 +1018,11 @@ def _pwm_score_window(
 ) -> float:
     """Score a single w-base window against the PSSM.
 
-    Returns float score, -inf for unknown bases, or NaN for neutral+na policy.
+    Returns float score, -inf for unknown bases, or NaN for a neutral character anywhere in the
+    window with the "na" policy.
     """
+    if neutral_policy == "na" and any(b in neutral_set for b in bases):
+        return float("nan")
     score = 0.0
     for j in range(w):
         base = bases[j]
@@ -1225,10 +1030,8 @@ def _pwm_score_window(
             pssm_idx = (w - 1 - j) if reverse else j
             if neutral_policy == "average":
                 score += avg_log[pssm_idx]
-            elif neutral_policy == "log_quarter":
+            else:  # "log_quarter"
                 score += _LOG_QUARTER
-            else:  # "na"
-                return float("nan")
         else:
             if reverse:
                 code = _PWM_COMP_CODE.get(base, -1)
@@ -1686,7 +1489,8 @@ def gseq_pwm(
 
         - ``"average"``: mean log-probability of the PSSM column.
         - ``"log_quarter"``: ``log(0.25)``.
-        - ``"na"``: window is invalid (NaN).
+        - ``"na"``: a sequence with a neutral character anywhere in one of its
+          windows gives NaN.
     prior : float, default 0.01
         Pseudocount added to PSSM before normalization, between 0 and 1.
     device : str or torch.device, optional
@@ -2014,10 +1818,14 @@ def gseq_pwm(
     if not has_roi and not extend and neutral_chars_policy != "na":
         need_slow = False
         if skip_gaps and gap_set:
-            for seq in seqs:
-                if gap_set.intersection(seq):
-                    need_slow = True
-                    break
+            if all(type(seq) is str for seq in seqs):
+                gaps = [g for g in gap_set if isinstance(g, str) and len(g) == 1]
+                need_slow = any(g in seq for seq in seqs for g in gaps)
+            else:
+                for seq in seqs:
+                    if gap_set.intersection(seq):
+                        need_slow = True
+                        break
         if not need_slow:
             # With no ROI, the spat window is a slice of each sequence, and
             # its start is where positions and spatial bins count from.
@@ -2043,7 +1851,31 @@ def gseq_pwm(
                 return _pos_strand_frame(r[0], r[1])
             return r
 
-    # --- Slow path: per-sequence scoring ---
+    # --- With a region of interest, extension, gaps or the "na" policy: a window at a time ---
+    # (a sequence that is not a str, a motif of no columns and an end_pos below 1 are left to
+    # the Python loop below)
+    if w >= 1 and all(type(seq) is str for seq in seqs) and (ends is None or (ends >= 1).all()):
+        def byte_set(chars: collections.abc.Iterable[object]) -> bytes:
+            table = bytearray(256)
+            for ch in chars:
+                if isinstance(ch, str) and len(ch) == 1 and ord(ch) < 256:
+                    table[ord(ch)] = 1
+            return bytes(table)
+
+        res, res_strand = _pymisha.pm_pwm_score_roi(
+            seqs, _numpy.ascontiguousarray(log_pssm, dtype=_numpy.float64),
+            _numpy.ascontiguousarray(avg_log, dtype=_numpy.float64), byte_set(neutral_set),
+            {"average": 0, "log_quarter": 1, "na": 2}[neutral_chars_policy], _LOG_QUARTER,
+            byte_set(gap_set) if skip_gaps and gap_set else None, int(scan_fwd), int(scan_rev), mode,
+            float(score_thresh), starts, ends,
+            w - 1 if extend is True else 0 if extend is False or extend is None else int(extend),
+            spat_log_factors if spat_log_factors is not None and len(spat_log_factors) > 0 else None,
+            int(spat_bin), -1 if spat_min is None else spat_min, -1 if spat_max is None else spat_max,
+        )
+        if return_strand and mode == "pos":
+            return _pos_strand_frame(res, res_strand)
+        return res
+
     results: list[float | int | tuple[float, int]] = []
     strand_results: list[int] = []
 

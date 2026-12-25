@@ -55,13 +55,26 @@ def _whole_coords(intervals: _pandas.DataFrame) -> tuple[_numpy.ndarray, _numpy.
     return starts.astype(_numpy.int64), ends.astype(_numpy.int64)
 
 
+def _unique_inverse(values: _numpy.ndarray) -> tuple[_numpy.ndarray, _numpy.ndarray]:
+    """numpy.unique(values, return_inverse=True) of an array of strings, by hashing: the sort is
+    of the distinct values only."""
+    codes, uniq = _pandas.factorize(values)
+    if (codes < 0).any() or not all(type(u) is str for u in uniq):
+        return _numpy.unique(values, return_inverse=True)   # type: ignore[return-value]
+    uniq = _numpy.asarray(uniq, dtype=object)
+    order = _numpy.argsort(uniq, kind="stable")
+    rank = _numpy.empty(len(order), dtype=_numpy.intp)
+    rank[order] = _numpy.arange(len(order), dtype=_numpy.intp)
+    return uniq[order], rank[codes]
+
+
 def _chrom_codes(chroms: _pandas.Series) -> tuple[list[str], _numpy.ndarray]:
     """The canonical names of the distinct chromosomes and each row's index into them."""
     from .intervals import _normalize_chroms
 
     if isinstance(chroms.dtype, _pandas.CategoricalDtype):
         chroms = chroms.astype(object)
-    uniq, codes = _numpy.unique(chroms.astype(str).to_numpy(), return_inverse=True)
+    uniq, codes = _unique_inverse(chroms.astype(str).to_numpy())
     names = [str(c) for c in _normalize_chroms(list(uniq))]
     return names, codes.astype(_numpy.int32).reshape(-1)
 
@@ -451,7 +464,9 @@ def gextract_windows(
         The loci: 1D intervals (a DataFrame or the name of an intervals set),
         or a list or dict of such, e.g. ``{"pos": peaks, "neg": background}``,
         whose rows are concatenated and labelled by a ``set`` column (the
-        keys of the dict, or the 0-based indices of the list).
+        keys of the dict, or the 0-based indices of the list). When only some
+        of them have a ``strand`` column, the rows of the others have strand
+        0. Of the other columns, only those of every set are returned.
     tracks : str, list of str or dict, optional
         Track expressions for ``y``; a dict maps names to expressions. None
         for sequence only.
@@ -589,6 +604,8 @@ def gextract_windows(
     if isinstance(intervals, (list, tuple, dict)):
         items = list(intervals.items()) if isinstance(intervals, dict) else list(enumerate(intervals))
         frames = [_load_1d(iv) for _, iv in items]
+        if any("strand" in f.columns for f in frames):      # a set without strands: strand 0
+            frames = [f if "strand" in f.columns else f.assign(strand=0) for f in frames]
         cols = [c for c in frames[0].columns if all(c in f.columns for f in frames)]
         set_labels = _numpy.repeat(_numpy.array([k for k, _ in items], dtype=object), [len(f) for f in frames])
         iv = _pandas.concat([f[cols] for f in frames], ignore_index=True)

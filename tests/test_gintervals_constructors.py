@@ -1,3 +1,6 @@
+import gzip
+
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -77,6 +80,20 @@ def test_gintervals_from_bed_with_and_without_strand(tmp_path):
     no_strand = pm.gintervals_from_bed(bed_path, has_strand=False)
     assert list(no_strand.columns) == ["chrom", "start", "end"]
     assert len(no_strand) == 3
+
+
+def test_gintervals_from_bed_reads_the_headers_and_gz_files_of_gintervals_import_bed(tmp_path):
+    # a "browser position" line was an error (its third field is no number), and so was a .gz file
+    text = ("browser position chr1:1-1000\nbrowser hide all\n"
+            'track type=bed name="my peaks" visibility=2 useScore=1\n#chrom start end\n'
+            "chr2\t50\t60\tb\t0\t-\nchr1\t100\t200\ta\t0\t+\n\n")
+    plain, gz = tmp_path / "a.bed", tmp_path / "a.bed.gz"
+    plain.write_text(text)
+    gz.write_bytes(gzip.compress(text.encode()))
+    for path in (plain, gz):
+        got = pm.gintervals_from_bed(path, has_strand=True)
+        assert got.values.tolist() == [["chr1", 100, 200, 1], ["chr2", 50, 60, -1]]
+        pd.testing.assert_frame_equal(got, pm.gintervals_import_bed(path)[["chrom", "start", "end", "strand"]])
 
 
 def test_gintervals_from_bed_missing_file_raises(tmp_path):
@@ -250,3 +267,29 @@ def test_gintervals_window_broadcasts_scalars():
     assert list(result2["chrom"]) == ["chr1", "chr2"]
     assert list(result2["start"]) == [90, 90]
     assert list(result2["end"]) == [110, 110]
+
+
+@pytest.mark.parametrize("number", [np.int64, np.int32, np.uint16, np.array])
+def test_numpy_scalars_are_taken_as_python_numbers(number):
+    # "'numpy.int64' object is not iterable"
+    n = number
+    same = pd.testing.assert_frame_equal
+    same(pm.gintervals("chr1", n(5), n(10)), pm.gintervals("chr1", 5, 10))
+    same(pm.gintervals(np.str_("chr1"), n(5)), pm.gintervals("chr1", 5))
+    same(pm.gintervals(n(1), n(5), n(10), strand=n(1)), pm.gintervals(1, 5, 10, strand=1))
+    same(pm.gintervals("chr1", [5, 7], n(10)), pm.gintervals("chr1", [5, 7], 10))
+    same(pm.gintervals_2d("chr1", n(5), n(10), n(2), n(6), n(20)), pm.gintervals_2d("chr1", 5, 10, 2, 6, 20))
+    same(pm.gintervals_window("chr1", n(500), int(n(100))), pm.gintervals_window("chr1", 500, 100))
+    same(pm.gintervals_window(["chr1", "chr2"], n(500), 100), pm.gintervals_window(["chr1", "chr2"], 500, 100))
+
+
+def test_giterator_intervals_takes_numpy_numbers():
+    # partial_bins was ignored, and interval_relative refused, for an iterator of a numpy number
+    scope = pm.gintervals("chr1", [0, 500], [250, 777])
+    for kw in ({"partial_bins": "drop"}, {"interval_relative": True},
+               {"interval_relative": True, "partial_bins": "exact"}):
+        pd.testing.assert_frame_equal(pm.giterator_intervals("dense_track", scope, iterator=np.int64(100), **kw),
+                                      pm.giterator_intervals("dense_track", scope, iterator=100, **kw))
+    scope = pm.gintervals_2d("chr1", 0, 1000, "chr1", 0, 1000)
+    pd.testing.assert_frame_equal(pm.giterator_intervals(None, scope, iterator=(np.int64(500), np.int64(250))),
+                                  pm.giterator_intervals(None, scope, iterator=(500, 250)))

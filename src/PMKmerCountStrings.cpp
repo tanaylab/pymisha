@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -68,25 +69,36 @@ double score_kmer_over_range(const std::string &seq, int start_min0, int start_m
     int lo = start_min0, hi = start_max0;
     const std::string *s = &seq;
     if (is_gap) {
-        // The non-gap bases of the physical range the windows can span.
+        // The non-gap bases of the physical range the windows can span; the range itself when
+        // it holds no gap
         if (start_max0 < start_min0)
             return 0.0;
-        for (int i = start_min0; i <= start_max0 + w - 1; ++i)
-            if (!is_gap[(unsigned char)seq[i]])
-                view.push_back(seq[i]);
-        if ((int)view.size() < w)
-            return 0.0;
-        s = &view;
-        lo = 0;
-        hi = (int)view.size() - w;
+        bool any_gap = false;
+        for (int i = start_min0; i <= start_max0 + w - 1 && !any_gap; ++i)
+            any_gap = is_gap[(unsigned char)seq[i]];
+        if (any_gap) {
+            for (int i = start_min0; i <= start_max0 + w - 1; ++i)
+                if (!is_gap[(unsigned char)seq[i]])
+                    view.push_back(seq[i]);
+            if ((int)view.size() < w)
+                return 0.0;
+            s = &view;
+            lo = 0;
+            hi = (int)view.size() - w;
+        }
     }
     if (hi < lo)
         return 0.0;
 
     int64_t count = 0;
-    for (int p = lo; p <= hi; ++p) {
-        count += strand >= 0 && s->compare(p, w, kmer) == 0;
-        count += strand <= 0 && s->compare(p, w, kmer_rc) == 0;
+    const char *base = s->data();
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 0 ? strand < 0 : strand > 0)
+            continue;
+        const char *word = pass == 0 ? kmer.data() : kmer_rc.data();
+        const char first = word[0];
+        for (int p = lo; p <= hi; ++p)
+            count += base[p] == first && !memcmp(base + p + 1, word + 1, w - 1);
     }
     const int64_t nstarts = (int64_t)(hi - lo + 1) * (strand == 0 ? 2 : 1);
     return frac ? (double)count / (double)nstarts : (double)count;
@@ -162,8 +174,14 @@ PyObject *pm_kmer_count_strings(PyObject *self, PyObject *args)
         PMPY py_result(PyArray_SimpleNew(1, dims, NPY_DOUBLE), true);
         double *out = (double *)PyArray_DATA((PyArrayObject *)*py_result);
 
+        char upper[256];
+        for (int c = 0; c < 256; ++c)
+            upper[c] = (char)toupper(c);
+        std::string seq;
+
         for (Py_ssize_t i = 0; i < n; ++i) {
-            check_interrupt();
+            if ((i & 0x3FF) == 0)
+                check_interrupt();
             PyObject *py_seq = PyList_GetItem(py_seqs, i);
             if (!py_seq || !PyUnicode_Check(py_seq)) {
                 out[i] = std::numeric_limits<double>::quiet_NaN();
@@ -173,9 +191,9 @@ PyObject *pm_kmer_count_strings(PyObject *self, PyObject *args)
             const char *raw = py_seq_bytes(py_seq, &len);
             if (!raw)
                 return nullptr;
-            std::string seq(raw, len);
-            std::transform(seq.begin(), seq.end(), seq.begin(),
-                           [](char c) { return (char)toupper((unsigned char)c); });
+            seq.resize(len);
+            for (Py_ssize_t j = 0; j < len; ++j)
+                seq[j] = upper[(unsigned char)raw[j]];
             const int L = (int)seq.size();
 
             const int rs = std::max<int64_t>(1, roi_start[i]);

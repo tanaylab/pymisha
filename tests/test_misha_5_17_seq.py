@@ -626,18 +626,17 @@ def test_gsynth_sample_takes_the_bins_of_an_interval_from_its_own_windows(g_frac
     # iv1 is sampled first, so it draws the same random numbers
     with_iv2 = pm.gsynth_sample(model, output_format="vector", intervals=pd.concat([iv2, iv1], ignore_index=True),
                                 seed=1)
-    assert with_iv2[0] == alone[0]
+    assert with_iv2[1] == alone[0]
 
 
-def test_gsynth_outputs_the_intervals_of_a_chromosome_sorted():
-    # as R: chr1:0-2, chr1:250-255, chr1:1100-1110, chr2:0-3
+def test_gsynth_returns_the_sequences_in_the_order_of_the_rows():
     iv = pd.concat([pm.gintervals("chr1", 1100, 1110), pm.gintervals("chr1", 250, 255),
                     pm.gintervals("chr2", 0, 3), pm.gintervals("chr1", 0, 2)], ignore_index=True)
-    assert [len(x) for x in pm.gsynth_random(intervals=iv, output_format="vector", seed=1)] == [2, 5, 10, 3]
+    assert [len(x) for x in pm.gsynth_random(intervals=iv, output_format="vector", seed=1)] == [10, 5, 3, 2]
     replaced = pm.gsynth_replace_kmer("CG", "GC", intervals=iv, output_format="vector")
-    assert [len(x) for x in replaced] == [2, 5, 10, 3]
+    assert [len(x) for x in replaced] == [10, 5, 3, 2]
     model = pm.gsynth_train(intervals=pm.gintervals("chr1", 0, 20000), iterator=200, k=2)
-    assert [len(x) for x in pm.gsynth_sample(model, output_format="vector", intervals=iv, seed=1)] == [2, 5, 10, 3]
+    assert [len(x) for x in pm.gsynth_sample(model, output_format="vector", intervals=iv, seed=1)] == [10, 5, 3, 2]
 
 
 def _read_fasta(path):
@@ -667,7 +666,8 @@ def test_parallel_gsynth_sample_fasta_is_laid_out_as_the_serial_one(tmp_path, n_
     # the records are the sequences the vector output gives with the same seed
     vec = pm.gsynth_sample(model, output_format="vector", intervals=iv, seed=3, n_samples=n_samples,
                            allow_parallel=True, num_cores=4, max_chunk_size=1000)
-    assert [x for _, x in p_rec] == vec
+    genome_order = [i * n_samples + j for i in (2, 0, 3, 1) for j in range(n_samples)]
+    assert [x for _, x in p_rec] == [vec[i] for i in genome_order]
     # each offset points at the first base of its record
     raw = Path(parallel).read_bytes()
     for line, (_, x) in zip(Path(str(parallel) + ".fai").read_text().splitlines(), p_rec, strict=True):

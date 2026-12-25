@@ -802,3 +802,35 @@ def test_masked_functions_work_in_expressions():
     scores = pm.gextract("masked_frac + g_frac", iv, iterator=iv, colnames=["combined"])
     assert "combined" in scores.columns
     assert np.issubdtype(scores["combined"].dtype, np.number)
+
+
+def test_kmers_of_any_length_are_counted_on_both_strands_as_a_plain_search_counts_them():
+    # kmers of up to 8 bases and longer ones, taken from the sequence so that they occur, in either
+    # case; the reverse strand counts the reverse complement at the same anchors
+    comp = str.maketrans("ACGTacgt", "TGCAtgca")
+    chrom_end = int(pm.gintervals_all().query("chrom == 'chr1'")["end"].iloc[0])
+    ivs = [(1000, 1400), (5003, 5010), (20000, 20950), (chrom_end - 60, chrom_end), (0, 35)]
+    for k in (1, 3, 7, 8, 9, 12, 17, 24):
+        for at in (1100, 20400, chrom_end - k - 3):
+            kmer = _seq(at, at + k)
+            if set(kmer) - set("ACGT") or kmer == kmer.translate(comp)[::-1]:
+                continue
+            rc = kmer.translate(comp)[::-1]
+            for extend in (True, False):
+                _vt("kf", "kmer.count", kmer=kmer, strand=1, extend=extend)
+                _vt("kr", "kmer.count", kmer=kmer.lower(), strand=-1, extend=extend)
+                _vt("kb", "kmer.count", kmer=kmer, strand=0, extend=extend)
+                _vt("kbf", "kmer.frac", kmer=kmer, strand=0, extend=extend)
+                for start, end in ivs:
+                    ext = (start, min(end + k - 1, chrom_end)) if extend else (start, end)
+                    fwd, possible, _ = count_kmers_manually(_seq(*ext), kmer, (start, end), ext)
+                    rev = count_kmers_manually(_seq(*ext), rc, (start, end), ext)[0]
+                    got = _one(["kf", "kr", "kb", "kbf"], _iv(start, end)).iloc[0]
+                    where = (k, at, extend, start, end)
+                    assert got["kf"] == fwd, where
+                    assert got["kr"] == rev, where
+                    assert got["kb"] == fwd + rev, where
+                    expected_frac = (fwd + rev) / (2 * possible) if possible else 0.0
+                    assert got["kbf"] == pytest.approx(expected_frac, rel=1e-6), where
+                pm.gvtrack_clear()
+

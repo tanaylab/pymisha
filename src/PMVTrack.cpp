@@ -289,7 +289,7 @@ void convert_py_intervals_basic(PyObject *py_intervals, std::vector<GInterval> &
                 PyObject *name = PyArray_GETITEM((PyArrayObject *)colnames,
                     (const char *)PyArray_GETPTR1((PyArrayObject *)colnames, i));
                 if (name && PyUnicode_Check(name)) {
-                    const char *name_str = PyUnicode_AsUTF8(name);
+                    const char *name_str = py_column_name(name);
                     if (strcmp(name_str, "chrom") == 0) chrom_idx = i;
                     else if (strcmp(name_str, "start") == 0) start_idx = i;
                     else if (strcmp(name_str, "end") == 0) end_idx = i;
@@ -378,7 +378,7 @@ static PMPY df_column(PyObject *py_intervals, const char *name)
     for (Py_ssize_t i = 0; i < PyArray_SIZE((PyArrayObject *)colnames); ++i) {
         PMPY cname(PyArray_GETITEM((PyArrayObject *)colnames,
                                    (const char *)PyArray_GETPTR1((PyArrayObject *)colnames, i)), true);
-        if (cname && PyUnicode_Check(cname) && !strcmp(PyUnicode_AsUTF8(cname), name)) {
+        if (cname && PyUnicode_Check(cname) && !strcmp(py_column_name(cname), name)) {
             col.assign(PyList_GetItem(py_intervals, i + 1), false);
             break;
         }
@@ -424,6 +424,10 @@ void convert_py_intervals_with_values(PyObject *py_intervals,
         if (!cname || !PyUnicode_Check(cname))
             continue;
         const char *s = PyUnicode_AsUTF8(cname);
+        if (!s) {
+            PyErr_Clear();
+            TGLError("The name of column %ld of the intervals is not valid Unicode text", (long)i + 1);
+        }
         if (strcmp(s, "chrom") && strcmp(s, "start") && strcmp(s, "end") && strcmp(s, "strand") &&
             strcmp(s, "intervalID"))
             value_col = s;
@@ -712,6 +716,9 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
     if (parts.empty())
         return nan;
 
+    if (func == "quantile")
+        return track.parts_quantile(parts, percentile);
+
     double total_sum = 0, sd_mean = 0, sd_m2 = 0;
     int64_t total_size = 0;
     double min_val = nan, max_val = nan, first_val = nan, last_val = nan;
@@ -778,27 +785,6 @@ double value_var_filtered(GenomeTrack1D &track, const std::string &func, std::ve
     // No unmasked value: size and exists count none, the other functions have nothing to report
     if (!has_value)
         return func == "size" || func == "exists" ? 0 : nan;
-
-    if (func == "quantile") {
-        // as R misha's TrackVarProcessor::aggregate_quantile_with_filter
-        StreamPercentiler<float> combined_sp;
-        combined_sp.init(g_pymisha->max_window_sample(), PyMisha::QUANTILE_EDGE_DATA_SIZE, PyMisha::QUANTILE_EDGE_DATA_SIZE);
-        for (const auto &part : parts) {
-            track.read_interval(part);
-            const auto &sp = track.get_percentiler();
-            for (const auto *vals : {&sp.lowest_vals(), &sp.samples(), &sp.highest_vals()}) {
-                for (float val : *vals) {
-                    if (!std::isnan(val))
-                        combined_sp.add(val, pm::pm_rnd_func);
-                }
-            }
-        }
-        if (combined_sp.stream_size() > 0) {
-            bool is_estimated;
-            return combined_sp.get_percentile(percentile, is_estimated);
-        }
-        return nan;
-    }
 
     auto rel = [&](double pos) { return std::isnan(pos) ? nan : pos - base_start; };
     if (func == "avg" || func == "mean" || func == "nearest")
@@ -1531,9 +1517,9 @@ PyObject *pm_vtrack_compute(PyObject *self, PyObject *args)
                 } else if (n_valid == 0) {
                     set_nan(i);
                 } else if (func == "avg" || func == "mean") {
-                    out[i] = sum / static_cast<double>(n_valid);
+                    out[i] = static_cast<float>(sum / static_cast<double>(n_valid));   // as in R
                 } else if (func == "sum") {
-                    out[i] = sum;
+                    out[i] = static_cast<float>(sum);
                 } else if (func == "min") {
                     out[i] = mn;
                 } else if (func == "max") {

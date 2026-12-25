@@ -1,9 +1,9 @@
 """Per-set installers for `gdb_install_intervals`.
 
 Each installer assumes `gdb_init(groot)` has been called by the orchestrator
-so `pymisha.gintervals_save` writes to the right groot. Installers do NOT
-handle overwrite-vs-error themselves - the orchestrator deletes pre-existing
-sets via `gintervals_rm` first when `overwrite=True`.
+so `pymisha.gintervals_save` writes to the right groot. The installers
+parse the source file first and then save its sets with `_save_sets`, so that a
+file that cannot be read leaves the sets of an earlier install in place.
 
 Translator contract: `translator: Callable[[str], str | None]`. Returns the
 canonical (groot-side) chrom name, or None if the chrom can't be mapped.
@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from io import BytesIO
+from pathlib import Path
 
 import pandas as pd
 
 from .._log import get_logger
-from ._gtf import _gtf_to_dataframe
+from ._gtf import _gtf_to_dataframe, _iter_gtf_rows
 from ._http import _gunzip_bytes
 
 _logger = get_logger(__name__)
@@ -50,6 +52,62 @@ _FEATURE_CANONICAL: dict[str, str] = {
     "3UTR": "three_prime_utr",
 }
 
+
+def _remove_sets(names: Iterable[str]) -> None:
+    import pymisha as pm
+
+    for name in names:
+        try:
+            if pm.gintervals_exists(name):
+                pm.gintervals_rm(name)
+        except (pm.error, OSError, RuntimeError, ValueError):
+            # Best-effort: the new sets are installed all the same, so say that the old one stays.
+            _logger.warning("could not remove the interval set %r of an earlier install", name, exc_info=True)
+
+
+def _rename_set(name: str, new: str) -> None:
+    """Rename an interval set to a name that differs only by case, where the two are one file."""
+    import _pymisha
+
+    import pymisha as pm
+
+    path = Path(pm.gintervals_path(name))
+    target = path.with_name(new.rpartition(".")[2] + path.suffix)
+    os.rename(path, target)
+    if path.with_suffix(".iattr").exists():     # beside a small set; a big one holds its own
+        os.rename(path.with_suffix(".iattr"), target.with_suffix(".iattr"))
+    _pymisha.pm_interv_unregister(name)
+    _pymisha.pm_interv_register(new)
+
+
+def _save_sets(sets: dict[str, pd.DataFrame], *, old: Iterable[str] = (), overwrite: bool = False) -> dict[str, int]:
+    """Save the sets, by name, and return their row counts. With `overwrite`, a set that exists is
+    replaced, in one step, by the new one, and those of the names `old` that are not among `sets`
+    are removed once the new ones are saved."""
+    import pymisha as pm
+    from pymisha import intervals as _intervals
+    from pymisha.intervals_attr import _iattr_path
+
+    listed = set(pm.gintervals_ls()) if overwrite else set()
+    old = [name for name in old if name in listed and name not in sets]
+    # where the file system ignores case (macOS), rmsk_LINE is the file rmsk_line is saved to: it gets
+    # the new name first, and is there until the new set replaces it
+    new_names = {name.lower(): name for name in sets}
+    for name in tuple(old):
+        new = new_names.get(name.lower())
+        if new is not None and new not in listed and pm.gintervals_exists(new):
+            _rename_set(name, new)
+            old.remove(name)
+    for name, df in sets.items():
+        if overwrite and pm.gintervals_exists(name):
+            _intervals._replace_intervals_set(df, name)
+            _iattr_path(name).unlink(missing_ok=True)   # the attributes of the old set
+        else:
+            pm.gintervals_save(df, name)
+    _remove_sets(old)
+    return {name: len(df) for name, df in sets.items()}
+
+
 _RMSK_COLUMNS = ("chrom", "start", "end", "strand", "name", "class", "family")
 
 
@@ -59,14 +117,13 @@ def _install_genes(
     *,
     gene_sets: dict[str, str] | None = None,
     prefix: str = "",
+    overwrite: bool = False,
 ) -> dict[str, int]:
     """Parse a GTF and write up to 4 misha intervals sets.
 
     Returns dict of installed_set_name -> row_count.
-    Caller must have done `gdb_init(groot)` first. Caller is responsible for
-    pre-deleting set names if overwrite is desired.
+    Caller must have done `gdb_init(groot)` first.
     """
-    import pymisha as pm
     from pymisha.intervals import _unify_intervals
 
     gene_sets = gene_sets if gene_sets is not None else dict(_DEFAULT_GENE_SETS)
@@ -75,6 +132,9 @@ def _install_genes(
         gtf_bytes,
         feature_filter=tuple(_FEATURE_CANONICAL.keys()),
     )
+    if df.empty and next(_iter_gtf_rows(gtf_bytes), None) is None and any(
+            line.strip() and not line.startswith(b"#") for line in _gunzip_bytes(gtf_bytes).splitlines()):
+        raise ValueError("The genes file has no GTF or GFF3 line; no gene set was installed")
 
     # Canonicalize feature names so downstream splits work regardless of
     # whether the source was Ensembl/GENCODE GTF, UCSC GTF, or NCBI GFF3.
@@ -97,9 +157,9 @@ def _install_genes(
     # misha strand: 1 / -1; a GTF "." (unknown) becomes 0.
     df["strand"] = df["strand"].map({"+": 1, "-": -1}).fillna(0).astype(int)
 
-    installed: dict[str, int] = {}
+    sets: dict[str, pd.DataFrame] = {}
 
-    def _save(sub: pd.DataFrame, key: str) -> None:
+    def _unify(sub: pd.DataFrame, key: str) -> None:
         if key not in gene_sets:
             return
         if sub.empty:
@@ -115,8 +175,7 @@ def _install_genes(
         ]
         out = _unify_intervals(records, ["name", "geneName"])
         assert out is not None  # sub is non-empty
-        pm.gintervals_save(out, name)
-        installed[name] = len(out)
+        sets[name] = out
 
     # TSS: 1bp interval at transcript start (strand-aware). A transcript with
     # unknown strand has no defined start, so it gets no TSS.
@@ -127,13 +186,13 @@ def _install_genes(
         tss = transcripts.copy()
         tss.loc[pos_mask, "end"] = tss.loc[pos_mask, "start"] + 1
         tss.loc[~pos_mask, "start"] = tss.loc[~pos_mask, "end"] - 1
-        _save(tss, "tss")
+        _unify(tss, "tss")
 
-    _save(df[df["feature"] == "exon"], "exons")
-    _save(df[df["feature"] == "five_prime_utr"], "utr5")
-    _save(df[df["feature"] == "three_prime_utr"], "utr3")
+    _unify(df[df["feature"] == "exon"], "exons")
+    _unify(df[df["feature"] == "five_prime_utr"], "utr5")
+    _unify(df[df["feature"] == "three_prime_utr"], "utr3")
 
-    return installed
+    return _save_sets(sets, old=[f"{prefix}{v}" for v in gene_sets.values()], overwrite=overwrite)
 
 
 def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
@@ -147,6 +206,7 @@ def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
     """
     data = _gunzip_bytes(rmsk_bytes)
     rows = []
+    other = False   # whether there is a line that is neither blank, a header nor a row
     for raw in BytesIO(data):
         line = raw.decode("utf-8", errors="replace").strip()
         if not line:
@@ -158,6 +218,7 @@ def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
         parts = line.split()
         # Must have at least 11 columns to extract chrom, start, end, name, class.
         if len(parts) < 11:
+            other = True
             continue
         try:
             # 1-based positions in the .out: col 5 = chrom, col 6 = begin,
@@ -167,10 +228,13 @@ def _parse_rmsk_out(rmsk_bytes: bytes) -> pd.DataFrame:
             start_1 = int(parts[5])
             end_1 = int(parts[6])
         except (ValueError, IndexError):
+            other = True
             continue
         cls, slash, family = parts[10].partition("/")
         rows.append((chrom, start_1 - 1, end_1, 1 if parts[8] == "+" else -1,
                      parts[9], cls, family if slash else None))
+    if other and not rows:
+        raise ValueError("The RepeatMasker file has no RepeatMasker line; nothing was installed from it")
     df = pd.DataFrame(rows, columns=list(_RMSK_COLUMNS))
     return df.astype({"start": "int64", "end": "int64", "strand": "int32"})
 
@@ -211,29 +275,25 @@ def _install_rmsk(
     translator: Callable[[str], str | None],
     *,
     prefix: str = "",
-    remove: Callable[[list[str]], None] | None = None,
+    overwrite: bool = False,
 ) -> dict[str, int]:
     """Parse a RepeatMasker .out (.gz allowed) and write `<prefix>rmsk` plus a
     subset `<prefix>rmsk_<class>` for every class of the file, as R does: the
     class in lower case, a trailing "?" written as "_qmark". Every set has
-    the columns chrom, start, end, strand, name, class, family. `remove`, if
-    given, is called before the sets are written with their names, the
-    names earlier pymisha releases gave them (the class's case kept) and the
-    sets of an earlier install whose class the file no longer has
-    (_installed_class_sets); of a file that leaves no row, with those of
-    `<prefix>rmsk` and all its classes.
+    the columns chrom, start, end, strand, name, class, family. With
+    `overwrite` they replace those of an earlier install, and its sets of the
+    names earlier pymisha releases gave them (the class's case kept) and of the
+    classes the file no longer has (_installed_class_sets) are removed; of a file
+    that leaves no row, `<prefix>rmsk` and all its classes.
 
     Returns dict of installed_set_name -> row_count.
     """
-    import pymisha as pm
-
     df = _parse_rmsk_out(rmsk_bytes)
     df["chrom"] = df["chrom"].map(translator)
     df = df[df["chrom"].notna()].reset_index(drop=True)
     if df.empty:
-        if remove is not None:
-            remove([f"{prefix}rmsk", *_installed_class_sets(prefix)])
-        return {}
+        return _save_sets({}, old=[f"{prefix}rmsk", *_installed_class_sets(prefix)] if overwrite else [],
+                          overwrite=overwrite)
 
     from .._name_validation import validate_dotted_name
 
@@ -259,16 +319,8 @@ def _install_rmsk(
             raise ValueError(f"RepeatMasker class {classes.get(name, ['rmsk'])[0]!r}: {ex} Nothing was "
                              "installed from the RepeatMasker file") from None
 
-    if remove is not None:
-        # the names of earlier installs first: where the file system ignores case (macOS), rmsk_line
-        # is the file of the rmsk_LINE that is listed, which would be removed and stay listed
-        old = {*old_names, *_installed_class_sets(prefix)}
-        remove([*sorted(old - set(sets)), *sets])
-    installed: dict[str, int] = {}
-    for name, sub in sets.items():
-        pm.gintervals_save(sub.reset_index(drop=True), name)
-        installed[name] = len(sub)
-    return installed
+    old = sorted({*old_names, *_installed_class_sets(prefix)}) if overwrite else []
+    return _save_sets({name: sub.reset_index(drop=True) for name, sub in sets.items()}, old=old, overwrite=overwrite)
 
 
 def _install_cgi(
@@ -276,12 +328,11 @@ def _install_cgi(
     translator: Callable[[str], str | None],
     *,
     prefix: str = "",
+    overwrite: bool = False,
 ) -> dict[str, int]:
     """Parse UCSC cpgIslandExt.txt.gz, translate, write `<prefix>cgi`, with the columns R's
     .parse_ucsc_cpg_island keeps after the coordinates: name, length, cpgNum, perCpg, perGc
     and obsExp."""
-    import pymisha as pm
-
     data = _gunzip_bytes(cgi_bytes)
     cols = ["bin", "chrom", "start", "end", "name", "length", "cpgNum", "gcNum", "perCpg", "perGc", "obsExp"]
     df = pd.read_csv(
@@ -297,11 +348,8 @@ def _install_cgi(
     )
     df["chrom"] = df["chrom"].map(translator)
     df = df[df["chrom"].notna()].reset_index(drop=True)
-    if df.empty:
-        return {}
     name = f"{prefix}cgi"
-    pm.gintervals_save(df, name)
-    return {name: len(df)}
+    return _save_sets({} if df.empty else {name: df}, old=[name], overwrite=overwrite)
 
 
 def _install_cytoband(
@@ -309,11 +357,10 @@ def _install_cytoband(
     translator: Callable[[str], str | None],
     *,
     prefix: str = "",
+    overwrite: bool = False,
 ) -> dict[str, int]:
     """Parse UCSC cytoBandIdeo.txt.gz, translate, write `<prefix>cytoband` with R's columns
     name (the band) and stain (gieStain) after the coordinates."""
-    import pymisha as pm
-
     data = _gunzip_bytes(cytoband_bytes)
     # 5 cols: chrom, chromStart, chromEnd, name, gieStain.
     df = pd.read_csv(
@@ -327,11 +374,8 @@ def _install_cytoband(
     )
     df["chrom"] = df["chrom"].map(translator)
     df = df[df["chrom"].notna()].reset_index(drop=True)
-    if df.empty:
-        return {}
     name = f"{prefix}cytoband"
-    pm.gintervals_save(df, name)
-    return {name: len(df)}
+    return _save_sets({} if df.empty else {name: df}, old=[name], overwrite=overwrite)
 
 
 _BLACKLIST_URL = (
@@ -425,9 +469,6 @@ def _blacklist_rows(
     return out
 
 
-def _install_blacklist(rows: pd.DataFrame, name: str) -> dict[str, int]:
+def _install_blacklist(rows: pd.DataFrame, name: str, *, overwrite: bool = False) -> dict[str, int]:
     """Write the set `name` from the rows of _blacklist_rows."""
-    import pymisha as pm
-
-    pm.gintervals_save(rows, name)
-    return {name: len(rows)}
+    return _save_sets({name: rows}, overwrite=overwrite)

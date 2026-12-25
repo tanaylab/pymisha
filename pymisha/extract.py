@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 import pandas as pd
 
 from . import _model_vt, _r_expr, _shared, _vt_edits
-from ._db_trash import _publication_locks
+from ._db_trash import _publication_locks, _replaced_output
 from ._log import get_logger
 from ._safe_eval import UnsafeExpressionError, _eval_namespaces, _eval_values, compile_safe_expression
 from ._shared import (
@@ -66,6 +66,7 @@ from .vtracks import (
     _array_slice_spec,
     _compute_vtrack_values,
     _edits_spec,
+    _filter_for_cpp,
     _is_set_source,
     _quantile_param,
     _vtrack_source,
@@ -687,8 +688,7 @@ def _build_vtracks_dict(vtrack_names: set[str] | list[str], row_edits: dict[str,
         if pssm is not None and isinstance(pssm, _pandas.DataFrame):
             spec["pssm"] = pssm.to_numpy(dtype=float, copy=False)
         # The mask in the format C++ reads (PMTrackExpressionVars), None for none
-        filt = spec.pop("filter", None)
-        spec["filter"] = _df2pymisha(filt) if filt is not None and len(filt) else None
+        spec["filter"] = _filter_for_cpp(spec)
         spec.pop("filter_key", None)
         spec.pop("filter_stats", None)
         # A DataFrame source (or the set a name stands for) in the format C++ reads (PMIntervalsVtrack)
@@ -1491,7 +1491,7 @@ def _gextract_2d_vtrack_agg(
                 elif func == "max":
                     values[idx] = float(batch["max_val"][j])
                 elif func == "avg":
-                    values[idx] = float(batch["weighted_sum"][j]) / float(valued[j])
+                    values[idx] = _numpy.float32(float(batch["weighted_sum"][j]) / float(valued[j]))
         finally:
             close_fn()
 
@@ -1810,29 +1810,80 @@ def _scanner_2d_args(
     return policy_dict, scope_dict, vars_list, colnames_list, band_arg
 
 
-def _scanner_2d_frame(result: dict[str, Any], colnames_list: list[str]) -> pd.DataFrame:
-    """The rows pm_extract_2d_scanner or pm_scan_2d_next returned, as a DataFrame."""
+def _scanner_2d_frame(result: dict[str, Any], colnames_list: list[str], interval_id: bool = True) -> pd.DataFrame:
+    """The rows pm_extract_2d_scanner or pm_scan_2d_next returned, as a DataFrame; without the
+    intervalID column if interval_id is False."""
     from .intervals import _chrom_id_map
 
     cmap = _chrom_id_map()
-    # Avoid formatting every ID as a string in the parent. The map uses
-    # consecutive IDs in database order, with -1 for unknown chromosomes.
-    names = _numpy.asarray([*cmap, "-1"], dtype=object)
-    chrom1_names = names[result["_chrom1"]]
-    chrom2_names = names[result["_chrom2"]]
+    # The map uses consecutive IDs in database order, with -1 for unknown chromosomes
+    names = [*cmap, "-1"]
 
-    out = _pandas.DataFrame({
-        "chrom1": chrom1_names,
+    def chrom_column(ids: Any) -> Any:
+        unknown = ids < 0
+        return _shared._names_column(names, _numpy.where(unknown, len(names) - 1, ids) if unknown.any() else ids)
+
+    # one dict, in the order of the columns: a column of a name used before replaces that one
+    cols: dict[str, Any] = {
+        "chrom1": chrom_column(result["_chrom1"]),
         "start1": result["_start1"],
         "end1":   result["_end1"],
-        "chrom2": chrom2_names,
+        "chrom2": chrom_column(result["_chrom2"]),
         "start2": result["_start2"],
         "end2":   result["_end2"],
-    })
+    }
     for name in colnames_list:
-        out[name] = result[name]
-    out["intervalID"] = _numpy.asarray(result["_scope_idx"], dtype=int) + 1
-    return out
+        cols[name] = result[name]
+    if interval_id:
+        cols["intervalID"] = _numpy.asarray(result["_scope_idx"], dtype=int) + 1
+    # The frame takes the arrays themselves (they are nobody else's) instead of copies of them,
+    # which would hold the rows twice.
+    result.clear()
+    return _pandas.DataFrame(cols, copy=False)
+
+
+class _Kept2DRows:
+    """The rows kept of the parts of _scan_2d_parts, in arrays that grow in place: a list of the
+    arrays of each part, joined at the end, holds every row twice, and the C library keeps the
+    memory of the freed parts. interval_id: the scope index of the rows is kept too, for the
+    intervalID column."""
+
+    _COORDS = ("_chrom1", "_start1", "_end1", "_chrom2", "_start2", "_end2")
+
+    def __init__(self, interval_id: bool = True) -> None:
+        self.interval_id = interval_id
+        self.rows = 0
+        self._cols: dict[str, Any] = {}
+
+    def add(self, part: dict[str, Any], keep: Any = None, **columns: Any) -> None:
+        """The rows of *part* that the mask *keep* picks (all of them if None), with *columns*:
+        arrays of a value per kept row, the same names at every call."""
+        keys = [*self._COORDS, *(["_scope_idx"] if self.interval_id else [])]
+        new = {k: part[k] if keep is None else part[k][keep] for k in keys}
+        new.update(columns)
+        n = len(new["_start1"])
+        if not n:
+            return
+        for k, values in new.items():
+            col = self._cols.get(k)
+            if col is None:
+                col = self._cols[k] = _numpy.empty(0, dtype=_numpy.asarray(values).dtype)
+            if self.rows + n > len(col):
+                size = self.rows + n + self.rows // 4
+                _shared._check_memory("gextract", size - len(col), col.itemsize, "values", chroms=False)
+                col.resize(size, refcheck=False)
+            col[self.rows:self.rows + n] = values
+        self.rows += n
+
+    def frame(self, colnames_list: list[str]) -> pd.DataFrame | None:
+        """The rows as _scanner_2d_frame gives them, None if there is none. The arrays are given
+        to the frame."""
+        if not self.rows:
+            return None
+        for col in self._cols.values():
+            col.resize(self.rows, refcheck=False)
+        cols, self._cols, self.rows = self._cols, {}, 0
+        return _scanner_2d_frame(cols, colnames_list, self.interval_id)
 
 
 # The rows of a part of _scan_2d_parts: a multiple of any usual CONFIG['eval_buf_size'], about 100 MB
@@ -1846,13 +1897,17 @@ def _scan_2d_parts(
     colnames: list[str] | None = None,
     band: tuple[int, int] | tuple[float, float] | None = None,
     values: bool = True,
+    logical: bool = False,
 ) -> collections.abc.Generator[dict[str, Any], None, None] | None:
     """The rows of ``_gextract_2d(exprs, intervals, iterator, colnames, band)`` a part at a time,
     as the dicts of ``pm_scan_2d_next`` (see _scanner_2d_frame), so that a caller which reduces
     them, or writes them, holds one part: a whole chromosome pair of a contact map has 1e8 rows.
 
     None, for the caller to call _gextract_2d instead, unless the objects of a 2D track are the
-    iterator and the C++ scanner evaluates every expression. The scan runs in one process. For
+    iterator and the C++ scanner evaluates every expression, or every track and virtual track of
+    expressions whose value for a row does not depend on the other rows (_rowwise_2d_expr): those
+    are evaluated a part at a time (logical: see compile_safe_expression). The scan runs in one
+    process. For
     several chromosome pairs, which _gextract_2d splits between processes that hand over all their
     rows, it is used only when the expressions are statistics of the iterated track itself: the
     scanner takes them from the objects, faster than the processes hand them over. A virtual
@@ -1881,10 +1936,21 @@ def _scan_2d_parts(
     except (_pymisha.error, ValueError):
         return None     # _gextract_2d says what the iterator is not
     resolved = _resolve_exprs_for_scanner(exprs)
-    if resolved is None or any(v[1] in ("sample", "quantile") for v in resolved):
+    out_names = list(colnames) if colnames is not None else list(exprs)
+    scan_names = out_names
+    codes: list[tuple[Any, list[str]]] | None = None
+    if resolved is None:
+        compound = _resolve_2d_compound_for_scanner(exprs)
+        if compound is None or len(out_names) != len(exprs) or not all(_rowwise_2d_expr(e) for e, _ in compound[0]):
+            return None
+        scan_names = [safe for safe, _ in compound[1]]
+        resolved = [spec for _, spec in compound[1]]
+        if values:
+            codes = _compile_2d_compound(compound[0], logical)
+    if any(v[1] in ("sample", "quantile") for v in resolved):
         return None
     if not values:
-        exprs, colnames, resolved = [], [], []
+        scan_names, resolved, codes = [], [], None
     if (_config_multitasking() and _effective_max_procs(CONFIG) > 1
             and not all(v[0] == track and v[1] not in _2D_OBJECT_FUNCS and not any(v[3:]) for v in resolved)):
         pairs = intervals[["chrom1", "chrom2"]].astype(str).drop_duplicates()
@@ -1895,8 +1961,8 @@ def _scan_2d_parts(
     _verify_2d_intervals(intervals)
     if iterator is not None:
         _verify_2d_scope_no_overlaps(intervals)
-    args = _scanner_2d_args(exprs, intervals, TrackRectsPolicy(track_name=track), colnames=colnames, band=band,
-                            resolved_vars=resolved)
+    args = _scanner_2d_args(scan_names, intervals, TrackRectsPolicy(track_name=track), colnames=scan_names,
+                            band=band, resolved_vars=resolved)
     buf_size = _shared._config_count("eval_buf_size", CONFIG)
     # a row of a part takes about 125 bytes, 100 more as a DataFrame
     part_rows = -(-_shared._memory_rows(_SCAN_2D_PART_ROWS, 225, 0.5) // buf_size) * buf_size
@@ -1904,6 +1970,11 @@ def _scan_2d_parts(
     def parts() -> collections.abc.Generator[dict[str, Any], None, None]:
         scan = _pymisha.pm_scan_2d_open(*args)
         while (part := _pymisha.pm_scan_2d_next(scan, part_rows)) is not None:
+            if codes is not None:
+                evaluated = _eval_2d_compound(codes, part, len(part["_start1"]))
+                for safe in scan_names:
+                    del part[safe]
+                part.update(zip(out_names, evaluated, strict=True))
             yield part
 
     return parts()
@@ -1916,13 +1987,10 @@ def _2d_frame_to_scanner_dict(intervals: pd.DataFrame) -> dict[str, Any]:
     cmap = _chrom_id_map()
 
     def _ids(col: str) -> Any:
-        return (
-            _pandas.Series(_normalize_chroms(_chrom_names(intervals[col], col).tolist()))
-            .map(cmap)
-            .fillna(-1)
-            .astype(_numpy.int32)
-            .to_numpy()
-        )
+        # each distinct name is resolved once (a scope may have millions of rows)
+        codes, uniques = _pandas.factorize(_chrom_names(intervals[col], col))
+        ids = _numpy.asarray([cmap.get(c, -1) for c in _normalize_chroms(list(uniques))], dtype=_numpy.int32)
+        return ids[codes]
 
     return {
         "chrom1": _ids("chrom1"),
@@ -1958,13 +2026,6 @@ def _gextract_2d_compound_via_scanner(
     safe_names = [safe for safe, _ in var_specs]
     resolved_vars = [vt for _, vt in var_specs]
 
-    scanner_out = _gextract_2d_via_scanner(
-        # Use safe names so the binding does not collide with user-facing names.
-        safe_names, intervals, policy,
-        colnames=safe_names, band=band, resolved_vars=resolved_vars,
-        iterator_intervals=iterator_intervals,
-    )
-
     if colnames is None:
         out_names = list(exprs)
     elif isinstance(colnames, str):
@@ -1976,25 +2037,69 @@ def _gextract_2d_compound_via_scanner(
             f"colnames length ({len(out_names)}) does not match exprs length ({len(exprs)})"
         )
 
-    out = scanner_out[["chrom1", "start1", "end1", "chrom2", "start2", "end2"]].copy()
-    for (safe_expr, var_map), out_name in zip(eval_specs, out_names, strict=True):
-        ns: dict[str, Any] = {
-            "np": _numpy, "numpy": _numpy,
-            "abs": abs, "min": min, "max": max,
-            "round": round, "float": float, "int": int, "bool": bool,
-        }
-        for safe in var_map:
-            ns[safe] = scanner_out[safe].to_numpy()
+    # Use safe names so the binding does not collide with user-facing names.
+    args = _scanner_2d_args(safe_names, intervals, policy, colnames=safe_names, band=band,
+                            resolved_vars=resolved_vars, iterator_intervals=iterator_intervals)
+    result = _forked_2d(lambda: _pymisha.pm_extract_2d_scanner(*args))
+    # The expressions over the scanner's columns, which then make way for their values: the
+    # frame is built once, from the arrays themselves.
+    values = _eval_2d_compound(_compile_2d_compound(eval_specs, logical), result, len(result["_start1"]))
+    for safe in safe_names:
+        del result[safe]
+    result.update(zip(out_names, values, strict=True))
+    return _scanner_2d_frame(result, out_names)
+
+
+def _compile_2d_compound(eval_specs: list[tuple[str, dict[str, str]]], logical: bool) -> list[tuple[Any, list[str]]]:
+    """The code of each expression of _resolve_2d_compound_for_scanner's eval_specs, with the safe
+    names of its variables. logical: see compile_safe_expression."""
+    codes = []
+    for safe_expr, var_map in eval_specs:
         try:
             code = compile_safe_expression(safe_expr, set(var_map.keys()), logical=logical)
         except UnsafeExpressionError as exc:
             raise ValueError(
                 f"2D compound expression {ns_orig(var_map, safe_expr)!r} is not safe to evaluate: {exc}"
             ) from exc
+        codes.append((code, list(var_map)))
+    return codes
+
+
+def _eval_2d_compound(codes: list[tuple[Any, list[str]]], arrays: dict[str, Any], rows: int | None = None) -> list[Any]:
+    """The value of each expression of _compile_2d_compound over the scanner's columns (by safe
+    name). rows: their number, to which a value that is not an array of them is repeated, as a
+    column of a DataFrame takes it."""
+    out: list[Any] = []
+    for code, safe_names in codes:
+        ns: dict[str, Any] = {
+            "np": _numpy, "numpy": _numpy,
+            "abs": abs, "min": min, "max": max,
+            "round": round, "float": float, "int": int, "bool": bool,
+        }
+        for safe in safe_names:
+            ns[safe] = arrays[safe]
         with _numpy.errstate(all="ignore"):   # no numpy warnings: NaN and inf as in C++
-            out[out_name] = eval(code, *_eval_namespaces(ns))  # noqa: S307 - compiled+validated AST
-    out["intervalID"] = scanner_out["intervalID"].to_numpy()
+            value = eval(code, *_eval_namespaces(ns))  # noqa: S307 - compiled+validated AST
+        if rows is not None and _numpy.ndim(value) == 0:
+            value = _numpy.full(rows, value)
+        # expressions of one bare track give its array: each column has one of its own
+        if any(value is other for other in out):
+            value = value.copy()
+        out.append(value)
     return out
+
+
+def _rowwise_2d_expr(safe_expr: str) -> bool:
+    """Whether a compound 2D expression (with safe names) gives each row the same value whichever
+    rows are evaluated with it, so that the rows may be evaluated a part at a time: _elementwise,
+    without the conversions that accept an array of one row only."""
+    from ._safe_eval import _normalize_logical_precedence
+
+    if not _elementwise(safe_expr):
+        return False
+    tree = ast.parse(_normalize_logical_precedence(safe_expr).strip(), mode="eval")
+    return not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("float", "int")
+                   for node in ast.walk(tree))
 
 
 def ns_orig(var_map: dict[str, str], safe_expr: str) -> str:
@@ -2633,23 +2738,28 @@ def _genome_order(df: pd.DataFrame, scope: pd.DataFrame | None) -> pd.DataFrame:
     """Rows in R's order: R's gextract sorts the scope intervals by chromosome
     and start and scans them in turn, so rows follow their scope interval's
     genome position (ties by intervalID), each interval's rows in scan order."""
-    if (scope is None or "intervalID" not in df.columns or "start" not in scope.columns
-            or len(df) < 2 or df["intervalID"].isna().any()):
+    if scope is None or "intervalID" not in df.columns or "start" not in scope.columns or len(df) < 2:
         return df
-    from .intervals import _chrom_id_map
-
-    ids = df["intervalID"].to_numpy(dtype=_numpy.int64)
+    id_col = df["intervalID"]
+    # (a numpy column of integers has no missing value)
+    if not (isinstance(id_col.dtype, _numpy.dtype) and id_col.dtype.kind in "iu") and id_col.isna().any():
+        return df
+    ids = id_col.to_numpy(dtype=_numpy.int64)
     if ids.min() < 1 or ids.max() > len(scope):
         return df
-    cmap = _chrom_id_map()
-    scope_chrom = _numpy.asarray(
-        _shared._with_canonical_chroms(scope[["chrom", "start", "end"]])["chrom"].astype(str).map(cmap)
-        .fillna(len(cmap)), dtype=_numpy.int64)
+    if len(scope) == 1:     # the rows of one interval are in scan order
+        return df
+    # the chromosome id of each name once, not of each row (an alias has its chromosome's); a name
+    # the database does not know comes after all of them
+    codes, names = _pandas.factorize(_shared._chrom_names(scope["chrom"]), use_na_sentinel=False)
+    chrom_ids = _numpy.asarray(_pymisha.pm_chrom_ids([str(name) for name in names]), dtype=_numpy.int64)
+    chrom_ids[chrom_ids < 0] = _numpy.iinfo(_numpy.int64).max // 2
+    scope_chrom = chrom_ids[codes]
     scope_start = scope["start"].to_numpy(dtype=_numpy.int64)
     # the usual case - a scope in genome order, rows by interval - needs no sort
     scope_sorted = bool(_numpy.all((_numpy.diff(scope_chrom) > 0)
                                    | ((_numpy.diff(scope_chrom) == 0) & (_numpy.diff(scope_start) >= 0))))
-    if scope_sorted and bool(_numpy.all(_numpy.diff(ids) >= 0)):
+    if scope_sorted and bool((ids[1:] >= ids[:-1]).all()):
         return df
     chrom_key = scope_chrom[ids - 1]
     start_key = scope_start[ids - 1]
@@ -3065,10 +3175,31 @@ def _write_tsv_rows(df: pd.DataFrame, handle: Any, header: bool) -> None:
         handle.write(_pymisha.pm_tsv_rows(cols, first, min(first + _TSV_TEXT_ROWS, len(df))))
 
 
+@contextlib.contextmanager
+def _text_output(file: Any) -> collections.abc.Iterator[Any]:
+    """What to_csv() writes for the text output *file*: the temporary name of a file that replaces
+    the one at that path once it is complete (_replaced_output), or *file* itself if it is a stream
+    or a URL."""
+    from pandas.io.common import is_fsspec_url, is_url, stringify_path
+
+    path = stringify_path(file)
+    if not isinstance(path, str) or is_url(path) or is_fsspec_url(path):
+        yield file
+    else:
+        with _replaced_output(os.path.expanduser(path), keep_name=True) as tmp:
+            yield tmp
+
+
 def _write_tsv_parts(file: Any, dfs: collections.abc.Iterable[pd.DataFrame], columns: list[str]) -> None:
     """Writes the rows of gextract results to a tab-delimited file as they come, as R misha's
     gextract(file=) writes them: a header, then the rows of each DataFrame, values as R's
-    "%.15g", no intervalID. With no rows the file holds the header, *columns*."""
+    "%.15g", no intervalID. With no rows the file holds the header, *columns*. A call that fails
+    leaves a file already there as it was."""
+    with _text_output(file) as out:
+        _write_tsv_file(out, dfs, columns)
+
+
+def _write_tsv_file(file: Any, dfs: collections.abc.Iterable[pd.DataFrame], columns: list[str]) -> None:
     from pandas.io.common import get_handle
 
     handles = None
@@ -3353,6 +3484,9 @@ def _parallel_extract_tracks(
     # so the same expression in two chunks would come back twice as 'expr'.
     # Rare enough that falling back beats threading a global name map.
     if len(set(exprs)) != len(exprs):
+        return None
+    # Without an iterator each worker would take one from its own expressions, not from all of them
+    if iterator is None:
         return None
 
     n_workers = min(_effective_max_procs(config), len(exprs))
@@ -3804,6 +3938,14 @@ def gextract(
     if _is_2d_intervals(intervals):
         if colnames is not None and len(colnames) != len(exprs):
             raise ValueError(f"colnames length ({len(colnames)}) must match number of expressions ({len(exprs)})")
+        names_2d = list(colnames) if colnames is not None else exprs
+        if len(set(names_2d)) != len(names_2d):
+            # a repeated name gets a "_", as the 1D scan names an expression given twice
+            colnames = []
+            for name in names_2d:
+                while name in colnames:
+                    name += "_"
+                colnames.append(name)
         if file is not None:
             # Write the parts one after another, in chromosome-pair order.
             _extract_2d_to_file(
@@ -5613,6 +5755,18 @@ def gscreen(
 
     intervals = _maybe_load_2d_intervals_set(intervals, [expr], iterator, band)
     if _is_2d_intervals(intervals):
+        rows = _scan_2d_parts([expr], intervals, iterator, ["v"], band, logical=True)
+        if rows is not None:
+            # the rows that pass, a part of the scan at a time
+            kept = _Kept2DRows(interval_id=False)
+            for part in rows:
+                mask = _numpy.asarray(part["v"])
+                if mask.dtype != bool:
+                    raise _pymisha.error(f'Expression "{expr}" does not produce a logical result')
+                if mask.any():
+                    kept.add(part, mask)
+                    _check_result_size(kept.rows)   # as R
+            return kept.frame([])
         extracted = gextract(
             expr,
             intervals=intervals,

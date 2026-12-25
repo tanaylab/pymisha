@@ -9,6 +9,7 @@ intact.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import os
 import sys
@@ -64,10 +65,17 @@ def install_env(tmp_path, monkeypatch):
     def fake_exists(name):
         return name in existing
 
+    def fake_replace(df, name):
+        fake_save(df, name)
+        removed.append(name)
+
+    monkeypatch.setattr("pymisha.intervals._replace_intervals_set", fake_replace)
+    monkeypatch.setattr("pymisha.intervals_attr._iattr_path", lambda name: tmp_path / f"{name}.iattr")
     monkeypatch.setattr(pm, "gdb_init", fake_init)
     monkeypatch.setattr(pm, "gintervals_save", fake_save)
     monkeypatch.setattr(pm, "gintervals_rm", fake_rm)
     monkeypatch.setattr(pm, "gintervals_exists", fake_exists)
+    monkeypatch.setattr(pm, "gintervals_ls", lambda *args, **kwargs: sorted(existing))
 
     record = {"saved": saved, "removed": removed, "existing": existing}
 
@@ -816,3 +824,73 @@ def test_overwrite_replaces_the_sets_named_with_the_class_s_case(rmsk_db, ignore
     pm.gdb_reload()
     assert pm.gintervals_ls() == listed
     assert set(pm.gintervals_load("rmsk_line")["class"]) == {"LINE"}
+
+
+@pytest.fixture
+def installed_db(tmp_path, monkeypatch):
+    """A database with all the sets installed, and install(set, bytes): the set again, from the bytes."""
+    fasta = tmp_path / "g.fa"
+    fasta.write_text(">1\n" + "A" * 5000 + "\n>2\n" + "C" * 3000 + "\n")
+    groot = str(tmp_path / "db")
+    pm.gdb_create(groot, str(fasta), verbose=False)
+    pm.gdb_init(groot)
+
+    def install(sets=("genes", "rmsk", "cgi", "cytoband"), data=None):
+        assets = _make_assets(**({sets[0]: data} if data is not None else {}))
+        monkeypatch.setattr("pymisha.genome._ucsc._ucsc_fetch_assets", lambda recipe, sets, gtf_priority=(): assets)
+        return gdb_install_intervals(groot, source={"source": "ucsc", "assembly": "hg38"}, sets=sets, overwrite=True)
+
+    install()
+    yield install
+    pm.gdb_init(str(TEST_DB))
+
+
+_ASSETS = {"genes": GTF_BYTES, "rmsk": RMSK_BYTES, "cgi": CGI_BYTES, "cytoband": CYTO_BYTES}
+_HTML = b"<!DOCTYPE html>\n<html><body>\nService\tis unavailable, please retry in a few minutes or so, thank you\n</body></html>\n"
+
+
+@pytest.mark.parametrize("name", _ASSETS)
+@pytest.mark.parametrize("bad", ["cut gzip", "HTML", "save fails"])
+def test_a_failed_overwrite_keeps_the_old_sets(installed_db, ignore_case, monkeypatch, name, bad):
+    before = {s: pm.gintervals_load(s) for s in pm.gintervals_ls()}
+    assert {"tss", "rmsk", "rmsk_line", "cgi", "cytoband"} <= set(before)
+    data = _ASSETS[name]
+    if bad == "cut gzip":
+        data = gzip.compress(data)[:-12]
+    elif bad == "HTML":
+        data = _HTML
+    else:
+        def fails(*args, **kwargs):
+            raise OSError("disk full")
+        monkeypatch.setattr("pymisha._r_serialize.write_dataframe", fails)
+    with pytest.raises((ValueError, OSError, EOFError)):
+        installed_db((name,), data)
+    pm.gdb_reload()
+    assert set(pm.gintervals_ls()) == set(before)
+    for s, rows in before.items():
+        pd.testing.assert_frame_equal(pm.gintervals_load(s), rows)
+
+
+def test_a_failed_overwrite_keeps_the_rows_of_a_set_named_with_the_class_s_case(installed_db, ignore_case, monkeypatch):
+    rows = pm.gintervals_load("rmsk_line")
+    pm.gintervals_rm("rmsk_line")
+    pm.gintervals_save(rows, "rmsk_LINE")       # as earlier releases named it
+
+    def fails(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr("pymisha._r_serialize.write_dataframe", fails)
+    with pytest.raises(OSError):
+        installed_db(("rmsk",))
+    for _ in range(2):
+        kept = [n for n in pm.gintervals_ls() if n.lower() == "rmsk_line"]
+        assert len(kept) == 1
+        pd.testing.assert_frame_equal(pm.gintervals_load(kept[0]), rows)
+        pm.gdb_reload()
+
+
+def test_an_overwrite_replaces_the_rows_and_drops_the_old_attributes(installed_db):
+    pm.gintervals_attr_set("cgi", "note", "of the old set")
+    first = CGI_BYTES.splitlines(keepends=True)[0]
+    assert installed_db(("cgi",), first)["installed"] == {"cgi": 1}
+    assert len(pm.gintervals_load("cgi")) == 1
+    assert not pm.gintervals_attr_get("cgi", "note")

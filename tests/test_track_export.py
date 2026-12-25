@@ -828,3 +828,34 @@ class TestBigWigExportMany:
         # no file of the track stopped; with one worker, the next track was not started
         left = os.listdir(out)
         assert left == [] if workers == 1 else left in ([], ["sparse_track.bw"])
+
+
+def test_bedgraph_lines_on_several_threads(monkeypatch):
+    """Many rows are formatted on several threads: the lines are those of one thread, with runs
+    of one value, NaN rows and a chromosome change at any place in a thread's share."""
+    import _pymisha
+
+    rng = np.random.default_rng(60427)
+    n = 400_003
+    value = np.round(rng.gamma(1.0, 2.0, n), 4)
+    value[rng.random(n) < 0.4] = 0
+    value[rng.random(n) < 0.05] = np.nan
+    value[1000:1500] = -0.0
+    value[2000] = np.inf
+    codes = (np.arange(n) > 123_457).astype(np.int32)
+    start = np.arange(n, dtype=np.int64) * 20
+    lines = {}
+    for threads in (1, 8):
+        monkeypatch.setitem(pm.CONFIG, "max_processes", threads)
+        lines[threads] = _pymisha.pm_bedgraph_lines(codes, ["chrA", "chrB"], start, start + 20, value)
+    assert lines[1] == lines[8]
+    rows = lines[1].split(b"\n")
+    assert len(rows) - 1 == int((~np.isnan(value)).sum())
+    kept = np.flatnonzero(~np.isnan(value))
+    for i in (0, 1, len(kept) // 2, len(kept) - 1):
+        k = kept[i]
+        chrom, s, e, v = rows[i].split(b"\t")
+        assert (chrom, int(s), int(e)) == ([b"chrA", b"chrB"][codes[k]], start[k], start[k] + 20)
+        assert float(v) == value[k]
+    with pytest.raises(Exception, match="out of range"):
+        _pymisha.pm_bedgraph_lines(np.full(n, 2, dtype=np.int32), ["chrA", "chrB"], start, start + 20, value)

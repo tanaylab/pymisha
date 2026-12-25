@@ -18,6 +18,7 @@
 #include <Python.h>
 
 #include "PMDb.h"
+#include "PMDbCache.h"
 #include "GenomeTrack.h"
 #include "TrackIndex.h"
 #include "CRC64.h"
@@ -165,8 +166,8 @@ PyObject *pm_track_convert_to_indexed(PyObject *self, PyObject *args)
         GenomeTrack::Type track_type_enum = GenomeTrack::get_type(files);
         MishaTrackType track_type = map_track_type(track_type_enum);
 
-        dat_path_tmp = track_dir + "/track.dat.tmp";
-        idx_path_tmp = track_dir + "/track.idx.tmp";
+        dat_path_tmp = DbCache::staging_name(track_dir + "/track.dat");
+        idx_path_tmp = DbCache::staging_name(track_dir + "/track.idx");
         string dat_path = track_dir + "/track.dat";
 
         FILE *dat_fp = fopen(dat_path_tmp.c_str(), "wb");
@@ -271,6 +272,15 @@ PyObject *pm_track_convert_to_indexed(PyObject *self, PyObject *args)
             TGLError<GenomeTrack>("Failed to write %s: %s", (dat_err ? dat_path : idx_path).c_str(),
                                   strerror(dat_err ? dat_err : idx_err));
 
+        struct stat dat_stat;
+        if (stat(dat_path_tmp.c_str(), &dat_stat) != 0) {
+            TGLError<GenomeTrack>("Failed to stat %s after conversion", dat_path_tmp.c_str());
+        }
+        if ((uint64_t)dat_stat.st_size != current_offset) {
+            TGLError<GenomeTrack>("track.dat size mismatch: expected %llu bytes, got %llu bytes",
+                                  (unsigned long long)current_offset, (unsigned long long)dat_stat.st_size);
+        }
+
         if (rename(dat_path_tmp.c_str(), dat_path.c_str()) != 0) {
             TGLError<GenomeTrack>("Failed to rename %s to %s: %s",
                                   dat_path_tmp.c_str(), dat_path.c_str(), strerror(errno));
@@ -278,15 +288,6 @@ PyObject *pm_track_convert_to_indexed(PyObject *self, PyObject *args)
         if (rename(idx_path_tmp.c_str(), idx_path.c_str()) != 0) {
             TGLError<GenomeTrack>("Failed to rename %s to %s: %s",
                                   idx_path_tmp.c_str(), idx_path.c_str(), strerror(errno));
-        }
-
-        struct stat dat_stat;
-        if (stat(dat_path.c_str(), &dat_stat) != 0) {
-            TGLError<GenomeTrack>("Failed to stat %s after conversion", dat_path.c_str());
-        }
-        if ((uint64_t)dat_stat.st_size != current_offset) {
-            TGLError<GenomeTrack>("track.dat size mismatch: expected %llu bytes, got %llu bytes",
-                                  (unsigned long long)current_offset, (unsigned long long)dat_stat.st_size);
         }
 
         // Remove old per-chromosome files if requested, also those that the packed ones hid

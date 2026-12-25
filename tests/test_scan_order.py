@@ -2,6 +2,7 @@
 number of times the scan goes back to a chromosome."""
 
 import ctypes
+import errno
 import os
 import struct
 import sys
@@ -141,6 +142,8 @@ def test_a_sequence_file_is_opened_once():
     """(and once more to ask for its reads ahead)"""
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.inotify_init1(os.O_NONBLOCK)
+    if fd < 0 and ctypes.get_errno() == errno.EMFILE:
+        pytest.skip("the user's other processes hold all the inotify instances the system gives one")
     assert fd >= 0
     try:
         in_open = 0x20

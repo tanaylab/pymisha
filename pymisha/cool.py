@@ -166,7 +166,7 @@ class _Level:
             if dset.shape[0] < self.nnz + n:
                 dset.resize((self.nnz + n,))
             dset[self.nnz:self.nnz + n] = values
-        count.astype(np.float64, copy=False).tofile(self.counts)
+        self.counts.write(np.ascontiguousarray(count, dtype=np.float64))   # (tofile loses the errors of its last flush)
         self.nnz += n
         runs = np.flatnonzero(np.diff(bin1)) + 1
         first = np.concatenate([[0], runs])
@@ -487,9 +487,9 @@ def _read_pixels(base: _Level, names: list[str], chroms: list[str], lengths: np.
         width = base.binsize * max(1, _STRIP_POINTS * length1 // num_objs // base.binsize)
         x0 = 0
         while x0 < length1:
-            x1 = min(length1, x0 + width)
-            bin1, bin2, count, points, whole, num_points = _pymisha.pm_track_2d_cool_read(reader, x0, x1, op, ones,
-                                                                                         mean)
+            # at most twice the points aimed at: the strip is narrowed where it holds more
+            bin1, bin2, count, points, whole, num_points, x1 = _pymisha.pm_track_2d_cool_read(
+                reader, x0, min(length1, x0 + width), op, ones, mean, 2 * _STRIP_POINTS)
             integral = integral and whole
             table = (bin1, bin2, count, points) if mean else (bin1, bin2, count)
             base.emit(c1, table, -(-x1 // base.binsize), x1 == length1)
@@ -632,7 +632,7 @@ def _split_pixels(group: Any, track_dir: str, bin_chroms: np.ndarray, weights: n
         first = np.concatenate([[0], np.flatnonzero(np.diff(pair)) + 1, [len(pair)]])
         for i, j in zip(first[:-1], first[1:], strict=True):
             with open(os.path.join(track_dir, f".{chrom1[i]}-{chrom2[i]}.0"), "ab") as out:
-                records[i:j].tofile(out)
+                out.write(records[i:j])
 
 
 @_with_umask()   # database writes carry misha's permissions

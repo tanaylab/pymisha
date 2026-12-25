@@ -30,7 +30,7 @@ def test_pm_lookup_result_has_no_extra_reference():
         ["dense_track"], [np.linspace(0, 1, 6).tolist()], np.arange(5, dtype=float),
         intervals, 100, False, True, _shared.CONFIG,
     )
-    assert len(res[1]) == 10
+    assert len(res[2]) == 10  # start (chrom is [names, codes, "plain"])
     control = []  # a local as res is, so interpreter-level borrowing affects both alike
     assert sys.getrefcount(res) == sys.getrefcount(control)
 

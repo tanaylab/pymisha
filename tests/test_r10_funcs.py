@@ -118,7 +118,7 @@ def test_progress_callbacks_of_threads_get_their_own_calls(mt):
 
 
 def test_signal_handler_exception_inside_a_python_scan_is_not_lost():
-    # with eval_buf_size 1 most of the scan runs numpy.errstate's code, where the handler runs
+    # np.sin is evaluated by Python, not in C++; with eval_buf_size 1 most of the scan runs numpy.errstate's code, where the handler runs
     out = _run("""
         import signal, sys, time, warnings
         warnings.filterwarnings("ignore")
@@ -128,7 +128,9 @@ def test_signal_handler_exception_inside_a_python_scan_is_not_lost():
         pm.CONFIG["eval_buf_size"] = 1
         np.seterr(all="warn")
         I = pm.gintervals(["chr1"], [0], [100000])
-        t = time.time(); pm.gscreen("dense_track > 0.2", I, iterator=1); full = time.time() - t
+        full = 1e9      # the first scan can be much slower than the others
+        for _ in range(3):
+            t = time.time(); pm.gscreen("np.sin(dense_track) > 0.2", I, iterator=1); full = min(full, time.time() - t)
 
         class Timeout(Exception):
             pass
@@ -149,7 +151,7 @@ def test_signal_handler_exception_inside_a_python_scan_is_not_lost():
                 fired.clear()
                 signal.setitimer(signal.ITIMER_REAL, full * (0.1 + 0.08 * i))
                 try:
-                    pm.gscreen("dense_track > 0.2", I, iterator=1)
+                    pm.gscreen("np.sin(dense_track) > 0.2", I, iterator=1)
                     r = "LOST" if fired else "late"
                 except (pm.error, Timeout, KeyboardInterrupt):
                     r = "raised"

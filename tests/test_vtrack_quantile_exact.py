@@ -82,3 +82,39 @@ def test_sampled_beyond_max_data_size(db, src, monkeypatch):
     med = np.float32(res["med"].iloc[0])
     assert med != exact
     assert abs(med - exact) < 0.15
+
+
+@pytest.mark.parametrize(("src", "scanner"), [("dense", True), ("sparse", True), ("df", True), ("df", False)])
+def test_the_values_of_all_the_parts_of_a_filtered_window_weigh_the_same(db, src, scanner, monkeypatch):
+    # 60,000 values before the mask, more than the limit, and 30,000 after it: 90,000 together, which
+    # the lowest and highest values kept beside the sample (100,000 of each) give exactly
+    if not scanner:
+        monkeypatch.setattr(extract, "_can_vtracks_use_cpp", lambda names: False)
+    monkeypatch.setitem(pm.CONFIG, "max_data_size", 40_000)
+    window, mask = pm.gintervals("chr1", 0, 200_000), pm.gintervals("chr1", 120_000, 140_000)
+    items = db.copy()
+    items.loc[items["start"] >= 140_000, "score"] += 5      # the parts differ
+    if src != "df":
+        create = pm.gtrack_create_dense if src == "dense" else pm.gtrack_create_sparse
+        create("shifted", "x", items[["chrom", "start", "end"]], items["score"], *([BIN] if src == "dense" else []))
+    try:
+        for p in (0.1, 0.5, 0.7):
+            pm.gvtrack_create("q", items if src == "df" else "shifted", "quantile", p, filter=mask)
+            kept = items["score"][(items["end"] <= 120_000) | (items["start"].between(140_000, 199_999))]
+            assert_same(pm.gextract("q", window, iterator=window)["q"], [np.float32(np.quantile(kept, p))])
+    finally:
+        pm.gvtrack_clear()
+        if src != "df":
+            pm.gtrack_rm("shifted", force=True)
+
+
+def test_a_sampled_quantile_of_a_filtered_window_weighs_its_parts_by_their_values(db, monkeypatch):
+    # 250,000 values of about 0 before the mask and 40,000 of about 100 after it, all sampled
+    monkeypatch.setitem(pm.CONFIG, "max_data_size", 20_000)
+    window, mask = pm.gintervals("chr1", 0, SIZE), pm.gintervals("chr1", 500_000, 520_000)
+    items = db.assign(score=np.where(db["start"] >= 520_000, 100.0, 0.0) + db["score"])
+    kept = items["score"][(items["end"] <= 500_000) | (items["start"] >= 520_000)]
+    pm.gvtrack_create("q", items, "quantile", 0.45, filter=mask)
+    got = pm.gextract("q", window, iterator=window)["q"].item()
+    pm.gvtrack_clear()
+    assert abs(got - np.quantile(kept, 0.45)) < 0.05

@@ -217,7 +217,9 @@ def test_track_dims_of_indexed_tracks_as_gtrack_info(tmp_path):
         assert _track_dims("rects_track") == pm.gtrack_info("rects_track")["dimensions"] == 2
         idx = tmp_path / "db" / "tracks" / "dense_track.track" / "track.idx"
         idx.write_bytes(b"MISHT2D\x00\x01\x00")     # a 2D header that runs out
-        assert _track_dims("dense_track") == pm.gtrack_info("dense_track")["dimensions"]
+        for f in (_track_dims, pm.gtrack_info):
+            with pytest.raises(Exception, match="Failed to read index header"):
+                f("dense_track")
     finally:
         pm.gdb_init(prev)
 

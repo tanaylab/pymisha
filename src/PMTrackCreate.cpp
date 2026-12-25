@@ -40,6 +40,7 @@
 #include "PMTrackExpressionScanner.h"
 #include "PMTrackExpressionIterator.h"
 #include "PMMultitask.h"
+#include "PMTrackCreate.h"
 #include "IndexedTrackWriter.h"
 #include "TrackImport.h"
 #include "TrackIndex.h"
@@ -1243,9 +1244,10 @@ PyObject *pm_track_create_dense(PyObject *self, PyObject *args)
 }
 
 // Writes the files of the chromosomes the scan of scanner (prepared) over intervals reaches: dense of
-// binsize bp bins, or sparse (binsize 0)
+// binsize bp bins, or sparse (binsize 0); value(scanner) is the value of the scanner's current interval
+template <class Value>
 static void write_track_files(PMTrackExprScanner &scanner, const vector<GInterval> &intervals, const string &track_dir,
-                              int64_t binsize)
+                              int64_t binsize, const Value &value)
 {
     const GenomeChromKey &chromkey = g_pmdb->chromkey();
     int cur_chromid = -1;
@@ -1260,7 +1262,7 @@ static void write_track_files(PMTrackExprScanner &scanner, const vector<GInterva
                 string path = track_dir + "/" + GenomeTrack::get_1d_filename(chromkey, cur_chromid);
                 gtrack.init_write(path.c_str(), (unsigned)binsize, cur_chromid);
             }
-            gtrack.write_next_bin((float)scanner.vdouble());
+            gtrack.write_next_bin(value(scanner));
         }
         gtrack.flush_writes();   // the last file written; see pm_track_create_sparse
     } else {
@@ -1272,10 +1274,98 @@ static void write_track_files(PMTrackExprScanner &scanner, const vector<GInterva
                 string path = track_dir + "/" + GenomeTrack::get_1d_filename(chromkey, cur_chromid);
                 gtrack.init_write(path.c_str(), cur_chromid);
             }
-            gtrack.write_next_interval(interv, (float)scanner.vdouble());
+            gtrack.write_next_interval(interv, value(scanner));
         }
         gtrack.flush_writes();
     }
+}
+
+// The files of a track in track_dir from the scan of scanner (prepared) over intervals: see
+// pymisha_track_create::create_by_scan. Returns the bin size of the track, 0 for a sparse one.
+template <class Value>
+static int64_t create_scanned_track(const string &track_dir, PMTrackExprScanner &scanner, const vector<GInterval> &intervals,
+                                 PyObject *py_config, const char *func, const Value &value)
+{
+    const int64_t binsize = scanner.fixed_bin_size();   // 0: a sparse track
+    const GenomeChromKey &chromkey = g_pmdb->chromkey();
+
+    // As R misha's gtrack.create: kids of whole chromosomes, each writing the files of its
+    // chromosomes, in a scope whose chromosomes are in order, so that every file is written by
+    // one process in one go (a chromosome met again would be rewritten from its start). R
+    // writes an indexed database's track.dat in one process; pymisha writes the per-chromosome
+    // files there too, and converts them after, so it multitasks on both formats.
+    std::vector<std::vector<SplitInterval>> plan;
+    plan = plan_scan_kids(func, scanner, intervals, 0, 0);
+
+    if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, 0)) {
+        fork_kids(plan, get_progress_cb_local(py_config),
+                  [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &) {
+            write_track_files(scanner, sub, track_dir, binsize, value);
+            // a file whose last buffer failed to reach the disk when it was closed
+            if (*BufferedFile::write_error())
+                verror("%s", BufferedFile::write_error());
+        });
+    } else {
+        PyObject *progress_cb = get_progress_cb_local(py_config);
+        if (progress_cb) {
+            scanner.set_progress_callback(progress_cb);
+            scanner.report_progress(false);
+        }
+        write_track_files(scanner, intervals, track_dir, binsize, value);
+    }
+
+    // The chromosomes the scan did not reach: on a per-chromosome database every one gets a
+    // file; on an indexed one a sparse track of no interval gets a file per chromosome too,
+    // which tells the indexed conversion that the track is sparse
+    // (the files there are, from one listing of the directory: a stat of each chromosome's file is
+    // a round trip to a file server per chromosome)
+    const bool indexed_db = db_is_indexed();
+    vector<bool> created(chromkey.get_num_chroms(), false);
+    bool any_created = false;
+    std::set<string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(track_dir))
+        names.insert(entry.path().filename().string());
+    for (int chromid = 0; chromid < (int)chromkey.get_num_chroms(); ++chromid) {
+        created[chromid] = names.count(GenomeTrack::get_1d_filename(chromkey, chromid)) > 0;
+        any_created |= created[chromid];
+    }
+    if (!indexed_db || (!binsize && !any_created)) {
+        GenomeTrackFixedBin dense;
+        GenomeTrackSparse sparse;
+        for (int chromid = 0; chromid < (int)chromkey.get_num_chroms(); ++chromid) {
+            if (created[chromid])
+                continue;
+            string path = track_dir + "/" + GenomeTrack::get_1d_filename(chromkey, chromid);
+            if (binsize)
+                dense.init_write(path.c_str(), (unsigned)binsize, chromid);
+            else
+                sparse.init_write(path.c_str(), chromid);
+        }
+        dense.flush_writes();   // the last file written; see pm_track_create_sparse
+        sparse.flush_writes();
+    }
+    return binsize;
+}
+
+bool pymisha_track_create::create_by_scan(const string &track_name, PMTrackExprScanner &scanner,
+                                          const vector<GInterval> &intervals, PyObject *py_config, const char *func,
+                                          int64_t binsize, const std::function<float(PMTrackExprScanner &)> &value)
+{
+    check_new_track_name(track_name);
+    if (binsize > 0 && scanner.fixed_bin_size() != binsize)
+        return false;
+
+    string track_dir = track_name_to_dir(track_name);
+    if (file_exists(track_dir))
+        verror("Track directory already exists: %s", track_dir.c_str());
+    ensure_track_dir(track_dir);
+    create_scanned_track(track_dir, scanner, intervals, py_config, func, value);
+    return true;
+}
+
+void pymisha_track_create::scope_intervals(PyObject *py_intervals, vector<GInterval> &intervals)
+{
+    parse_intervals_from_df(py_intervals, intervals);
 }
 
 PyObject *pm_track_create_expr(PyObject *self, PyObject *args)
@@ -1314,61 +1404,11 @@ PyObject *pm_track_create_expr(PyObject *self, PyObject *args)
 
         PMTrackExprScanner scanner;
         scanner.prepare({string(expr)}, PMTrackExprScanner::REAL_T, iterator_policy, py_vtracks);
-        const int64_t binsize = scanner.fixed_bin_size();   // 0: a sparse track
-        const GenomeChromKey &chromkey = g_pmdb->chromkey();
+        const int64_t binsize = create_scanned_track(track_dir, scanner, intervals, py_config, "gtrack_create",
+                                                     [](PMTrackExprScanner &s) { return (float)s.vdouble(); });
 
-        // As R misha's gtrack.create: kids of whole chromosomes, each writing the files of its
-        // chromosomes, in a scope whose chromosomes are in order, so that every file is written by
-        // one process in one go (a chromosome met again would be rewritten from its start). R
-        // writes an indexed database's track.dat in one process; pymisha writes the per-chromosome
-        // files there too, and converts them after, so it multitasks on both formats.
-        std::vector<std::vector<SplitInterval>> plan;
-        plan = plan_scan_kids("gtrack_create", scanner, intervals, 0, 0);
-
-        if (!plan.empty() && PyMisha::prepare4multitasking(plan.size(), 0, 0)) {
-            fork_kids(plan, get_progress_cb_local(py_config),
-                      [&](int, const std::vector<GInterval> &sub, const std::vector<uint64_t> &) {
-                write_track_files(scanner, sub, track_dir, binsize);
-                // a file whose last buffer failed to reach the disk when it was closed
-                if (*BufferedFile::write_error())
-                    verror("%s", BufferedFile::write_error());
-            });
-        } else {
-            PyObject *progress_cb = get_progress_cb_local(py_config);
-            if (progress_cb) {
-                scanner.set_progress_callback(progress_cb);
-                scanner.report_progress(false);
-            }
-            write_track_files(scanner, intervals, track_dir, binsize);
-        }
-
-        // The chromosomes the scan did not reach: on a per-chromosome database every one gets a
-        // file; on an indexed one a sparse track of no interval gets a file per chromosome too,
-        // which tells the indexed conversion that the track is sparse
-        const bool indexed_db = db_is_indexed();
-        vector<bool> created(chromkey.get_num_chroms(), false);
-        bool any_created = false;
-        for (int chromid = 0; chromid < (int)chromkey.get_num_chroms(); ++chromid) {
-            created[chromid] = file_exists(track_dir + "/" + GenomeTrack::get_1d_filename(chromkey, chromid));
-            any_created |= created[chromid];
-        }
-        if (!indexed_db || (!binsize && !any_created)) {
-            GenomeTrackFixedBin dense;
-            GenomeTrackSparse sparse;
-            for (int chromid = 0; chromid < (int)chromkey.get_num_chroms(); ++chromid) {
-                if (created[chromid])
-                    continue;
-                string path = track_dir + "/" + GenomeTrack::get_1d_filename(chromkey, chromid);
-                if (binsize)
-                    dense.init_write(path.c_str(), (unsigned)binsize, chromid);
-                else
-                    sparse.init_write(path.c_str(), chromid);
-            }
-            dense.flush_writes();   // the last file written; see pm_track_create_sparse
-            sparse.flush_writes();
-        }
-
-        return_none();
+        // the bin size of the track written, 0 for a sparse one
+        return PyLong_FromLongLong(binsize);
     } catch (TGLException &e) {
         PyMisha::handle_error(e.msg());
         return_err();
@@ -1664,6 +1704,7 @@ public:
         m_left_idx(0), m_peak_idx(num_samples_aside)
     {
         m_vals.resize(m_num_samples, numeric_limits<double>::quiet_NaN());
+        m_inf_signs.resize(m_num_samples, 0);
     }
     virtual ~Smoother() {}
 
@@ -1676,7 +1717,45 @@ public:
     }
 
 protected:
+    // An infinite value stays out of the running sums, where it would leave a NaN (inf - inf) behind:
+    // they hold a 0 for it, with its weight, and the infinite values of the window are counted, and their signs summed.
+
+    // The new sample as the sums take it, which replaces the leftmost one of the window
+    double take_sample(double sample)
+    {
+        return m_num_infs || std::isinf(sample) ? take_sample_infs(sample) : sample;
+    }
+
+    // (apart, so that the scan of finite values stays as fast)
+    double __attribute__((noinline)) take_sample_infs(double sample)
+    {
+        signed char &sign = m_inf_signs[m_left_idx];
+        if (sign) {
+            --m_num_infs;
+            m_sum_inf_signs -= sign;
+        }
+        sign = !std::isinf(sample) ? 0 : sample < 0 ? -1 : 1;
+        if (!sign)
+            return sample;
+        ++m_num_infs;
+        m_sum_inf_signs += sign;
+        return 0;
+    }
+
+    // The mean of the window, given that of its sums
+    double window_mean(double mean) const
+    {
+        if (!m_num_infs)
+            return mean;
+        if ((unsigned)abs(m_sum_inf_signs) < m_num_infs)    // of both signs
+            return numeric_limits<double>::quiet_NaN();
+        return m_sum_inf_signs < 0 ? -numeric_limits<double>::infinity() : numeric_limits<double>::infinity();
+    }
+
     GenomeTrackFixedBin &m_gtrack;
+    vector<signed char> m_inf_signs;    // of the samples in m_vals
+    unsigned       m_num_infs{0};
+    int            m_sum_inf_signs{0};
     bool           m_smooth_nans;
     int            m_counter;
     unsigned       m_num_read_samples;
@@ -1705,7 +1784,7 @@ public:
             if ((!m_smooth_nans && std::isnan(m_vals[m_peak_idx])) || !weight || weight < m_weight_thr)
                 mean = numeric_limits<float>::quiet_NaN();
             else
-                mean = (m_left_weighted_vals_sum + m_right_weighted_vals_sum) / weight;
+                mean = window_mean((m_left_weighted_vals_sum + m_right_weighted_vals_sum) / weight);
             m_gtrack.write_next_bin(mean);
             m_counter++;
         } else
@@ -1740,6 +1819,7 @@ public:
         m_right_weighted_vals_sum += m_right_vals_sum;
 
         // add the new element at the rightmost position
+        sample = take_sample(sample);
         if (std::isnan(sample))
             m_right_nans++;
         else {
@@ -1806,12 +1886,13 @@ public:
     {
         if (m_num_read_samples > m_num_samples_aside) {
             float mean = (!m_smooth_nans && std::isnan(m_vals[m_peak_idx])) || !m_weights_sum || m_weights_sum < m_weight_thr ?
-                numeric_limits<float>::quiet_NaN() : m_vals_sum / m_weights_sum;
+                numeric_limits<float>::quiet_NaN() : window_mean(m_vals_sum / m_weights_sum);
             m_gtrack.write_next_bin(mean);
             m_counter++;
         } else
             m_num_read_samples++;
 
+        sample = take_sample(sample);
         if (!std::isnan(m_vals[m_left_idx])) {
             m_weights_sum--;
             m_vals_sum -= m_vals[m_left_idx];

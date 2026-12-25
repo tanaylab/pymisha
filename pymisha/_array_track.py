@@ -26,6 +26,7 @@ import csv
 import io
 import struct
 from pathlib import Path
+from typing import Any
 
 import numpy as _numpy
 import pandas as _pd
@@ -478,15 +479,16 @@ class _CSVSource:
                 f"gtrack_array_import: source file not found: {self._path}"
             )
         # blank lines kept as empty rows, so that a row's index gives its line
+        options: dict[str, Any] = {"sep": "\t", "dtype": {"chrom": str}, "skip_blank_lines": False}
+        source: Any = self._path
         try:
-            df = _pd.read_csv(self._path, sep="\t", dtype={"chrom": str}, skip_blank_lines=False,
-                              quoting=csv.QUOTE_NONE)
+            df = _pd.read_csv(source, quoting=csv.QUOTE_NONE, **options)
         except UnicodeDecodeError:
             # a chromosome name that is not UTF-8 is an unknown one; other bytes read escaped
             with get_handle(self._path, "rb", compression="infer", is_text=False) as h:
                 data = _import_chrom_lines(h.handle.read())
-            df = _pd.read_csv(io.BytesIO(data), sep="\t", dtype={"chrom": str}, skip_blank_lines=False,
-                              encoding_errors="backslashreplace", quoting=csv.QUOTE_NONE)
+            source, options["encoding_errors"] = io.BytesIO(data), "backslashreplace"
+            df = _pd.read_csv(source, quoting=csv.QUOTE_NONE, **options)
         cols = list(df.columns)
         required = ["chrom", "start", "end"]
         if cols[:3] != required:
@@ -497,6 +499,12 @@ class _CSVSource:
         self.colnames: list[str] = cols[3:]
         lines = _numpy.arange(len(df), dtype=_numpy.int64) + 2
         blank = df.isna().all(axis=1).to_numpy()
+        if (df["chrom"].isna().to_numpy() & ~blank).any():
+            # names that pandas takes for missing values, such as NA and null
+            if source is not self._path:
+                source.seek(0)
+            df["chrom"] = _pd.read_csv(source, usecols=["chrom"], na_filter=False, quoting=csv.QUOTE_NONE,
+                                       **options)["chrom"]
         df = df.loc[~blank].reset_index(drop=True)
         lines = lines[~blank]
         # Rows by chromosome, a chromosome given by any of its names (as R's chrom2id

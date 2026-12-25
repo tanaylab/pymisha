@@ -200,6 +200,94 @@ def test_a_kid_fills_missing_values_as_numpy(db, expr):
     _assert_same_bits(single, multi)
 
 
+def _python_values(expr, variables):
+    """The values numpy gives expr, a track expression of the columns of variables, as the scan
+    evaluates it in Python (the code of _safe_eval, with R's comparisons and logical operators)"""
+    from pymisha import _logic, _safe_eval
+
+    code = _safe_eval._compile_expression(_safe_eval._normalize_logical_precedence(expr))
+    names = {"np": np, "numpy": np, **_logic.HELPERS, **{name: variables[name].to_numpy() for name in variables}}
+    with np.errstate(all="ignore"):
+        return np.asarray(eval(code, {}, names), dtype=np.float64)
+
+
+CPP_EXPRS = [
+    "dense * 2 + v_avg", "-dense / 3 - 1.5e-1", "(dense > 0.5) & (v_kmer >= 1) | (sparse != sparse)",
+    "dense - v_shift * (v_df + 2)", "v_filt < 0", "~(dense > 0) | (v_avg == dense)", "dense != sparse",
+    "dense * (1 / 3) + 2 * 3 - 7 / 2", "+dense - -1e3 * .5",
+    *(e for e in FILL_EXPRS if isinstance(e, str)),
+]
+
+
+@pytest.mark.parametrize("multitask", [False, True])
+def test_expressions_evaluated_in_cpp_are_numpy_s(db, multitask):
+    """An expression of the form a kid evaluates is evaluated in C++ in the calling process too:
+    its values, in one process and in several, are to the bit those of the Python evaluation."""
+    _vtracks(db)
+    scope = pm.gintervals_all()
+    names = ["dense", "sparse", "v_avg", "v_filt", "v_shift", "v_sparse", "v_df", "v_kmer"]
+    variables, _ = _run(lambda: pm.gextract(names, scope, iterator=10), False)
+    got, forked = _run(lambda: pm.gextract(CPP_EXPRS, scope, iterator=10), multitask)
+    assert forked == multitask
+    assert len(got) == len(variables) > 100_000
+    for expr in CPP_EXPRS:
+        expected = _python_values(expr, variables[names])
+        np.testing.assert_array_equal(got[expr].to_numpy().view(np.int64), expected.view(np.int64), err_msg=expr)
+
+
+def test_gscreen_and_gsummary_of_one_process_are_python_s(db):
+    """gscreen and gsummary of an expression evaluated in C++, in one process: the intervals and
+    the statistics of the values Python gives."""
+    _vtracks(db)
+    scope = pm.gintervals_all()
+    variables, _ = _run(lambda: pm.gextract(["dense", "sparse", "v_kmer"], scope, iterator=10), False)
+    for expr in ["(dense > 0.5) & (v_kmer >= 1) | (sparse != sparse)", "~(dense > 0)", "dense != sparse",
+                 "np.isnan(sparse) & (dense <= 0)"]:
+        values = _python_values(expr, variables[["dense", "sparse", "v_kmer"]])
+        screened, _ = _run(lambda expr=expr: pm.gscreen(expr, scope, iterator=10), False)
+        hits = variables[values == 1]
+        assert int((screened["end"] - screened["start"]).sum()) == int((hits["end"] - hits["start"]).sum()) > 0
+        summary, _ = _run(lambda expr=expr: pm.gsummary(expr, scope, iterator=10), False)
+        assert summary["Total intervals"] == len(values)
+        assert summary["NaN intervals"] == np.isnan(values).sum()
+        assert summary["Sum"] == np.nansum(values)
+
+
+@pytest.mark.parametrize("expr", [
+    # numbers of Python alone, which Python computes: a division by zero is its error, and its
+    # integers are exact beyond 2^53
+    "dense + 1 / 0", "dense * (2 / (3 - 3))",
+])
+def test_a_division_by_zero_of_python_numbers_is_python_s_error(db, expr):
+    for multitask in (False, True):
+        with pytest.raises(Exception, match="division by zero"):
+            _run(lambda: pm.gextract(expr, pm.gintervals_all(), iterator=10), multitask)
+
+
+def test_integers_of_python_beyond_2_53_are_exact(db):
+    exprs = ["dense + (9007199254740993 - 9007199254740992)", "dense + 3 * 6004799503160661 - 18014398509481983"]
+    variables, _ = _run(lambda: pm.gextract("dense", pm.gintervals_all(), iterator=10), False)
+    single, multi = _both(lambda: pm.gextract(exprs, pm.gintervals_all(), iterator=10), forks=False)
+    pdt.assert_frame_equal(single, multi)
+    for expr in exprs:
+        np.testing.assert_array_equal(single[expr].to_numpy(), _python_values(expr, variables[["dense"]]))
+
+
+def test_a_mix_of_expressions_evaluated_in_cpp_and_in_python(db):
+    """One process evaluates each expression where it can be: those of C++'s form there, the
+    others (a numpy function, START) in Python, in one scan."""
+    _vtracks(db)
+    scope = pm.gintervals_all()
+    exprs = ["dense * 2 + v_avg", "np.log2(dense + 2)", "dense > 0.5", "START + dense", "np.where(dense > 0, 1, 0)"]
+    variables, _ = _run(lambda: pm.gextract(["dense", "v_avg"], scope, iterator=10), False)
+    variables["START"] = variables["start"]
+    got, forked = _run(lambda: pm.gextract(exprs, scope, iterator=10), True)
+    assert not forked
+    for expr in exprs:
+        expected = _python_values(expr, variables[["dense", "v_avg", "START"]])
+        np.testing.assert_array_equal(got[expr].to_numpy().view(np.int64), expected.view(np.int64), err_msg=expr)
+
+
 def test_a_kid_writes_the_file_of_one_process(db, tmp_path):
     _vtracks(db)
     exprs = ["np.where(np.isnan(dense), 0, dense)", "np.nan_to_num(v_shift / 0, nan=-1)", "~np.isnan(sparse)"]

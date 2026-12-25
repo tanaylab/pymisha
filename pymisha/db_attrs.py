@@ -13,7 +13,7 @@ from typing import Any
 import pandas as pd
 
 from . import _shared
-from ._db_trash import _read_file, _replaced_file, _stat_file
+from ._db_trash import _read_file, _replaced_file
 from ._shared import _checkroot
 
 _RO_ATTRS_FILE = ".ro_attributes"
@@ -79,8 +79,7 @@ def _dedupe_and_validate_attrs(attrs: Any) -> list[str]:
     return out
 
 
-def _read_python_readonly_format(path: Path) -> list[str] | None:
-    raw = _read_file(path)
+def _read_python_readonly_format(raw: bytes) -> list[str] | None:
     if not raw.startswith(_PY_RO_MAGIC):
         return None
 
@@ -122,17 +121,17 @@ def _coerce_readonly_obj(obj: Any, filename: str) -> list[str]:
     return attrs
 
 
-def _read_r_readonly_format(path: Path) -> list[str]:
-    """Read a R-written readonly-attrs file (XDR or gzip RDS character vector).
+def _read_r_readonly_format(path: Path, raw: bytes) -> list[str]:
+    """Read the bytes of a R-written readonly-attrs file (XDR or gzip RDS character vector).
 
     Uses the native pymisha R-serialize reader (no Rscript or pyreadr
     dependency at runtime).
     """
-    from ._r_serialize import read as _r_read
+    from ._r_serialize import read_bytes as _r_read
 
     filename = str(path)
     try:
-        obj = _r_read(filename)
+        obj = _r_read(raw)
     except Exception as exc:
         raise ValueError(
             f"Invalid format of read-only attributes file {filename}"
@@ -171,12 +170,14 @@ def gdb_get_readonly_attrs() -> list[str] | None:
     """
     _checkroot()
     path = _readonly_attrs_path()
-    if _stat_file(path) is None:
+    try:
+        raw = _read_file(path)     # read once: every gtrack_attr_set asks
+    except (FileNotFoundError, NotADirectoryError):
         return None
 
-    attrs = _read_python_readonly_format(path)
+    attrs = _read_python_readonly_format(raw)
     if attrs is None:
-        attrs = _read_r_readonly_format(path)
+        attrs = _read_r_readonly_format(path, raw)
 
     return attrs or None
 

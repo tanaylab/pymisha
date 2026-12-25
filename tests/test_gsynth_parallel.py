@@ -674,9 +674,9 @@ class TestChunksDoNotChangeResults:
         model = pm.gsynth_train(DIM_D, DIM_G, intervals=many_intervals, iterator=100, k=2, prior=prior,
                                 pseudocount=pseudocount, max_chunk_size=20000, num_cores=3)
         iv = _canonic_keep_touching(many_intervals)
-        bins, starts, chroms, breaks, bin_map, _, _, _ = _extract_bin_data(model.dim_specs, iv, 100)
+        bins, starts, chroms, breaks, bin_map, _, ends, _ = _extract_bin_data(model.dim_specs, iv, 100)
         cpp = _pymisha.pm_gsynth_train(
-            _df2pymisha(iv), bins, starts, chroms, breaks, bin_map, None, float(pseudocount), 2, 100,
+            _df2pymisha(iv), bins, starts, ends, chroms, breaks, bin_map, None, float(pseudocount), 2,
             "explicit" if isinstance(prior, np.ndarray) else prior,
             np.ascontiguousarray(prior, dtype=np.float64) if isinstance(prior, np.ndarray) else None)
         np.testing.assert_array_equal(model.prior_matrix, cpp["prior"])
@@ -726,7 +726,7 @@ class TestChunksDoNotChangeResults:
     def test_each_chunk_draws_from_its_own_seed(self, chunk_vtracks, many_intervals):
         """Several chunks: the sequences of each are those of sampling it alone with its seed, drawn
         from *seed* (so they differ from one chunk's)."""
-        from pymisha.gsynth import _genome_order
+        from pymisha.gsynth import _genome_order, _genome_rows
 
         model = pm.gsynth_train(DIM_D, intervals=many_intervals, iterator=100, k=3)
         chunks = _chunk_intervals(_genome_order(many_intervals), 30000, 100)
@@ -734,5 +734,74 @@ class TestChunksDoNotChangeResults:
         seqs = pm.gsynth_sample(model, intervals=many_intervals, seed=5, max_chunk_size=30000, num_cores=3)
         alone = [s for chunk, chunk_seed in zip(chunks, _generate_chunk_seeds(5, len(chunks)), strict=True)
                  for s in pm.gsynth_sample(model, intervals=chunk, seed=chunk_seed)]
-        assert seqs == alone
+        # the chunks are sampled in genome order, the result follows the rows
+        assert [seqs[i] for i in _genome_rows(many_intervals)] == alone
         assert seqs != pm.gsynth_sample(model, intervals=many_intervals, seed=5)
+
+
+class TestRowOrder:
+    """In-memory sequences follow the rows of the intervals; a file is in genome order."""
+
+    IV = pd.DataFrame({"chrom": ["2", "1", "X", "1", "1", "2"], "start": [500, 9000, 0, 100, 9000, 0],
+                       "end": [800, 9400, 250, 720, 9100, 130]})
+    GENOME_ORDER = [3, 1, 4, 5, 0, 2]
+
+    def _check(self, run, tmp_path, n_samples=1):
+        by_genome = self.IV.iloc[self.GENOME_ORDER].reset_index(drop=True)
+        ordered, got = run(intervals=by_genome), run(intervals=self.IV)
+        assert [len(x) for x in got[::n_samples]] == (self.IV["end"] - self.IV["start"]).tolist()
+        for i, row in enumerate(self.GENOME_ORDER):
+            assert got[row * n_samples:(row + 1) * n_samples] == ordered[i * n_samples:(i + 1) * n_samples]
+        assert len(got) == len(ordered) == n_samples * len(self.IV)
+        out = tmp_path / "out.seq"
+        assert run(intervals=self.IV, output=str(out)) is None
+        assert out.read_text() == "".join(ordered)
+
+    def test_random(self, tmp_path):
+        self._check(lambda **kw: pm.gsynth_random(seed=60427, n_samples=2, **kw), tmp_path, 2)
+
+    def test_replace_kmer(self, tmp_path):
+        self._check(lambda **kw: pm.gsynth_replace_kmer("CG", "GC", **kw), tmp_path)
+
+    @pytest.mark.parametrize("max_chunk_size", [None, 300])
+    def test_sample(self, tmp_path, max_chunk_size):
+        model = pm.gsynth_train(intervals=pm.gintervals(["1"], [0], [50000]), k=2)
+        self._check(lambda **kw: pm.gsynth_sample(model, seed=60427, n_samples=2, num_cores=2,
+                                                  max_chunk_size=max_chunk_size, **kw), tmp_path, 2)
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_failed_worker_of_gsynth_sample_is_an_error(monkeypatch, killed):
+    import os
+    import signal
+
+    import pymisha.gsynth as gsynth
+
+    model = pm.gsynth_train(intervals=pm.gintervals(["1"], [0], [50000]), k=2)
+    worker = gsynth._worker_sample_chunk
+
+    def failing(args):
+        if str(args[0]["chrom"].iloc[0]).endswith("2"):
+            if killed:
+                os.kill(os.getpid(), signal.SIGKILL)
+            raise OSError("no such chunk")
+        return worker(args)
+
+    monkeypatch.setattr(gsynth, "_worker_sample_chunk", failing)
+    with pytest.raises((RuntimeError, OSError), match="ended unexpectedly" if killed else "no such chunk"):
+        pm.gsynth_sample(model, intervals=pm.gintervals(["1", "2", "X"], 0, 1000), seed=1, max_chunk_size=1000,
+                         num_cores=3)
+
+
+def test_a_base_of_probability_0_is_not_drawn():
+    """The first number that srand48(34469077) gives is 1 when rounded to float, which is above no
+    entry of the CDF: the draw is the last base of positive probability, and the rest stay as they were."""
+    iv = pm.gintervals(["1"], [0], [1000])
+    seed = 34469077
+    seq = {t: pm.gsynth_random(intervals=iv, seed=seed, nuc_probs=p)[0] for t, p in {
+        "c": {"A": .5, "C": .5, "G": 0, "T": 0}, "g": {"A": .5, "C": .3, "G": .2, "T": 0},
+        "a": {"A": 1, "C": 0, "G": 0, "T": 0}, "t": {"A": .5, "C": .5 - 1e-9, "G": 0, "T": 1e-9}}.items()}
+    assert set(seq["c"]) == {"A", "C"} and seq["c"][0] == "C"
+    assert set(seq["g"]) == {"A", "C", "G"} and seq["g"][0] == "G"
+    assert set(seq["a"]) == {"A"}
+    assert seq["t"] == "T" + seq["c"][1:]

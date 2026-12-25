@@ -895,3 +895,50 @@ class TestKmerDistMaskStrand:
     def test_minus_strand_mask(self):
         """The mask follows the reverse-complemented sequence, not its mirror image."""
         self._check(-1)
+
+
+class TestKmerDistAgainstPlainScan:
+    """gseq_kmer_dist counts while it reads; a scan of gseq_extract's strings counts the same."""
+
+    @staticmethod
+    def _scan(intervals, k, mask):
+        from collections import Counter
+
+        counts = Counter()
+        for row, seq in zip(intervals.itertuples(index=False), pm.gseq_extract(intervals), strict=True):
+            pos = np.arange(row.start, row.start + len(seq))
+            if getattr(row, "strand", 1) == -1:
+                pos = pos[::-1]
+            masked = np.zeros(len(seq), dtype=bool)
+            if mask is not None:
+                for m in mask[mask["chrom"] == row.chrom].itertuples(index=False):
+                    masked |= (pos >= m.start) & (pos < m.end)
+            seq = seq.upper()
+            for i in range(len(seq) - k + 1):
+                if set(seq[i:i + k]) <= set("ACGT") and not masked[i:i + k].any():
+                    counts[seq[i:i + k]] += 1
+        return counts
+
+    @pytest.mark.parametrize("stranded", [False, True])
+    @pytest.mark.parametrize("masked", [False, True])
+    def test_counts(self, stranded, masked):
+        rng = np.random.default_rng(60427)
+        sizes = {"chr1": 500000, "chr2": 300000, "chrX": 200000}
+        # apart from each other, and not in genome order
+        chroms = rng.choice(list(sizes), 30)
+        starts = rng.permutation(30) * 5000 + rng.integers(0, 1000, 30)
+        intervals = pd.DataFrame({"chrom": chroms, "start": starts, "end": starts + rng.integers(1, 3000, 30)})
+        if stranded:
+            intervals["strand"] = rng.choice([-1, 1], 30)
+        mask = None
+        if masked:
+            # overlapping one another
+            mask_starts = rng.integers(0, 150000, 150)
+            mask = pd.DataFrame({"chrom": rng.choice(list(sizes), 150), "start": mask_starts,
+                                 "end": mask_starts + rng.integers(1, 1500, 150)})
+        for k in (1, 3, 7):
+            res = pm.gseq_kmer_dist(intervals, k=k, mask=mask)
+            expected = self._scan(intervals, k, mask)
+            assert dict(zip(res["kmer"], res["count"], strict=True)) == dict(expected)
+            assert res["kmer"].tolist() == sorted(expected)
+            assert res["count"].dtype == np.int64

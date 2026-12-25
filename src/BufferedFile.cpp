@@ -43,6 +43,7 @@ int BufferedFile::open(const char *path, const char *mode, bool lock)
 		m_eof = false;
 		m_virt_pos = m_phys_pos = 0;
 		m_sbuf_pos = m_ebuf_pos = 0;
+		m_last_io = NO_IO;
 		m_pid = getpid();
 
 		fseeko(m_fp, 0, SEEK_END);

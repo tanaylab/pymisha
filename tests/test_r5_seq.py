@@ -153,11 +153,11 @@ _RMSK_BASE = [("chr1", 101, 400, "L1", "LINE/L1"), ("chr1", 501, 600, "Alu", "SI
 def test_rmsk_refuses_bad_class_names_before_writing(monkeypatch, extra, match):
     from pymisha.genome._install_sets import _install_rmsk
 
-    saved, removed = [], []
+    saved = []
     monkeypatch.setattr(pm, "gintervals_save", lambda df, name: saved.append(name))
     with pytest.raises(ValueError, match=match):
-        _install_rmsk(_rmsk(_RMSK_BASE + extra), lambda c: c, remove=removed.extend)
-    assert saved == [] and removed == []
+        _install_rmsk(_rmsk(_RMSK_BASE + extra), lambda c: c)
+    assert saved == []
 
 
 # ------------------------------------------------------------------ 8. gtrack_writer block ended in another database

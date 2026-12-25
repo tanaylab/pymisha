@@ -16,7 +16,8 @@ int close_written(FILE *fp)
         err = errno;
     else if (ferror(fp))
         err = EIO;
-    fsync(fileno(fp));
+    else if (fsync(fileno(fp)))    // reports the error of data written back since (a quota, NFS)
+        err = errno;
     if (fclose(fp) && !err)
         err = errno;
     return err;

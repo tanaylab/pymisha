@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import _shared
+from ._db_trash import _replaced_file
 from ._log import get_logger
 from ._shared import CONFIG, _checkroot, _pymisha
 
@@ -244,7 +245,7 @@ def gdb_mark_cache_dirty():
     _checkroot()
     if _shared._FASTA is not None:   # a FASTA genome has no tracks to rescan, as in R
         return
-    _pymisha.pm_dbreload()
+    gdb_reload()
     _shared._touch_db_cache_dirty()
 
 
@@ -756,6 +757,7 @@ def gdb_info(groot: str | None = None):
             header=None,
             names=["chrom", "size"],
             dtype={"chrom": str, "size": "int64"},
+            keep_default_na=False,   # a contig may be named NA
             quoting=csv.QUOTE_NONE,
         )
     except (OSError, ValueError):
@@ -1093,76 +1095,62 @@ def gdb_export_fasta(
             f"Output file already exists: {out_path}. Use overwrite=True to replace it."
         )
 
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix="pymisha_export_",
-        suffix=".fasta",
-        dir=str(out_dir),
-    )
-    os.close(tmp_fd)
-    tmp_path = Path(tmp_name)
+    with _replaced_file(out_path) as tmp_path, _temporary_db_root(groot):
+        db_root = Path(_shared._GROOT).expanduser().resolve(strict=False)
+        seq_dir = db_root / "seq"
+        if not seq_dir.is_dir():
+            raise FileNotFoundError(f"seq directory does not exist: {seq_dir}")
+        if _is_fasta_root(db_root):
+            raise ValueError(f"the genome is a FASTA file already: {(seq_dir / 'genome.fa').resolve()}")
 
-    try:
-        with _temporary_db_root(groot):
-            db_root = Path(_shared._GROOT).expanduser().resolve(strict=False)
-            seq_dir = db_root / "seq"
-            if not seq_dir.is_dir():
-                raise FileNotFoundError(f"seq directory does not exist: {seq_dir}")
-            if _is_fasta_root(db_root):
-                raise ValueError(f"the genome is a FASTA file already: {(seq_dir / 'genome.fa').resolve()}")
+        from .gsynth import _check_not_db_file
 
-            genome_idx = seq_dir / "genome.idx"
-            genome_seq = seq_dir / "genome.seq"
-            chrom_sizes_path = db_root / "chrom_sizes.txt"
-            if not chrom_sizes_path.exists():
-                raise FileNotFoundError(
-                    f"chrom_sizes.txt not found: {chrom_sizes_path}"
-                )
+        _check_not_db_file(str(out_path), "misha")      # (no .fai is written)
+        genome_idx = seq_dir / "genome.idx"
+        genome_seq = seq_dir / "genome.seq"
+        chrom_sizes_path = db_root / "chrom_sizes.txt"
+        if not chrom_sizes_path.exists():
+            raise FileNotFoundError(
+                f"chrom_sizes.txt not found: {chrom_sizes_path}"
+            )
 
-            with open(tmp_path, "wb") as out_fh:
-                if genome_idx.exists() and genome_seq.exists():
-                    entries = _iter_genome_idx_entries(genome_idx)
-                    if not entries:
-                        raise ValueError("No chromosomes found in the database")
-                    with open(genome_seq, "rb") as seq_fh:
-                        for _chrom_id, chrom, offset, length in entries:
-                            if verbose:
-                                print(f"Exporting {chrom} ({length} bp)")
-                            out_fh.write(f">{chrom}\n".encode())
-                            seq_fh.seek(offset)
-                            _stream_wrapped_sequence(
-                                out_fh,
-                                seq_fh,
-                                chrom,
-                                length,
-                                line_width,
-                                chunk_size,
-                            )
-                else:
-                    if not _read_chrom_sizes_rows(chrom_sizes_path):
-                        raise ValueError("No chromosomes found in the database")
-                    # the chromosomes as gintervals_all gives them: canonical names, by id
-                    names, sizes, file_names, _ = _pymisha.pm_gdb_chrom_order(str(db_root))
-                    for chrom, length, file_name in zip(names, sizes, file_names, strict=True):
-                        seq_path = _resolve_seq_file(seq_dir, file_name)
+        with open(tmp_path, "wb") as out_fh:
+            if genome_idx.exists() and genome_seq.exists():
+                entries = _iter_genome_idx_entries(genome_idx)
+                if not entries:
+                    raise ValueError("No chromosomes found in the database")
+                with open(genome_seq, "rb") as seq_fh:
+                    for _chrom_id, chrom, offset, length in entries:
                         if verbose:
                             print(f"Exporting {chrom} ({length} bp)")
                         out_fh.write(f">{chrom}\n".encode())
-                        with open(seq_path, "rb") as seq_fh:
-                            _stream_wrapped_sequence(
-                                out_fh,
-                                seq_fh,
-                                chrom,
-                                length,
-                                line_width,
-                                chunk_size,
-                            )
-
-        os.replace(tmp_path, out_path)
-    except Exception:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            _logger.warning("could not remove the partial export %s", tmp_path, exc_info=True)
-        raise
+                        seq_fh.seek(offset)
+                        _stream_wrapped_sequence(
+                            out_fh,
+                            seq_fh,
+                            chrom,
+                            length,
+                            line_width,
+                            chunk_size,
+                        )
+            else:
+                if not _read_chrom_sizes_rows(chrom_sizes_path):
+                    raise ValueError("No chromosomes found in the database")
+                # the chromosomes as gintervals_all gives them: canonical names, by id
+                names, sizes, file_names, _ = _pymisha.pm_gdb_chrom_order(str(db_root))
+                for chrom, length, file_name in zip(names, sizes, file_names, strict=True):
+                    seq_path = _resolve_seq_file(seq_dir, file_name)
+                    if verbose:
+                        print(f"Exporting {chrom} ({length} bp)")
+                    out_fh.write(f">{chrom}\n".encode())
+                    with open(seq_path, "rb") as seq_fh:
+                        _stream_wrapped_sequence(
+                            out_fh,
+                            seq_fh,
+                            chrom,
+                            length,
+                            line_width,
+                            chunk_size,
+                        )
 
     return str(out_path)

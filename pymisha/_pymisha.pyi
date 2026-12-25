@@ -433,6 +433,46 @@ def pm_seq_extract(
     C++ signature: ``PyArg_ParseTuple(args, "O|O", ...)``
     """
 
+def pm_pwm_score_roi(
+    seqs: list[str], log_pssm: Any, avg_log: Any, neutral: bytes, neutral_policy: int, log_quarter: float,
+    gaps: bytes | None, scan_fwd: int, scan_rev: int, mode: str, score_thresh: float, starts: Any, ends: Any,
+    extend: int, spat_log: Any, spat_bin: int, spat_min: int, spat_max: int, /
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]]:
+    """PSSM scores of strings with a region of interest, extension or gaps, in double.
+
+    C++ signature: ``PyArg_ParseTuple(args, "OOOOidOiisdOOLOLLL", ...)``
+    """
+
+def pm_pwm_windows(
+    seqs: list[str], idx: Any, log_pssm: Any, avg_log: Any, unknown_log: float | None, bad: bytes | None,
+    scan_fwd: int, scan_rev: int, spat_log: Any, spat_bin: int, mode: str, score_thresh: float, out: Any, /
+) -> Any:
+    """Window scores of a PSSM over strings, in double, reduced by mode.
+
+    ``"lse"`` fills ``out`` with the window scores of the sequences ``idx`` (of one length);
+    ``"max"`` and ``"count"`` return a float64 array; ``"pos"`` returns the positions and strands.
+
+    C++ signature: ``PyArg_ParseTuple(args, "OOOOOOiiOisdO", ...)``
+    """
+
+def pm_seq_complement(seqs: list[Any], reverse: bool, /) -> list[str] | None:
+    """Complements of a list of sequences, reversed with ``reverse``.
+
+    None when an item is not a str of one byte a character.
+
+    C++ signature: ``PyArg_ParseTuple(args, "O!p", ...)``
+    """
+
+def pm_seq_kmer_dist(
+    intervals: Any, k: int, mask: list[tuple[str, Any, Any]] | None = ..., config: dict[str, Any] | None = ..., /
+) -> npt.NDArray[np.int64]:
+    """Counts of the k-mers of the sequences of intervals.
+
+    Returns an int64 array of 4**k counts, in the order of the k-mers' base-4 codes.
+
+    C++ signature: ``PyArg_ParseTuple(args, "Oi|OO", ...)``
+    """
+
 def pm_seq_onehot(
     chrom_names: list[str], chrom_codes: Any, starts: Any, revcomp: Any, out: Any, pad: bool,
     seq_root: str = ..., /
@@ -787,8 +827,8 @@ def pm_track_2d_cool_open(
 ) -> tuple[Any, int]: ...
 
 def pm_track_2d_cool_read(
-    reader: Any, x0: int, x1: int, /
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]: ...
+    reader: Any, x0: int, x1: int, op: str, ones: bool, sizes: bool, max_points: int = 0, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, bool, int, int]: ...
 
 def pm_track_2d_cool_coarsen(
     bin1: np.ndarray, bin2: np.ndarray, count: np.ndarray, parent_offsets: np.ndarray,

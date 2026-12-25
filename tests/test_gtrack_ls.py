@@ -163,7 +163,7 @@ cat(paste(tracks, collapse="\\n"))
                 ['R', '--quiet', '--no-save', '-f', script_path],
                 capture_output=True,
                 text=True,
-                timeout=30
+                timeout=300
             )
             r_output = result.stdout.strip()
             # Parse R output - last lines should be the track names
@@ -215,7 +215,7 @@ cat(paste(tracks, collapse="\\n"))
                 ['R', '--quiet', '--no-save', '-f', script_path],
                 capture_output=True,
                 text=True,
-                timeout=30
+                timeout=300
             )
             r_output = result.stdout.strip()
             # Parse R output - clean up R artifacts

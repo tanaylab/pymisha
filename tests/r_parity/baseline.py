@@ -360,16 +360,12 @@ def assert_matches_baseline(py_obj: Any, baseline_id: str, *, tol: float = _RTOL
         return
 
     # vector / scalar baseline
-    b = _coerce_vector(base)
+    # A matrix / array is compared column-major, as R stores it.
+    b = base.astype(float).ravel(order="F") if isinstance(base, np.ndarray) else _coerce_vector(base)
     p = _coerce_vector(py_obj)
-    # R stores a matrix / array column-major: compare in that order only. (The
-    # old "row-major, else column-major" retry let a transposed result pass.)
     if isinstance(py_obj, np.ndarray) and py_obj.ndim >= 2:
-        dim = (getattr(base, "attributes", None) or {}).get("dim")
-        if dim is not None and tuple(int(d) for d in dim) != py_obj.shape:
-            raise AssertionError(
-                f"[{baseline_id}] array shape differs: pymisha={py_obj.shape} vs R={tuple(int(d) for d in dim)}"
-            )
+        if isinstance(base, np.ndarray) and base.ndim >= 2 and base.shape != py_obj.shape:
+            raise AssertionError(f"[{baseline_id}] array shape differs: pymisha={py_obj.shape} vs R={base.shape}")
         p = py_obj.astype(float).ravel(order="F")
     elif isinstance(py_obj, pd.DataFrame) and py_obj.shape[1] > 1:
         p = py_obj.to_numpy(dtype=float).ravel(order="F")  # an R matrix: by column

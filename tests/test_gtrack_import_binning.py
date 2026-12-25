@@ -317,11 +317,37 @@ def test_a_file_that_is_neither_wig_nor_tab_delimited_gives_both_reasons(tmp_pat
         pm.gtrack_import("t", "", str(two), 0)
 
 
+@pytest.mark.parametrize("sep", ["\t", " "])
+@pytest.mark.parametrize("text", ["NA", "null", "None", "abc"])
+def test_a_field_of_a_tab_delimited_file_that_is_not_a_number_is_an_error(tmp_path, text, sep):
+    """It names the file and the line, as in R misha, which skips such a record too on a chromosome the
+    database lacks and, if it is the value, past the end of the chromosome."""
+    make_db(tmp_path / "db", {"chr1": 1000, "chr2": 500})
+    f = tmp_path / "v.txt"
+
+    def write(*row):
+        rows = [("chrom", "start", "end", "v"), ("chr1", "0", "10", "1"), row, ("chr2", "0", "10", "2")]
+        f.write_text("".join(sep.join(r) + "\n" for r in rows))
+
+    for what, row in (("start coordinate", ("chr1", text, "30", "5")), ("end coordinate", ("chr1", "20", text, "5")),
+                      ("start coordinate", ("chr1", text, "30", text)), ("value", ("chr1", "20", "30", text)),
+                      ("value", ("chr1", "990", "1010", text))):
+        write(*row)
+        with pytest.raises(ValueError, match=f"^File {re.escape(str(f))}, line 3: invalid {what} {text}$"):
+            pm.gtrack_import("t", "", str(f), 0)
+        assert not pm.gtrack_exists("t")
+    for i, row in enumerate((("chrUn_1", text, "30", "5"), ("chrUn_1", "20", "30", text), ("NA", text, text, text),
+                             ("chr1", "1000", "1010", text))):
+        write(*row)
+        pm.gtrack_import(f"t{i}", "", str(f), 0)
+        assert pm.gextract(f"t{i}", pm.gintervals_all(), colnames=["v"])["v"].tolist() == [1, 2]
+
+
 @pytest.mark.parametrize("value", ["nan", "NaN", "-nan", "NAN", ""])
 def test_a_nan_value_of_a_tab_delimited_file_is_a_record(tmp_path, value):
     """As in a bedGraph, and in R misha's gtrack.import."""
     path = tmp_path / "v.txt"
-    path.write_text(f"chrom\tstart\tend\tv\nchr1\t0\t10\t1\nchr1\t20\t30\t{value}\nchr1\t30\t40\t3\nchr1\t40\t50\tNA\n")
+    path.write_text(f"chrom\tstart\tend\tv\nchr1\t0\t10\t1\nchr1\t20\t30\t{value}\nchr1\t30\t40\t3\n")
     query = pm.gintervals("chr1", 0, 60)
     try:
         pm.gtrack_import("nan_tab", "", str(path))

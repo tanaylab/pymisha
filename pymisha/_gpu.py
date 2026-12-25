@@ -531,9 +531,27 @@ def _load_seq(names: list[str], threads: int, cache_dir: str | None, state: _Seq
     def build():
         held: list[int] = []
         bad: dict[int, str] = {}
-        parts = [_CODE_LUT[b] for b in _genome_blobs(state, names, threads, held, bad)]
-        return {"codes": np.concatenate(parts) if parts else np.empty(0, np.uint8),
-                "n": np.array([len(p) for p in parts], dtype=np.int64),
+        from ._shared import _map_threads
+
+        blobs = _genome_blobs(state, names, threads, held, bad)
+        n = np.array([len(b) for b in blobs], dtype=np.int64)
+        # NumPy releases the GIL for the lookup. Write disjoint slices in chromosome
+        # order, limiting each worker's temporary codes to one block.
+        block = 1 << 22
+        if threads <= 1 or n.sum() <= block:
+            codes = _CODE_LUT[np.concatenate(blobs)] if blobs else np.empty(0, np.uint8)
+        else:
+            codes = np.empty(int(n.sum()), np.uint8)
+            offsets = n.cumsum() - n
+
+            def encode(job):
+                i, start = job
+                pos = offsets[i] + start
+                part = blobs[i][start:start + block]
+                codes[pos:pos + len(part)] = _CODE_LUT[part]
+
+            _map_threads(encode, ((i, j) for i, b in enumerate(blobs) for j in range(0, len(b), block)), threads)
+        return {"codes": codes, "n": n,
                 "held": np.array(held, dtype=np.int64),
                 "bad_ids": np.array(sorted(bad), dtype=np.int64),
                 "bad_msgs": np.array([bad[i] for i in sorted(bad)], dtype=str)}
@@ -1583,13 +1601,11 @@ class Resident:
         hi = torch.searchsorted(t["gs"], ge, right=False)
         return lo, (hi - lo).clamp(min=0)
 
-    def reduce(self, track: str, c, s, e, func: str = "avg", param: Any = None, mask=None,
-               vtrack: bool = False):
+    def reduce(self, track: str, c, s, e, func: str = "avg", param: Any = None, mask=None):
         """The value of func over each interval [s, e) of chromosome c (no shifts: the caller
         applies and clips them). Intervals with s >= e are NaN. mask: merged filter intervals as
         (global start, global end) tensors; items wholly inside them are left out, and an
-        interval wholly inside them is NaN. vtrack: the value of a vtrack (pymisha gives the avg
-        and sum of a Sparse source in double, not rounded to float)."""
+        interval wholly inside them is NaN."""
         from . import _gpu_vt
 
         torch = self.torch
@@ -1605,8 +1621,6 @@ class Resident:
         first, cnt = items(t, c, s, e)
         cnt = torch.where(empty, 0, cnt)
         out = torch.full((len(s),), float("nan"), dtype=torch.float64, device=self.device)
-        # pymisha gives the avg and sum of a Sparse vtrack in double (not of an Array one)
-        rnd = not (vtrack and t["kind"] == "sparse" and not t.get("array") and func in ("avg", "sum"))
         # a row with more items than chunk is reduced in pieces where the pieces combine exactly
         wide = None
         if func in _WIDE_FUNCS and not (mask is not None and func in ("avg", "sum", "nearest")):
@@ -1627,10 +1641,10 @@ class Resident:
             if func in _gpu_vt.BLOCK_FUNCS or (mask is not None and func in ("lse", "nearest")):
                 out[sl] = _gpu_vt.block(self, func, t, v, ok, inb, a, b, csl, ssl, esl, mask)
                 continue
-            out[sl] = self._finish(func, param, v, ok, rnd)
+            out[sl] = self._finish(func, param, v, ok)
         if wide is not None:
             q = wide.nonzero()[:, 0]
-            out[q] = self._finish_wide(func, t, c[q], s[q], e[q], first[q], cnt[q], mask, rnd)
+            out[q] = self._finish_wide(func, t, c[q], s[q], e[q], first[q], cnt[q], mask)
         if func == "nearest" and t["kind"] == "sparse" and mask is None:
             out = self._sparse_nearest(t, c, s, e, cnt, first, out)
         elif func in ("exists", "size"):
@@ -1661,7 +1675,7 @@ class Resident:
             ok &= ~self._masked(c, a, b, mask)
         return v, ok, inb, a, b
 
-    def _finish_wide(self, func, t, c, s, e, first, cnt, mask, rnd):
+    def _finish_wide(self, func, t, c, s, e, first, cnt, mask):
         """_finish of rows with more items than chunk, one row at a time in pieces of at most
         chunk items: counts, sums (in double), min, max, first and last combine across pieces,
         and stddev takes a second pass with the mean of the first."""
@@ -1693,7 +1707,7 @@ class Resident:
                     lv = v[j[-1]]
             if func in ("avg", "sum", "nearest"):
                 r = sm if func == "sum" else sm / n if n else sm
-                r = r.float().double() if rnd else r
+                r = r.float().double()
             elif func in ("min", "max"):
                 r = (lo if func == "min" else hi).double()
             elif func == "stddev":
@@ -1764,7 +1778,7 @@ class Resident:
         j = torch.searchsorted(ms, ga.contiguous(), right=True) - 1
         return (j >= 0) & (me[j.clamp(min=0)] >= gb)
 
-    def _finish(self, func, param, v, ok, rnd=True):
+    def _finish(self, func, param, v, ok):
         torch = self.torch
         n = ok.sum(1)
         vd = torch.where(ok, v.double(), 0.0)
@@ -1772,7 +1786,7 @@ class Resident:
         if func in ("avg", "sum", "nearest"):
             sm = vd.sum(1)
             r = sm if func == "sum" else sm / n
-            return torch.where(n > 0, r.float().double() if rnd else r, nan)
+            return torch.where(n > 0, r.float().double(), nan)
         if func in ("min", "max"):
             fill = float("inf") if func == "min" else -float("inf")
             w = torch.where(ok, v, fill)
@@ -2013,7 +2027,10 @@ def _power(a, b):
         return _logic.power(a, b)
     a, b = (x.double() if isinstance(x, T) and not x.is_floating_point() else
             float(x) if isinstance(x, (bool, int, np.integer, np.bool_)) else x for x in (a, b))
-    return _binop("Pow", a, b)
+    r = _binop("Pow", a, b)
+    torch = _torch()
+    x, y = (v if isinstance(v, T) else torch.as_tensor(v, dtype=r.dtype, device=r.device) for v in (a, b))
+    return torch.where((x < 0) & (torch.isinf(y) | (torch.isinf(x) & (y != torch.floor(y)))), torch.nan, r)
 
 
 def _tensor_logical(x, name: str = "") -> Any:

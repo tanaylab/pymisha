@@ -354,14 +354,12 @@ def test_a_call_leaves_the_other_children_of_the_session_to_their_owner():
     assert proc.wait(timeout=30) == 3
 
 
-# A call whose kids' shared memory cannot be mapped runs in one process (R misha reports an error,
-# except in gextract and gscreen). The address space is limited to what the session holds plus
-# 256 MB, which the shared memory of these calls exceeds (it is sized by max_data_size, or half the
-# RAM); a call whose kids hand over a few hundred bytes (gsummary, gdist, Pearson's gcor) still
-# multitasks, and so does gquantiles, whose shared memory is sized by the most values the scope can
-# have. With max_data_size at 50 million that is 0.4 to 2.2 GB, which a small host maps when
-# the address space is not limited.
-_NO_SHM_SCRIPT = textwrap.dedent("""
+# The kids' shared memory is sized by max_data_size, or half the RAM. Where the address space is
+# limited, here to what the session holds plus 256 MB, it is sized to fit (tests of the calls it
+# does not hold: test_address_space_limit.py), and the calls multitask all the same. With
+# max_data_size at 50 million it is 0.4 to 2.2 GB, which a small host maps when the address space is
+# not limited.
+_LIMITED_SPACE_SCRIPT = textwrap.dedent("""
     import resource, sys
     import numpy as np
     import pymisha as pm
@@ -393,22 +391,21 @@ _NO_SHM_SCRIPT = textwrap.dedent("""
         before = faults()
         got = call()
         same = got.equals(expected[name]) if hasattr(got, "equals") else np.array_equal(got, expected[name])
-        print("NO_SHM", name, faults() > before, same)
+        print("LIMITED", name, faults() > before, same)
 """)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="limits the address space and reads /proc")
-def test_a_call_whose_shared_memory_cannot_be_mapped_runs_in_one_process():
-    proc = subprocess.run([sys.executable, "-c", _NO_SHM_SCRIPT, str(TESTDB_ROOT)], capture_output=True, text=True,
-                          cwd=str(Path(__file__).resolve().parent.parent), timeout=300)
+def test_calls_multitask_in_a_limited_address_space():
+    proc = subprocess.run([sys.executable, "-c", _LIMITED_SPACE_SCRIPT, str(TESTDB_ROOT)], capture_output=True,
+                          text=True, cwd=str(Path(__file__).resolve().parent.parent), timeout=300)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     out = [line.split() for line in proc.stdout.splitlines()]
     forks = {w[1]: w[2] for w in out if w[0] == "FORKS"}
-    no_shm = {w[1]: w[2:] for w in out if w[0] == "NO_SHM"}
-    assert len(forks) == len(no_shm) == 6, proc.stdout
+    limited = {w[1]: w[2:] for w in out if w[0] == "LIMITED"}
+    assert len(forks) == len(limited) == 6, proc.stdout
     assert all(v == "True" for v in forks.values()), forks   # they multitask otherwise
-    assert no_shm.pop("gquantiles") == ["True", "True"]
-    assert all(v == ["False", "True"] for v in no_shm.values()), no_shm   # one process, the same result
+    assert all(v == ["True", "True"] for v in limited.values()), limited   # the same results
 
 
 # The same for the calls that wait for processes or threads of a pool: each waits for work of 20 s,

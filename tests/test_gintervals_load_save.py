@@ -273,3 +273,41 @@ class TestGintervalsSaveRParity:
             assert "NROW=2" in result.stdout
         finally:
             pm.gintervals_rm(name)
+
+
+def _set_with_missing():
+    """Intervals of two chromosomes with columns that have missing values."""
+    df = pm.gintervals(["1", "1", "2", "2"], [0, 100, 200, 300], [50, 150, 250, 350])
+    df["count"] = pd.array([5, None, 7, None], dtype="Int32")
+    df["flag"] = pd.array([True, None, None, False], dtype="boolean")
+    df["score"] = pd.array([0.5, None, None, 2.5], dtype="Float64")
+    df["gene"] = pd.array(["a", None, None, "NA"], dtype="string")
+    df["cls"] = pd.Categorical(["x", None, None, "nan"])
+    df["note"] = pd.Series(["n", pd.NA, np.nan, "m"], dtype=object)
+    return df
+
+
+def _plain(df):
+    return {c: [None if pd.isna(v) else v for v in df[c]] for c in ("count", "flag", "score", "gene", "cls", "note")}
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_missing_values_survive_save_and_update():
+    df = _set_with_missing()
+    expected = _plain(df)
+    pm.gintervals_rm("test_missing", force=True)
+    pm.gintervals_rm("test_missing_copy", force=True)
+    try:
+        pm.gintervals_save(df, "test_missing")
+        loaded = pm.gintervals_load("test_missing")
+        assert _plain(loaded) == expected
+        pm.gintervals_save(loaded, "test_missing_copy")
+        assert _plain(pm.gintervals_load("test_missing_copy")) == expected
+        # an update rewrites the rows of the other chromosomes too
+        pm.gintervals_update("test_missing", pm.gintervals_load("test_missing", chrom="1"), chrom="1")
+        assert _plain(pm.gintervals_load("test_missing")) == expected
+        pm.gintervals_update("test_missing", None, chrom="1")
+        assert _plain(pm.gintervals_load("test_missing")) == {c: v[2:] for c, v in expected.items()}
+    finally:
+        pm.gintervals_rm("test_missing", force=True)
+        pm.gintervals_rm("test_missing_copy", force=True)

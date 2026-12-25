@@ -80,7 +80,7 @@ void GenomeTrackInMemory::read_interval(const GInterval &interval)
 	if (has_function(WEIGHTED_SUM))
 		m_last_weighted_sum = numeric_limits<double>::quiet_NaN();
 
-	if (m_use_quantile)
+	if (m_use_quantile && !m_merging_parts)
 		m_sp.reset();
 
 	select_chrom(interval.chromid);

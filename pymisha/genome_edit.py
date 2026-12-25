@@ -9,9 +9,13 @@ from pathlib import Path as _Path
 
 import pandas as _pd
 
+from . import _shared
+from ._db_trash import _gdb_staging_name, _gdb_trash, _replaced_output, _stat_file
 from ._shared import _checkroot, _seq_bytes, _seq_upper
 from .db import _temporary_db_root
-from .sequence import gseq_extract
+from .gsynth import _check_not_db_file
+from .sequence import gseq_extract, gseq_revcomp
+from .windows import _minus_strand
 
 _logger = _logging.getLogger(__name__)
 
@@ -46,6 +50,22 @@ def _read_fasta_chroms(fasta_path: str) -> dict[str, str]:
     return chroms
 
 
+def _check_not_input(output: str, inputs: list[str]) -> None:
+    """Raise when *output*, or the .fai written next to it, is one of the files *inputs* or the
+    .fai of one. Files are compared by device and inode, so a link or another spelling of the path
+    is caught too."""
+    held = {}
+    for path in inputs:
+        for name in (path, f"{path}.fai"):
+            if (st := _stat_file(name)) is not None:
+                held[(st.st_dev, st.st_ino)] = name
+    for name in (output, f"{output}.fai"):
+        st = _stat_file(name)
+        if st is not None and (st.st_dev, st.st_ino) in held:
+            raise ValueError(f"Cannot write the output to {output}: it would overwrite "
+                             f"{held[(st.st_dev, st.st_ino)]}, which the call reads")
+
+
 def ggenome_implant(
     intervals: _pd.DataFrame,
     donor: list[str] | str,
@@ -74,14 +94,18 @@ def ggenome_implant(
     intervals : DataFrame
         Genomic intervals to replace.  Must have ``chrom``, ``start``, ``end``
         columns; ``chrom`` must name records of the reference FASTA (with
-        ``genome_fasta=None``, the database's chromosome names).
+        ``genome_fasta=None``, the database's chromosome names). An optional
+        ``strand`` column applies to a *donor* that is a database: see there.
     donor : list of str or str
         Donor sequences to implant.  Either:
 
         - A list of DNA strings, one per row in *intervals* (same length).
         - A misha database root path: sequences are extracted from that
           database at the same coordinates (it is the active database only
-          for the extraction).
+          for the extraction). As in :func:`gseq_extract`, the sequence of a
+          row with strand -1 is the reverse complement, and it is written to
+          the interval as it is: such an interval is replaced by the reverse
+          complement of the donor's. A list is never reverse complemented.
     output : str
         Path for the output FASTA file. Missing parent directories are
         created.
@@ -100,7 +124,10 @@ def ggenome_implant(
         Bases per line in the output FASTA.
     overwrite : bool, default False
         If True, overwrite an existing output file, and replace an existing
-        ``trackdb_path``.
+        ``trackdb_path``. Both are replaced only once the new ones are
+        complete: a call that fails leaves them as they were. An *output* that
+        is *genome_fasta*, *donor* or a file of the current database (or
+        whose ``.fai`` is), also through a link, is refused.
 
     Returns
     -------
@@ -115,7 +142,8 @@ def ggenome_implant(
         number of intervals, a donor sequence is not as long as its
         interval, a chromosome of *intervals* is not in the reference, or
         *trackdb_path* would hold *output* (with *create_trackdb* and
-        *overwrite*).
+        *overwrite*), *genome_fasta* or *donor*, or *output* is a file the
+        call reads.
     TypeError
         If *donor* is neither a list nor a string.
     FileExistsError
@@ -177,7 +205,8 @@ def ggenome_implant(
         _logger.info("Extracting donor sequences from %s", donor_root)
         with _temporary_db_root(donor_root):
             donor_seqs: list[str] = [
-                _seq_upper(s) for s in gseq_extract(intervals[["chrom", "start", "end"]])
+                _seq_upper(s) for s in gseq_extract(
+                    intervals[[c for c in ("chrom", "start", "end", "strand") if c in intervals.columns]])
             ]
     elif isinstance(donor, list):
         if len(donor) != len(intervals):
@@ -210,12 +239,23 @@ def ggenome_implant(
         raise FileExistsError(
             f"Output file already exists: {output_path}. Use overwrite=True."
         )
+    inputs = [str(_Path(p).expanduser()) for p in (genome_fasta, donor) if isinstance(p, (str, _Path))]
+    _check_not_input(str(output_path), inputs)
+    if _shared._GROOT is not None:
+        _check_not_db_file(str(output_path), "fasta")
     if create_trackdb:      # checked before anything is written; overwrite=True replaces it
         tdb_check = _Path(trackdb_path) if trackdb_path is not None else output_path.parent / "trackdb"
         # the output's own directory, or one above it, is about to exist
         inside = tdb_check.resolve() in output_path.resolve().parents
         if (tdb_check.exists() or inside) and not overwrite:
             raise FileExistsError(f"trackdb_path already exists: {tdb_check}. Use overwrite=True.")
+        if inside:
+            raise ValueError(f"trackdb_path {tdb_check} holds the output file {output_path}: "
+                             "give another directory")
+        for path in inputs:
+            if tdb_check.resolve() in (_Path(path).resolve(), *_Path(path).resolve().parents):
+                raise ValueError(f"trackdb_path {tdb_check} holds {path}, which the call reads: "
+                                 "give another directory")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_fasta: str | None = None
@@ -237,27 +277,25 @@ def ggenome_implant(
     try:
         import _pymisha
 
-        fai_entries = _pymisha.pm_ggenome_implant(
-            ref_fasta_path,
-            str(output_path),
-            [str(c) for c in intervals["chrom"]],
-            [int(s) for s in intervals["start"]],
-            [int(e) for e in intervals["end"]],
-            donor_seqs,
-            line_width,
-        )
+        # written under temporary names, renamed when the block completes
+        with _replaced_output(output_path) as out, _replaced_output(f"{output_path}.fai") as fai:
+            fai_entries = _pymisha.pm_ggenome_implant(
+                ref_fasta_path,
+                out,
+                fai,
+                [str(c) for c in intervals["chrom"]],
+                [int(s) for s in intervals["start"]],
+                [int(e) for e in intervals["end"]],
+                donor_seqs,
+                line_width,
+            )
+            # Validate all interval chromosomes were found
+            missing = {str(c) for c in intervals["chrom"].unique()} - {e[0] for e in fai_entries}
+            if missing:
+                raise ValueError(f"Chromosome(s) not found in reference: {', '.join(sorted(missing))}")
     finally:
         if tmp_fasta is not None:
             _os.unlink(tmp_fasta)
-
-    # Validate all interval chromosomes were found
-    fai_chroms = {e[0] for e in fai_entries}
-    missing = {str(c) for c in intervals["chrom"].unique()} - fai_chroms
-    if missing:
-        output_path.unlink(missing_ok=True)
-        raise ValueError(
-            f"Chromosome(s) not found in reference: {', '.join(sorted(missing))}"
-        )
 
     _logger.info("Wrote %s", output_path)
 
@@ -268,13 +306,25 @@ def ggenome_implant(
         if trackdb_path is None:
             trackdb_path = str(output_path.parent / "trackdb")
         tdb = _Path(trackdb_path)
-        if tdb.resolve() in output_path.resolve().parents:
-            raise ValueError(f"trackdb_path {tdb} holds the output file {output_path}: give another directory")
         if tdb.exists():
-            import shutil
-
-            shutil.rmtree(tdb)
-        _gdb_create(str(tdb), str(output_path))
+            # created next to the database there, which it replaces once it is complete
+            tdb = tdb.resolve()
+            new = tdb.parent / _gdb_staging_name(tdb.name)
+            old = tdb.parent / _gdb_staging_name(tdb.name)
+            try:
+                _gdb_create(str(new), str(output_path))
+                tdb.rename(old)
+                try:
+                    new.rename(tdb)
+                except BaseException:
+                    old.rename(tdb)
+                    raise
+            finally:
+                if new.exists():
+                    _gdb_trash(new)
+            _gdb_trash(old)
+        else:
+            _gdb_create(str(tdb), str(output_path))
         _logger.info("Created trackdb: %s", tdb)
 
     return str(output_path)
@@ -305,7 +355,9 @@ def ggenome_transplant(
     Parameters
     ----------
     intervals : DataFrame
-        Genomic intervals (chrom, start, end) to transplant.
+        Genomic intervals (chrom, start, end) to transplant. For a row whose
+        optional ``strand`` is -1 the reverse complement of the source is
+        written, as in :func:`ggenome_implant`.
     source_genome : str
         Misha database root **or** FASTA path to extract donor sequences from.
         If a misha root, sequences are extracted via ``gseq_extract``.
@@ -378,6 +430,7 @@ def ggenome_transplant(
     # Determine if source_genome is a FASTA file or a misha root
     if source_path.is_file() and source_path.suffix in (".fa", ".fasta", ".fna"):
         # Source is a FASTA — read donor sequences directly
+        _check_not_input(str(_Path(output).expanduser()), [str(source_path)])
         _logger.info("Reading donor sequences from FASTA: %s", source_path)
         ref = _read_fasta_chroms(str(source_path))
         donor_seqs: list[str] = []
@@ -390,6 +443,8 @@ def ggenome_transplant(
                     f"Chromosome '{chrom}' not found in source FASTA"
                 )
             donor_seqs.append(_seq_upper(ref[chrom][start:end]))
+        minus = _minus_strand(intervals)
+        donor_seqs = [str(gseq_revcomp(s)) if m else s for s, m in zip(donor_seqs, minus, strict=True)]
         donor: list[str] | str = donor_seqs
     else:
         # Source is a misha root — ggenome_implant will extract via gseq_extract

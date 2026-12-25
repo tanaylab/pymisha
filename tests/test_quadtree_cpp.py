@@ -547,3 +547,85 @@ class TestLargeDataset:
         finally:
             data.close()
             os.unlink(path)
+
+
+class TestBatchStatsStartBelowTheRoot:
+    """A batch of statistics queries starts each query at the deepest node that holds it and keeps
+    the path for the next one: every query gives exactly what a query from the root gives, in
+    whatever order the queries come."""
+
+    @staticmethod
+    def _queries(rng, arena, nodes):
+        size = arena[2]
+        q = []
+        # a grid of small cells in the order of a scan, cells of several sizes, random
+        # rectangles, the arenas of nodes themselves, rectangles past the arena, and the arena
+        for step in (size // 64, size // 9):
+            q += [(x, y, x + step, y + step) for x in range(0, size, step) for y in range(0, size, step)]
+        for _ in range(400):
+            x1, y1 = (int(v) for v in rng.integers(0, size, 2))
+            w, h = (int(v) for v in rng.integers(1, rng.choice([8, 300, size]), 2))
+            q.append((x1, y1, x1 + w, y1 + h))
+        q += nodes
+        q += [(-50, -50, 10, 10), (size - 5, size - 5, size + 40, size + 40), (size, size, size + 7, size + 9), arena]
+        return q
+
+    @staticmethod
+    def _node_arenas(arena, depth):
+        x1, y1, x2, y2 = arena
+        if depth == 0 or x2 - x1 < 2 or y2 - y1 < 2:
+            return [arena]
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        out = [arena]
+        for kid in ((x1, y, x, y2), (x, y, x2, y2), (x, y1, x2, y), (x1, y1, x, y)):
+            out += TestBatchStatsStartBelowTheRoot._node_arenas(kid, depth - 1)[:3]
+        return out
+
+    @pytest.mark.parametrize("is_points", [True, False])
+    @pytest.mark.parametrize("band", [None, (-3000, 1500), (-40, 1), (5000, 60000)])
+    def test_batch_is_the_queries_from_the_root(self, is_points, band):
+        rng = np.random.default_rng(60427)
+        size = 65536
+        arena = (0, 0, size, size)
+        if is_points:
+            xy = {(int(a), int(b)) for a, b in zip(rng.integers(0, size, 6000),
+                                                    np.clip(rng.integers(0, size, 6000), 0, size - 1), strict=True)}
+            xy |= {(int(a), int(min(size - 1, a + d))) for a, d in zip(rng.integers(0, size, 3000),
+                                                                       rng.integers(0, 2500, 3000), strict=True)}
+            objs = [(x, y, float("nan") if k % 53 == 0 else float(rng.normal())) for k, (x, y) in enumerate(sorted(xy))]
+            path = _create_points_file(objs, arena)
+        else:
+            step = 1024
+            objs = []
+            for x in range(0, size, step):
+                for y in range(0, size, step):
+                    a, b, c, d = (int(v) for v in rng.integers(0, 400, 4))
+                    k = len(objs)
+                    objs.append((x + a, y + b, x + step - c, y + step - d,
+                                 float("nan") if k % 53 == 0 else float(rng.normal())))
+            path = _create_rects_file(objs, arena)
+        data, points, _, _ = _open_track(path)
+        try:
+            assert points == is_points
+            queries = self._queries(rng, arena, self._node_arenas(arena, 7))
+            has_band, d1, d2 = (1, *band) if band else (0, 0, 0)
+
+            def batch(rects):
+                return dict(_pymisha.pm_quadtree_query_stats_batch(
+                    data, np.ascontiguousarray(rects, dtype=np.int64), 1 if is_points else 0, has_band, d1, d2))
+
+            scan = batch(queries)
+            order = rng.permutation(len(queries))
+            shuffled = batch([queries[i] for i in order])
+            assert (scan["occupied_area"] > 0).sum() > 100
+            for key, values in scan.items():
+                # the same bits: a sum taken in another order would differ in its last ones
+                assert np.array_equal(np.asarray(shuffled[key]), np.asarray(values)[order], equal_nan=True), key
+            for i in rng.choice(len(queries), 600, replace=False):
+                one = _cpp_query_stats(data, is_points, *queries[i], band=band)
+                for key, value in one.items():
+                    got = np.asarray(scan[key])[i]
+                    assert got == value or (got != got and value != value), (key, queries[i])
+        finally:
+            data.close()
+            os.unlink(path)

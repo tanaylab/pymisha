@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import yaml
+from _dbpath import TESTDB_ROOT
 
 import pymisha as pm
 
@@ -1963,6 +1964,20 @@ class TestGsynthReplaceKmerAdvanced:
         assert "CG" not in r_upper[0].upper()
         assert "CG" not in r_lower[0].upper()
 
+    def test_replace_kmer_keeps_the_case_of_the_other_bases(self, tmp_path):
+        """As in R misha: a match in any case is replaced in upper case, in later passes too."""
+        (tmp_path / "g.fa").write_text(">chr1\nacgtNncgCGccGgaTt\n")
+        want = "aGCtNnGGGGCCCCaTt"   # checked in R
+        try:
+            pm.gdb_create(str(tmp_path / "db"), str(tmp_path / "g.fa"))
+            pm.gdb_init(str(tmp_path / "db"))
+            assert pm.gsynth_replace_kmer("cg", "gc") == [want]
+            for fmt, text in (("misha", want), ("fasta", f">chr1\n{want}\n")):
+                pm.gsynth_replace_kmer("CG", "GC", output=str(tmp_path / fmt), output_format=fmt)
+                assert (tmp_path / fmt).read_text() == text
+        finally:
+            pm.gdb_init(str(TESTDB_ROOT))
+
     def test_replace_kmer_identical_is_an_error(self):
         """Identical target and replacement (ignoring case) is an error, as in R."""
         ivs = pm.gintervals("1", 0, 100)
@@ -3190,3 +3205,114 @@ class TestSampleFallbackIsTheMarginal:
         assert (np.abs(got - marginal) < 4 * sd).all(), (got, marginal)
         # and farther from uniform than from the marginal
         assert np.abs(got - 0.25).sum() > np.abs(got - marginal).sum()
+
+
+# ============================================================================
+# The kernels against plain Python
+# ============================================================================
+
+
+class TestKernelsAgainstPlainPython:
+    """gsynth_train, gsynth_random and gsynth_replace_kmer against direct computations."""
+
+    @pytest.mark.parametrize("k", [1, 3, 5])
+    @pytest.mark.parametrize("masked", [False, True])
+    def test_train_counts(self, k, masked):
+        """The counts are those of every (k+1)-mer and of its reverse complement."""
+        ivs = pd.DataFrame({"chrom": ["chr1", "chr2"], "start": [1000, 500], "end": [9000, 4000]})
+        mask = None
+        if masked:
+            rng = np.random.default_rng(60427)
+            starts = np.sort(rng.integers(0, 9000, 40))
+            mask = pd.DataFrame({"chrom": rng.choice(["chr1", "chr2"], 40), "start": starts,
+                                 "end": starts + rng.integers(1, 60, 40)})
+            mask = pm.gintervals_canonic(mask)
+        model = pm.gsynth_train(intervals=ivs, k=k, mask=mask, allow_parallel=False)
+
+        code = {"A": 0, "C": 1, "G": 2, "T": 3}
+        expected = np.zeros((4 ** k, 4), dtype=np.uint64)
+        n_masked = n_other = 0
+        for row, seq in zip(ivs.itertuples(index=False), pm.gseq_extract(ivs), strict=True):
+            seq = seq.upper()
+            hidden = np.zeros(len(seq), dtype=bool)
+            if mask is not None:
+                for m in mask[mask["chrom"] == row.chrom].itertuples(index=False):
+                    hidden[max(m.start - row.start, 0):max(m.end - row.start, 0)] = True
+            for i in range(len(seq) - k):
+                kmer = seq[i:i + k + 1]
+                if hidden[i:i + k + 1].any():
+                    n_masked += 1
+                    continue
+                if not set(kmer) <= set(code):
+                    n_other += 1
+                    continue
+                c = [code[b] for b in kmer]
+                rc = [3 - b for b in reversed(c)]
+                for word in (c, rc):
+                    ctx = 0
+                    for b in word[:k]:
+                        ctx = ctx * 4 + b
+                    expected[ctx, word[k]] += 1
+        np.testing.assert_array_equal(np.asarray(model.model_data["counts"][0]), expected)
+        assert model.total_kmers == expected.sum()
+        assert model.total_masked == n_masked
+        assert model.total_n == n_other
+
+    def test_random_draws_are_drand48(self):
+        """With a seed the bases follow the draws of drand48 seeded with it, one draw a base."""
+        ivs = pd.DataFrame({"chrom": ["chr1"], "start": [2000], "end": [5000]})
+        probs = {"A": 0.1, "C": 0.2, "G": 0.3, "T": 0.4}
+        got = pm.gsynth_random(intervals=ivs, nuc_probs=probs, seed=60427, n_samples=2, preserve_n=False)
+
+        x = (60427 << 16) | 0x330E
+        draws = np.empty(6000)
+        for i in range(len(draws)):
+            x = (x * 0x5DEECE66D + 0xB) & ((1 << 48) - 1)
+            draws[i] = x / (1 << 48)
+        cdf = np.cumsum([0.1, 0.2, 0.3, 0.4]).astype(np.float32)
+        r = draws.astype(np.float32)
+        bases = (r >= cdf[0]).astype(int) + (r >= cdf[1]) + (r >= cdf[2])
+        expected = "".join("ACGT"[b] for b in bases)
+        assert got == [expected[:3000], expected[3000:]]
+
+    @pytest.mark.parametrize("target,replacement", [
+        ("CG", "GC"), ("AAT", "ATA"), ("ACA", "CAA"), ("CCG", "CGC"), ("TA", "AT"), ("GCGC", "CGCG"), ("TTTA", "ATTT"),
+    ])
+    def test_replace_kmer_passes(self, target, replacement):
+        """The result is that of passes from left to right, each replacing every match as it
+        comes to it, until a pass finds none."""
+        ivs = pd.DataFrame({"chrom": ["chr1", "chr2"], "start": [0, 1000], "end": [6000, 4000]})
+        got = pm.gsynth_replace_kmer(target, replacement, intervals=ivs)
+        k = len(target)
+        for seq, res in zip(pm.gseq_extract(ivs), got, strict=True):
+            s = list(seq)
+            found = True
+            while found:
+                found = False
+                for i in range(len(s) - k + 1):
+                    if "".join(s[i:i + k]).upper() == target:
+                        s[i:i + k] = list(replacement)
+                        found = True
+            assert res == "".join(s)
+
+
+def test_sample_starts_a_new_context_after_a_kept_n(tmp_path):
+    """The k bases after a run of N that is kept have no context, as those at the start of an
+    interval: they do not follow from the bases before the run."""
+    gap = "N" * 7
+    fasta = tmp_path / "chr1.fa"
+    fasta.write_text(">chr1\n" + ("ACGT" * 10 + gap) * 400 + "\n")
+    pm.gdb_create(str(tmp_path / "db"), str(fasta), db_format="per-chromosome")
+    pm.gdb_init(str(tmp_path / "db"))
+    try:
+        # in this genome a base settles the next one: T after G, and so on
+        model = pm.gsynth_train(k=1, pseudocount=0, allow_parallel=False)
+        seq, = pm.gsynth_sample(model, output_format="vector", seed=60427, preserve_n=True)
+    finally:
+        pm.gdb_init(str(TESTDB_ROOT))
+    after = dict(zip("ACGT", "CGTA", strict=True))
+    parts = [p for p in seq.split(gap) if p]
+    assert len(parts) == 400 and all(len(p) == 40 for p in parts)
+    assert all(after[a] == b for p in parts for a, b in zip(p, p[1:], strict=False))
+    follow = sum(after[a[-1]] == b[0] for a, b in zip(parts, parts[1:], strict=False))
+    assert 60 < follow < 140        # 100 of 399 by chance

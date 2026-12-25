@@ -69,7 +69,11 @@ def is_tensor(x: Any) -> bool:
 # --------------------------------------------------------------------------- inputs
 
 def as_codes(seqs: Any, device: Any = None):
-    """(codes, lens): an (n, L) int64 tensor of codes on the device, N (4) past each row's
+    return _as_codes(seqs, device, compact=False)
+
+
+def _as_codes(seqs, device, *, compact):
+    """(codes, lens): an (n, L) tensor of codes on the device, N (4) past each row's
     length, and the length of each row (-1 for a None or NaN string). seqs: an (n, L) tensor or
     array of codes, or strings (one string is one sequence)."""
     from ._gpu import _device
@@ -83,8 +87,12 @@ def as_codes(seqs: Any, device: Any = None):
             raise ValueError("sequences given as codes must be an (n, L) array")
         if x.dtype.is_floating_point or x.dtype == torch.bool:
             raise ValueError("sequences given as codes must be integers (A=0, C=1, G=2, T=3, other 4)")
-        x = x.long()
-        x = torch.where((x < 0) | (x > 3), 4, x)
+        if compact and x.dtype == torch.uint8:
+            # K-mer matching only compares codes, never uses them as indices.
+            x = x.clamp(max=4)
+        else:
+            x = x.long()
+            x = torch.where((x < 0) | (x > 3), 4, x)
         return x, torch.full((x.shape[0],), x.shape[1], dtype=torch.int64, device=x.device)
     from ._shared import _seq_bytes
 
@@ -99,7 +107,8 @@ def as_codes(seqs: Any, device: Any = None):
     for i, s in enumerate(seqs):
         if isinstance(s, str) and s:
             out[i, :len(s)] = _CODE_LUT[np.frombuffer(s.encode("latin-1", "replace"), dtype=np.uint8)]
-    return torch.as_tensor(out, device=dev).long(), torch.as_tensor(lens, device=dev)
+    codes = torch.as_tensor(out, device=dev)
+    return (codes if compact else codes.long()), torch.as_tensor(lens, device=dev)
 
 
 def check_strings(seqs: Any, chars: str, what: str) -> None:
@@ -591,13 +600,7 @@ class _KmerVt:
 
     def stats(self, codes, P, valid, a0: int):
         """Hits over the valid anchors of each row."""
-        torch = _torch()
-        n = torch.zeros(valid.shape, dtype=torch.int64, device=codes.device)
-        if self.strand >= 0:
-            n = n + kmer_hits(codes, self.k, P)
-        if self.strand <= 0:
-            n = n + kmer_hits(codes, 3 - self.k.flip(0), P)
-        return torch.where(valid, n, 0).sum(1)
+        return _count_kmers(codes, self.k, P, self.strand, valid)
 
     def merge(self, x, y):
         return x + y
@@ -616,7 +619,23 @@ def kmer_hits(codes, km, P: int):
     m = torch.ones((codes.shape[0], P), dtype=torch.bool, device=codes.device)
     for j in range(len(km)):
         m &= codes[:, j:j + P] == km[j]
-    return m.long()
+    return m
+
+
+def _count_kmers(codes, km, P, strand, valid):
+    """Each anchor contributes at most two hits, including palindromes."""
+    torch = _torch()
+    if strand >= 0:
+        hits = kmer_hits(codes, km, P).byte()
+        if strand == 0:
+            hits.add_(kmer_hits(codes, 3 - km.flip(0), P))
+    else:
+        hits = kmer_hits(codes, 3 - km.flip(0), P).byte()
+    hits.masked_fill_(~valid, 0)
+    # Keep the row totals in int64 for merging blocks. Use a narrower accumulator
+    # only when even a hit on both strands at every anchor fits.
+    dtype = torch.int32 if P < (1 << 30) else torch.int64
+    return hits.sum(1, dtype=dtype).long()
 
 
 class _PottsVt:
@@ -1120,7 +1139,7 @@ def _gseq_pwm_scores(codes, lens, pssm, bidirect, strand, start_pos, end_pos, ex
 def gseq_kmer(seqs, kmer, mode, strand, start_pos, end_pos, extend_val, device):
     """gseq_kmer on codes (arguments checked by the caller)."""
     torch = _torch()
-    codes, lens = as_codes(seqs, device)
+    codes, lens = _as_codes(seqs, device, compact=True)
     dev = codes.device
     n, Lmax = codes.shape
     km = torch.as_tensor(_CODE_LUT[np.frombuffer(kmer.encode(), np.uint8)].astype(np.int64), device=dev)
@@ -1133,14 +1152,9 @@ def gseq_kmer(seqs, kmer, mode, strand, start_pos, end_pos, extend_val, device):
     P = Lmax - w + 1
     if P <= 0 or not bool(has.any()):
         return out
-    m = torch.zeros((n, P), dtype=torch.int64, device=dev)
-    if strand >= 0:
-        m = m + kmer_hits(codes, km, P)
-    if strand <= 0:
-        m = m + kmer_hits(codes, 3 - km.flip(0), P)
     a = torch.arange(P, device=dev)
     valid = has[:, None] & (a >= lo[:, None]) & (a <= hi[:, None])
-    cnt = torch.where(valid, m, 0).sum(1).double()
+    cnt = _count_kmers(codes, km, P, strand, valid).double()
     if mode == "frac":
         cnt = cnt / ((hi - lo + 1).clamp(min=1) * (2 if strand == 0 else 1)).double()
     return torch.where(has, cnt, out)

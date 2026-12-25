@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ._db_trash import _attributes_lock, _read_file, _replaced_file, _retry_stale
+from ._db_trash import _attributes_lock, _read_file, _retry_stale, _write_replaced_file
 from ._shared import _check_attribute_text, _checkroot
 
 
@@ -71,8 +71,7 @@ def _iattr_write(path: Path | str, attrs: dict[str, str]) -> None:
         chunks.append(b"\x00")
         chunks.append(str(value).encode("utf-8"))
         chunks.append(b"\x00")
-    with _replaced_file(path) as tmp, open(tmp, "wb") as fh:
-        fh.write(b"".join(chunks))
+    _write_replaced_file(path, b"".join(chunks))
 
 
 def _check_writable(intervals_set: str) -> None:

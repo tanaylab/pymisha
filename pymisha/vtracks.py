@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math as _math
 import numbers
+import threading as _threading
 import warnings as _warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -489,9 +490,11 @@ def _vtrack_source_rows(src: pd.DataFrame, error: Any) -> tuple[list[str], np.nd
         with _numpy.errstate(invalid="ignore"):
             name_bad = ~_numpy.isfinite(v) | (v != _numpy.floor(v)) | (_numpy.abs(v) > 1e15)
         names = [str(int(x)) if not bad else "" for x, bad in zip(v, name_bad, strict=True)]
+    elif _pandas.api.types.infer_dtype(objs := col.to_numpy(dtype=object), skipna=False) == "string":
+        names = objs.tolist()   # nothing but strings
     else:
         names = []
-        for i, v in enumerate(col.to_numpy(dtype=object)):
+        for i, v in enumerate(objs):
             if isinstance(v, str):
                 names.append(v)
             elif v is None or v is _pandas.NA or (isinstance(v, float) and _numpy.isnan(v)):
@@ -509,14 +512,20 @@ def _vtrack_source_rows(src: pd.DataFrame, error: Any) -> tuple[list[str], np.nd
             canonical[name] = str(_pymisha.pm_normalize_chroms([name])[0])
         except Exception:
             canonical[name] = None
-    chroms = [canonical.get(name) if name else None for name in names]
-    unknown = _numpy.array([not bad and c is None for c, bad in zip(chroms, name_bad, strict=True)], dtype=bool)
+    # per distinct name, then spread over the rows
+    codes, distinct = _pandas.factorize(_numpy.array(names, dtype=object))
+    distinct_chroms = [canonical.get(name) if name else None for name in distinct]
+    chroms_of = _numpy.empty(len(distinct_chroms), dtype=object)
+    chroms_of[:] = distinct_chroms
+    chroms = chroms_of[codes]
+    unknown = ~name_bad & _numpy.array([c is None for c in distinct_chroms], dtype=bool)[codes]
 
     sizes = dict(zip(_chrom_names(gintervals_all()["chrom"]).tolist(), gintervals_all()["end"].tolist(), strict=True))
     with _numpy.errstate(invalid="ignore"):
         s_int = _numpy.where(coord_bad, 0, _numpy.trunc(start)).astype(_numpy.int64)
         e_int = _numpy.where(coord_bad, 0, _numpy.trunc(end)).astype(_numpy.int64)
-    size = _numpy.array([sizes.get(c, -1) if c is not None else -1 for c in chroms], dtype=_numpy.int64)
+    size = _numpy.array([sizes.get(c, -1) if c is not None else -1 for c in distinct_chroms],
+                        dtype=_numpy.int64)[codes]
     ok = ~coord_bad & ~name_bad & ~unknown
     neg = ok & (s_int < 0)
     inverted = ok & ~neg & (s_int >= e_int)
@@ -536,7 +545,7 @@ def _vtrack_source_rows(src: pd.DataFrame, error: Any) -> tuple[list[str], np.nd
                         "half-open [start, end) coordinates; if your input is 1-based (GFF/GTF/VCF), "
                         "subtract 1 from start.")
         raise error(where + "end coordinate exceeds chromosome boundaries")
-    return [str(c) for c in chroms], s_int, e_int
+    return chroms.tolist(), s_int, e_int
 
 
 def _intervals_source_df(vtrack_name: str, src: pd.DataFrame, func_lc: str, params: Any = None) -> pd.DataFrame:
@@ -839,6 +848,31 @@ def _canonicalize_filter_df(df: pd.DataFrame) -> pd.DataFrame:
     return can[["chrom", "start", "end"]].reset_index(drop=True)
 
 
+# The last mask given as a DataFrame: (the database it was read for, a copy of its coordinate
+# columns, its canonic form, that form's key), replaced as a whole. One mask is often given to many
+# virtual tracks.
+_LAST_FILTER: tuple[Any, pd.DataFrame, pd.DataFrame, str | None] | None = None
+_LAST_FILTER_MAX_ROWS = 2_000_000
+
+
+def _canonic_filter_memo(df: pd.DataFrame) -> pd.DataFrame:
+    """_canonicalize_filter_df(df), taken from the last call when the mask is the same: the same
+    chrom, start and end columns, element by element and by dtype, in the same database."""
+    global _LAST_FILTER
+    if not {"chrom", "start", "end"}.issubset(df.columns) or len(df) > _LAST_FILTER_MAX_ROWS:
+        return _canonicalize_filter_df(df)
+    coords = df[["chrom", "start", "end"]]
+    if coords.shape[1] != 3:    # a repeated column name
+        return _canonicalize_filter_df(df)
+    database = (str(_shared._GROOT), _shared._DB_GEN)
+    last = _LAST_FILTER
+    if last is not None and last[0] == database and last[1].equals(coords):
+        return last[2]
+    canonic = _canonicalize_filter_df(df)
+    _LAST_FILTER = (database, coords.copy(), canonic, _filter_key(canonic))
+    return canonic
+
+
 def _resolve_filter_sources(filter_obj: pd.DataFrame | str | list[Any] | tuple[Any, ...] | None) -> pd.DataFrame:
     from .extract import gextract
     from .intervals import gintervals_all, gintervals_load, gintervals_ls
@@ -848,7 +882,7 @@ def _resolve_filter_sources(filter_obj: pd.DataFrame | str | list[Any] | tuple[A
         return _pandas.DataFrame(columns=["chrom", "start", "end"])
 
     if isinstance(filter_obj, _pandas.DataFrame):
-        return _canonicalize_filter_df(filter_obj)
+        return _canonic_filter_memo(filter_obj)
 
     if isinstance(filter_obj, list | tuple):
         if len(filter_obj) == 0:
@@ -894,12 +928,41 @@ def _resolve_filter_sources(filter_obj: pd.DataFrame | str | list[Any] | tuple[A
 def _filter_key(filter_df: pd.DataFrame | None) -> str | None:
     if filter_df is None or len(filter_df) == 0:
         return None
-    # Vectorized hash: build byte string from arrays
-    chroms = filter_df["chrom"].astype(str).values
-    starts = filter_df["start"].astype(int).values
-    ends = filter_df["end"].astype(int).values
+    last = _LAST_FILTER
+    if last is not None and filter_df is last[2]:
+        return last[3]
+    # the hash of the rows as tab-separated lines (from lists: iterating the columns is slow)
+    chroms = filter_df["chrom"].astype(str).tolist()
+    starts = filter_df["start"].astype(int).tolist()
+    ends = filter_df["end"].astype(int).tolist()
     lines = [f"{c}\t{s}\t{e}\n" for c, s, e in zip(chroms, starts, ends, strict=False)]
     return hashlib.sha1("".join(lines).encode()).hexdigest()
+
+
+# The masks of filtered virtual tracks as the C++ scanner reads them (_df2pymisha), by filter_key,
+# the latest few: the virtual tracks that have one mask are given one object, which the scanner
+# parses once, and a call does not convert the mask again.
+_FILTER_CPP: dict[str, Any] = {}
+_FILTER_CPP_SIZE = 8
+_FILTER_CPP_LOCK = _threading.Lock()
+
+
+def _filter_for_cpp(cfg: dict[str, Any]) -> Any:
+    """The mask of virtual track definition cfg in the format C++ reads, None for none."""
+    filt = cfg.get("filter")
+    if filt is None or not len(filt):
+        return None
+    key = cfg.get("filter_key")
+    if not isinstance(key, str):
+        return _df2pymisha(filt)
+    with _FILTER_CPP_LOCK:
+        converted = _FILTER_CPP.pop(key, None)
+        if converted is None:
+            converted = _df2pymisha(filt)
+        _FILTER_CPP[key] = converted      # the latest last
+        while len(_FILTER_CPP) > _FILTER_CPP_SIZE:
+            del _FILTER_CPP[next(iter(_FILTER_CPP))]
+    return converted
 
 
 def _filter_stats(filter_df: pd.DataFrame | None) -> dict[str, int] | None:
@@ -1573,7 +1636,8 @@ def _compute_filtered_edit_distance(
     if func.endswith(".pos"):
         key = per_part(func[:-len(".pos")])  # the part's own edit count
     elif func == "pwm.max.edit_distance":
-        key = per_part("pwm.max")  # the part's best PWM score
+        # the part's best PWM score; below any score for a part that cannot hold the motif
+        key = _numpy.nan_to_num(per_part("pwm.max"), nan=-_numpy.inf, posinf=_numpy.inf, neginf=-_numpy.inf)
     oi = seg_df["orig_idx"].to_numpy(dtype=_numpy.int64)
     offset = (seg_df["start"].to_numpy(dtype=_numpy.int64)
               - seg_df["base_start"].to_numpy(dtype=_numpy.int64)).astype(float)
@@ -3175,7 +3239,7 @@ def gvtrack_create(
         _check_vtrack_params(func, kwargs)
         config.update(kwargs)
 
-    if str(config.get("func", "")).startswith("pwm"):
+    if func_lc.startswith("pwm"):
         _check_pwm_flags(vtrack_name, func_lc, config)
         if config.get("pssm") is not None:
             pssm = config["pssm"]
@@ -3253,7 +3317,7 @@ def gvtrack_create(
             config["direction"] = direction
 
     # For PWM virtual tracks, if pssm is a DataFrame, ensure column order A, C, G, T
-    if str(config.get('func', '')).startswith('pwm'):
+    if func_lc.startswith('pwm'):
         pssm = config.get('pssm')
         if isinstance(pssm, _pandas.DataFrame):
             # Check if we have A, C, G, T columns (case-insensitive)
@@ -3414,8 +3478,10 @@ def gvtrack_info(vtrack_name: str) -> dict[str, Any]:
         raise KeyError(f"Virtual track not found: {vtrack_name}")
     info = dict(_shared._VTRACKS[vtrack_name])
     info.pop("edits_by", None)      # internal: whether the edits table has chrom or row
-    if info.get("edits") is not None:
-        info["edits"] = info["edits"].copy()
+    # the definition's own tables and lists are not handed out
+    for key, value in info.items():
+        if isinstance(value, (_pandas.DataFrame, _numpy.ndarray, list, dict)):
+            info[key] = value.copy()
     return info
 
 

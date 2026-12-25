@@ -12,6 +12,7 @@
 #include <inttypes.h>
 
 #include <list>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -215,6 +216,9 @@ private:
 
 	// gets a chunk residing at given file position
 	const Chunk &get_chunk(int64_t fpos);
+	void corrupt_file() const;
+	// whether a chunk holds the whole node (with the objects of a leaf) at the given offset
+	static bool holds_node(const Chunk &chunk, int64_t offset);
 	void release_lru_chunk();
 	Chunk &cache_chunk(const Chunk &chunk);
 
@@ -315,6 +319,8 @@ StatQuadTreeCached<T, Size>::QuadRetriever::QuadRetriever(StatQuadTreeCached<T, 
 	m_quad_ptr = quad_ptr;
 
 	if (quad_ptr > 0) {    // quad_ptr is a memory offset relative to the beginning of chunk
+		if (!holds_node(chunk, quad_ptr))
+			m_parent->corrupt_file();
 		m_quad = (NodeBase *)(chunk.mem + m_quad_ptr);
 		m_chunk = chunk;
 	} else {               // quad_ptr is a file position of the chunk
@@ -375,6 +381,9 @@ bool StatQuadTreeCached<T, Size>::Iterator::next()
 			if ((unsigned)m_cur_obj_idx < leaf->num_objs) {
 				Size id = m_parent->get_objs(m_call_stack.back()->quad())[m_cur_obj_idx].id;
 
+				if (id >= m_obj_used.size())
+					m_parent->corrupt_file();
+
 				if (m_obj_used[id]) {
 					++m_cur_obj_idx;
 					continue;
@@ -411,8 +420,17 @@ bool StatQuadTreeCached<T, Size>::Iterator::next()
 					break;
 				}
 			}
-		} else      // trace down the first kid
+		} else {    // trace down the first kid
+			// a written tree has some tens of levels: the nodes of a deeper one point back at a node above
+			// them. Two kids of a node at one place would be visited in turns without an end.
+			if (m_call_stack.size() > 256)
+				m_parent->corrupt_file();
+			for (int iquad = 1; iquad < NUM_QUADS; ++iquad) {
+				if (find(node->kid_ptr, node->kid_ptr + iquad, node->kid_ptr[iquad]) != node->kid_ptr + iquad)
+					m_parent->corrupt_file();
+			}
 			m_call_stack.push_back(new QuadRetriever(m_parent, qr->chunk(), node->kid_ptr[0]));
+		}
 	}
 }
 
@@ -674,7 +692,11 @@ const typename StatQuadTreeCached<T, Size>::Chunk &StatQuadTreeCached<T, Size>::
 	int64_t size;
 	Chunk chunk;
 
-	m_bfile->seek(-fpos + m_base_offset, SEEK_SET);   // chunk fpos is always a negative number to distinguish it from memory offset; base_offset shifts into concatenated track.dat
+	// The tree of a file that was cut short points past its end. A failed seek leaves the position where it
+	// was, and the read would take another chunk for this one.
+	// chunk fpos is always a negative number to distinguish it from memory offset; base_offset shifts into concatenated track.dat
+	if (m_bfile->seek(-fpos + m_base_offset, SEEK_SET))
+		corrupt_file();
 
 	if (m_bfile->read(&size, sizeof(size)) != sizeof(size)) {
 		if (m_bfile->error())
@@ -682,25 +704,49 @@ const typename StatQuadTreeCached<T, Size>::Chunk &StatQuadTreeCached<T, Size>::
 		TGLError< StatQuadTreeCached<T, Size> >("Invalid format of file %s", m_bfile->file_name().c_str());
 	}
 
-	// A chunk holds at least its own size field; reject a corrupt size before
-	// allocating (size < 8 would overflow on the *(int64_t*) store below, and
-	// size - sizeof(size) would underflow the subsequent read length).
-	if (size < (int64_t)sizeof(size))
-		TGLError< StatQuadTreeCached<T, Size> >("Invalid chunk size in file %s", m_bfile->file_name().c_str());
+	// A chunk holds at least its size, the offset of its top node and that node, all of it before the end of
+	// the file: reject a corrupt size before allocating
+	if (size < (int64_t)(2 * sizeof(int64_t) + sizeof(NodeBase)) || size > m_bfile->file_size() - (m_bfile->tell() - (int64_t)sizeof(size)))
+		corrupt_file();
 
-	chunk.mem = new char[size];
-	*(int64_t *)chunk.mem = size;
-	if (m_bfile->read(chunk.mem + sizeof(size), size - sizeof(size)) != size - sizeof(size)) {
+	std::unique_ptr<char[]> mem(new char[size]);
+	*(int64_t *)mem.get() = size;
+	if (m_bfile->read(mem.get() + sizeof(size), size - sizeof(size)) != size - sizeof(size)) {
 		if (m_bfile->error())
 			TGLError< StatQuadTreeCached<T, Size> >("Reading file %s: %s", m_bfile->file_name().c_str(), strerror(errno));
 		TGLError< StatQuadTreeCached<T, Size> >("Invalid format of file %s", m_bfile->file_name().c_str());
 	}
 
-	int64_t top_node_offset = *(int64_t *)(chunk.mem + sizeof(size));
+	int64_t top_node_offset = *(int64_t *)(mem.get() + sizeof(size));
+	chunk.mem = mem.get();
+	if (!holds_node(chunk, top_node_offset))
+		corrupt_file();
+	mem.release();
 	chunk.top_node = (NodeBase *)(chunk.mem + top_node_offset);
 	chunk.fpos = fpos;
 
 	return cache_chunk(chunk);
+}
+
+template <class T, class Size>
+void StatQuadTreeCached<T, Size>::corrupt_file() const
+{
+	TGLError< StatQuadTreeCached<T, Size> >("Truncated or corrupt 2D track file %s", m_bfile->file_name().c_str());
+}
+
+template <class T, class Size>
+bool StatQuadTreeCached<T, Size>::holds_node(const Chunk &chunk, int64_t offset)
+{
+	const int64_t size = *(int64_t *)chunk.mem;   // the chunk starts with its size
+
+	if (offset < (int64_t)(2 * sizeof(int64_t)) || offset > size - (int64_t)sizeof(NodeBase))
+		return false;
+
+	const NodeBase *node = (const NodeBase *)(chunk.mem + offset);
+	const int64_t left = size - offset;
+	if (!node->is_leaf)
+		return left >= (int64_t)sizeof(Node);
+	return left >= (int64_t)sizeof(Leaf) && ((const Leaf *)node)->num_objs <= (left - sizeof(Leaf)) / sizeof(Obj);
 }
 
 template <class T, class Size>

@@ -308,3 +308,86 @@ need = [signal.SIGINT, signal.SIGTERM, signal.SIGALRM, signal.SIGCHLD, signal.SI
 print(len(new), all(blk >> (s - 1) & 1 for blk in new for s in need))
 """, two_tracks)
     assert out == "1 True", f"(new threads, all of them block the signals): {out}"
+
+
+@pytest.fixture
+def host_clock():
+    """Sets this host's clock ahead of those of the file systems by a number of seconds."""
+    yield lambda seconds: _pymisha.pm_test_dbcache_clock_shift(int(seconds * 10**9))
+    _pymisha.pm_test_dbcache_clock_shift(0)
+
+
+@pytest.mark.parametrize("ahead", [0, -3000, 3000])
+def test_a_change_is_dated_by_the_clock_of_the_file_server(db, host_clock, ahead):
+    # A file server's clock ran 50 minutes ahead of the nodes': a track was listed and mapped anew at
+    # every call for the 50 minutes after it was written. With a clock behind this host's, a track
+    # just written counted as one that no later change could be missed of.
+    host_clock(ahead)
+    _create("d", 1)
+    track = db / "tracks" / "d.track"
+    assert not _pymisha.pm_test_file_settled(str(track))
+    assert not _pymisha.pm_test_file_settled(str(track / "chr1"))
+    assert (_read() == 1).all()
+    time.sleep(2.1)
+    assert _pymisha.pm_test_file_settled(str(track))
+    assert _pymisha.pm_test_file_settled(str(track / "chr1"))
+    assert (_read() == 1).all()
+    _write_file(track / "new", "chr1", 7)
+    os.replace(track / "new", track / "chr1")
+    assert not _pymisha.pm_test_file_settled(str(track))
+    assert (_read()[:10] == 7).all()
+    assert not [f for f in os.listdir(db) if ".clock." in f]     # the file that measured the clock
+
+
+def test_a_database_that_cannot_be_written_is_dated_by_this_hosts_clock(db):
+    if os.geteuid() == 0:
+        pytest.skip("root writes anywhere")
+    _create("d", 1)
+    time.sleep(2.1)
+    # in a process that has opened no other database of this file system
+    script = """if True:
+        import os, sys, time
+        import _pymisha
+        import pymisha as pm
+        db = sys.argv[1]
+        track = os.path.join(db, "tracks", "d.track")
+        pm.gdb_init(db)
+        for mode in (0o555, 0o755):
+            os.chmod(db, mode)
+            for ahead in (3000, -3000):
+                _pymisha.pm_test_dbcache_clock_shift(ahead * 10**9)
+                st = os.stat(track)     # (a file server's clock may itself be minutes off this host's)
+                by_host = max(st.st_mtime, st.st_ctime) + 2 < time.time() + ahead
+                settled = _pymisha.pm_test_file_settled(track)
+                print(settled == by_host if mode == 0o555 else settled, end=" ")
+            assert (pm.gextract("d", pm.gintervals_all(), iterator=50, progress=False)["d"] == 1).all()
+        """
+    res = subprocess.run([sys.executable, "-c", script, str(db)], capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert res.stdout == "True True True True ", res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("two_d", [False, True])
+def test_a_damaged_index_is_an_error_not_an_empty_sparse_track(tmp_path, two_d):
+    """gtrack_info said "sparse", and gtrack_copy copied the track."""
+    fasta = tmp_path / "g.fa"
+    fasta.write_text(">chr1\n" + "ACGT" * 25 + "\n>chr2\nACGT\n")
+    root = tmp_path / "db"
+    pm.gdb_create(str(root), str(fasta))
+    pm.gdb_init(str(root))
+    if two_d:
+        pm.gtrack_2d_create("t", "d", pm.gintervals_2d("chr1", 0, 10, "chr1", 0, 10), [1.0])
+    else:
+        pm.gtrack_create_dense("t", "d", pm.gintervals("chr1", 0, 100), [1.0], 10)
+    index = root / "tracks" / "t.track" / "track.idx"
+    data = bytearray(index.read_bytes())
+    data[50 if two_d else 40] ^= 1
+    index.write_bytes(data)
+    pm.gdb_init(str(root))
+    assert pm.gtrack_ls() == ["t"]
+    for call in (lambda: pm.gtrack_info("t"), lambda: pm.gtrack_copy("t", "t2")):
+        with pytest.raises(Exception, match="track.idx"):
+            call()
+    assert pm.gtrack_ls() == ["t"]
+    pm.gtrack_rm("t", force=True)
+    assert not pm.gtrack_ls()

@@ -384,3 +384,38 @@ def test_onehot_windows_every_byte_value(every_byte_genome):
         want[minus] = _onehot_of_bytes(rows[minus][:, ::-1])[:, ::-1, :]
         for dt in _DTYPES:
             np.testing.assert_array_equal(pm.gseq_onehot(iv, pad=True, dtype=dt), want.astype(dt))
+
+
+@pytest.mark.parametrize("strand", [[-1, 1, -1], ["-", "+", "-"], pd.Categorical(["-", "+", "-"])],
+                         ids=["numbers", "labels", "categories"])
+@pytest.mark.parametrize("pos_first", [True, False])
+def test_windows_keep_the_strand_of_a_set_when_another_has_none(strand, pos_first):
+    """The minus-strand rows were read as plus strand."""
+    pos = pd.DataFrame({"chrom": "chr1", "start": [1000, 2000, 3000], "end": [1001, 2001, 3001]})
+    neg = pd.DataFrame({"chrom": "chr2", "start": [5000, 7000], "end": [5001, 7001]})
+    kw = {"tracks": "dense_track", "width": 100, "binsize": 10}
+    want, background, plus = (pm.gextract_windows(iv, **kw) for iv in (pos.assign(strand=strand), neg, pos))
+    assert not np.array_equal(want.x, plus.x) and not np.array_equal(want.y, plus.y)
+    sets = [("pos", pos.assign(strand=strand)), ("neg", neg)]
+    if not pos_first:
+        sets.reverse()
+    for given in (dict(sets), [iv for _, iv in sets]):
+        w = pm.gextract_windows(given, **kw)
+        is_pos = (w.intervals["set"] == ("pos" if isinstance(given, dict) else 1 - pos_first)).to_numpy()
+        np.testing.assert_array_equal(w.x[is_pos], want.x)
+        np.testing.assert_array_equal(w.y[is_pos], want.y)
+        np.testing.assert_array_equal(w.x[~is_pos], background.x)
+        np.testing.assert_array_equal(w.y[~is_pos], background.y)
+        assert list(w.intervals["strand"][is_pos]) == list(strand)
+        assert list(w.intervals["strand"][~is_pos]) == [0, 0]
+        np.testing.assert_array_equal(pm.gextract_windows(given, use_strand=False, **kw).x[is_pos], plus.x)
+
+
+def test_windows_of_sets_with_strands_in_two_forms():
+    pos = pd.DataFrame({"chrom": "chr1", "start": [1000, 2000], "end": [1001, 2001], "score": 1.0})
+    numbers, labels = pos.assign(strand=[-1, 1]), pos.assign(strand=["-", "+"])
+    w = pm.gextract_windows([numbers, labels, pos.drop(columns="score")], width=100)
+    want, plus = pm.gextract_windows(numbers, width=100).x, pm.gextract_windows(pos, width=100).x
+    np.testing.assert_array_equal(w.x, np.concatenate([want, want, plus]))
+    assert "score" not in w.intervals.columns           # another column that not every set has
+    assert "strand" not in pm.gextract_windows([pos, pos], width=100).intervals.columns

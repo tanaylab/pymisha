@@ -160,7 +160,7 @@ def test_a_failed_update_of_a_directory_backed_set_keeps_it(tmp_path, monkeypatc
     with pytest.raises(OSError, match="Input/output"):
         pm.gintervals_update("big1d", None, chrom="chr1")
     monkeypatch.undo()
-    assert {p.name for p in big.parent.iterdir()} == listing | {".pymisha-publish.lock"}
+    assert {p.name for p in big.parent.iterdir()} == listing | {".pymisha-publish.lock", ".iattr.lock"}
     assert pm.gintervals_load("big1d").equals(before)
     pm.gintervals_update("big1d", pm.gintervals("chr1", 0, 10), chrom="chr1")
     assert big.is_file()

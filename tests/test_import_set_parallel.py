@@ -7,6 +7,7 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
 
@@ -137,6 +138,100 @@ def test_killed_worker_fails_its_files_only(db, tmp_path, monkeypatch):
     assert _staging_leftovers(db) == []
 
 
+def _die_in_worker(monkeypatch, at, after=None):
+    """The worker that reaches the import of track *at* is killed there: before it, or with
+    *after*, once after(real_import, args, kwargs) has run."""
+    real_import = tracks_mod.gtrack_import
+    parent = os.getpid()
+
+    def dying_import(track, *args, **kwargs):
+        if track == at and os.getpid() != parent:
+            if after is not None:
+                after(real_import, (track, *args), kwargs)
+            os._exit(1)
+        return real_import(track, *args, **kwargs)
+
+    monkeypatch.setattr(tracks_mod, "gtrack_import", dying_import)
+    # the order glob lists the files in decides which worker gets which
+    real_glob = tracks_mod.glob.glob
+    monkeypatch.setattr(tracks_mod.glob, "glob", lambda *a, **k: sorted(real_glob(*a, **k)))
+
+
+@pytest.mark.parametrize("made_by", ["gtrack_create_sparse", "gtrack_import"])
+def test_killed_worker_keeps_the_tracks_that_were_there(db, tmp_path, monkeypatch, made_by):
+    _write_files(tmp_path / "in", 6)   # two workers: s0, s2, s4 and s1, s3, s5
+    if made_by == "gtrack_import":
+        pm.gtrack_import("e_s2", "mine", str(tmp_path / "in" / "s5.bedGraph"), 0)
+    else:
+        pm.gtrack_create_sparse("e_s2", "mine", pm.gintervals("1", [10], [20]), [7.0])
+    before = pm.gextract("e_s2", pm.gintervals_all())
+    _die_in_worker(monkeypatch, "e_s0")
+    with pytest.warns(pm.PymishaWarning, match=r"s2\.bedGraph as track 'e_s2': Track 'e_s2' already exists"), \
+            pm.gwith_config(multitasking=True, max_processes=2):
+        res = pm.gtrack_import_set("set", str(tmp_path / "in" / "*"), 50, track_prefix="e_")
+    assert sorted(res["files_failed"]) == ["s0.bedGraph", "s2.bedGraph", "s4.bedGraph"]
+    assert sorted(res["files_imported"]) == ["s1.bedGraph", "s3.bedGraph", "s5.bedGraph"]
+    assert pm.gtrack_attr_get("e_s2", "description") == "mine"
+    pd.testing.assert_frame_equal(pm.gextract("e_s2", pm.gintervals_all()), before)
+
+
+def test_killed_worker_keeps_a_track_the_session_does_not_list(db, tmp_path, monkeypatch):
+    """A track another process made since the database was loaded."""
+    _write_files(tmp_path / "in", 2)
+    pm.gtrack_create_sparse("u_s0", "theirs", pm.gintervals("1", [10], [20]), [7.0])
+    hidden = db / "hidden"
+    (db / "tracks" / "u_s0.track").rename(hidden)
+    pm.gdb_reload()
+    hidden.rename(db / "tracks" / "u_s0.track")
+    assert not pm.gtrack_exists("u_s0")
+    _die_in_worker(monkeypatch, "u_s0")
+    with pytest.warns(pm.PymishaWarning, match="could not import"):
+        res = _import(tmp_path / "in", "u_", parallel=True)
+    assert res["files_failed"] == ["s0.bedGraph"]
+    assert pm.gtrack_attr_get("u_s0", "description") == "theirs"
+
+
+def test_killed_worker_keeps_the_track_of_a_dataset(db, tmp_path, monkeypatch):
+    """The name of a loaded dataset's track is free in the working database."""
+    dataset = tmp_path / "dataset"
+    shutil.copytree(TESTDB_ROOT, dataset)
+    pm.gdb_init(str(dataset))
+    pm.gtrack_create_sparse("t_s0", "of the dataset", pm.gintervals("1", [10], [20]), [7.0])
+    pm.gdb_init(str(db))
+    pm.gdataset_load(str(dataset), force=True)
+    _write_files(tmp_path / "in", 2)
+    _die_in_worker(monkeypatch, "t_s0")
+    with pytest.warns(pm.PymishaWarning, match="killed or crashed"):
+        res = _import(tmp_path / "in", "t_", parallel=True)
+    assert res["files_failed"] == ["s0.bedGraph"]
+    assert (dataset / "tracks" / "t_s0.track").is_dir()
+    assert pm.gtrack_attr_get("t_s0", "description") == "of the dataset"
+
+
+def test_killed_worker_leaves_no_track_without_attributes(db, tmp_path, monkeypatch):
+    """Killed between the rename of the track into place and the writing of its attributes."""
+    _write_files(tmp_path / "in", 2)
+
+    def no_attributes(real_import, args, kwargs):
+        monkeypatch.setattr(tracks_mod, "_publish_created_track", lambda *a: os._exit(1))
+        real_import(*args, **kwargs)
+
+    _die_in_worker(monkeypatch, "n_s0", after=no_attributes)
+    with pytest.warns(pm.PymishaWarning, match="killed or crashed"):
+        res = _import(tmp_path / "in", "n_", parallel=True)
+    assert res["files_failed"] == ["s0.bedGraph"]
+    assert not pm.gtrack_exists("n_s0") and not (db / "tracks" / "n_s0.track").exists()
+
+
+def test_failure_in_one_process_keeps_the_tracks_that_were_there(db, tmp_path):
+    _write_files(tmp_path / "in", 2)
+    pm.gtrack_create_sparse("o_s0", "mine", pm.gintervals("1", [10], [20]), [7.0])
+    with pytest.warns(pm.PymishaWarning, match="already exists"):
+        res = _import(tmp_path / "in", "o_", parallel=False)
+    assert res["files_failed"] == ["s0.bedGraph"]
+    assert pm.gtrack_attr_get("o_s0", "description") == "mine"
+
+
 def test_files_of_one_track_name_import_as_in_one_process(db, tmp_path):
     _write_files(tmp_path / "in", 2)
     shutil.copy(tmp_path / "in" / "s0.bedGraph", tmp_path / "in" / "s0.wig")  # the track of s0.bedGraph again
@@ -148,13 +243,14 @@ def test_files_of_one_track_name_import_as_in_one_process(db, tmp_path):
 
 def test_dead_owner_found_without_proc(monkeypatch):
     """macOS has no /proc: a staging directory of a dead process on this host is still removed at once."""
-    from pymisha._db_trash import _staging_owner_gone
+    from pymisha._db_trash import _staging_owner_alive
     from pymisha.extract import _host_tag
 
     real_isdir = os.path.isdir
     monkeypatch.setattr(os.path, "isdir", lambda p: False if p == "/proc" else real_isdir(p))
     gone = subprocess.Popen(["true"])
     gone.wait()
-    assert _staging_owner_gone(f".t.track.tmp.{_host_tag()}-{gone.pid}.abc")
-    assert not _staging_owner_gone(f".t.track.tmp.{_host_tag()}-{os.getppid()}.abc")
-    assert not _staging_owner_gone(f".t.track.tmp.{_host_tag()}-{os.getpid()}.abc")
+    assert _staging_owner_alive(f".t.track.tmp.{_host_tag()}-{gone.pid}.abc") is False
+    assert _staging_owner_alive(f".t.track.tmp.{_host_tag()}-{os.getppid()}.abc")
+    assert _staging_owner_alive(f".t.track.tmp.{_host_tag()}-{os.getpid()}.abc")
+    assert _staging_owner_alive(".t.track.tmp.another_host-1.abc") is None

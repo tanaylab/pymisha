@@ -31,7 +31,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, cast, overload
 from urllib.parse import urlparse
 
 import numpy as np
@@ -52,6 +52,8 @@ from ._db_trash import (
     _replaced_file,
     _retry_stale,
     _stat_file,
+    _track_data_lock,
+    _write_replaced_file,
 )
 from ._log import PymishaWarning, get_logger, user_stacklevel
 from ._name_validation import validate_dotted_name
@@ -103,11 +105,11 @@ def _is_bam_file(path: str, payload: bool = False) -> bool:
         return False
 
 
-def _read_attributes_file(path: str) -> dict[str, str]:
+def _read_attributes_file(path: str, errors: str = "replace") -> dict[str, str]:
     """The attributes in a ``.attributes`` file (key\\0value\\0...), refused where R misha
     refuses it (GenomeTrack::load_attrs): when it ends within a value or before one, or holds an
     empty name or value or a name twice. Text after the last NUL that a name would start
-    is left out, as in R."""
+    is left out, as in R. *errors*: what stands for bytes that are not UTF-8 (bytes.decode)."""
     parts = _read_file(path).split(b"\x00")
     rest = parts.pop()
     names, values = parts[::2], parts[1::2]
@@ -115,7 +117,7 @@ def _read_attributes_file(path: str) -> dict[str, str]:
         raise ValueError(f"Invalid format of attributes file {path}")
     if rest:
         _logger.debug("%s ends within an attribute name: %r", path, rest)
-    return {k.decode("utf-8", errors="replace"): v.decode("utf-8", errors="replace")
+    return {k.decode("utf-8", errors): v.decode("utf-8", errors)
             for k, v in zip(names, values, strict=True)}
 
 
@@ -123,12 +125,42 @@ def _load_track_attributes(track_name: str) -> dict[str, str]:
     """
     Load track attributes from .attributes file (binary) or .attributes.yaml.
     """
-    track_path = _pymisha.pm_track_path(track_name)
+    return _load_attributes_at(_pymisha.pm_track_path(track_name))
+
+
+# The number of tracks from which their attributes are read by several threads, and the threads
+_ATTRIBUTE_READ_THREADS = (64, 16)
+
+
+def _load_tracks_attributes(track_names: list[str]) -> list[dict[str, str]]:
+    """_load_track_attributes of each track. Those of many tracks are read by several threads:
+    on a network file system each read waits for the server. The error raised is that of the
+    first track that has one, as when they are read in turn."""
+    paths = [_pymisha.pm_track_path(name) for name in track_names]
+    least, threads = _ATTRIBUTE_READ_THREADS
+    if len(paths) < least:
+        return [_load_attributes_at(path) for path in paths]
+
+    def load(path: str) -> tuple[dict[str, str] | None, Exception | None]:
+        try:
+            return _load_attributes_at(path), None
+        except Exception as exc:
+            return None, exc
+
+    loaded = _shared._map_threads(load, paths, threads)
+    for _, exc in loaded:
+        if exc is not None:
+            raise exc
+    return [cast(dict[str, str], attrs) for attrs, _ in loaded]
+
+
+def _load_attributes_at(track_path: str | None, errors: str = "replace") -> dict[str, str]:
+    """The attributes of the track whose directory is track_path (none for no directory)."""
     if not track_path:
         return {}
 
     try:
-        return _read_attributes_file(os.path.join(track_path, ".attributes"))
+        return _read_attributes_file(os.path.join(track_path, ".attributes"), errors)
     except FileNotFoundError:
         pass
 
@@ -439,7 +471,7 @@ def gtrack_ls(*patterns: str, pattern: str | None = None, ignore_case: bool = Fa
     ['sparse_track']
     """
     _checkroot()
-    tracks = _pymisha.pm_track_names()
+    tracks = _shared._track_names_list()   # (never returned itself: a new list below)
 
     if tracks is None or len(tracks) == 0:
         return None
@@ -471,9 +503,7 @@ def gtrack_ls(*patterns: str, pattern: str | None = None, ignore_case: bool = Fa
             except re.error as e:
                 raise ValueError(f"Invalid regex pattern '{pat}' for attribute '{attr_name}': {e}") from e
         filtered_tracks: list[str] = []
-        for track in tracks:
-            attrs = _load_track_attributes(track)
-
+        for track, attrs in zip(tracks, _load_tracks_attributes(tracks), strict=True):
             all_match = True
             for attr_name, matches in converted_filters.items():
                 if not matches(str(attrs.get(attr_name, ""))):
@@ -748,7 +778,7 @@ def gtrack_dataset(track: str | list[str]) -> str | None | list[str | None]:
 
 
 @_shared._with_umask()   # database writes carry misha's permissions
-def _save_track_attributes(track_name: str, attrs: dict[str, str]) -> None:
+def _save_track_attributes(track_name: str, attrs: dict[str, str], errors: str = "strict") -> None:
     """
     Save track attributes to the .attributes file (binary format).
     """
@@ -768,22 +798,23 @@ def _save_track_attributes(track_name: str, attrs: dict[str, str]) -> None:
             os.remove(bin_path)
         return
 
-    _write_attributes_file(bin_path, attrs)
+    _write_attributes_file(bin_path, attrs, errors)
 
 
 @contextlib.contextmanager
 def _changed_track_attributes(track_name: str):
     """The attributes of a track, for the body to change: read under the lock of the file
-    (`_attributes_lock`), and written, if they changed, before it is released."""
+    (`_attributes_lock`), and written, if they changed, before it is released. Bytes that are not
+    UTF-8 (of an old R session) are kept as they are in the file (surrogateescape)."""
     track_path = _pymisha.pm_track_path(track_name)
     if not track_path:
         raise ValueError(_shared._with_unlisted_hint(f"Track '{track_name}' does not exist", track_name))
     with _attributes_lock(os.path.join(track_path, ".attributes")):
-        attrs = _load_track_attributes(track_name)
+        attrs = _load_attributes_at(track_path, "surrogateescape")
         old = dict(attrs)
         yield attrs
         if attrs != old:
-            _save_track_attributes(track_name, attrs)
+            _save_track_attributes(track_name, attrs, "surrogateescape")
 
 
 def _check_attributes_writable(track: str) -> None:
@@ -795,12 +826,12 @@ def _check_attributes_writable(track: str) -> None:
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), p)
 
 
-def _write_attributes_file(path: str | Path, attrs: dict[str, str]) -> None:
+def _write_attributes_file(path: str | Path, attrs: dict[str, str], errors: str = "strict") -> None:
     """Write (replace) a ``.attributes`` file: key\\0value\\0key\\0value\\0..., sorted by key."""
-    _shared._check_attribute_text(*(str(s) for item in attrs.items() for s in item))
-    data = b"".join(s.encode("utf-8") + b"\x00" for key, value in sorted(attrs.items()) for s in (key, str(value)))
-    with _replaced_file(path) as tmp, open(tmp, "wb") as f:
-        f.write(data)
+    _shared._check_attribute_text(*(str(s) for item in attrs.items() for s in item), errors=errors)
+    data = b"".join(s.encode("utf-8", errors) + b"\x00"
+                    for key, value in sorted(attrs.items()) for s in (key, str(value)))
+    _write_replaced_file(path, data)
 
 
 def _track_exists(track_name: str) -> bool:
@@ -880,8 +911,44 @@ def _db_is_indexed(root: str | None) -> bool:
     return (seq_dir / "genome.idx").exists() and (seq_dir / "genome.seq").exists()
 
 
+# Threads of the steps taken for each file of a track directory (_each_file): on a network
+# filesystem a step costs a round trip to the server, and threads overlap the round trips
+_FILE_THREADS = 8
+
+
+def _each_file(work: Callable[[Any], Any], files: list[Any]) -> list[Any]:
+    """work(file) for each of *files*, in their order; many files, on _FILE_THREADS threads.
+    The first exception of a file, in their order, is raised."""
+    if len(files) <= 2 * _FILE_THREADS:
+        return [work(file) for file in files]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(_FILE_THREADS) as pool:
+        return list(pool.map(work, files))
+
+
+def _fsync_file(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_entry(entry: os.DirEntry[str]) -> str | None:
+    """_fsync_tree's step for an entry of a directory: a regular file is synced; the path of a
+    directory (for its own walk), None for anything else."""
+    if entry.is_symlink():
+        return None
+    if entry.is_dir(follow_symlinks=False):
+        return entry.path
+    if entry.is_file(follow_symlinks=False):
+        _fsync_file(entry.path)
+    return None
+
+
 def _fsync_tree(path: Path) -> None:
-    """Force a staged directory tree to stable storage, depth first.
+    """Force a staged directory tree to stable storage: its files, then its directories.
 
     os.rename() is atomic against other *processes* - a killed writer leaves
     either the old track or nothing - but it says nothing about stable storage.
@@ -892,28 +959,25 @@ def _fsync_tree(path: Path) -> None:
     no error and no marker.
 
     Files before the directory naming them, children before parents, so a
-    surviving directory entry always points at synced data.
+    surviving directory entry always points at synced data. Symbolic links are
+    passed over.
 
-    Cost, measured on misha's identical writers 2026-08-24: nil on the lab NFS
-    (close-to-open consistency already forces the client to flush at close(), so
-    this only names a cost that was already being paid), nil on tmpfs, ~0.35s per
-    GB on local ext4 - under 1% of a track creation either way. Hence
-    unconditional. See misha 5.11.24.
+    Cost: on NFS the data is already on the server when the writer closes the
+    file (close-to-open consistency), so what remains is the round trips of
+    reaching each file again, a few per file and 1 to 30 ms each on a busy
+    server: seconds for the 455 files of a per-chromosome track of hg38. Hence
+    the entries are typed from the directory listing where the filesystem gives
+    the type (one stat less per file), and the entries of a large directory are
+    handled on several threads. On local ext4, ~0.35s per GB. See misha 5.11.24.
 
     Failures are not swallowed: EIO and ENOSPC from fsync are precisely the case
     where completing the rename would publish a damaged track under a live name.
     """
-    for entry in sorted(path.iterdir()):
-        if entry.is_symlink():
-            continue
-        if entry.is_dir():
-            _fsync_tree(entry)
-        elif entry.is_file():
-            fd = os.open(entry, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+    with os.scandir(path) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for subdir in _each_file(_fsync_entry, entries):
+        if subdir is not None:
+            _fsync_tree(Path(subdir))
     _fsync_dir(path)
 
 
@@ -928,6 +992,39 @@ def _fsync_dir(path: Path) -> None:
             raise
     finally:
         os.close(fd)
+
+
+# .stat: the lstat of the last track directory this thread put in place (_atomic_track_create)
+_last_created = threading.local()
+
+
+def _trash_own_track(track_dir: Path, created: os.stat_result) -> bool:
+    """_gdb_trash of the track at *track_dir* if it is the directory *created* (its lstat when it
+    was put there), not one another session has put at that name since. Returns False only if
+    the directory is still there."""
+    try:
+        if not os.path.samestat(created, track_dir.lstat()):
+            return True
+    except FileNotFoundError:
+        return True
+    return _gdb_trash(track_dir, async_unlink=True) or not track_dir.exists()
+
+
+@contextlib.contextmanager
+def _removed_if_fails(track: str):
+    """Remove *track* if the block, which creates it, fails after it was put in place. A track of
+    that name that the block did not create, such as one that another session created during the
+    block, stays."""
+    track_dir = _track_dir_for_create(track)
+    _last_created.stat = None
+    try:
+        yield
+    except BaseException:
+        created = _last_created.stat
+        if created is not None:
+            _trash_own_track(track_dir, created)
+            _pm_dbreload(_target_root(), tracks=[track])
+        raise
 
 
 @contextlib.contextmanager
@@ -963,7 +1060,9 @@ def _atomic_track_create(track: str):
         # rename and the parent directory after it, so nothing is published
         # before what it references is on stable storage.
         _fsync_tree(tmp_dir)
+        created = tmp_dir.lstat()
         os.rename(tmp_dir, track_dir)
+        _last_created.stat = created
         _fsync_dir(parent)
         # Drop any index cached for this path in a previous track lifecycle:
         # "rm <track>; create <track>" otherwise routes reads through the old
@@ -1351,6 +1450,20 @@ def _import_tab_lines(kept: list[str], chrom_col: int) -> str:
                    for line in kept)
 
 
+def _set_chrom_names(df: pd.DataFrame, col: Any, field: int, lines: list[str]) -> None:
+    """The chromosome names of *df*, read by pandas from *lines* (one a row), as they are written:
+    pandas takes NA, null, None and an empty name, among others, for a missing value. The name is
+    in *field* of a line; a line without that field keeps a missing value."""
+    missing = np.flatnonzero(df[col].isna().to_numpy())
+    if missing.size:
+        names = df[col].to_numpy(dtype=object, copy=True)
+        for i in missing:
+            fields = lines[i].rstrip("\r\n").split("\t")
+            if len(fields) > field:
+                names[i] = fields[field]
+        df[col] = pd.Series(names, index=df.index, dtype=object)
+
+
 def _clip_warning(path: str, num_clipped: int, num_dropped: int, first: str) -> str:
     """The warning of an import about the records past the end of their chromosome (R misha's
     gtrackimportwig): *first* names the first of them in the file."""
@@ -1392,6 +1505,7 @@ def _parse_bed_fast_tab(kept: list[str]) -> pd.DataFrame | None:
     )
     if len(df) != len(kept):
         return None
+    _set_chrom_names(df, 0, 0, kept)
     start, end = df[1], df[2]
     # Non-numeric / NaN coordinate -> not clean tab-delimited BED (e.g.
     # space-delimited, or a row with < 3 fields); defer to the generic parser,
@@ -1451,7 +1565,8 @@ def _unzip_import_file(path: str, tmpdir: str) -> str:
 
 class _ImportBatches:
     """The records of a BED or tab-delimited file as the batches of pm_import_track, from the frames of
-    its parser (chrom, start, end, value, and the line for a tab-delimited file).
+    its parser (chrom, start, end, value, and for a tab-delimited file the line and what is wrong with
+    the record, or None).
 
     As in misha, the records on chromosomes the database does not have are dropped, those that run past
     the end of their chromosome are clipped to it, and those that start at or past the end are dropped,
@@ -1487,7 +1602,7 @@ class _ImportBatches:
         for i in np.flatnonzero(ids < 0):
             if len(self._unknown_names) <= _MAX_TRACKED_CHROMS or _is_primary_chrom_name(names[i]):
                 self._unknown_names[names[i]] = None
-        res: NumpyArray = ids[codes]
+        res: NumpyArray = np.append(ids, -1)[codes]   # factorize's code of a missing name is -1
         return res
 
     def __iter__(self) -> Any:
@@ -1514,6 +1629,10 @@ class _ImportBatches:
                 i = np.flatnonzero(past)[0]
                 self._first_clipped = (f"line {df['line'].to_numpy()[known][i]}: ({self._name_of[ids[i]]}, {start[i]}, "
                                        f"{end[i]}), chromosome size {size[i]}")
+            if "error" in df:   # a tab-delimited file's record with a field that is not a number
+                errors = df["error"].to_numpy()[known][~drop]
+                if (wrong := np.flatnonzero(pd.notna(errors))).size:
+                    raise ValueError(errors[wrong[0]])
             num_records += len(ids)
             num_clipped += int((past & ~drop).sum())
             num_dropped += int(drop.sum())
@@ -1559,7 +1678,6 @@ def _tabular_frames(path: str, general: bool) -> Iterable[pd.DataFrame]:
     """The records of a tab-delimited file, a batch at a time, with the line of each in a column "line".
     A file with no line but its header has none."""
     header = None
-    num_rows = num_records = 0
     plain_index = True
     for kept, linenos in _track_line_batches(path, ("#",)):
         if header is None:
@@ -1572,7 +1690,7 @@ def _tabular_frames(path: str, general: bool) -> Iterable[pd.DataFrame]:
         lines = np.asarray(linenos, dtype=np.int64)
         kept.insert(0, header)
         if general:
-            frame = _parse_tabular_generic(kept, lines)
+            frame = _parse_tabular_generic(kept, lines, path)
         else:
             # Fast path for tab-delimited tables (the common case): one vectorized
             # C-engine read + numeric coercion instead of a per-row Python loop. Any
@@ -1585,12 +1703,11 @@ def _tabular_frames(path: str, general: bool) -> Iterable[pd.DataFrame]:
                 plain_index = isinstance(df.index, pd.RangeIndex)
             if df is None or len(df) != len(lines) or isinstance(df.index, pd.RangeIndex) != plain_index:
                 raise _NotUniform
+            if "chrom" in df.columns:   # (index columns: the fields of rows wider than the header)
+                shift = 0 if isinstance(df.index, pd.RangeIndex) else df.index.nlevels
+                _set_chrom_names(df, "chrom", list(df.columns).index("chrom") + shift, kept[1:])
             frame = _tabular_finish(df, path, lines, kept)
-        num_rows += len(lines)
-        num_records += len(frame)
         yield frame
-    if num_rows and not num_records:
-        raise _NotTabular(f"File '{path}' contains no data rows")
 
 
 def _read_tabular_fast(kept: list[str], path: str) -> pd.DataFrame | None:
@@ -1630,34 +1747,37 @@ def _tabular_finish(df: pd.DataFrame, path: str, lines: NumpyArray, kept: list[s
         raise ValueError("Tabular track file must contain exactly one value column besides chrom/start/end")
     c_val = val_cols[0]
 
-    # A record whose value is NaN or empty is one, as in R misha, and dropped are the short rows (a
-    # missing field reads as NaN) and those with NA in a field; then coerce, raising on a non-numeric
-    # field in a full row.
-    sel = df[[*req, c_val]]
-    all_values = pd.to_numeric(sel[c_val], errors="coerce")
-    nan_value = np.zeros(len(sel), dtype=bool)
-    ncol, i_val = len(df.columns), df.columns.get_loc(c_val)
-    for i in np.flatnonzero((all_values.isna() & sel[req].notna().all(axis=1)).to_numpy()):
-        fields = kept[i + 1].rstrip("\r\n").split("\t")
-        nan_value[i] = len(fields) >= ncol and (not fields[i_val] or _NAN_TEXT.fullmatch(fields[i_val]) is not None)
-    keep = sel.notna().all(axis=1) | nan_value
-    sel = sel[keep]
-    start = pd.to_numeric(sel["start"], errors="coerce")
-    end = pd.to_numeric(sel["end"], errors="coerce")
-    value = all_values[keep]
-    if start.isna().any() or end.isna().any() or value[~nan_value[keep.to_numpy()]].isna().any():
-        raise ValueError(f"Malformed numeric field in tabular track '{path}'")
+    # As in R misha, a record whose value is NaN or empty is one, any other field that is not a number is an
+    # error unless its record is skipped (_ImportBatches decides), and a row with too few fields (its missing
+    # ones read as NaN), such as the last line of a file cut short, is always one.
+    ncol = len(df.columns)
+    for i in np.flatnonzero(df[[*req, c_val]].isna().any(axis=1).to_numpy()):
+        if (num := kept[i + 1].count("\t") + 1) < ncol:
+            raise ValueError(f"File {path}, line {lines[i]}: expecting {ncol} columns, read {num}")
+    shift = 0 if isinstance(df.index, pd.RangeIndex) else df.index.nlevels   # rows wider than the header
+    error: NumpyArray = np.full(len(df), None, dtype=object)
+    numbers: dict[str, NumpyArray] = {}
+    for c, what in ((c_val, "value"), ("end", "end coordinate"), ("start", "start coordinate")):
+        x: NumpyArray = pd.to_numeric(df[c], errors="coerce").to_numpy()
+        with np.errstate(invalid="ignore"):
+            bad = np.isnan(x) if c == c_val else ~(x % 1 == 0)
+        for i in np.flatnonzero(bad):
+            text = kept[i + 1].rstrip("\r\n").split("\t")[df.columns.get_loc(c) + shift]
+            if c != c_val or (text and not _NAN_TEXT.fullmatch(text)):
+                error[i] = f"File {path}, line {lines[i]}: invalid {what} {text}"
+        numbers[c] = x if c == c_val else np.where(bad, 0, x)
     return pd.DataFrame({
-        "chrom": sel["chrom"].astype(str).to_numpy(),
-        "start": start.to_numpy().astype(np.int64),
-        "end": end.to_numpy().astype(np.int64),
-        "value": value.to_numpy().astype(float),
-        "line": lines[keep.to_numpy()],
+        "chrom": df["chrom"].fillna("").astype(str).to_numpy(),
+        "start": numbers["start"].astype(np.int64),
+        "end": numbers["end"].astype(np.int64),
+        "value": numbers[c_val].astype(float),
+        "line": lines,
+        "error": error,
     })
 
 
-def _parse_tabular_generic(kept: list[str], lines: NumpyArray) -> pd.DataFrame:
-    """The records of the lines *kept*, a header and rows; a row with fewer fields than the header is dropped."""
+def _parse_tabular_generic(kept: list[str], lines: NumpyArray, path: str) -> pd.DataFrame:
+    """The records of the lines *kept*, a header and rows; a row with fewer fields than the header is an error."""
     header_line = _import_text(kept[0].strip(), "replace")
     header = header_line.split("\t") if "\t" in header_line else header_line.split()
     cols = [c.strip() for c in header]
@@ -1670,17 +1790,27 @@ def _parse_tabular_generic(kept: list[str], lines: NumpyArray) -> pd.DataFrame:
         raise ValueError("Tabular track file must contain exactly one value column besides chrom/start/end")
     idx = {c: i for i, c in enumerate(cols)}
     c_val = val_cols[0]
-    out: dict[str, list[Any]] = {"chrom": [], "start": [], "end": [], "value": [], "line": []}
+    out: dict[str, list[Any]] = {"chrom": [], "start": [], "end": [], "value": [], "line": [], "error": []}
     for raw, lineno in zip(kept[1:], lines, strict=True):
-        line = raw.strip()
+        line = raw.strip(" \r\n") if "\t" in raw else raw.strip()   # (a field between tabs may be empty)
         fields = _import_fields(line, "\t" if "\t" in line else None, (idx["chrom"],), "replace")
         if len(fields) < len(cols):
-            continue
+            raise ValueError(f"File {path}, line {lineno}: expecting {len(cols)} columns, read {len(fields)}")
         out["chrom"].append(fields[idx["chrom"]])
-        out["start"].append(int(float(fields[idx["start"]])))
-        out["end"].append(int(float(fields[idx["end"]])))
-        out["value"].append(float(fields[idx[c_val]]))
+        error = None
+        for c in ("start", "end", c_val):
+            text = fields[idx[c]]
+            try:
+                x = float(text or "nan") if c == c_val else int(float(text)) if float(text).is_integer() else None
+            except ValueError:
+                x = None
+            if x is None:
+                error = error or (f"File {path}, line {lineno}: invalid "
+                                  f"{'value' if c == c_val else c + ' coordinate'} {text}")
+                x = 0
+            out["value" if c == c_val else c].append(x)
         out["line"].append(int(lineno))
+        out["error"].append(error)
     return pd.DataFrame(out)
 
 
@@ -2080,6 +2210,92 @@ def _bin_overlap_sums(starts: np.ndarray, ends: np.ndarray, weights: np.ndarray,
 
 
 @_shared._with_umask()   # database writes carry misha's permissions
+def _write_dense_direct(track_dir: Path, track: str, description: str, intervals: Any, values: Any,
+                        binsize: int, defval: float) -> None:
+    """The files of the track *track* of gtrack_create_dense_direct, written in *track_dir*."""
+    data = _normalize_intervals_df(intervals)
+    vals = np.asarray(_host(values), dtype=np.float64)
+    if len(vals) != len(data):
+        raise ValueError("Length of values must match the number of intervals")
+
+    data["value"] = vals
+    data = _canonicalize_known_chroms(data)
+
+    # Get chromosome sizes
+    from .intervals import gintervals_all
+
+    chrom_sizes_df = gintervals_all()
+    chrom_sizes = {
+        c: int(e)
+        for c, e in zip(chrom_sizes_df["chrom"], chrom_sizes_df["end"], strict=False)
+    }
+
+    track_dir.mkdir(parents=True, exist_ok=True)
+    vars_dir = track_dir / "vars"
+    vars_dir.mkdir(exist_ok=True)
+
+    # Group intervals by chromosome
+    grouped = data.groupby("chrom", sort=False)
+
+    for chrom, chrom_size in chrom_sizes.items():
+        num_bins = math.ceil(chrom_size / binsize)
+        dense: np.ndarray = np.full(num_bins, defval, dtype=np.float32)
+
+        if chrom in grouped.groups:
+            grp = grouped.get_group(chrom)
+            # As gtrack_create_dense: the weighted mean of the float values by their overlap
+            # with the bin, defval weighing the bases no interval with a value covers
+            ok = ~np.isnan(grp["value"].values)
+            starts = grp["start"].values.astype(np.int64)[ok]
+            ends = np.minimum(grp["end"].values.astype(np.int64)[ok], chrom_size)
+            grp_vals = grp["value"].values.astype(np.float32).astype(np.float64)[ok]
+            keep = ends > starts
+            starts, ends, grp_vals = starts[keep], ends[keep], grp_vals[keep]
+
+            wsum = _bin_overlap_sums(starts, ends, grp_vals, binsize, num_bins)
+            weight = _bin_overlap_sums(starts, ends, np.ones(len(starts)), binsize, num_bins)
+            # bases under at least one interval: the overlaps of the intervals' union
+            order = np.argsort(starts, kind="stable")
+            s_sorted, e_sorted = starts[order], np.maximum.accumulate(ends[order])
+            new_run = np.ones(len(s_sorted), dtype=bool)
+            new_run[1:] = s_sorted[1:] > e_sorted[:-1]
+            run_ends = np.append(e_sorted[np.flatnonzero(new_run)[1:] - 1], e_sorted[-1:])
+            covered = _bin_overlap_sums(s_sorted[new_run], run_ends, np.ones(int(new_run.sum())),
+                                        binsize, num_bins)
+            if not np.isnan(defval):
+                widths = np.minimum(binsize, chrom_size - np.arange(num_bins, dtype=np.int64) * binsize)
+                uncovered = widths - covered
+                part = uncovered > 0
+                wsum[part] += defval * uncovered[part]
+                weight[part] += uncovered[part]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                dense = np.where(weight > 0, wsum / weight, np.nan).astype(np.float32)
+
+        # Write binary: [uint32 binsize][float32 x num_bins]
+        out_path = track_dir / chrom
+        with open(out_path, "wb") as fout:
+            fout.write(struct.pack("<I", binsize))
+            fout.write(np.ascontiguousarray(dense))   # (tofile loses the errors of its last flush)
+
+    # Write .attributes (null-separated binary format)
+    now_str = _datetime.datetime.now().ctime()
+    user = _getpass.getuser()
+    created_by = (
+        f'gtrack.create_dense("{track}", description, intervals, '
+        f"values, {binsize}, {defval:g})"
+    )
+    attrs = {
+        "created.by": created_by,
+        "created.date": now_str,
+        "created.user": user,
+        "description": str(description),
+        "type": "dense",
+        "binsize": str(binsize),
+    }
+    _write_attributes_file(track_dir / ".attributes", attrs)
+
+
+@_shared._with_umask()   # database writes carry misha's permissions
 def gtrack_create_dense_direct(
     track: str,
     description: str,
@@ -2160,87 +2376,8 @@ def gtrack_create_dense_direct(
         raise ValueError("binsize must be a positive integer")
     defval = float(defval)
 
-    data = _normalize_intervals_df(intervals)
-    vals = np.asarray(_host(values), dtype=np.float64)
-    if len(vals) != len(data):
-        raise ValueError("Length of values must match the number of intervals")
-
-    data["value"] = vals
-    data = _canonicalize_known_chroms(data)
-
-    # Get chromosome sizes
-    from .intervals import gintervals_all
-
-    chrom_sizes_df = gintervals_all()
-    chrom_sizes = {
-        c: int(e)
-        for c, e in zip(chrom_sizes_df["chrom"], chrom_sizes_df["end"], strict=False)
-    }
-
     with _atomic_track_create(track) as track_dir:
-        track_dir.mkdir(parents=True, exist_ok=True)
-        vars_dir = track_dir / "vars"
-        vars_dir.mkdir(exist_ok=True)
-
-        # Group intervals by chromosome
-        grouped = data.groupby("chrom", sort=False)
-
-        for chrom, chrom_size in chrom_sizes.items():
-            num_bins = math.ceil(chrom_size / binsize)
-            dense: np.ndarray = np.full(num_bins, defval, dtype=np.float32)
-
-            if chrom in grouped.groups:
-                grp = grouped.get_group(chrom)
-                # As gtrack_create_dense: the weighted mean of the float values by their overlap
-                # with the bin, defval weighing the bases no interval with a value covers
-                ok = ~np.isnan(grp["value"].values)
-                starts = grp["start"].values.astype(np.int64)[ok]
-                ends = np.minimum(grp["end"].values.astype(np.int64)[ok], chrom_size)
-                grp_vals = grp["value"].values.astype(np.float32).astype(np.float64)[ok]
-                keep = ends > starts
-                starts, ends, grp_vals = starts[keep], ends[keep], grp_vals[keep]
-
-                wsum = _bin_overlap_sums(starts, ends, grp_vals, binsize, num_bins)
-                weight = _bin_overlap_sums(starts, ends, np.ones(len(starts)), binsize, num_bins)
-                # bases under at least one interval: the overlaps of the intervals' union
-                order = np.argsort(starts, kind="stable")
-                s_sorted, e_sorted = starts[order], np.maximum.accumulate(ends[order])
-                new_run = np.ones(len(s_sorted), dtype=bool)
-                new_run[1:] = s_sorted[1:] > e_sorted[:-1]
-                run_ends = np.append(e_sorted[np.flatnonzero(new_run)[1:] - 1], e_sorted[-1:])
-                covered = _bin_overlap_sums(s_sorted[new_run], run_ends, np.ones(int(new_run.sum())),
-                                            binsize, num_bins)
-                if not np.isnan(defval):
-                    widths = np.minimum(binsize, chrom_size - np.arange(num_bins, dtype=np.int64) * binsize)
-                    uncovered = widths - covered
-                    part = uncovered > 0
-                    wsum[part] += defval * uncovered[part]
-                    weight[part] += uncovered[part]
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    dense = np.where(weight > 0, wsum / weight, np.nan).astype(np.float32)
-
-            # Write binary: [uint32 binsize][float32 x num_bins]
-            out_path = track_dir / chrom
-            with open(out_path, "wb") as fout:
-                fout.write(struct.pack("<I", binsize))
-                dense.tofile(fout)
-
-        # Write .attributes (null-separated binary format)
-        now_str = _datetime.datetime.now().ctime()
-        user = _getpass.getuser()
-        created_by = (
-            f'gtrack.create_dense("{track}", description, intervals, '
-            f"values, {binsize}, {defval:g})"
-        )
-        attrs = {
-            "created.by": created_by,
-            "created.date": now_str,
-            "created.user": user,
-            "description": str(description),
-            "type": "dense",
-            "binsize": str(binsize),
-        }
-        _write_attributes_file(track_dir / ".attributes", attrs)
+        _write_dense_direct(track_dir, track, description, intervals, values, binsize, defval)
 
     if reload:
         try:
@@ -2327,10 +2464,35 @@ def _dense_bin_columns(starts: np.ndarray, ends: np.ndarray, vals: Any,
             yield np.where(weight > 0, wsum / weight, np.nan).astype(np.float32)
 
 
+def _dense_track_index(sizes: dict[str, int], binsize: int) -> tuple[dict[str, int], bytes]:
+    """Offsets in track.dat and the common track.idx of a set of dense tracks.
+
+    As in pm_track_convert_to_indexed, each extent includes the bin size. The
+    checksum covers the packed entries without their reserved fields.
+    """
+    from ._crc64 import crc64_finalize, crc64_incremental, crc64_init
+
+    ids = _pymisha.pm_chrom_ids(list(sizes))
+    offsets = {}
+    entries = bytearray()
+    pos = 0
+    crc = crc64_init()
+    for cid, chrom in sorted(zip(ids, sizes, strict=True)):
+        length = 4 + 4 * math.ceil(sizes[chrom] / binsize)
+        offsets[chrom] = pos
+        entry = struct.pack("<IQQI", cid, pos, length, 0)
+        entries.extend(entry)
+        crc = crc64_incremental(crc, entry[:20])
+        pos += length
+    header = struct.pack("<8sIIIQQ", b"MISHATDX", 1, 0, len(ids), 1, crc64_finalize(crc))
+    return offsets, header + entries
+
+
 class _TrackWriter:
     """What :func:`gtrack_writer` yields. Only ``write`` is public."""
 
-    def __init__(self, tracks: list[str], staging: list[Path], binsize: int, groot: str | None = None) -> None:
+    def __init__(self, tracks: list[str], staging: list[Path], binsize: int,
+                 groot: str | None = None, *, indexed: bool = False) -> None:
         from .intervals import gintervals_all
 
         self._groot = groot
@@ -2347,24 +2509,103 @@ class _TrackWriter:
             umask = os.umask(0o022)
             os.umask(umask)
         self._mode = 0o666 & ~umask
+        self._offsets: dict[str, int] = {}
+        self._index = b""
+        if indexed:
+            self._offsets, self._index = _dense_track_index(self._sizes, binsize)
+            self._mode = 0o660  # the converter creates both indexed files under umask 007
         self._lock = threading.Lock()
         self._closed = False
         self._pid = os.getpid()
 
     def _open(self, path: str, flags: int) -> int:
+        # Chromosomes can arrive out of order and share the same indexed file.
+        if self._index:
+            flags &= ~os.O_TRUNC
         return os.open(path, flags, self._mode)
+
+    def _write_batch(self, chrom: str, columns: Iterable[np.ndarray], files: dict,
+                     start: int, first: bool, last: bool) -> None:
+        """Write consecutive model bins. Only the writer thread dispatches batches.
+
+        Keep at most 128 files between batches across all chromosomes. Other
+        columns reopen their file at the next batch's absolute byte offset.
+        """
+        import resource
+        from itertools import islice
+
+        _check_writer_pid(self._pid)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("the tracks were rolled back: nothing more can be written")
+            if chrom in self._written:
+                raise ValueError(f"chromosome {chrom} was already written")
+            filename = "track.dat" if self._index else chrom
+            offset = self._offsets.get(chrom, 0)
+            header = struct.pack("<I", self._binsize)
+            prefix = np.full(start if first else 0, np.nan, dtype=np.float32)
+            total = math.ceil(self._sizes[chrom] / self._binsize)
+            limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+            available = (128 if limit == resource.RLIM_INFINITY else min(128, limit // 2)) - len(files)
+
+            def save(item: tuple[int, tuple[Path, np.ndarray]]) -> None:
+                i, (stage, col) = item
+                key = chrom, i
+                fout = files.get(key)
+                if fout is None:
+                    # The writer closes retained files on the last batch or on rollback.
+                    fout = open(stage / filename, "wb" if first else "r+b", opener=self._open)  # noqa: SIM115
+                    if first and not last and i < available:
+                        files[key] = fout
+                try:
+                    if first:
+                        if stat.S_IMODE(os.fstat(fout.fileno()).st_mode) != self._mode:
+                            os.fchmod(fout.fileno(), self._mode)
+                        fout.seek(offset)
+                        fout.write(header)
+                        fout.write(prefix)
+                    else:
+                        fout.seek(offset + 4 + 4 * start)
+                    fout.write(col)
+                    if last:
+                        fout.write(np.full(total - start - len(col), np.nan, dtype=np.float32))
+                finally:
+                    if last or key not in files:
+                        files.pop(key, None)
+                        fout.close()
+
+            pairs = enumerate(zip(self._staging, columns, strict=True))
+            if len(self._staging) < 4 or not _shared._config_multitasking():
+                for pair in pairs:
+                    save(pair)
+            else:
+                while group := list(islice(pairs, 16)):
+                    _shared._map_threads(save, group, 4)
+            if last:
+                self._written.add(chrom)
 
     def _save(self, chrom: str, columns: Iterable[np.ndarray]) -> None:
         # A file is created with the writer's mode, which the process umask can only narrow, and
         # its mode is set only when it did not get it (a process umask that removes a bit of it, a
         # default ACL): setting it on every file is a round trip to the file server for each.
         header = struct.pack("<I", self._binsize)
+        filename = "track.dat" if self._index else chrom
         for stage_dir, dense in zip(self._staging, columns, strict=True):
-            with open(stage_dir / chrom, "wb", opener=self._open) as fout:
+            with open(stage_dir / filename, "wb", opener=self._open) as fout:
                 if stat.S_IMODE(os.fstat(fout.fileno()).st_mode) != self._mode:
                     os.fchmod(fout.fileno(), self._mode)
+                if self._index:
+                    fout.seek(self._offsets[chrom])
                 fout.write(header)
-                dense.tofile(fout)
+                fout.write(np.ascontiguousarray(dense))   # (tofile loses the errors of its last flush)
+
+    def _write_indexes(self) -> None:
+        if self._index:
+            for stage_dir in self._staging:
+                with open(stage_dir / "track.idx", "xb", opener=self._open) as fout:
+                    if stat.S_IMODE(os.fstat(fout.fileno()).st_mode) != self._mode:
+                        os.fchmod(fout.fileno(), self._mode)
+                    fout.write(self._index)
 
     def write(self, chrom: str, starts: Any, ends: Any, values: Any) -> None:
         """Write one chromosome of every track.
@@ -2679,13 +2920,15 @@ def gtrack_writer(
                                  "the call starts; give them to the call")
         return
     with _stage_tracks(names, overwrite) as stage_dirs:
-        writer = _TrackWriter(names, stage_dirs, binsize, _shared._GROOT)
+        writer = _TrackWriter(names, stage_dirs, binsize, _shared._GROOT,
+                              indexed=_db_is_indexed(_target_root()))
         try:
             yield writer
         except BaseException:
             writer._close()     # before the rollback removes what it writes into
             raise
         _end_writer(writer, description, _writer_attrs(names, attrs))
+        writer._write_indexes()
 
 
 def gtrack_writer_finish(staging: str | os.PathLike[str]) -> list[str]:
@@ -2780,15 +3023,29 @@ def _writer_attrs(names: list[str], attrs: dict[str, Any] | None) -> list[dict[s
     return out
 
 
+def _each_stage(action: Callable[[Path], None], staging: list[Path]) -> None:
+    """Finish independent staging I/O before publication or cleanup can start."""
+    if len(staging) < 4 or not _shared._config_multitasking():
+        for path in staging:
+            action(path)
+    else:
+        _shared._map_threads(action, staging, 4)
+
+
 def _end_writer(writer: _TrackWriter, description: str, track_attrs: list[dict[str, str]]) -> None:
     """The end of a writer's block before publication: the chromosomes not written become
     NaN, and each track gets its attributes."""
     _check_writer_pid(writer._pid)   # before anything is written into the staging of that process
     with _shared._with_umask():
         writer._fill_unwritten()
-        for name, stage_dir, attrs in zip(writer._tracks, writer._staging, track_attrs, strict=True):
+        attributes = dict(zip(writer._staging, zip(writer._tracks, track_attrs, strict=True), strict=True))
+
+        def write_attrs(stage_dir: Path) -> None:
+            name, attrs = attributes[stage_dir]
             created_by = f'gtrack_writer("{name}", binsize={writer._binsize})'
             _write_created_attrs_at_path(stage_dir, description, created_by, attrs)
+
+        _each_stage(write_attrs, writer._staging)
 
 
 def _writer_binsize(binsize: int) -> int:
@@ -2828,8 +3085,7 @@ def _stage_tracks(names: list[str], overwrite: bool):
     with contextlib.ExitStack() as publication:
         try:
             with _shared._with_umask():   # database writes carry misha's permissions
-                for stage_dir in staging:
-                    stage_dir.mkdir()
+                _each_stage(Path.mkdir, staging)
             yield staging
             if groot != _shared._GROOT:
                 names_shown = ", ".join(names)
@@ -2839,8 +3095,7 @@ def _stage_tracks(names: list[str], overwrite: bool):
                                  f"{'were' if len(names) > 1 else 'was'} not created. End the block while "
                                  f"{groot} is the working database")
             with _shared._with_umask():
-                for stage_dir in staging:
-                    _fsync_tree(stage_dir)
+                _each_stage(_fsync_tree, staging)
                 publication.enter_context(_publication_locks(locks))
                 with _at_gwd(gwd):
                     stale = _recover_writer_backups(names, finals, root)
@@ -2865,7 +3120,9 @@ def _stage_tracks(names: list[str], overwrite: bool):
                     _shared._invalidate_dir_cache(final)
                 with _at_gwd(gwd):
                     _pm_dbreload(root, tracks=names)
-                    if _db_is_indexed(root):
+                    # Rank assembly still stages chromosome files, a writer can stage
+                    # complete indexed tracks that need no conversion or second reload.
+                    if _db_is_indexed(root) and not all((f / "track.idx").is_file() for f in finals):
                         for name in names:
                             _index_created_track(name, remove_old=True)
                         _pm_dbreload(root, tracks=names)
@@ -2925,6 +3182,9 @@ def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> 
     evaluating *expr*. The iterator policy is automatically set to the
     track's bin size. Only Dense (fixed-bin) tracks are supported.
 
+    A call waits for another process that modifies the same track, and then
+    works on the track as that one left it.
+
     Parameters
     ----------
     track : str
@@ -2960,8 +3220,6 @@ def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> 
     """
     _vt_edits.refuse_rows(expr)    # a row table is applied by gextract only
 
-    from .intervals import gintervals_all
-
     _checkroot()
     if not isinstance(track, str) or not track:
         raise ValueError("track must be a non-empty string")
@@ -2970,6 +3228,16 @@ def gtrack_modify(track: str, expr: str, intervals: Intervals | None = None) -> 
     if not _pymisha.pm_track_info(track, False, True):
         raise ValueError(_shared._with_unlisted_hint(f"Track '{track}' does not exist", track))
 
+    # one call at a time: each changes a copy of the track's data files and puts it in their place
+    with _track_data_lock(_pymisha.pm_track_path(track)):
+        _modify_track(track, expr, intervals)
+
+
+def _modify_track(track: str, expr: str, intervals: Intervals | None) -> None:
+    """gtrack_modify, its arguments checked, under the lock of the track's data."""
+    from .intervals import gintervals_all
+
+    _shared._invalidate_dir_cache(_pymisha.pm_track_path(track))    # as the last holder of the lock left it
     info = _track_core_info(track, brief=True)
     if info.get("type") != "dense":
         raise ValueError(f"gtrack_modify only supports dense tracks, got '{info.get('type')}'")
@@ -3341,16 +3609,17 @@ def gtrack_create(
     from . import _model_vt
 
     parts = _model_vt.scope_pieces([str(expr)], all_intervs, iterator)
+    binsize = None
     if parts is not None:
         _track_create_pieces(track, str(expr), *parts)
     else:
         with _model_vt.prepared([str(expr)], all_intervs, iterator) as iterator:
             vtracks_dict = _resolve_vtracks_for_cpp_expr(expr, "gtrack_create")
             with _atomic_track_create(track):
-                _pymisha.pm_track_create_expr(
+                binsize = _pymisha.pm_track_create_expr(
                     track, str(expr), _df2pymisha(all_intervs), iterator, _shared.CONFIG, vtracks_dict
                 )
-    _gtrack_create_finish(track, description, created_by)
+    _gtrack_create_finish(track, description, created_by, binsize)
 
 
 def _track_create_pieces(track: str, expr: str, pieces: list[pd.DataFrame], iterator: Any) -> None:
@@ -3380,17 +3649,24 @@ def _track_create_pieces(track: str, expr: str, pieces: list[pd.DataFrame], iter
         _pymisha.pm_set_create_dir_override(str(tmp_dir))
 
 
-def _gtrack_create_finish(track: str, description: str, created_by: str) -> None:
+def _gtrack_create_finish(track: str, description: str, created_by: str, binsize: int | None = None) -> None:
     """gtrack_create's steps after the track's files are written: attributes, and the index of
-    an indexed database."""
+    an indexed database. binsize: the bin size of the track written, 0 for one that is not
+    Dense, when the writer gave it; None: it is read from the track, which stats every file of
+    a per-chromosome track."""
     try:
         _pm_dbreload(_target_root(), tracks=[track])
-        _set_created_attrs(track, description, created_by)
-        info = _track_core_info(track, brief=True)
-        if info.get("type") == "dense":
-            gtrack_attr_set(track, "type", "dense")
-            if "bin_size" in info:
-                gtrack_attr_set(track, "binsize", str(int(info["bin_size"])))
+        if binsize is None:
+            info = _track_core_info(track, brief=True)
+            binsize = int(info["bin_size"]) if info.get("type") == "dense" and "bin_size" in info else 0
+            dense = info.get("type") == "dense"
+        else:
+            dense = binsize > 0
+        # (one write of the attributes file)
+        attrs = {"type": "dense"} if dense else {}
+        if binsize:
+            attrs["binsize"] = str(int(binsize))
+        _set_created_attrs(track, description, created_by, attrs)
         if _db_is_indexed(_shared._GROOT):
             _index_created_track(track, remove_old=True)
         _pm_dbreload(_target_root(), tracks=[track])
@@ -3567,6 +3843,7 @@ def gtrack_create_pwm_energy(
     from .vtracks import gvtrack_create, gvtrack_rm
 
     vtrack_name = f"_pm_pwm_tmp_{track}"
+    created = False
     try:
         gvtrack_create(vtrack_name, None, func="pwm", pssm=pssm, prior=float(prior), bidirect=bidirect)
         all_intervs = gintervals_all()
@@ -3578,6 +3855,7 @@ def gtrack_create_pwm_energy(
             track, description, df[["chrom", "start", "end"]],
             df[vtrack_name].values, iterator, defval=np.nan,
         )
+        created = True
 
         # Overwrite the created.by attribute to match R's format
         created_by = (
@@ -3588,12 +3866,14 @@ def gtrack_create_pwm_energy(
         with _changed_track_attributes(track) as attrs:
             attrs["created.by"] = created_by
     except Exception:
-        # Clean up if track was partially created. Stays broad: this runs while
-        # another exception is in flight and must not replace it.
-        try:
-            gtrack_rm(track, force=True)
-        except Exception:
-            _logger.warning("could not remove the partially created track %r", track, exc_info=True)
+        # Remove the track this call created, and only it: until then the name may be that of a
+        # loaded dataset's track. Stays broad: this runs while another exception is in flight
+        # and must not replace it.
+        if created:
+            try:
+                gtrack_rm(track, force=True)
+            except Exception:
+                _logger.warning("could not remove the partially created track %r", track, exc_info=True)
         raise
     finally:
         try:
@@ -3628,7 +3908,9 @@ def gtrack_import(
     both readers' reasons.
     A record whose value is NaN is an interval of a Sparse track, with the
     value NaN, and counts as no value in a Dense one. An empty value in a
-    tab-delimited file is NaN; a row with ``NA`` is dropped.
+    tab-delimited file is NaN; ``NA`` or other text for the value, a coordinate
+    that is not a whole number, and a row with fewer fields than the header
+    are errors that name the file and the line.
     A ``"`` in a BED or tab-delimited file is a character like any other, so a
     header or a chromosome name in quotes is not taken for the name in them.
     A WIG / bedGraph / tab-delimited file with no records at all makes an
@@ -3742,6 +4024,8 @@ def gtrack_import(
     if file is None:
         raise ValueError("file cannot be None")
     file_path = str(file)
+    if file_path.lower().endswith(".gz"):
+        _shared._check_bgzf_end(file_path)
     if _is_parquet_file(file_path):
         _gtrack_import_parquet_file(track, description, file_path, binsize, defval, attrs, func)
         return
@@ -3881,8 +4165,15 @@ def _import_set_forked(jobs: list[tuple[str, str]], n_workers: int, description:
                        imported: list[str], report_failure: Any) -> None:
     """gtrack_import_set's (file, track) *jobs* in *n_workers* forked processes. The database is
     reloaded here once, for all the tracks. The files of a worker that was killed or crashed
-    fail, but those whose track it had finished; what it left half-written is removed."""
+    fail, but those whose track it had finished; what it left half-written is removed. Only a
+    track that was not on disk before the workers started, and that is in the directory they
+    write to, can be theirs."""
     groups = [jobs[i::n_workers] for i in range(n_workers)]
+    track_dirs: dict[str, Path] = {}
+    for _, track_name in jobs:
+        with contextlib.suppress(Exception):   # a track that cannot be created: its import says why
+            track_dirs[track_name] = _track_dir_for_create(track_name)
+    there = {track_name for track_name, track_dir in track_dirs.items() if os.path.lexists(track_dir)}
     try:
         results, _dead = _shared._run_forked(
             _import_set_worker, [(group, description, binsize, defval) for group in groups]
@@ -3891,7 +4182,7 @@ def _import_set_forked(jobs: list[tuple[str, str]], n_workers: int, description:
         _pm_dbreload(_target_root(), tracks=[track_name for _, track_name in jobs])
     for group, res in zip(groups, results, strict=True):
         if res is None:  # the worker ended without reporting
-            for parent in {_track_dir_for_create(track_name).parent for _, track_name in group}:
+            for parent in {track_dirs[track_name].parent for _, track_name in group if track_name in track_dirs}:
                 _gdb_trash_sweep_old(parent)
         for i, (file, track_name) in enumerate(group):
             if res is not None:
@@ -3900,11 +4191,15 @@ def _import_set_forked(jobs: list[tuple[str, str]], n_workers: int, description:
                     warnings.warn(message, category, stacklevel=user_stacklevel())
             else:
                 error = "the process importing it was killed or crashed"
-                if _track_exists(track_name):
-                    if str(_load_track_attributes(track_name).get("created.by", "")).startswith("gtrack.import("):
+                if track_name in there:
+                    error = f"Track '{track_name}' already exists"
+                elif track_name in track_dirs and os.path.lexists(track_dirs[track_name]):
+                    created_by = _load_attributes_at(str(track_dirs[track_name])).get("created.by")
+                    if created_by is None:   # killed before it wrote the attributes
+                        if _shared._same_path(_pymisha.pm_track_path(track_name), track_dirs[track_name]):
+                            gtrack_rm(track_name, force=True)
+                    elif str(created_by).startswith("gtrack.import("):
                         error = None  # the worker had finished this one
-                    else:
-                        gtrack_rm(track_name, force=True)
             if error is None:
                 imported.append(os.path.basename(file))
             else:
@@ -4208,7 +4503,7 @@ def _import_parquet_tracks(
     root = _target_root()
     finals = [_track_dir_for_create(t) for t in tracks]
     staging = [f.parent / _gdb_staging_name(f.name) for f in finals]
-    created: list[tuple[str, Path]] = []
+    created: list[tuple[str, Path, os.stat_result]] = []
     try:
         for parent in dict.fromkeys(f.parent for f in finals):
             with _shared._with_umask():
@@ -4230,8 +4525,9 @@ def _import_parquet_tracks(
             _fsync_tree(stage_dir)
             if final.exists():
                 raise ValueError(f"Refusing to overwrite existing {final}")
+            staged = stage_dir.lstat()
             os.rename(stage_dir, final)
-            created.append((track, final))
+            created.append((track, final, staged))
             _fsync_dir(final.parent)
             _shared._invalidate_dir_cache(final)
             _write_created_attrs_at_path(final, description, cb, {**md, **(attrs or {})})
@@ -4244,8 +4540,8 @@ def _import_parquet_tracks(
         for stage_dir in staging:
             if stage_dir.exists():
                 _gdb_trash(stage_dir, async_unlink=True)
-        for track, final in created:
-            if not _gdb_trash(final, async_unlink=True) and final.exists():
+        for track, final, staged in created:
+            if not _trash_own_track(final, staged):
                 warnings.warn(
                     f"Track {track} post-create cleanup left residue at {final}; manual cleanup required",
                     PymishaWarning,
@@ -4253,7 +4549,7 @@ def _import_parquet_tracks(
                 )
         if created:
             try:
-                _pm_dbreload(root, tracks=[track for track, _ in created])
+                _pm_dbreload(root, tracks=[track for track, *_ in created])
             except Exception:
                 _logger.warning("could not reload the database after removing %s", tracks, exc_info=True)
         raise
@@ -4543,8 +4839,22 @@ def gtrack_mv(src: str, dest: str) -> None:
 
     try:
         src_dir.rename(dest_dir)
-    except OSError:
-        shutil.move(str(src_dir), str(dest_dir))
+    except OSError as exc:
+        if os.path.lexists(dest_dir):   # another session created it since
+            raise ValueError(f"Destination track directory already exists: {dest_dir}") from exc
+        if exc.errno != errno.EXDEV:
+            raise
+        # on another file system: copied under a hidden name and renamed once it is whole
+        stage_dir = dest_dir.with_name(_gdb_staging_name(dest_dir.name))
+        try:
+            _copy_track_dir(src_dir, stage_dir)
+            _fsync_tree(stage_dir)
+            os.rename(stage_dir, dest_dir)
+        except BaseException:
+            _gdb_trash(stage_dir, async_unlink=True)
+            raise
+        _fsync_dir(dest_dir.parent)
+        _gdb_trash(src_dir, async_unlink=True)
 
     # Both keys go stale: the source path no longer holds a track, and the
     # destination path now holds a different one than anything cached for it.
@@ -4557,6 +4867,12 @@ def gtrack_mv(src: str, dest: str) -> None:
 _TRACK_INTERNAL_FILES = frozenset(
     {"track.idx", "track.dat", ".attributes", "vars", ".meta", ".colnames"}
 )
+
+
+def _may_be_chrom_file(name: str) -> bool:
+    """Whether a file of a track directory may be that of a chromosome (or of a pair): none of the
+    track's own files, and no hidden one (.attributes.yaml), which R's list.files does not list."""
+    return not name.startswith(".") and name not in _TRACK_INTERNAL_FILES
 
 
 def _db_is_indexed_at(root: str | Path) -> bool:
@@ -4619,28 +4935,40 @@ def _copy_track_dir(src_dir: Path, dest_dir: Path) -> None:
     A copy can come out short without an error (one the close of a full disk does not
     report), so every file of it is checked to have the size of its source; a short copy is
     removed and is an error.
+
+    The files of the directory are copied and checked several at a time (_each_file): on a
+    file server a copy waits mostly for the server, once per step of each file.
     """
     with _shared._with_umask():
         dest_dir.mkdir(exist_ok=True)
-    for entry in src_dir.iterdir():
-        if _is_writer_file(entry.name):
-            continue
-        target = dest_dir / entry.name
-        if entry.is_dir():
-            shutil.copytree(entry, target, copy_function=shutil.copy2,
-                            ignore=lambda _, names: list(filter(_is_writer_file, names)))
-        else:
-            shutil.copy2(entry, target)
+    files: list[tuple[str, str]] = []
+    with os.scandir(src_dir) as entries:
+        for entry in entries:
+            if _is_writer_file(entry.name):
+                continue
+            target = dest_dir / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry.path, target, copy_function=shutil.copy2,
+                                ignore=lambda _, names: list(filter(_is_writer_file, names)))
+            else:
+                files.append((entry.path, str(target)))
+    _each_file(lambda pair: shutil.copy2(pair[0], pair[1]), files)
+
+    copied: list[tuple[str, str]] = []
     for root, _, names in os.walk(src_dir):
         for name in names:
-            if _is_writer_file(name):
-                continue
-            rel = os.path.relpath(os.path.join(root, name), src_dir)
-            dest = dest_dir / rel
-            if not dest.exists() or dest.stat().st_size != os.path.getsize(os.path.join(root, name)):
-                shutil.rmtree(dest_dir, ignore_errors=True)
-                _shared._invalidate_dir_cache(dest_dir)
-                raise ValueError(f"Failed to copy {src_dir} into {dest_dir}: the copy of {rel} is incomplete")
+            if not _is_writer_file(name):
+                copied.append((os.path.join(root, name), os.path.relpath(os.path.join(root, name), src_dir)))
+
+    def complete(file: tuple[str, str]) -> bool:
+        dest = dest_dir / file[1]
+        return dest.exists() and dest.stat().st_size == os.path.getsize(file[0])
+
+    for (_, rel), ok in zip(copied, _each_file(complete, copied), strict=True):
+        if not ok:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            _shared._invalidate_dir_cache(dest_dir)
+            raise ValueError(f"Failed to copy {src_dir} into {dest_dir}: the copy of {rel} is incomplete")
     # the layout just copied in, not one cached for an earlier track at this path
     _shared._invalidate_dir_cache(dest_dir)
 
@@ -4744,7 +5072,7 @@ def _gtrack_copy_pipeline(
             dest_with_variants.add(c[3:])
         else:
             dest_with_variants.add("chr" + c)
-    candidates_for_drop = [f for f in files_in_dir if f not in _TRACK_INTERNAL_FILES]
+    candidates_for_drop = [f for f in files_in_dir if _may_be_chrom_file(f)]
     dropped = [f for f in candidates_for_drop if f not in dest_with_variants]
     if dropped:
         warnings.warn(
@@ -4755,9 +5083,7 @@ def _gtrack_copy_pipeline(
         for f in dropped:
             (dest_dir / f).unlink()
 
-    remaining = [
-        p.name for p in dest_dir.iterdir() if p.name not in _TRACK_INTERNAL_FILES
-    ]
+    remaining = [p.name for p in dest_dir.iterdir() if _may_be_chrom_file(p.name)]
     if candidates_for_drop and not remaining:
         _gdb_trash(dest_dir, async_unlink=True)
         raise ValueError(
@@ -4886,8 +5212,7 @@ def _gtrack_copy_one(
             src_files = list(listed["chrom"]) + list(listed["file"])
             # a computed track's pair files, or none named by a chromosome: its files
             if track_type == "computed" or not src_files:
-                src_files = [f for f in os.listdir(src_dir)
-                             if f not in _TRACK_INTERNAL_FILES and not _is_writer_file(f)]
+                src_files = [f for f in os.listdir(src_dir) if _may_be_chrom_file(f) and not _is_writer_file(f)]
         dest_set = set(dest_chroms)
         if src_files and not any(
             f in dest_set or (f[3:] if f.startswith("chr") else f"chr{f}") in dest_set for f in src_files
@@ -4912,9 +5237,13 @@ def _gtrack_copy_one(
     # a 2D track converted to indexed is converted by its name, so once in place
     convert_2d = is_2d and dest_indexed and not src_indexed
     aside: Path | None = None
-    # whether this call's copy is at the real name: only then is what is there this call's
-    # to move away
-    placed = False
+    # the lstat of this call's copy once it is at the real name: only while it is there is
+    # what is there this call's to move away
+    placed: os.stat_result | None = None
+
+    def own_copy() -> bool:
+        return placed is not None and dest_dir.exists() and os.path.samestat(placed, dest_dir.lstat())
+
     success = False
     try:
         _gtrack_copy_pipeline(
@@ -4931,6 +5260,8 @@ def _gtrack_copy_one(
         _fsync_tree(stage_dir)
 
         if dest_dir.exists():
+            if not overwrite:   # another session created it while this one copied
+                raise ValueError(f"Track {destname!r} already exists in {dest_db}; use overwrite=True to replace.")
             # The existing track is set aside until the copy is in place and has succeeded,
             # and comes back if any step fails. Its name is a hidden one no sweep removes (not
             # a staging or trash name): if the copy is killed between the two renames, it is
@@ -4952,11 +5283,12 @@ def _gtrack_copy_one(
 
         # (a name taken meanwhile by another writer is not replaced: a directory with files
         # in it cannot be renamed over)
+        staged = stage_dir.lstat()
         try:
             os.rename(stage_dir, dest_dir)
         except OSError as exc:
             raise RuntimeError(f"Failed to rename {stage_dir} -> {dest_dir}") from exc
-        placed = True
+        placed = staged
         _fsync_dir(parent)
         _shared._invalidate_dir_cache(dest_dir)
         try:
@@ -4968,7 +5300,7 @@ def _gtrack_copy_one(
         except BaseException:
             # a copy that was not there before goes (a track set aside comes back below)
             if aside is None:
-                _gdb_trash(dest_dir, async_unlink=True)
+                _trash_own_track(dest_dir, staged)
             raise
         success = True
     finally:
@@ -4979,14 +5311,14 @@ def _gtrack_copy_one(
             # this call's copy: what another session put at the name meanwhile stays, and
             # replaced the track set aside, which goes to the trash.
             failed: Path | None = None
-            if placed and dest_dir.exists():
+            if own_copy():
                 failed = parent / _gdb_staging_name(dest_dir.name)
                 try:
                     os.rename(dest_dir, failed)
                 except OSError:
                     failed = None
             # this call's copy, placed, still holds the name: it could not be moved away
-            own_copy_there = placed and failed is None and dest_dir.exists()
+            own_copy_there = failed is None and own_copy()
             restored = False
             if not dest_dir.exists():
                 try:
@@ -5454,6 +5786,8 @@ def gtrack_import_mappedseq(
     path = str(file)
     if not os.path.exists(path):
         raise ValueError(f"File not found: {path}")
+    if not _is_bam_file(path, payload=True):   # (the reader of a BAM file checks it)
+        _shared._check_bgzf_end(path)
 
     # Any bgzip file is read as SAM (BAM, or a bgzipped SAM) - except with paired, where a
     # bgzipped text file is a fragment file (e.g. 10x fragments.tsv.gz).
@@ -5962,10 +6296,13 @@ def gtrack_convert_to_indexed(track: str, remove_old: bool = False) -> None:
         if os.path.exists(os.path.join(_pymisha.pm_track_path(track), "track.idx")):
             return None
 
-    _pymisha.pm_track_convert_to_indexed(track, bool(remove_old))
+    track_dir = _pymisha.pm_track_path(track)
+    with _track_data_lock(track_dir) if track_dir else contextlib.nullcontext():
+        # (does nothing when another process converted it meanwhile)
+        _pymisha.pm_track_convert_to_indexed(track, bool(remove_old))
     # The layout under this path just changed; a cached "not indexed" is never
     # stored, but a cached index from a previous conversion would be.
-    _shared._invalidate_dir_cache(_pymisha.pm_track_path(track))
+    _shared._invalidate_dir_cache(track_dir)
     return None
 
 
@@ -5981,7 +6318,8 @@ def _index_created_track(track: str, remove_old: bool) -> None:
     track_dir = _pymisha.pm_track_path(track)
     if os.path.exists(os.path.join(track_dir, "track.idx")):
         return
-    _pymisha.pm_track_convert_to_indexed(track, bool(remove_old))
+    with _track_data_lock(track_dir):   # (another session may be converting the database)
+        _pymisha.pm_track_convert_to_indexed(track, bool(remove_old))
     _shared._invalidate_dir_cache(track_dir)
 
 
@@ -6107,7 +6445,10 @@ def gtrack_2d_convert_to_indexed(track: str, remove_old: bool = True, force: boo
     clear_indexed_2d_cache()
 
     track_type_int = 1 if track_type == "points" else 0
-    _pymisha.pm_track2d_convert_to_indexed(track_path, track_type_int, bool(remove_old), bool(force), track)
+    with _track_data_lock(track_path):
+        if os.path.exists(idx_path) and not force:    # another process converted it meanwhile
+            return
+        _pymisha.pm_track2d_convert_to_indexed(track_path, track_type_int, bool(remove_old), bool(force), track)
 
 
 def gtrack_attr_set(track: str, attr: str, value: str) -> None:
@@ -6162,6 +6503,8 @@ def gtrack_attr_set(track: str, attr: str, value: str) -> None:
         raise ValueError("track cannot be None")
     if attr is None:
         raise ValueError("attr cannot be None")
+    if attr == "":
+        raise ValueError("attr cannot be an empty string")
     if value is None:
         raise ValueError("value cannot be None")
 
@@ -6290,7 +6633,7 @@ def gtrack_attr_import(table: pd.DataFrame, remove_others: bool = False) -> None
         with _changed_track_attributes(track) as track_attrs:
             if remove_others:
                 # Remove attrs not in table columns, but keep readonly attributes.
-                for attr in [a for a in track_attrs if a not in readonly_attrs]:
+                for attr in [a for a in track_attrs if a not in readonly_attrs and a not in seen_attrs]:
                     del track_attrs[attr]
             for attr, val in changes[track].items():
                 if val == "":
@@ -6362,8 +6705,7 @@ def gtrack_attr_export(tracks: str | list[str] | None = None,
     all_attrs: dict[str, dict[str, str]] = {}  # track -> {attr: value}
     all_attr_names: set[str] = set()
 
-    for track in tracks:
-        track_attrs = _load_track_attributes(track)
+    for track, track_attrs in zip(tracks, _load_tracks_attributes(tracks), strict=True):
         all_attrs[track] = track_attrs
         all_attr_names.update(track_attrs.keys())
 
@@ -6487,7 +6829,9 @@ def gtrack_var_get(track: str, var: str) -> Any:
     Returns
     -------
     object
-        The stored Python object.
+        The stored Python object. A matrix or an array of more dimensions that
+        R misha stored is an array of the same shape, ``x[i, j]`` being R's
+        ``x[i + 1, j + 1]``; its ``dimnames`` are not kept.
 
     Raises
     ------
@@ -6682,8 +7026,7 @@ def gtrack_var_set(track: str, var: str, value: Any) -> None:
         raise TypeError(
             "value contains unsupported objects for secure track-variable serialization"
         ) from exc
-    with _replaced_file(filepath) as tmp, open(tmp, "wb") as f:
-        f.write(payload)
+    _write_replaced_file(filepath, payload)
 
 
 def gtrack_var_rm(track: str, var: str) -> None:
@@ -6863,13 +7206,23 @@ def gtrack_2d_create(track: str, description: str, intervals: pd.DataFrame, valu
     # R reads each value into a float, as the track stores it
     values_f32 = values_arr.astype(np.float32)
 
-    # Overlapping intervals are refused, pair by pair
-    for _, group in intervals_df.groupby(["chrom1", "chrom2"], sort=False):
-        verify_no_overlaps_2d(list(zip(group["start1"].to_numpy(dtype=int), group["start2"].to_numpy(dtype=int),
-                                       group["end1"].to_numpy(dtype=int), group["end2"].to_numpy(dtype=int),
-                                       strict=True)))
-
     cid1, cid2, chroms, sizes = _chrom_ids_2d(intervals_df, chrom_sizes_df)
+
+    # Overlapping intervals are refused, pair by pair. A quad tree of each pair's intervals (the
+    # check of a 2D scope) says whether any two overlap; only when they do is the pair that the
+    # error names looked for, by the sweep in Python that checked every call (minutes for
+    # millions of intervals).
+    ids1, ids2 = cid1.astype(np.int64), cid2.astype(np.int64)
+    order = np.asarray(_pymisha.pm_r_2d_sort_order(ids1, ids2), dtype=np.int64)
+    try:
+        _pymisha.pm_verify_no_overlaps_2d(
+            ids1[order], *(intervals_df[c].to_numpy(dtype=np.int64)[order] for c in ("start1", "end1")),
+            ids2[order], *(intervals_df[c].to_numpy(dtype=np.int64)[order] for c in ("start2", "end2")))
+    except _pymisha.error:
+        for _, group in intervals_df.groupby(["chrom1", "chrom2"], sort=False):
+            verify_no_overlaps_2d(list(zip(group["start1"].to_numpy(dtype=int), group["start2"].to_numpy(dtype=int),
+                                           group["end1"].to_numpy(dtype=int), group["end2"].to_numpy(dtype=int),
+                                           strict=True)))
     with _atomic_track_create(track) as track_dir:
         track_dir.mkdir(parents=True, exist_ok=True)
         # As R's gtrack.2d.create: a RECTS track whatever the size of the
@@ -8044,8 +8397,10 @@ def gtrack_array_extract(
         # columns; intervalID is an in-memory-only attribute (see the
         # GAP_ARRAY_FILE_DUMP note in tests/r_parity/test_gtrack_array.py), with
         # the file mode R's C++ writer gives it.
-        with _shared._with_cpp_umask():
+        from .extract import _text_output
+
+        with _text_output(file) as out, _shared._with_cpp_umask():
             df.drop(columns=["intervalID"], errors="ignore").to_csv(
-                file, sep="\t", index=False, float_format="%.15g", na_rep="nan")  # R's "\t%.15g"
+                out, sep="\t", index=False, float_format="%.15g", na_rep="nan")  # R's "\t%.15g"
         return None
     return df

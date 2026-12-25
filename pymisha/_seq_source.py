@@ -33,11 +33,19 @@ _SOURCES: dict[str, tuple[tuple, SeqSource]] = {}
 
 def _stamp(path: str) -> tuple:
     """What a later call compares the file system against: a resolved source is read again when
-    the FASTA, the database's chrom_sizes.txt or the path itself changes."""
+    the FASTA, its index, the database's chrom_sizes.txt or the path itself changes."""
     st = os.stat(path)
     of = path if os.path.isfile(path) else os.path.join(path, "chrom_sizes.txt")
     inner = os.stat(of)
-    return (st.st_ino, int(inner.st_mtime), inner.st_size)
+    index: tuple = ()
+    if of == path:
+        # the index _fasta_root reads: next to the path as given, else next to the file it points to
+        for fai in (f"{path}.fai", f"{os.path.realpath(path)}.fai"):
+            if os.path.exists(fai):
+                fst = os.stat(fai)
+                index = (fst.st_ino, fst.st_mtime_ns, fst.st_size)
+                break
+    return (st.st_ino, int(inner.st_mtime), inner.st_size, *index)
 
 
 def source(seq: Any) -> SeqSource:

@@ -135,9 +135,73 @@ def test_parts_are_the_rows_of_gextract(tracks, track, band, scope, monkeypatch,
     assert parts[0][0].iloc[0] == finite.min() and parts[0][0].iloc[-1] == finite.max()
 
 
+@pytest.mark.filterwarnings("ignore:invalid value:RuntimeWarning")
+@pytest.mark.parametrize("scope", ["whole", "some"])
+@pytest.mark.parametrize("band", BANDS)
+@pytest.mark.parametrize("track", ["scan_points", "scan_rects"])
+def test_expressions_are_evaluated_a_part_at_a_time(tracks, track, band, scope, monkeypatch, tmp_path):
+    """Row-wise expressions of 2D tracks over the objects of one of them, and the functions that
+    reduce them (gdist, gscreen, gpartition, glookup, gextract(file=)), give in parts what they
+    give from the rows of the whole scope."""
+    df = scopes()[scope]
+    other = "scan_points" if track == "scan_rects" else "scan_rects"
+    exprs = [f"{track} * 2 + 1", f"np.where({track} > 0, {other}, -{track})", f"{track} > 0.3"]
+    breaks, breaks2 = [-3, -1, 0, 0.5, 1, 4], [-2, 0, 2]
+    table = np.arange(10.0).reshape(5, 2)
+
+    def results(out):
+        pm.gextract(exprs, df, iterator=track, band=band, colnames=["a", "b", "c"], file=str(out))
+        return [pm.gdist(exprs[0], breaks, intervals=df, band=band),
+                pm.gdist(exprs[0], breaks, exprs[1], breaks2, intervals=df, iterator=track, band=band,
+                         include_lowest=True),
+                pm.gscreen(exprs[2], df, band=band),
+                pm.gscreen(f"({track} > 0.3) & ({other} < 0)", df, iterator=track, band=band),
+                pm.gscreen(f"{track} > np.inf", df, band=band),
+                pm.gpartition(track, breaks, df, band=band),
+                pm.gpartition(exprs[0], breaks, df, band=band, include_lowest=True),
+                pm.gpartition(track, [1e8, 1e9], df, band=band),
+                pm.glookup(table, exprs[0], breaks, exprs[1], breaks2, intervals=df, iterator=track, band=band),
+                pm.glookup(table[:, 0], track, breaks, intervals=df, band=band, force_binning=False),
+                ], out.read_bytes()
+
+    for module in (extract, pm.summary, pm.lookup):
+        monkeypatch.setattr(module, "_scan_2d_parts", lambda *a, **k: None)
+    whole = results(tmp_path / "whole.tsv")
+    monkeypatch.undo()
+    monkeypatch.setitem(pm.CONFIG, "multitasking", False)
+    monkeypatch.setitem(pm.CONFIG, "eval_buf_size", 70)
+    monkeypatch.setattr(extract, "_SCAN_2D_PART_ROWS", 200)
+    rows = pm.gextract(exprs, df, iterator=track, band=band, colnames=["a", "b", "c"])
+    scan = list(extract._scan_2d_parts(exprs, df, track, ["a", "b", "c"], band))
+    assert len(scan) == -(-len(rows) // 210) and all(len(p["a"]) == 210 for p in scan[:-1])
+    pd.testing.assert_frame_equal(
+        pd.concat([extract._scanner_2d_frame(p, ["a", "b", "c"]) for p in scan], ignore_index=True), rows,
+        check_exact=True)
+    parts = results(tmp_path / "parts.tsv")
+    assert parts[1] == whole[1] and parts[1].count(b"\n") == len(rows) + 1
+    for a, b in zip(parts[0], whole[0], strict=True):
+        if a is None or b is None:
+            assert a is None and b is None
+        elif isinstance(a, pd.DataFrame):
+            pd.testing.assert_frame_equal(a, b, check_exact=True)
+            assert [type(a[c].array) for c in a.columns] == [type(b[c].array) for c in b.columns]
+        else:
+            assert a.dtype == b.dtype and np.array_equal(a, b)
+    assert len(parts[0][2]) and len(parts[0][5]) and len(parts[0][8]) == len(rows) and parts[0][0].sum() > 0
+    assert parts[0][4] is None and parts[0][7] is None
+    with pytest.raises(pm.error, match="does not produce a logical result"):
+        pm.gscreen(exprs[0], df, band=band)
+
+
 def test_what_is_not_read_in_parts(tracks, monkeypatch):
     df = scopes()["some"]
-    assert extract._scan_2d_parts(["scan_points * 2"], df) is None
+    # an expression whose value for a row depends on the other rows, or that numpy evaluates for
+    # an array of one row only
+    assert extract._scan_2d_parts(["scan_points - np.mean(scan_points)"], df) is None
+    assert extract._scan_2d_parts(["np.cumsum(scan_points)"], df) is None
+    assert extract._scan_2d_parts(["float(scan_points)"], df) is None
+    assert extract._scan_2d_parts(["scan_points + scan_rects"], df) is None     # no track to iterate
+    assert extract._scan_2d_parts(["scan_points * 2"], df) is not None
     assert extract._scan_2d_parts(["scan_points"], df, (1000, 1000)) is None
     assert extract._scan_2d_parts(["scan_points"], df, df) is None
     pm.gvtrack_create("scan_v", "scan_points", "sample")
@@ -178,6 +242,43 @@ def test_values_of_the_iterated_objects(tracks, track, band):
     finally:
         for name in names:
             pm.gvtrack_rm(name)
+
+
+@pytest.mark.parametrize("shifts", [(0, 0, 0, 0), (-3000, 2000, 1000, 5000), (5000, -9000, 0, 0)])
+@pytest.mark.parametrize("band", BANDS)
+@pytest.mark.parametrize("track", ["scan_points", "scan_dup_points"])
+def test_exists_and_size_of_points_are_counts_of_points(tracks, track, band, shifts):
+    """exists and size of a points track, which are read from the statistics of its tree, count
+    the points of each cell: NaN ones and points at one position too, shifted cells as they are
+    (not cut at the chromosome ends), and under a band the points inside it."""
+    whole = scopes()["whole"]
+    pts = pm.gextract(track, whole)
+    x, y = pts["start1"].to_numpy(), pts["start2"].to_numpy()
+    if band is not None:
+        inside = (x - y >= band[0]) & (x - y < band[1])
+        x, y = x[inside], y[inside]
+    pm.gvtrack_create("scan_n", track, "size")
+    pm.gvtrack_create("scan_e", track, "exists")
+    pm.gvtrack_create("scan_a", track, "area")
+    try:
+        for name in ("scan_n", "scan_e"):
+            pm.gvtrack_iterator_2d(name, sshift1=shifts[0], eshift1=shifts[1], sshift2=shifts[2], eshift2=shifts[3])
+        cells = pm.gextract(["scan_n", "scan_e", "scan_a"], whole, iterator=(7000, 9000), band=band)
+    finally:
+        for name in ("scan_n", "scan_e", "scan_a"):
+            pm.gvtrack_rm(name)
+    x1, x2 = cells["start1"].to_numpy() + shifts[0], cells["end1"].to_numpy() + shifts[1]
+    y1, y2 = cells["start2"].to_numpy() + shifts[2], cells["end2"].to_numpy() + shifts[3]
+    expected = ((x[None, :] >= x1[:, None]) & (x[None, :] < x2[:, None])
+                & (y[None, :] >= y1[:, None]) & (y[None, :] < y2[:, None])).sum(axis=1)
+    assert np.array_equal(cells["scan_n"].to_numpy(), expected.astype(float))
+    assert np.array_equal(cells["scan_e"].to_numpy(), (expected > 0).astype(float))
+    if shifts == (0, 0, 0, 0):
+        assert expected.sum() == len(x) > 50 and np.array_equal(cells["scan_a"].to_numpy(), expected.astype(float))
+    elif shifts[0] < 0:
+        assert expected.max() > 1
+    else:
+        assert not expected.any()      # the shifts leave no cell
 
 
 def corrupt_kid(path, quad):
@@ -322,3 +423,23 @@ def test_tsv_rows_are_those_of_to_csv():
             extract._write_tsv_rows(df, ours, header)
             df.to_csv(pandas, sep="\t", index=False, header=header, float_format="%.15g", na_rep="nan")
             assert ours.getvalue() == pandas.getvalue()
+
+
+@pytest.mark.parametrize("call", ["gscreen", "gpartition", "glookup"])
+def test_the_rows_kept_of_the_parts_are_checked_against_the_memory(monkeypatch, call):
+    # the arrays they are kept in grow part by part: without the check a call too large for the
+    # job's memory limit is killed, not refused
+    scope = pm.gintervals_2d_all()
+    run = {"gscreen": lambda: pm.gscreen("rects_track * 2 > 0", scope),
+           "gpartition": lambda: pm.gpartition("rects_track", [-1e9, 0, 1e9], scope),
+           "glookup": lambda: pm.glookup(np.arange(2.0), "rects_track", [-1e9, 0, 1e9], intervals=scope)}[call]
+    asked = []
+    monkeypatch.setattr(extract._shared, "_check_memory", lambda what, n, size, *a, **kw: asked.append(n * size))
+    rows = len(run())
+    assert rows and sum(asked) >= rows * (2 * 4 + 4 * 8)    # two chromosome ids and four coordinates, at least
+
+    def refuse(*args, **kwargs):
+        raise MemoryError("over the limit")
+    monkeypatch.setattr(extract._shared, "_check_memory", refuse)
+    with pytest.raises(MemoryError, match="over the limit"):
+        run()

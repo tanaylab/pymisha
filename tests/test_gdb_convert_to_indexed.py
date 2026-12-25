@@ -1,6 +1,8 @@
 """Tests for gdb_convert_to_indexed and gdb_create_linked."""
 
 import contextlib
+import os
+from pathlib import Path
 
 import pytest
 
@@ -352,6 +354,25 @@ def test_gdb_create_linked_validation(tmp_path):
     linked.mkdir()
     with pytest.raises(FileExistsError, match="already exists"):
         pm.gdb_create_linked(str(linked), str(parent))
+
+
+def test_gdb_create_linked_keeps_a_directory_made_meanwhile(tmp_path, monkeypatch):
+    """A directory another process makes after the check is an error; it was removed."""
+    parent = tmp_path / "parent"
+    _write_per_chrom_db(parent, [("chr1", "ACGT")])
+    linked = tmp_path / "linked"
+    mkdir = Path.mkdir
+
+    def made_meanwhile(self, *args, **kwargs):
+        if self == linked:
+            os.makedirs(linked)
+            (linked / "theirs").write_text("x")
+        return mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", made_meanwhile)
+    with pytest.raises(FileExistsError):
+        pm.gdb_create_linked(str(linked), str(parent))
+    assert os.listdir(linked) == ["theirs"]
 
 
 # ===========================================================================

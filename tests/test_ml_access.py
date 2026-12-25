@@ -302,3 +302,104 @@ def test_n_windows_counts_the_samples_of_an_epoch():
         ranked.windows(ranked.n_windows)
     with pytest.raises(AttributeError):
         ds.n_windows = 5
+
+
+# ----------------------------------------------- tables of windows of datasets with other options
+
+
+def one_by_one(ds, table):
+    """x and the signals of ds.read(table), read one window at a time with gseq_extract and gextract."""
+    sizes = pm.gintervals_all().set_index("chrom")["end"]
+    pair_of = {a: b for pair in ds.strand_pairs or [] for a, b in (pair, pair[::-1])}
+    names = {}                                                          # the tracks of each bin size
+    for name in ds.tracks:
+        names.setdefault(ds.binsize[name] if isinstance(ds.binsize, dict) else ds.binsize, []).append(name)
+    x = np.zeros((len(table), 4, ds.width), dtype=np.uint8)
+    y = {size: np.full((len(table), len(group), ds.signal_width // size), np.nan, dtype=np.float32)
+         for size, group in names.items()}
+    for i, row in enumerate(table.to_dict("records")):
+        chrom, minus = row["chrom"], row.get("strand", 1) == -1
+        lo, hi = max(row["start"], 0), min(row["end"], sizes[chrom])
+        for p, base in enumerate(pm.gseq_extract(pm.gintervals(chrom, lo, hi))[0].upper(), lo - row["start"]):
+            if base in "ACGT":
+                x[i, "ACGT".index(base), p] = 1
+        if minus:
+            x[i] = x[i, ::-1, ::-1].copy()
+        for size, group in names.items():
+            for t, name in enumerate(group):
+                start = row["signal_start"] + (row["shift"] if name in (ds.shift_tracks or []) else 0)
+                bins = pd.DataFrame({"chrom": chrom, "start": start + np.arange(ds.signal_width // size) * size})
+                bins["end"] = bins["start"] + size
+                inside = np.flatnonzero((bins["start"] >= 0) & (bins["end"] <= sizes[chrom]))
+                if len(inside):
+                    read = ds.tracks[pair_of.get(name, name) if minus else name]
+                    y[size][i, t, inside] = pm.gextract(read, bins.iloc[inside], iterator=bins.iloc[inside],
+                                                        colnames=["v"])["v"]
+        if minus:
+            for array in y.values():
+                array[i] = array[i, :, ::-1].copy()
+    return x, y if isinstance(ds.binsize, dict) else next(iter(y.values()))
+
+
+# the options of the dataset that gives the table of windows
+GIVERS = {
+    "plain": {},
+    "shift": {"shift_max": 37},
+    "shift and flip": {"shift_max": 37, "reverse_complement": True},
+    "stranded": {"strand": True, "shift_max": 37},
+    "crops": {"samples_per_region": 2, "shift_max": 37, "reverse_complement": True},
+    "other bin size": {"binsize": 20, "shift_max": 37, "reverse_complement": True},
+    "two bin sizes": {"binsize": {"d": 50, "d2": 1}, "shift_tracks": ["d2"], "shift_max": 37},
+    "sequence options": {"pad": True, "shift_max": 37, "batch_size": 3, "shuffle": True, "seed": 7},
+}
+
+# the options of the dataset that reads it
+READERS = {
+    "plain": {},
+    "shift": {"shift_max": 5},
+    "flip and pairs": {"reverse_complement": True, "strand_pairs": [("d", "d2")]},
+    "pad": {"pad": True},
+    "pairs": {"strand_pairs": [("d", "d2")]},
+    "other bin size": {"binsize": 20},
+    "bin size 1": {"binsize": 1},
+    "bin sizes by name": {"binsize": {"d": 50, "d2": 50}},
+    "two bin sizes": {"binsize": {"d": 50, "d2": 1}},
+    "all follow the shift": {"shift_tracks": ["d", "d2"]},
+    "one follows the shift": {"binsize": {"d": 50, "d2": 1}, "shift_tracks": ["d2"]},
+    "crops": {"samples_per_region": 3},
+}
+
+
+@pytest.mark.parametrize("geometry", [{}, {"signal_width": 600}, {"width": 401}], ids=str)
+@pytest.mark.parametrize("giver", list(GIVERS))
+def test_read_of_windows_given_by_a_dataset_with_other_options(giver, geometry):
+    options = {**GIVERS[giver], **geometry}
+    wide = loci(n=40, width=3000)
+    if options.pop("strand", False):
+        wide["strand"] = np.where(np.arange(len(wide)) % 2, -1, 1)
+    table = make_ds(intervals=wide, **options).windows([3, 0, 7, 1, 20])
+    assert giver == "plain" or (table["shift"] != 0).any()
+    for name, reader in READERS.items():
+        ds = make_ds(intervals=wide, **{**reader, **geometry})
+        got, (x, y) = ds.read(table), one_by_one(ds, table)
+        np.testing.assert_array_equal(got[0], x, err_msg=name)
+        assert len(signals(got[1])) == len(signals(y))
+        for a, b in zip(signals(got[1]), signals(y), strict=True):
+            np.testing.assert_allclose(a, b, rtol=1e-6, err_msg=name)
+
+
+def test_read_with_targets_of_windows_given_with_shifts(npy):
+    """The arrays hold the bins of the grid: the fixed signal window is read for any shift, and
+    a window of shift_tracks only for a shift of whole bins."""
+    table = make_ds(shift_max=37, reverse_complement=True).windows([3, 0, 7, 1])
+    assert (table["shift"] % 50 != 0).any()
+    tracks = {"d": "dense_track", "d2": "dense_track * 2"}
+    assert_same_read(make_ds(tracks=tracks, targets=npy).read(table), make_ds().read(table))
+
+    follow = make_ds(tracks=tracks, targets=npy, shift_tracks=["d", "d2"])
+    with pytest.raises(ValueError, match="shift_tracks"):
+        follow.read(table)
+    whole = table.assign(start=table["start"] - table["shift"] + 50, end=table["end"] - table["shift"] + 50, shift=50)
+    got = follow.read(whole)
+    assert_same_read(got, make_ds(shift_tracks=["d", "d2"]).read(whole))
+    np.testing.assert_allclose(got[1], one_by_one(follow, whole)[1], rtol=1e-6)

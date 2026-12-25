@@ -117,15 +117,3 @@ def test_rmsk_sets_load_back_as_r(tmp_path):
         assert list(got.columns) == ["chrom", "start", "end", "strand", "name", "class", "family"]
         assert np.issubdtype(got["strand"].dtype, np.integer)
         pd.testing.assert_frame_equal(_comparable(got), _comparable(_expected(name)), check_dtype=False)
-
-
-def test_rmsk_remove_also_gets_the_old_cased_names(monkeypatch):
-    # earlier pymisha releases kept the class case in default naming (rmsk_LINE)
-    monkeypatch.setattr(pm, "gintervals_save", lambda df, name: None)
-    removed: list[str] = []
-    installed = _install_rmsk(_rmsk_out(), _translator, prefix="p.", remove=removed.extend)
-    assert "p.rmsk_line" in installed
-    old = {"p.rmsk_DNA", "p.rmsk_DNA_qmark", "p.rmsk_LINE", "p.rmsk_LTR_qmark", "p.rmsk_Satellite",
-           "p.rmsk_Simple_repeat", "p.rmsk_SINE"}
-    assert set(removed) == set(installed) | old
-    assert len(removed) == len(set(removed))

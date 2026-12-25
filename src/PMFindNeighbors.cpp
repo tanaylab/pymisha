@@ -128,12 +128,26 @@ static void parse_intervals(PMDataFrame &df,
         TGLError("Intervals must have chrom, start, end columns");
     }
 
+    // The chromid of each of the last names seen, by the address of the name's text: the rows of
+    // a chromosome share one str object when the column comes as names and codes.
+    struct ChromSlot {
+        const char *name{nullptr};
+        int         id{-1};
+    };
+    const size_t NUM_SLOTS = 256;
+    ChromSlot slots[NUM_SLOTS];
+
     for (size_t i = 0; i < nrows; ++i) {
         const char *chrom = df.val_str(i, chrom_col);
         int64_t start = df.val_long(i, start_col);
         int64_t end = df.val_long(i, end_col);
 
-        int chromid = chromkey.chrom2id(chrom);
+        ChromSlot &slot = slots[((uintptr_t)chrom >> 4) & (NUM_SLOTS - 1)];
+        if (slot.name != chrom || !chrom) {
+            slot.id = chromkey.chrom2id(chrom);
+            slot.name = chrom;
+        }
+        int chromid = slot.id;
 
         // Store the strand column on the GInterval itself (default 0 = no
         // strand, matching R's convert_rintervs). dist2interv uses the
@@ -189,11 +203,17 @@ PyObject *pm_find_neighbors(PyObject *self, PyObject *args) {
         double mindist, maxdist;
         int na_if_notfound;
         int use_intervals1_strand = 0;  // default: use intervals2 strand
+        // rows_only: return the rows of the two sets that each result row is made of and its
+        // distance - (rows1, rows2, dist), rows2 -1 and dist NaN where no neighbor was found -
+        // instead of the frame of their columns; the sets then need only chrom, start, end and
+        // strand, and num_cols_arg is the number of columns the caller's result will have.
+        int rows_only = 0;
+        int num_cols_arg = 0;
 
-        if (!PyArg_ParseTuple(args, "OOiddi|i",
+        if (!PyArg_ParseTuple(args, "OOiddi|iii",
                               &py_intervs1, &py_intervs2,
                               &maxneighbors, &mindist, &maxdist,
-                              &na_if_notfound, &use_intervals1_strand)) {
+                              &na_if_notfound, &use_intervals1_strand, &rows_only, &num_cols_arg)) {
             return_err();
         }
 
@@ -256,7 +276,7 @@ PyObject *pm_find_neighbors(PyObject *self, PyObject *args) {
         // Result storage. Measured with a neighbor for each interval, of 3 columns: 441 bytes a row at 2M
         // to 9M rows, of which 137 (the sets as Python objects) are held when the call starts here; a
         // column more takes about 24.
-        const uint64_t num_cols = df1.num_cols() + df2.num_cols();
+        const uint64_t num_cols = rows_only ? (uint64_t)num_cols_arg : df1.num_cols() + df2.num_cols();
         pymisha.set_record_bytes("gintervals_neighbors", 304 + 24 * (num_cols > 6 ? num_cols - 6 : 0));
         vector<IntervNeighbor> results;
 
@@ -398,6 +418,24 @@ PyObject *pm_find_neighbors(PyObject *self, PyObject *args) {
 
         // Sort results by query, then distance, then the target coordinates, then target
         sort(results.begin(), results.end());
+
+        if (rows_only) {
+            npy_intp dims[1] = {(npy_intp)results.size()};
+            PMPY py_rows1(PyArray_SimpleNew(1, dims, NPY_INT64), true);
+            PMPY py_rows2(PyArray_SimpleNew(1, dims, NPY_INT64), true);
+            PMPY py_dist(PyArray_SimpleNew(1, dims, NPY_DOUBLE), true);
+            if (!py_rows1 || !py_rows2 || !py_dist)
+                return_err();
+            int64_t *rows1 = (int64_t *)PyArray_DATA((PyArrayObject *)*py_rows1);
+            int64_t *rows2 = (int64_t *)PyArray_DATA((PyArrayObject *)*py_rows2);
+            double *dist = (double *)PyArray_DATA((PyArrayObject *)*py_dist);
+            for (size_t r = 0; r < results.size(); ++r) {
+                rows1[r] = results[r].id1;
+                rows2[r] = results[r].id2;
+                dist[r] = results[r].id2 >= 0 ? (double)results[r].dist : NPY_NAN;
+            }
+            return_py(PMPY(Py_BuildValue("(OOO)", *py_rows1, *py_rows2, *py_dist), true));
+        }
 
         // Build output DataFrame
         // Columns: all from intervals1 + all from intervals2 (renamed only if collision) + dist

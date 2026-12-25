@@ -204,7 +204,16 @@ def power(a: Any, b: Any) -> Any:
         b = b.astype(np.float64) if b.dtype.kind in "biu" else b
     elif isinstance(b, (bool, int, float, np.number, np.bool_, np.ndarray)) and not np.iscomplexobj(b):
         b = float(b)
-    return a ** b
+    r = a ** b
+    # R's power is NaN for a negative base with an infinite exponent, and for -Inf with an exponent
+    # that is not whole; the C library's pow gives Inf, 0 or 1
+    nan = (np.less(a, 0) & (np.isinf(b) | (np.isinf(a) & (b != np.floor(b))))
+           if _any_inf(b) or _any_inf(a) else False)
+    return np.where(nan, np.nan, r)[()] if np.any(nan) else r
+
+
+def _any_inf(x: Any) -> bool:
+    return bool(np.any(np.isinf(x))) if np.asarray(x).dtype.kind == "f" else False
 
 
 # the functions rewrite() calls, by the names it gives them, which the validation refuses in an

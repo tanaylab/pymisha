@@ -388,3 +388,71 @@ def test_an_invalid_iterator_is_refused(iterator):
     with pytest.raises((pm.error, ValueError), match="must be positive|finite|Invalid"):
         pm.gtrack_lookup("test_lookup_bad", "", np.array([1.0, 2.0]), "dense_track", [0, 0.1, 0.2], iterator=iterator)
     assert not pm.gtrack_exists("test_lookup_bad")
+
+
+def _track_files(track):
+    import os
+
+    d = pm.gtrack_path(track)
+    return {f: open(os.path.join(d, f), "rb").read() for f in sorted(os.listdir(d)) if not f.startswith(".")}
+
+
+@pytest.mark.parametrize("kids", [False, True])
+@pytest.mark.parametrize("case", ["one", "unbinned", "two", "track_iterator", "implicit"])
+def test_dense_track_is_the_one_of_glookup_table(case, kids, monkeypatch):
+    """A Dense track of gtrack_lookup is written as the genome is scanned: its files are those
+    gtrack_create_dense writes from glookup's table over the genome, in one process and in
+    several."""
+    monkeypatch.setitem(pm.CONFIG, "multitasking", kids)
+    monkeypatch.setitem(pm.CONFIG, "min_scope4process", 0)
+    monkeypatch.setitem(pm.CONFIG, "max_processes", 4)
+    table = np.arange(10, dtype=float) / 7
+    args = ["dense_track", np.linspace(0, 0.5, 11)]
+    kwargs = {"iterator": 30}
+    if case == "unbinned":
+        kwargs["force_binning"] = False
+    elif case == "two":
+        table = np.arange(20, dtype=float).reshape(4, 5) / 11
+        args = ["dense_track", np.linspace(0, 1, 5), "dense_track * 2", np.linspace(0, 1, 6)]
+    elif case == "track_iterator":
+        kwargs = {"iterator": "dense_track", "include_lowest": True}
+    elif case == "implicit":
+        kwargs = {}
+
+    pm.gtrack_lookup("test_lookup_scanned", "d", table, *args, **kwargs)
+    values = pm.glookup(table, *args, intervals=pm.gintervals_all(), **kwargs)
+    binsize = pm.gtrack_info("test_lookup_scanned")["bin_size"]
+    pm.gtrack_create_dense("test_lookup_table", "d", values[["chrom", "start", "end"]], values["value"].to_numpy(),
+                           binsize)
+
+    assert _track_files("test_lookup_scanned") == _track_files("test_lookup_table")
+    if case == "unbinned":
+        assert np.isnan(pm.gextract("test_lookup_scanned", pm.gintervals_all())["test_lookup_scanned"]).any()
+    info = pm.gtrack_info("test_lookup_scanned")
+    assert info["type"] == "dense"
+    assert info["attributes"]["created.by"].startswith(
+        'gtrack.lookup("test_lookup_scanned", description, lookup_table, ')
+    assert info["attributes"]["description"] == "d"
+    assert info["attributes"]["binsize"] == str(binsize)
+
+
+def test_a_track_whose_attributes_cannot_be_written_is_not_left_behind(monkeypatch):
+    """Written as the genome is scanned, the track is in place before its attributes are set."""
+    from pathlib import Path
+
+    from pymisha import tracks
+
+    track_dir = Path(pm.gtrack_path("dense_track")).parent / "test_lookup_failed.track"
+
+    def fail(*args, **kwargs):
+        assert (track_dir / "chr1").exists() or (track_dir / "track.idx").exists()
+        raise OSError("no attributes")
+
+    monkeypatch.setattr(tracks, "_gtrack_create_finish", fail)
+    with pytest.raises(OSError, match="no attributes"):
+        pm.gtrack_lookup("test_lookup_failed", "d", np.arange(2.0), "dense_track", [0, 0.5, 1], iterator=50)
+    monkeypatch.undo()
+    assert not pm.gtrack_exists("test_lookup_failed")
+    assert not track_dir.exists()
+    pm.gtrack_lookup("test_lookup_failed", "d", np.arange(2.0), "dense_track", [0, 0.5, 1], iterator=50)
+    pm.gtrack_rm("test_lookup_failed", force=True)

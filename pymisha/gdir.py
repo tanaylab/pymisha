@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+import os
 import shutil
 from pathlib import Path
 
@@ -207,11 +208,41 @@ def gdir_create(dir: str, show_warnings: bool = True, mode: int | str = 0o777) -
     target.mkdir(mode=mode_bits, exist_ok=False)
 
 
+def _holds_objects(directory: Path) -> bool:
+    """Whether there is a track or an interval set under *directory* (not looking into links,
+    which are removed without what they lead to)."""
+    for _, dirs, files in os.walk(directory):
+        if any(name.endswith((".track", ".interv", ".interv2d")) for name in dirs + files):
+            return True
+        dirs[:] = [d for d in dirs if "." not in d]
+    return False
+
+
+def _rm_dir_link(base: Path, dir: str, force: bool) -> None:
+    """gdir_rm of a symbolic link in a tracks/: removes the link only, wherever it leads, as R's
+    gdir.rm does."""
+    from .db import gdb_reload
+
+    parent, tracks_root = _resolve_within_tracks(base, (base / dir).parent)
+    link = parent / (base / dir).name
+    if not link.exists():
+        if force:
+            return
+        raise FileNotFoundError(f"Directory {dir} does not exist")
+    if not link.is_dir():
+        raise ValueError(f"{dir} is not a directory")
+    _check_not_inside_track(str(link.relative_to(tracks_root)))
+    link.unlink()
+    _shared._touch_db_cache_dirty()   # the tracks under it are not listed by its names any more
+    gdb_reload()
+
+
 def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:
     """
     Delete a directory from the genomic database.
 
-    If ``recursive`` is True, the directory is deleted with all files and
+    Of a directory that is a symbolic link, only the link is deleted, and what
+    it leads to is left as it is. If ``recursive`` is True, the directory is deleted with all files and
     subdirectories it contains. Cannot delete ``.track`` directories
     directly; use track-removal functions instead.
 
@@ -222,7 +253,8 @@ def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:
     recursive : bool, default False
         If True, delete the directory and all its contents.
     force : bool, default False
-        If True, suppress errors for non-existent directories.
+        If True, delete a directory that holds tracks or interval sets, and
+        suppress the error for a directory that does not exist.
 
     Returns
     -------
@@ -233,7 +265,8 @@ def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:
     FileNotFoundError
         If the directory does not exist and ``force`` is False.
     ValueError
-        If the target is a ``.track`` directory.
+        If the target is a ``.track`` directory, or holds tracks or interval
+        sets and ``force`` is False.
     OSError
         If the directory is not empty and ``recursive`` is False.
 
@@ -254,6 +287,9 @@ def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:
     assert _shared._GWD is not None
 
     base = Path(_shared._GWD).resolve()
+    if (base / dir).name != ".." and (base / dir).is_symlink():
+        _rm_dir_link(base, dir, force)
+        return
     target, tracks_root = _resolve_within_tracks(base, dir)
 
     if target == tracks_root:
@@ -282,6 +318,9 @@ def gdir_rm(dir: str, recursive: bool = False, force: bool = False) -> None:
                 f"Directory {dir} is not empty. Use recursive=True to delete."
             ) from None
     else:
+        if not force and _holds_objects(target):
+            raise ValueError(
+                f"Directory {dir} contains tracks or interval sets. Use force=True to delete it with them.")
         shutil.rmtree(target)
         # A recursive delete may have swept away tracks/interval sets
         # nested under this directory; tell a sibling R session sharing

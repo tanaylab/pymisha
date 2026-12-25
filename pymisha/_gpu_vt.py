@@ -319,9 +319,9 @@ def track_vtrack(r, name: str, cfg: dict, func: str, src: str, c, s, e, s2, e2, 
     if func in GLOBAL_PERCENTILE_FUNCS:
         if t["kind"] != "dense":
             raise NotImplementedError(f"vtrack {name}: {func} requires a dense track source")
-        stats = r.reduce(t, c, s2, e2, func, None, mask, vtrack=True)
+        stats = r.reduce(t, c, s2, e2, func, None, mask)
         return global_percentile(r, src, stats)
-    out = r.reduce(t, c, s2, e2, func, _scalar(cfg.get("params")), mask, vtrack=True)
+    out = r.reduce(t, c, s2, e2, func, _scalar(cfg.get("params")), mask)
     if func == "nearest" and mask is not None and t["kind"] == "sparse":
         # no unmasked value: the value nearest to the unmasked parts (vtracks._nearest_unmasked)
         out = _cpu_rows(r, name, cfg, c, s2, e2, r.torch.isnan(out) & (s2 < e2), out)
@@ -877,5 +877,5 @@ def model_vtrack(r, name: str, cfg: dict, func: str, c, s, e, s2, e2, mask):
     o = rp.base[kk] - r.base[c]     # x0 of each row's piece
     s3 = torch.where(has, s2 - o, 0)
     e3 = torch.where(has, e2 - o, 0)
-    out = rp.reduce(t, kk, s3, e3, func, _scalar(cfg.get("params")), mask, vtrack=True)
+    out = rp.reduce(t, kk, s3, e3, func, _scalar(cfg.get("params")), mask)
     return out + o if func.endswith(".abs") else out     # positions back on the chromosome

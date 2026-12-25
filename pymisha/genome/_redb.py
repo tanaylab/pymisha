@@ -158,7 +158,7 @@ def _write_sparse(path: Path, start: np.ndarray, end: np.ndarray, value: np.ndar
     rec["start"], rec["end"], rec["value"] = start, end, value
     with open(path, "wb") as fh:
         fh.write(_SPARSE_SIGNATURE)
-        rec.tofile(fh)
+        fh.write(rec)
 
 
 def _write_tracks(dirs: dict[str, Path], re_seq: str, chrom: str, frags: _Fragments,

@@ -69,7 +69,8 @@ public:
     void set_check_names(bool on) { m_check_names = on; }
 
     // Advance to next value. Inside an evaluated batch a step only moves the index on (inline, as
-    // misha 5.17.0); at its end next_batch() evaluates the next one.
+    // misha 5.17.0); at its end next_batch() evaluates the next one, and checks for an interrupt
+    // (check_interrupt()): a loop over the values of a scan need not check it per value.
     bool next() {
         if (!m_isend && m_eval_buf_idx + 1 < m_eval_buf_size) {
             ++m_eval_buf_idx;
@@ -209,13 +210,14 @@ private:
     int64_t m_iterator_policy{0};
     int64_t m_fixed_bin_size{0};
 
-    // The expressions as compiled for Python, and what a kid evaluates instead (see prepare())
+    // The expressions as compiled for Python, and what is evaluated in C++ instead (see prepare())
     struct CppExpr;
     std::vector<std::string> m_exprs4compile;
     std::vector<std::unique_ptr<CppExpr>> m_cpp_exprs;
     std::vector<std::vector<double>> m_cpp_out;
     std::vector<std::vector<char>> m_cpp_out_bool;
     bool m_kid_can_scan{true};
+    bool m_python_evals{false};     // whether Python evaluates an expression (one not of CppExpr's form)
     bool m_caller_names{true};
     bool m_check_names{true};
     std::string m_python_scan_reason;

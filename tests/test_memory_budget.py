@@ -421,7 +421,7 @@ def _verify_with(budget, verify):
 
 def test_track_parallel_gextract_counts_the_rows_of_its_iterator(two_processes, limited, monkeypatch):
     """Its processes each make a data frame of all the rows, 320 bytes a row and process: where these do
-    not fit, or their number is not known, the scope is divided instead"""
+    not fit the scope is divided instead, as it always is without an iterator"""
     monkeypatch.setitem(pm.CONFIG, "multitasking_strategy", "tracks")
     forked = []
     run = extract._run_forked
@@ -437,7 +437,7 @@ def test_track_parallel_gextract_counts_the_rows_of_its_iterator(two_processes, 
         return bool(forked)
 
     for iterator, n in calls.items():
-        assert forks(iterator) and len(whole[iterator]) == n
+        assert forks(iterator) == (iterator is not None) and len(whole[iterator]) == n
     for iterator, n in calls.items():
         limited(int(0.7 * 672 * n))
         assert not forks(iterator)

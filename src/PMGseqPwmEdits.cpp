@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-#include <set>
 #include <map>
 #include <algorithm>
 #include <cmath>
@@ -23,6 +22,7 @@
 
 #include "pymisha.h"
 #include "DnaPSSM.h"
+#include "PWMEditDistanceScorer.h"
 
 extern PyObject *s_pm_err;
 namespace {
@@ -94,15 +94,12 @@ WindowResult compute_window_edits_detailed(
     const DnaPSSM& pssm,
     const std::vector<float>& col_max_scores,
     const std::vector<float>& col_min_scores,
-    float S_max,
-    float S_min,
-    float threshold,
+    double S_max,
+    double S_min,
+    double threshold,
     int max_edits,    // -1 = no cap
     bool reverse,
-    bool below,       // true = direction "below"
-    // Precomputed tables for O(L) algorithm
-    const std::vector<float>& gain_values,
-    const std::vector<std::vector<uint8_t>>& bin_index)
+    bool below)       // true = direction "below"
 {
     WindowResult result;
     result.n_edits = -1;  // unreachable by default
@@ -359,8 +356,8 @@ WindowResult compute_window_edits_detailed_both(
     const char* seq_ptr, int L,
     const DnaPSSM& pssm,
     const std::vector<float>& col_min_scores,
-    float S_min,
-    float threshold,
+    double S_min,
+    double threshold,
     int max_edits)
 {
     WindowResult result;
@@ -619,9 +616,9 @@ WindowResult compute_window_edits_detailed_with_indels(
     const DnaPSSM& pssm,
     const std::vector<float>& col_max_scores,
     const std::vector<float>& col_min_scores,
-    float S_max,
-    float S_min,
-    float threshold,
+    double S_max,
+    double S_min,
+    double threshold,
     int max_edits,
     int max_indels,
     bool reverse,
@@ -972,16 +969,14 @@ WindowResult find_best_window_edits(
     const DnaPSSM& pssm,
     const std::vector<float>& col_max_scores,
     const std::vector<float>& col_min_scores,
-    float S_max,
-    float S_min,
-    float threshold,
+    double S_max,
+    double S_min,
+    double threshold,
     int max_edits,
     int max_indels,
     bool scan_forward, bool scan_reverse,
     float score_min, float score_max,
-    bool below,
-    const std::vector<float>& gain_values,
-    const std::vector<std::vector<uint8_t>>& bin_index)
+    bool below)
 {
     const int L = pssm.length();
     const bool has_score_min = !std::isnan(score_min);
@@ -1051,8 +1046,7 @@ WindowResult find_best_window_edits(
             }
             return compute_window_edits_detailed(
                 window_start, L, pssm, col_max_scores, col_min_scores,
-                S_max, S_min, threshold, max_edits, reverse, below,
-                gain_values, bin_index);
+                S_max, S_min, threshold, max_edits, reverse, below);
         };
 
         auto consider = [&](WindowResult& wr, int direction) {
@@ -1248,7 +1242,6 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
         }
         int w = pssm.length();
 
-        float threshold = static_cast<float>(score_thresh);
         if (bidirect) strand_mode = 0;
         bool scan_forward = bidirect || strand_mode >= 0;
         bool scan_reverse = bidirect || strand_mode <= 0;
@@ -1292,11 +1285,13 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
             }
         }
 
+        const double threshold = edit_search_threshold(pssm, static_cast<float>(score_thresh), below);
+
         // Precompute tables
         std::vector<float> col_max_scores(w);
         std::vector<float> col_min_scores(w);
-        float S_max = 0.0f;
-        float S_min = 0.0f;
+        double S_max = 0.0;
+        double S_min = 0.0;
         for (int i = 0; i < w; i++) {
             float max_score = -std::numeric_limits<float>::infinity();
             float min_score = std::numeric_limits<float>::infinity();
@@ -1309,47 +1304,6 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
             col_min_scores[i] = min_score;
             S_max += max_score;
             S_min += min_score;
-        }
-
-        // Gain/loss values sorted descending (direction-dependent)
-        std::set<float, std::greater<float>> unique_gains;
-        std::vector<std::vector<uint8_t>> bin_idx(w);
-        for (int i = 0; i < w; i++) {
-            bin_idx[i].resize(5);
-            for (int b = 0; b < 4; b++) {
-                float s = pssm[i].get_log_prob_from_code(b);
-                unique_gains.insert(delta_towards(s, below ? col_min_scores[i] : col_max_scores[i], below));
-            }
-            // Unknown base (index 4): use max delta
-            unique_gains.insert(delta_towards(col_max_scores[i], col_min_scores[i], true));
-        }
-        std::vector<float> gain_values(unique_gains.begin(), unique_gains.end());
-        for (int i = 0; i < w; i++) {
-            for (int b = 0; b < 5; b++) {
-                float score;
-                if (b < 4) {
-                    score = pssm[i].get_log_prob_from_code(b);
-                } else {
-                    // Unknown base: use the worst-case score for this direction
-                    if (below) {
-                        score = -std::numeric_limits<float>::infinity();
-                        for (int bb = 0; bb < 4; bb++) {
-                            float s = pssm[i].get_log_prob_from_code(bb);
-                            if (s > score) score = s;
-                        }
-                    } else {
-                        score = std::numeric_limits<float>::infinity();
-                        for (int bb = 0; bb < 4; bb++) {
-                            float s = pssm[i].get_log_prob_from_code(bb);
-                            if (s < score) score = s;
-                        }
-                    }
-                }
-                const float g = delta_towards(score, below ? col_min_scores[i] : col_max_scores[i], below);
-                auto it = std::lower_bound(gain_values.begin(), gain_values.end(),
-                                           g, std::greater<float>());
-                bin_idx[i][b] = static_cast<uint8_t>(std::distance(gain_values.begin(), it));
-            }
         }
 
         if (max_indels < 0) max_indels = 0;
@@ -1414,8 +1368,7 @@ PyObject *pm_gseq_pwm_edits(PyObject *self, PyObject *args)
                 pssm, col_max_scores, col_min_scores, S_max, S_min,
                 threshold, max_edits, max_indels,
                 scan_forward, scan_reverse,
-                score_min, score_max_val, below,
-                gain_values, bin_idx);
+                score_min, score_max_val, below);
 
             if (wr.n_edits == 0) {
                 EditRow row;

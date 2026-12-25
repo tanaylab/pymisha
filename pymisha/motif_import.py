@@ -7,6 +7,7 @@ values are position probability matrices with columns ``A``, ``C``, ``G``,
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import warnings
@@ -46,6 +47,14 @@ def _dedup_motif_ids(ids: list[str]) -> list[str]:
             taken.add(f"{nm}.{suffix}")
             result[i] = f"{nm}.{suffix}"
     return result
+
+
+def _finite(token: str) -> float:
+    """float(token); "nan" and "inf" are no counts or probabilities, a ValueError as other text is."""
+    x = float(token)
+    if not math.isfinite(x):
+        raise ValueError(f"{token} is not a finite number")
+    return x
 
 
 def _renormalize_rows(mat: _numpy.ndarray, tol: float = 1e-4,
@@ -242,7 +251,7 @@ def gseq_read_meme(file: str) -> dict[str, _pandas.DataFrame]:
                     f"{start_line + lpm_idx + i + 1} of motif '{motif_id}'"
                 )
             try:
-                row = [float(v) for v in toks]
+                row = [_finite(v) for v in toks]
             except ValueError as err:
                 raise ValueError(
                     f"Non-numeric value in probability matrix for "
@@ -359,6 +368,8 @@ def _parse_jaspar_header(lines: list[str], file: str) -> dict[str, _pandas.DataF
         # Parse header: >ID NAME
         hdr = lines[start].lstrip(">").strip()
         hdr_tokens = hdr.split()
+        if not hdr_tokens:
+            raise ValueError(f"A motif of {file} has no ID in its '>' line")
         motif_id = hdr_tokens[0]
         motif_name = " ".join(hdr_tokens[1:]) if len(hdr_tokens) >= 2 else None
 
@@ -381,15 +392,17 @@ def _parse_jaspar_header(lines: list[str], file: str) -> dict[str, _pandas.DataF
             parts = [p for p in parts if p]
 
             # Extract base label
-            base_label = parts[0].rstrip(":").upper()
+            base_label = parts[0].rstrip(":").upper() if parts else ""
             if base_label not in expected_bases:
                 raise ValueError(
                     f"Unexpected row label '{base_label}'; "
                     f"expected one of A, C, G, T"
                 )
+            if base_label in count_rows:
+                raise ValueError(f"Row {base_label} is repeated in motif '{motif_id}'")
 
             try:
-                vals = [float(x) for x in parts[1:]]
+                vals = [_finite(x) for x in parts[1:]]
             except ValueError as err:
                 raise ValueError(
                     f"Non-numeric count value in motif '{motif_id}'"
@@ -416,6 +429,8 @@ def _parse_jaspar_header(lines: list[str], file: str) -> dict[str, _pandas.DataF
 
         # Convert counts to probabilities by column
         col_sums = count_mat.sum(axis=0)
+        if not col_sums.size:
+            raise ValueError(f"A motif of {file} has no positions")
         zero_cols = _numpy.where(col_sums == 0)[0]
         if len(zero_cols) > 0:
             warnings.warn(
@@ -475,7 +490,7 @@ def _parse_jaspar_simple(lines: list[str], file: str) -> dict[str, _pandas.DataF
             # Strip brackets if present
             ln = ln.replace("[", "").replace("]", "")
             try:
-                vals = [float(x) for x in ln.split()]
+                vals = [_finite(x) for x in ln.split()]
             except ValueError as err:
                 raise ValueError(
                     f"Non-numeric count value in motif at rows "
@@ -497,6 +512,8 @@ def _parse_jaspar_simple(lines: list[str], file: str) -> dict[str, _pandas.DataF
 
         # Convert counts to probabilities by column
         col_sums = count_mat.sum(axis=0)
+        if not col_sums.size:
+            raise ValueError(f"A motif of {file} has no positions")
         zero_cols = _numpy.where(col_sums == 0)[0]
         if len(zero_cols) > 0:
             warnings.warn(
@@ -622,7 +639,7 @@ def gseq_read_homer(file: str) -> dict[str, _pandas.DataFrame]:
                     f"Expected 4 columns at line {start + i + 2} of HOMER file"
                 )
             try:
-                row = [float(v) for v in vals_str]
+                row = [_finite(v) for v in vals_str]
             except ValueError as err:
                 raise ValueError(
                     f"Non-numeric probability value at line {start + i + 2} "
