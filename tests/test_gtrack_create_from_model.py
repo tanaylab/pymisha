@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_score, _model_vt, _pymisha
@@ -182,7 +182,7 @@ def _probed(models):
 
 
 def _models(n, bins=32):
-    return _probed([GcModel(_SEQ_LEN, bins, _BIN) for _ in range(n)])
+    return _probed([ProbedGcModel(_SEQ_LEN, bins, _BIN) for _ in range(n)])
 
 
 def _sharing(models):
@@ -622,7 +622,7 @@ def test_binsize_with_several_models():
 
 @pytest.mark.parametrize("bad", [0, -20, True, np.bool_(True), 20.0, "20", np.float64(20)])
 def test_binsize_errors(bad):
-    model = GcModel(_SEQ_LEN, 32, _BIN)
+    model = ProbedGcModel(_SEQ_LEN, 32, _BIN)
     with pytest.raises(ValueError, match=r"gtrack_create_from_model: binsize must be a positive integer, got "):
         pm.gtrack_create_from_model(model, prefix="x_", binsize=bad)
     assert model.calls == 0     # refused before the model is run

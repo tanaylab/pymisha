@@ -2513,18 +2513,24 @@ def gvtrack_create(
           may instead return a dict by head name: ``(n, bins)`` for a
           profile head, ``(n,)`` for a head with one value per window,
           which every output bin of the window carries (a model whose heads
-          all have one value has one output bin of ``bin_size`` bp). If
+          all have one value and that declares no ``bins``, see below, has
+          one output bin of ``bin_size`` bp; with ``bins`` the value is
+          repeated over that many bins). If
           ``score`` has a parameter named ``heads`` that can be passed by
           keyword (``**kwargs`` alone does not count), it is given the names of the heads the query
           reads, in ``track_names`` order: an array must hold exactly those
           heads, in that order; a dict must hold them and any other keys are
-          ignored. To learn the bin count, ``score`` is called on one all-N
-          window, with every head (and ``heads=`` listing all of them when
+          ignored. A model may declare its number of output bins as
+          ``bins``, a positive integer: an array or a profile head with
+          another number of bins is then an error. Without it (or with
+          None), ``score`` is called on one all-N window to learn the bin
+          count, with every head (and ``heads=`` listing all of them when
           ``score`` takes it), once per model object that can be weakly
           referenced (others: on every query; two first queries running at
           once may both call it); the call is repeated when ``seq_len``,
-          ``bin_size`` or ``track_names`` change. The head is kept by name,
-          and ``stride`` is checked against ``bin_size`` on every query. Optional attributes: ``stride`` (bp),
+          ``bin_size``, ``track_names`` or ``cache_key`` change. The head is
+          kept by name, and ``stride`` is checked against ``bin_size`` on
+          every query. Other optional attributes: ``stride`` (bp),
           ``offset`` (bp, see ``offset`` below), ``batch_size`` (most
           windows per ``score`` call, default 64) and
           ``cache_key`` (any hashable value; with it the model's outputs
@@ -2967,8 +2973,8 @@ def gvtrack_create(
     change whenever the output for given codes would change: another
     checkpoint, reverse-complement averaging switched on or off, another
     precision, and also weights changed in place (fine-tuning the same
-    object). Two models with equal ``cache_key``, ``seq_len`` and
-    ``bin_size`` share entries. A model without ``cache_key`` is not cached.
+    object). Two models with equal ``cache_key``, ``seq_len``,
+    ``bin_size`` and number of output bins share entries. A model without ``cache_key`` is not cached.
 
     ``CONFIG["model_cache_size"]`` is approximately the memory the cache
     may take, in bytes: the arrays held plus an estimate of 450 bytes per

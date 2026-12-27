@@ -37,7 +37,7 @@ import sys
 import threading
 import warnings
 import weakref
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 
 import numpy as np
 
@@ -171,51 +171,84 @@ def is_function_source(obj) -> bool:
     return callable(obj) and not is_model(obj)
 
 
-def _positive_int(v) -> bool:
+def _positive_int(v) -> TypeGuard[numbers.Integral]:
     return isinstance(v, numbers.Integral) and not isinstance(v, (bool, np.bool_)) and int(v) > 0
 
 
-def check_model(model, name: str) -> tuple[int, int]:
+def _bin_size(model) -> int:
+    # Only supplied sequences may leave bin_size unset, as a missing attribute or as None. A
+    # size that is there and is not a size is still refused. Zero cannot match a real size.
+    size = getattr(model, "bin_size", None)
+    return 0 if size is None else int(size)
+
+
+def check_model(model, name: str, *, require_bin_size: bool = True) -> tuple[int, int]:
     """Check a model's attributes without running it; returns ``(seq_len, bin_size)``. ``name``
-    is the virtual track named in errors."""
-    missing = [a for a in ("seq_len", "bin_size", "track_names", "score") if not hasattr(model, a)]
+    is the virtual track named in errors. A declared bin count (``bins``) is checked against
+    ``seq_len`` when there is a ``bin_size``."""
+    required = ("seq_len", "bin_size", "track_names", "score") if require_bin_size else (
+        "seq_len", "track_names", "score")
+    missing = [a for a in required if not hasattr(model, a)]
     if missing:
+        hint = ("; without bin_size, score supplied sequences with gseq_model_score(model, sequences=...)"
+                if "bin_size" in missing else "")
         raise ValueError(f"Virtual track {name}: the model has no {', '.join(missing)}; a model "
-                         f"needs seq_len, bin_size, track_names and score")
+                         f"needs {', '.join(required[:-1])} and score{hint}")
     if not callable(model.score):
         raise ValueError(f"Virtual track {name}: the model's score must be callable")
-    for attr in ("seq_len", "bin_size", "batch_size"):
+    unset = not require_bin_size and getattr(model, "bin_size", None) is None
+    for attr in ("seq_len", "batch_size") if unset else ("seq_len", "bin_size", "batch_size"):
         v = getattr(model, attr, 1)
         if not _positive_int(v):
             raise ValueError(f"Virtual track {name}: the model's {attr} must be a positive "
-                             f"integer, got {v!r}")
+                             f"integer, got {v!r}"
+                             + ("; without a bin_size, score supplied sequences with "
+                                "gseq_model_score(model, sequences=...)" if attr == "bin_size" else ""))
     heads = model.track_names
     if (not isinstance(heads, (list, tuple)) or not heads or not all(isinstance(h, str) for h in heads)
             or len(set(heads)) != len(heads)):
         raise ValueError(f"Virtual track {name}: the model's track_names must be a non-empty list "
                          f"of distinct strings, got {heads!r}")
-    return int(model.seq_len), int(model.bin_size)
+    seq_len, bin_size, bins = int(model.seq_len), _bin_size(model), getattr(model, "bins", None)
+    if bins is not None:
+        if not _positive_int(bins):
+            raise ValueError(f"Virtual track {name}: the model's bins must be a positive integer, or "
+                             f"None if not known, got {bins!r}")
+        _check_span(name, seq_len, bin_size, int(bins))
+    return seq_len, bin_size
 
 
-# id(model) -> (weak reference to the model, (seq_len, bin_size, track_names, cache_key), geometry)
+def _check_span(name: str, seq_len: int, bin_size: int, bins: int) -> None:
+    span = bins * bin_size
+    if span > seq_len:
+        raise ValueError(f"Virtual track {name}: the model's output span ({bins} bins of "
+                         f"{bin_size} bp = {span} bp) exceeds its seq_len ({seq_len})")
+
+
+# id(model) -> (weak reference to the model, (seq_len, bin_size, track_names, cache_key, declared
+# bins), geometry)
 _GEOMETRY: dict[int, tuple[Any, tuple, tuple[int, int, int, int]]] = {}
 
 
-def model_geometry(model, name: str) -> tuple[int, int, int, int]:
-    """``(seq_len, bin_size, bins, span)`` of a model, ``bins`` from one ``score`` call on a
-    single all-N window. ``name`` is the virtual track named in errors.
+def model_geometry(model, name: str, *, require_bin_size: bool = True) -> tuple[int, int, int, int]:
+    """``(seq_len, bin_size, bins, span)`` of a model, ``bins`` as the model declares it, else
+    from one ``score`` call on a single all-N window. For supplied sequences only, a missing
+    bin_size gives zero for both bin_size and span. Validate before lookup so genomic callers
+    never use that entry.
 
-    The result is kept per model object (without keeping the model alive) and probed again when
-    its ``seq_len``, ``bin_size``, ``track_names`` or ``cache_key`` change (a new ``cache_key``
-    says the outputs changed, and the bin count may have); a model that cannot be weakly
-    referenced is probed on every call."""
-    seq_len, bin_size = check_model(model, name)
-    key = (seq_len, bin_size, tuple(model.track_names), getattr(model, "cache_key", None))
+    The result is kept per model object (without keeping the model alive) and found again when
+    its ``seq_len``, ``bin_size``, ``track_names``, ``bins`` or ``cache_key`` change (a new
+    ``cache_key`` says the outputs changed, and the bin count may have); a model that declares no
+    ``bins`` and cannot be weakly referenced is probed on every call."""
+    seq_len, bin_size = check_model(model, name, require_bin_size=require_bin_size)
+    declared = getattr(model, "bins", None)
+    key = (seq_len, bin_size, tuple(model.track_names), getattr(model, "cache_key", None), declared)
     i = id(model)
     hit = _GEOMETRY.get(i)
     if hit is not None and hit[0]() is model and _same(hit[1], key):
         return hit[2]
-    geometry = _probe_geometry(model, name, seq_len, bin_size)
+    geometry = (_probe_geometry(model, name, seq_len, bin_size) if declared is None
+                else (seq_len, bin_size, int(declared), int(declared) * bin_size))
 
     def forget(ref) -> None:    # the model is gone: drop its entry unless a newer one took the id
         if _GEOMETRY.get(i, (None,))[0] is ref:
@@ -238,11 +271,8 @@ def _probe_geometry(model, name: str, seq_len: int, bin_size: int) -> tuple[int,
     codes = np.full((1, seq_len), N_CODE, dtype=np.int8)
     out = model.score(codes, heads=names) if _accepts_heads(model.score) else model.score(codes)
     _, bins = _head_stack(out, names, 1, None, f"Virtual track {name}", None)
-    span = bins * bin_size
-    if span > seq_len:
-        raise ValueError(f"Virtual track {name}: the model's output span ({bins} bins of "
-                         f"{bin_size} bp = {span} bp) exceeds its seq_len ({seq_len})")
-    return seq_len, bin_size, bins, span
+    _check_span(name, seq_len, bin_size, bins)
+    return seq_len, bin_size, bins, bins * bin_size
 
 
 def _accepts_heads(score) -> bool:
@@ -267,6 +297,8 @@ def _head_stack(out, names: list[str], n: int, bins: int | None, who: str, asked
             bins = int(shape[1])
         if shape != (n, bins, len(names)):
             note = "" if asked is None else f" (score was given heads={asked} and must return only those)"
+            if bins and len(shape) == 3 and shape[1] != bins:
+                note += f"; expected {bins} bins, got {shape[1]}"
             raise ValueError(f"{who}: score returned shape {shape} for {n} windows; expected "
                              f"({n}, {bins or 'bins'}, {len(names)}){note}")
         return out, bins
@@ -283,8 +315,9 @@ def _head_stack(out, names: list[str], n: int, bins: int | None, who: str, asked
         if len(shape) == 2 and bins is None and shape[1] > 0:
             bins = shape[1]
         if shape != (n,) and shape != (n, bins):
+            note = f"; expected {bins} bins, got {shape[1]}" if bins and len(shape) == 2 and shape[1] != bins else ""
             raise ValueError(f"{who}: score returned head {h} with shape {shape} for {n} windows; "
-                             f"expected ({n}, {bins or 'bins'}) or ({n},)")
+                             f"expected ({n}, {bins or 'bins'}) or ({n},){note}")
     bins = bins or 1
     vals = [out[h] for h in names]
     if all(isinstance(v, np.ndarray) for v in vals):
@@ -594,12 +627,20 @@ def _take(out, *idx):
     return out[idx]
 
 
-def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: int | None = None,
+_Inputs = Windows | np.ndarray | list[str]
+
+
+def _input_count(w: _Inputs) -> int:
+    return len(w.chrom) if isinstance(w, Windows) else len(w)
+
+
+def run_model(model, w: _Inputs, chrom_names: list[str], device=None, *, bins: int | None = None,
               edits: tuple | None = None, keep: list[int] | None = None,
               kept: tuple[np.ndarray, np.ndarray] | None = None, name: str = "",
               seq_root: str = "", emit=None):
     """``model.score`` on the windows in batches of ``model.batch_size`` (default 64).
 
+    ``w`` holds genomic windows or checked sequences (strings or codes).
     ``edits`` is ``(literal edits, owner, anchor)``: the windows are read as :func:`edited_codes`
     reads them.
     ``keep`` keeps only those heads (indices into ``track_names``) of each batch, in that order; if ``score`` takes a
@@ -632,14 +673,14 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     then a host array (bfloat16 as float32), whatever ``score`` returned.
     """
     del device
-    seq_len, bin_size = int(model.seq_len), int(model.bin_size)
+    seq_len, bin_size = int(model.seq_len), _bin_size(model)
     names = list(model.track_names)
     nkeep = len(names) if keep is None else len(keep)
     asked = None
     if _accepts_heads(model.score):
         asked = names if keep is None else [names[i] for i in keep]
     who = f"Virtual track{'s' if ',' in name else ''} {name}" if name else "Model"
-    n = len(w.chrom)
+    n = _input_count(w)
     if not n:
         return np.empty((0, nkeep) if kept is not None else (0, bins or 0, nkeep), dtype=np.float64)
     batch = int(getattr(model, "batch_size", 64))
@@ -707,9 +748,15 @@ def run_model(model, w: Windows, chrom_names: list[str], device=None, *, bins: i
     return res
 
 
-def _batch_codes(w: Windows, lo: int, batch: int, chrom_names: list[str], seq_len: int,
+def _batch_codes(w: _Inputs, lo: int, batch: int, chrom_names: list[str], seq_len: int,
                  edits: tuple | None, seq_root: str = "") -> np.ndarray:
     """The codes of windows ``lo .. lo + batch - 1``, with their edits (see :func:`run_model`)."""
+    if isinstance(w, list):
+        from .windows import _string_codes
+
+        return _string_codes(w[lo:lo + batch], seq_len)
+    if isinstance(w, np.ndarray):
+        return np.array(w[lo:lo + batch], dtype=np.int8, order="C", copy=True)
     sub = Windows(*(np.asarray(a)[lo:lo + batch] for a in w))
     if edits is None:
         return window_codes(sub, chrom_names, seq_len, seq_root)
@@ -728,19 +775,19 @@ def _score(model, codes: np.ndarray, names: list[str], asked: list[str] | None, 
         out, bins = _head_stack(model.score(codes), names, n, bins, who, None)
     else:
         out, bins = _head_stack(model.score(codes, heads=asked), asked, n, bins, who, asked)
-    seq_len, bin_size = int(model.seq_len), int(model.bin_size)
+    seq_len, bin_size = int(model.seq_len), _bin_size(model)
     if bins * bin_size > seq_len:
         raise ValueError(f"{who}: score returned {bins} bins of {bin_size} bp, more than the "
                          f"model's seq_len ({seq_len})")
     return out, bins
 
 
-def _scored_batches(model, w: Windows, chrom_names: list[str], edits, batch: int, names: list[str],
+def _scored_batches(model, w: _Inputs, chrom_names: list[str], edits, batch: int, names: list[str],
                     asked: list[str] | None, keep: list[int] | None, bins: int | None, who: str,
                     seq_root: str = ""):
     """Each batch of windows scored: yields ``(first window, (n, bins, heads kept))``."""
     seq_len = int(model.seq_len)
-    for lo in range(0, len(w.chrom), batch):
+    for lo in range(0, _input_count(w), batch):
         out, bins = _score(model, _batch_codes(w, lo, batch, chrom_names, seq_len, edits, seq_root),
                            names, asked, bins, who)
         if keep is not None and asked is None:
@@ -756,7 +803,9 @@ _ENTRY_OVERHEAD = 450
 
 class _ModelCache:
     """Model outputs by ``(cache_key, seq_len, bin_size, the genome the bases came from, head
-    name, digest of the window's codes)``: per head, the window's bins as a host array. The
+    name, digest of the window's codes)``: per head, the window's bins as a host array. The bin
+    count is not in the key: a lookup compares it with the count of the model at hand
+    (:func:`_cached_batches`). The
     digest is of the bases themselves, so a window of another genome is another entry even
     where the genome is not named. Least recently used first out.
     ``nbytes`` estimates the memory held: per entry its array's bytes and ``_ENTRY_OVERHEAD``."""
@@ -822,7 +871,7 @@ def _cache_size() -> int:
 _MAX_PENDING = 16
 
 
-def _cached_batches(model, w: Windows, chrom_names: list[str], edits, batch: int, names: list[str],
+def _cached_batches(model, w: _Inputs, chrom_names: list[str], edits, batch: int, names: list[str],
                     asked: list[str] | None, heads: list[str], bins: int | None, who: str,
                     prefix: tuple, seq_root: str = ""):
     """As :func:`_scored_batches`, through :data:`_CACHE`: per batch of windows, the digests of
@@ -862,7 +911,7 @@ def _cached_batches(model, w: Windows, chrom_names: list[str], edits, batch: int
             lo, values = pending.popleft()
             yield lo, np.stack([np.stack(v, axis=1) for v in values])
 
-    for lo in range(0, len(w.chrom), batch):
+    for lo in range(0, _input_count(w), batch):
         codes = _batch_codes(w, lo, batch, chrom_names, seq_len, edits, seq_root)
         digests = [hashlib.blake2b(c.tobytes(), digest_size=16).digest() for c in codes]
         hits = _CACHE.get([(*prefix, h, d) for d in digests for h in heads], _cache_size())

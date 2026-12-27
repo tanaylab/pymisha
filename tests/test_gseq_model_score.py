@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt
@@ -23,7 +23,7 @@ def _db(tmp_path_factory):
 
 
 def _model(cache_key=None, **kw):
-    m = GcModel(_SEQ_LEN, _BINS, _BIN, **kw)
+    m = ProbedGcModel(_SEQ_LEN, _BINS, _BIN, **kw)
     if cache_key is not None:
         m.cache_key = cache_key
     _model_vt.model_geometry(m, "probe")    # the one-window probe, not counted below
@@ -286,3 +286,22 @@ def test_model_can_reuse_output_buffer(backend):
     first = pm.gseq_model_score(model, iv.iloc[:1], edits.iloc[:1])
     model.buf[:] = 3
     assert first.item() == 0
+
+
+def test_the_default_anchor_is_not_an_error_with_sequences():
+    """A caller forwarding the documented default must not be refused."""
+    model = GcModel(16, 4, 2)
+    out = pm.gseq_model_score(model, sequences=["ACGT" * 4])
+    np.testing.assert_array_equal(pm.gseq_model_score(model, sequences=["ACGT" * 4],
+                                                      anchor="center"), out)
+    with pytest.raises(ValueError, match="anchor cannot be used with sequences"):
+        pm.gseq_model_score(model, sequences=["ACGT" * 4], anchor="start")
+    with pytest.raises(ValueError, match="^(?!.*anchor).*edits cannot be used with sequences"):
+        pm.gseq_model_score(model, sequences=["ACGT" * 4], edits=pd.DataFrame())
+
+
+def test_heads_are_checked_before_the_sequences():
+    """The windows path reports a bad head first; the sequences path must agree."""
+    model = GcModel(16, 4, 2)
+    with pytest.raises(ValueError, match="not a head of the model"):
+        pm.gseq_model_score(model, sequences=["ACGT"], heads=["zz"])

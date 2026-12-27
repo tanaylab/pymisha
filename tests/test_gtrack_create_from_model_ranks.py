@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_score, _pymisha
@@ -29,14 +29,14 @@ _RANK = textwrap.dedent("""
     import json, os, sys, time
     sys.path.insert(0, {tests!r})
     import pymisha as pm
-    from _fake_models import GcModel
+    from _fake_models import ProbedGcModel
 
     args = json.loads(sys.argv[1])
     pm.gdb_init(args["root"])
     if args.get("gdir"):
         pm.gdir_cd(args["gdir"])
 
-    class Model(GcModel):
+    class Model(ProbedGcModel):
         def score(self, codes):
             out = super().score(codes)
             if args.get("fail") and self.calls > args["fail_after"]:
@@ -708,7 +708,7 @@ def test_rank_argument_errors(_db, tmp_path):
 def test_a_rank_refuses_an_existing_track_before_it_scores(tmp_path):
     pm.gtrack_create_dense("e_gc", "old", pm.gintervals_all(), np.ones(3), _BIN)
     _pymisha.pm_dbreload()
-    model = GcModel(_SEQ_LEN, 32, _BIN)
+    model = ProbedGcModel(_SEQ_LEN, 32, _BIN)
     try:
         with pytest.raises(ValueError, match="Track 'e_gc' already exists"):
             _rank_in_process(tmp_path / "s", 0, 1, model, prefix="e_")
@@ -721,7 +721,7 @@ def test_a_rank_refuses_an_existing_track_before_it_scores(tmp_path):
 def test_a_rank_refuses_an_interval_set_of_a_track_name_before_it_scores(tmp_path):
     """As the publication refuses it, with overwrite=True too: it replaces tracks only."""
     pm.gintervals_save(pm.gintervals("chr1", 0, 100), "v_gc")
-    model = GcModel(_SEQ_LEN, 32, _BIN)
+    model = ProbedGcModel(_SEQ_LEN, 32, _BIN)
     try:
         for overwrite in (False, True):
             with pytest.raises(ValueError, match="Interval v_gc already exists"):

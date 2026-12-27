@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt, _shared
@@ -97,7 +97,7 @@ def test_func_head_iterator_change_scores_nothing():
 
 
 def test_shared_key_and_changed_key():
-    m1, m2 = _model(), _model()
+    m1, m2 = _model(cls=ProbedGcModel), _model(cls=ProbedGcModel)
     pm.gvtrack_create("pred", m1, head="gc")
     a = pm.gextract("pred", _SCOPE, iterator=32)
     pm.gvtrack_create("pred", m2, head="gc")
@@ -306,14 +306,14 @@ def test_lowered_size_applies_to_a_query_of_hits():
 
 
 def test_new_cache_key_reads_the_geometry_again():
-    class Crop(GcModel):
+    class Crop(ProbedGcModel):
         def score(self, codes):
-            return np.zeros((len(codes), self.bins, 2))
+            return np.zeros((len(codes), self.n_bins, 2))
 
     m = Crop(2048, 2, 32)
     m.cache_key = "checkpoint 1"
     assert _model_vt.model_geometry(m, "pred")[2] == 2
-    m.bins, m.cache_key = 3, "checkpoint 2"
+    m.n_bins, m.cache_key = 3, "checkpoint 2"
     assert _model_vt.model_geometry(m, "pred")[2] == 3
     calls = []
     m.score = lambda codes: calls.append(1) or np.zeros((len(codes), 3, 2))

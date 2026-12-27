@@ -1,5 +1,6 @@
-"""``gseq_model_score``: a sequence model's output on windows the caller places, and
-``gtrack_create_from_model``: its output over the genome as tracks."""
+"""``gseq_model_score``: a sequence model's output on windows the caller places,
+``gseq_model_intervals`` and ``gseq_model_info``: where that output is, and
+``gtrack_create_from_model``: the output over the genome as tracks."""
 from __future__ import annotations
 
 import contextlib
@@ -12,7 +13,7 @@ import shutil  # noqa: F401 - the rank tests patch shutil.copyfile through this 
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -391,19 +392,303 @@ def _score_genome(models: list[Any], writer: Any, plan: dict[str, Any], chroms: 
         raise failures[0]
 
 
-def _whole(windows: pd.DataFrame, col: str) -> np.ndarray:
+def _whole(windows: pd.DataFrame, col: str, fn: str) -> np.ndarray:
     from ._vt_edits import _whole as whole
 
     if not whole(windows[col]).all():       # NaN and infinity: not whole numbers
-        raise ValueError(f"{_FN}: the '{col}' column of windows must hold whole numbers")
+        raise ValueError(f"{fn}: the '{col}' column of windows must hold whole numbers")
     out: np.ndarray = pd.to_numeric(windows[col]).to_numpy(dtype=np.float64).astype(np.int64)
     return out
 
 
-def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | None = None,
-                     anchor: str | None = "center", heads: list[str] | None = None) -> np.ndarray:
+def _window_starts(windows: pd.DataFrame, seq_len: int, span: int, fn: str) -> tuple[np.ndarray, np.ndarray]:
+    """Input and centered output starts, independent of chromosome naming and the database."""
+    if not isinstance(windows, pd.DataFrame) or any(c not in windows.columns for c in ("chrom", "start", "end")):
+        raise ValueError(f"{fn}: windows must be a DataFrame of intervals (chrom, start, end)")
+    start, end = _whole(windows, "start", fn), _whole(windows, "end", fn)
+    bad = np.flatnonzero(end - start != seq_len)
+    if len(bad):
+        i = int(bad[0])
+        raise ValueError(f"{fn}: the window in row {i} is {end[i] - start[i]} bp long; every window "
+                         f"must be the model's seq_len ({seq_len} bp)")
+    if "strand" in windows.columns:
+        minus = np.flatnonzero(windows["strand"].isin([-1, "-", "-1"]).to_numpy())
+        if len(minus):
+            raise ValueError(f"{fn}: windows are read on the plus strand, but strand is -1 in row "
+                             f"{int(minus[0])}")
+    return start, start + (seq_len - span) // 2
+
+
+def _saved_geometry(info: dict, fn: str) -> tuple[int, int, int, int]:
+    from ._model_vt import _positive_int
+
+    for key in ("seq_len", "bin_size", "bins"):
+        if not _positive_int(info.get(key)):
+            raise ValueError(f"{fn}: {key} must be a positive integer")
+    length, size, bins = int(info["seq_len"]), int(info["bin_size"]), int(info["bins"])
+    span = bins * size
+    if span > length:
+        raise ValueError(f"{fn}: output span {span} exceeds seq_len {length}")
+    left = (length - span) // 2
+    for key, expected in (("output_span", span), ("left_crop", left), ("right_crop", length - span - left)):
+        if key in info and info[key] != expected:
+            raise ValueError(f"{fn}: inconsistent {key}, expected {expected}")
+    return length, size, bins, span
+
+
+def _placed(model: Any, windows: Any, fn: str, heads: list[str] | None = None
+            ) -> tuple[pd.DataFrame, Any, list[str], tuple[int, int, int, int], list[int] | None]:
+    """The checked *windows* of a call: the table with the chromosome, start and end columns
+    first and the database's chromosome names, rows counted from 0, the same windows with the
+    span of the model's output, the names of the chromosomes, the model's geometry
+    (:func:`_model_vt.model_geometry`) and the heads kept (:func:`_keep`).
+
+    The model, then the heads, then the windows row by row: the order the errors come in."""
+    from . import _model_vt, _shared
+    from .intervals import gintervals_all
+
+    with _errors(fn):
+        geometry = _model_vt.model_geometry(model, fn)
+    seq_len, _, _, span = geometry
+    keep = _keep([str(h) for h in model.track_names], heads, fn)
+    start, off = _window_starts(windows, seq_len, span, fn)
+    windows = windows.reset_index(drop=True)
+    chrom_names = [str(c) for c in gintervals_all()["chrom"]]
+    rows = _shared._with_canonical_chroms(windows, ("chrom",))
+    chrom = np.asarray(pd.Index(chrom_names).get_indexer(rows["chrom"].astype(str)), dtype=np.int64)
+    if (chrom < 0).any():
+        raise ValueError(f"{fn}: a window on chromosome {rows['chrom'].to_numpy()[chrom < 0][0]}, which "
+                         f"is not in the genome")
+    return (_coords_first(rows), _model_vt.Windows(chrom, start, off, off + span), chrom_names,
+            geometry, keep)
+
+
+def _coords_first(rows: pd.DataFrame) -> pd.DataFrame:
+    """*rows* with chrom, start and end first, as the interval functions need them."""
+    rest = [c for c in rows.columns if c not in ("chrom", "start", "end")]
+    return rows[["chrom", "start", "end", *rest]]
+
+
+def gseq_model_info(model: Any) -> dict[str, Any]:
     """
-    Run a sequence model on given windows of the genome and return all its output.
+    Return the size of a sequence model's input and output.
+
+    The number of output bins is ``model.bins`` if the model declares it, and
+    the model is not called. Otherwise it is found by one call of
+    ``model.score`` on a window of N, whose result is kept as long as the model
+    lives and its ``seq_len``, ``bin_size``, ``track_names`` and ``cache_key``
+    stay the same. No database is needed.
+
+    Parameters
+    ----------
+    model : object
+        A model as :func:`gseq_model_score` takes it.
+
+    Returns
+    -------
+    dict
+        ``seq_len``: the bp the model reads. ``bins`` and ``bin_size``: the
+        number of output bins and the bp each covers. ``output_span``:
+        ``bins * bin_size``. ``left_crop`` and ``right_crop``: the bp of the
+        input before the first output bin and after the last; if their sum is
+        odd, ``right_crop`` is the larger by one. ``track_names``: the heads.
+
+    See Also
+    --------
+    gseq_model_intervals : The output of given windows, as intervals.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> class GcModel:
+    ...     seq_len, bin_size, track_names = 64, 16, ["gc"]
+    ...     def score(self, codes):      # (n, 64) codes -> (n, 2 bins, 1 head)
+    ...         gc = (codes == 1) | (codes == 2)
+    ...         return gc[:, 16:48].reshape(len(codes), 2, 16).mean(axis=2)[:, :, None]
+    >>> info = pm.gseq_model_info(GcModel())
+    >>> info["bins"], info["output_span"], info["left_crop"], info["right_crop"]
+    (2, 32, 16, 16)
+    """
+    from . import _model_vt
+
+    fn = "gseq_model_info"
+    with _errors(fn):
+        seq_len, bin_size, bins, span = _model_vt.model_geometry(model, fn)
+    left = (seq_len - span) // 2
+    return {"seq_len": seq_len, "bins": bins, "bin_size": bin_size, "output_span": span, "left_crop": left,
+            "right_crop": seq_len - span - left, "track_names": list(model.track_names)}
+
+
+def gseq_model_intervals(model: Any, windows: pd.DataFrame, *, per_bin: bool = False) -> pd.DataFrame:
+    """
+    Return the genomic intervals that a sequence model's output covers.
+
+    A model may return output for the middle of its input only. For the
+    windows given to :func:`gseq_model_score`, this returns the part each
+    output covers, or its single bins. The windows are not scored and the
+    genome is not read; the number of output bins is found as in
+    :func:`gseq_model_info`.
+
+    Parameters
+    ----------
+    model : object or dict
+        A model as :func:`gseq_model_score` takes it, or the dictionary returned
+        by :func:`gseq_model_info` (only ``seq_len``, ``bins`` and ``bin_size``
+        are required). A dictionary needs no model or database. It keeps
+        chromosome names as supplied, without checking them against a genome.
+    windows : DataFrame
+        The windows, as :func:`gseq_model_score` takes them: each exactly
+        ``model.seq_len`` long, on the plus strand, in any order, repeated or
+        overlapping.
+    per_bin : bool, default False
+        If True, return one interval per output bin.
+
+    Returns
+    -------
+    DataFrame
+        *windows* with ``start`` and ``end`` of the output: row ``i`` is where
+        ``gseq_model_score(model, windows)[i]`` lies. ``chrom``, ``start`` and
+        ``end`` come first, as :func:`gextract_matrix` and the other interval
+        functions need them; the caller's other columns follow in their order,
+        rows are numbered from 0, and chromosomes have the database's names
+        when given a live model.
+        With *per_bin*, one row per output bin, by window and then by
+        position, with two more columns: ``window_idx``, the 0-based row of
+        the window in *windows*, and ``bin_idx``, the 0-based bin.
+
+    Notes
+    -----
+    An output that runs past a chromosome end is returned as it is, not cut:
+    its ``start`` may be negative and its ``end`` larger than the chromosome.
+    ``gextract_matrix(..., pad=True)`` takes such intervals.
+
+    The intervals are those of windows scored without edits. An edit that
+    changes the length moves the bases under the output bins.
+
+    The number of output bins of a live model is the one :func:`gseq_model_info`
+    reports. For a model that does not declare ``bins`` it is kept per model
+    object: if the bin count changes without a change to ``seq_len``,
+    ``bin_size``, ``track_names`` or ``cache_key``, the old intervals are
+    returned. Give the model a new ``cache_key``, or use a new object.
+
+    See Also
+    --------
+    gseq_model_score : The model's output on the windows.
+    gextract_matrix : Track values in the same bins.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+
+    A toy model that returns the GC content of each 16 bp bin of the middle
+    32 bp of its 64 bp input:
+
+    >>> class GcModel:
+    ...     seq_len, bin_size, track_names = 64, 16, ["gc"]
+    ...     def score(self, codes):      # (n, 64) codes -> (n, 2 bins, 1 head)
+    ...         gc = (codes == 1) | (codes == 2)
+    ...         return gc[:, 16:48].reshape(len(codes), 2, 16).mean(axis=2)[:, :, None]
+    >>> model = GcModel()
+    >>> windows = pm.gintervals("1", [984, 4984], [1048, 5048])
+    >>> out = pm.gseq_model_intervals(model, windows)
+    >>> out[["start", "end"]].values.tolist()
+    [[1000, 1032], [5000, 5032]]
+
+    Track values in the bins of the model's output:
+
+    >>> predicted = pm.gseq_model_score(model, windows)
+    >>> observed = pm.gextract_matrix("dense_track", out, iterator=model.bin_size)
+    >>> predicted.shape, observed.shape
+    ((2, 2, 1), (2, 2))
+
+    >>> bins = pm.gseq_model_intervals(model, windows, per_bin=True)
+    >>> bins[["start", "end", "window_idx", "bin_idx"]].values.tolist()
+    [[1000, 1016, 0, 0], [1016, 1032, 0, 1], [5000, 5016, 1, 0], [5016, 5032, 1, 1]]
+    """
+    fn = "gseq_model_intervals"
+    if not isinstance(per_bin, (bool, np.bool_)):
+        raise ValueError(f"{fn}: per_bin must be True or False")
+    if isinstance(model, dict):
+        length, bin_size, bins, span = _saved_geometry(model, fn)
+        _, pred_start = _window_starts(windows, length, span, fn)
+        rows = _coords_first(windows.reset_index(drop=True))
+    else:
+        rows, w, _, (_, bin_size, bins, span), _all = _placed(model, windows, fn)
+        pred_start = w.pred_start
+    if not per_bin:
+        return rows.assign(start=pred_start, end=pred_start + span)
+    taken = [c for c in ("window_idx", "bin_idx") if c in rows.columns]
+    if taken:
+        raise ValueError(f"{fn}: windows already has a column {taken[0]}, which per_bin=True adds")
+    window = np.repeat(np.arange(len(rows), dtype=np.int64), bins)
+    b = np.tile(np.arange(bins, dtype=np.int64), len(rows))
+    start = pred_start[window] + b * bin_size
+    # the rows repeat, so labels repeat before the index is dropped
+    out = rows.set_flags(allows_duplicate_labels=True).iloc[window].reset_index(drop=True)
+    return out.assign(start=start, end=start + bin_size, window_idx=window, bin_idx=b)
+
+
+class _DefaultAnchor(str):
+    """Distinguish an omitted anchor from an explicit 'center'."""
+
+
+_DEFAULT_ANCHOR = _DefaultAnchor("center")
+
+
+def _as_sequences(sequences: Any) -> Any:
+    """*sequences* as a list of strings or an array of codes, out of whatever holds them: what
+    :func:`gseq_onehot` takes, and the tensors :func:`gseq_extract_edited` returns."""
+    if isinstance(sequences, (str, bytes)):
+        raise ValueError(f"{_FN}: sequences must be a list of strings or an array of codes, "
+                         f"not one string")
+    if isinstance(sequences, list):
+        return sequences
+    if not isinstance(sequences, np.ndarray) and hasattr(sequences, "__array__"):
+        try:                       # a tensor, or anything else that can be read as an array
+            sequences = np.asarray(sequences)
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(f"{_FN}: sequences could not be read as an array ({exc}); a tensor "
+                             f"on a device has to be moved to the host first") from None
+    if isinstance(sequences, np.ndarray):
+        return sequences.tolist() if sequences.dtype.kind in "USO" else sequences
+    if isinstance(sequences, Iterable):       # a tuple, or any other sequence of strings
+        return list(sequences)
+    return sequences
+
+
+def _check_sequences(sequences: np.ndarray | list[str], seq_len: int, first: int | None = None) -> None:
+    """Refuse what is not sequences of length ``seq_len``. ``first``: the number the errors give
+    the first row, when ``sequences`` is part of a stream."""
+    at = first or 0
+    where = "" if first is None else f" (row {first})"
+    if isinstance(sequences, list):
+        for i, seq in enumerate(sequences):
+            if not isinstance(seq, str):
+                raise ValueError(f"{_FN}: the sequence in row {i + at} must be a string")
+            if len(seq) != seq_len:
+                raise ValueError(f"{_FN}: the sequence in row {i + at} is {len(seq)} bp long, "
+                                 f"expected the model's seq_len ({seq_len} bp)")
+            if not seq.isascii() and any(ord(c) > 255 for c in seq):
+                raise ValueError(f"{_FN}: the sequence in row {i + at} has characters outside Latin-1")
+        return
+    if not isinstance(sequences, np.ndarray) or sequences.dtype not in (np.int8, np.uint8):
+        raise ValueError(f"{_FN}: sequences must be a list of strings or an int8 or uint8 array{where}")
+    if sequences.ndim != 2 or (sequences.shape[1] != seq_len and len(sequences)):
+        raise ValueError(f"{_FN}: sequences must have shape (n, seq_len) with seq_len={seq_len}{where}")
+    if sequences.size:
+        bad = (sequences.min(axis=1) < 0) | (sequences.max(axis=1) > 4)
+        if bad.any():
+            raise ValueError(f"{_FN}: the sequence in row {bad.argmax() + at} has a code outside 0 to 4")
+
+
+def gseq_model_score(model: Any, windows: pd.DataFrame | None = None, edits: pd.DataFrame | None = None,
+                     anchor: str | None = _DEFAULT_ANCHOR, heads: list[str] | None = None, *,
+                     sequences: np.ndarray | list[str] | None = None) -> np.ndarray:
+    """
+    Run a model on genomic windows or supplied sequences and return all its output.
+
+    Give exactly one of ``windows`` and ``sequences``.
 
     Each window is one input of the model: ``seq_len`` bp read from the genome,
     with ``edits`` applied if given, scored by ``model.score``. The result
@@ -416,11 +701,18 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     ----------
     model : object
         A model as :func:`gvtrack_create` takes it: ``seq_len``, ``bin_size``,
-        ``track_names`` and ``score(codes)``, with the optional ``batch_size``
-        (64 by default), ``cache_key`` and ``heads`` parameter of ``score``.
+        ``track_names`` and ``score(codes)``, with the optional ``bins``,
+        ``batch_size`` (64 by default), ``cache_key`` and ``heads`` parameter
+        of ``score``. With ``sequences``, the model may omit ``bin_size``.
+        If ``bins`` (the number of output bins) is missing or None, ``score``
+        is first called once on a window of N to learn it; if it is given,
+        ``score`` gets only the windows or sequences of the call, and an output
+        with another number of bins is an error. A head with one value per window,
+        shape ``(n,)``, says nothing about the count and is repeated over ``bins``,
+        so a wrong count is not noticed there.
         ``codes`` is ``(n, seq_len)`` int8: 0..3 = A, C, G, T and 4 for any
         other base and for positions outside the chromosome.
-    windows : DataFrame
+    windows : DataFrame, optional
         Intervals (``chrom``, ``start``, ``end``), one per window, each exactly
         ``model.seq_len`` long. A window may start before the chromosome start
         or run past its end; the positions outside read as N (code 4). Windows
@@ -443,20 +735,25 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
         The heads to return, names out of ``model.track_names``, in the order
         given. Default: all of ``model.track_names``, in their order. If
         ``score`` has a ``heads`` parameter it gets these names.
+    sequences : numpy.ndarray or list of str, optional
+        Strings of length ``model.seq_len`` or an int8 or uint8 array of shape
+        ``(n, model.seq_len)`` with the codes above. No database is needed.
+        Omit ``edits`` and ``anchor`` when giving sequences.
 
     Returns
     -------
     numpy.ndarray
-        ``(len(windows), bins, len(heads))``: per window, the model's output
+        ``(n, bins, len(heads))``. Each window or sequence gives one row of output
         bins for each head. Always a numpy array in host memory, also when
         ``score`` returns a tensor on a GPU; it has the floating-point type
         ``score`` returned, except bfloat16, which is returned as float32.
         Bin ``b`` of a window covers ``bin_size`` bp starting at
-        ``start + (seq_len - bins * bin_size) // 2 + b * bin_size``.
+        ``start + (seq_len - bins * bin_size) // 2 + b * bin_size``:
+        :func:`gseq_model_intervals` returns these intervals.
 
     Notes
     -----
-    Windows are scored in batches of ``model.batch_size``. A window that
+    Windows and supplied sequences are scored in batches of ``model.batch_size``. A window that
     touches no edit is read from the reference. If the model has a
     ``cache_key``, outputs go through the session cache of model outputs
     shared with model virtual tracks (see :func:`gvtrack_cache_clear`): a
@@ -464,6 +761,8 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
 
     See Also
     --------
+    gseq_onehot : Encode strings or genomic windows with ``codes=True``.
+    gseq_model_intervals : The genomic intervals of the output.
     gvtrack_create : A model as a virtual track, with ``edits=``.
     gseq_extract_edited : The edited windows themselves, as base codes.
     gvtrack_cache_clear : Empty the cache of model outputs.
@@ -482,6 +781,8 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     ...     def score(self, codes):      # (n, 64) codes -> (n, 2 bins, 1 head)
     ...         gc = (codes == 1) | (codes == 2)
     ...         return gc[:, 16:48].reshape(len(codes), 2, 16).mean(axis=2)[:, :, None]
+    >>> pm.gseq_model_score(GcModel(), sequences=["GC" * 32]).tolist()
+    [[[1.0], [1.0]]]
     >>> windows = pm.gintervals("1", [984, 4984], [1048, 5048])
     >>> ref = pm.gseq_model_score(GcModel(), windows)
     >>> ref.shape
@@ -491,37 +792,29 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     >>> (alt - ref)[:, :, 0].tolist()
     [[0.0, 0.0], [-0.25, -0.25]]
     """
-    from . import _model_vt, _shared, _vt_edits
-    from .intervals import gintervals_all
+    from . import _model_vt, _vt_edits
 
-    if not isinstance(windows, pd.DataFrame) or any(c not in windows.columns for c in ("chrom", "start", "end")):
-        raise ValueError(f"{_FN}: windows must be a DataFrame of intervals (chrom, start, end)")
-    with _errors():
-        seq_len, _, bins, span = _model_vt.model_geometry(model, _FN)
-    names = [str(h) for h in model.track_names]
-    keep = _keep(names, heads, _FN)
+    if (windows is None) == (sequences is None):
+        raise ValueError(f"{_FN}: give exactly one of windows and sequences")
+    if sequences is not None:
+        given = [n for n, bad in (("edits", edits is not None),
+                                  ("anchor", anchor is not _DEFAULT_ANCHOR and anchor != "center"))
+                 if bad]
+        if given:
+            raise ValueError(f"{_FN}: {' and '.join(given)} cannot be used with sequences")
+        with _errors():
+            # the model, then the heads, then the sequences: the order of the windows path
+            seq_len, _, bins, _ = _model_vt.model_geometry(model, _FN, require_bin_size=False)
+            keep = _keep([str(h) for h in model.track_names], heads, _FN)
+            sequences = _as_sequences(sequences)
+            _check_sequences(sequences, seq_len)
+            out = _model_vt.run_model(model, sequences, [], bins=bins, keep=keep, name=_FN)
+        return _model_vt._on_host(out)
 
-    windows = windows.reset_index(drop=True)
-    start, end = _whole(windows, "start"), _whole(windows, "end")
-    bad = np.flatnonzero(end - start != seq_len)
-    if len(bad):
-        i = int(bad[0])
-        raise ValueError(f"{_FN}: the window in row {i} is {end[i] - start[i]} bp long; every window "
-                         f"must be the model's seq_len ({seq_len} bp)")
-    if "strand" in windows.columns:
-        minus = np.flatnonzero(windows["strand"].isin([-1, "-", "-1"]).to_numpy())
-        if len(minus):
-            raise ValueError(f"{_FN}: windows are read on the plus strand, but strand is -1 in row "
-                             f"{int(minus[0])}")
-    genome = gintervals_all()
-    chrom_names = [str(c) for c in genome["chrom"]]
-    rows = _shared._with_canonical_chroms(windows[["chrom", "start", "end"]])
-    chrom = np.asarray(pd.Index(chrom_names).get_indexer(rows["chrom"].astype(str)), dtype=np.int64)
-    if (chrom < 0).any():
-        raise ValueError(f"{_FN}: a window on chromosome {rows['chrom'].to_numpy()[chrom < 0][0]}, which "
-                         f"is not in the genome")
-    off = start + (seq_len - span) // 2
-    w = _model_vt.Windows(chrom, start, off, off + span)
+    if anchor is _DEFAULT_ANCHOR:
+        anchor = "center"
+    windows, w, chrom_names, (seq_len, _, bins, _), keep = _placed(model, windows, _FN, heads)
+    rows = windows[["chrom", "start", "end"]]
 
     literal = None
     if edits is not None:
@@ -545,6 +838,103 @@ def gseq_model_score(model: Any, windows: pd.DataFrame, edits: pd.DataFrame | No
     with _errors():
         out = _model_vt.run_model(model, w, chrom_names, bins=bins, edits=literal, keep=keep, name=_FN)
     return _model_vt._on_host(out)
+
+
+def gseq_model_score_iter(model: Any, sequences: Iterable[str] | Iterable[np.ndarray], *,
+                          heads: list[str] | None = None) -> Iterator[np.ndarray]:
+    """
+    Run a model on a stream of supplied sequences, one batch at a time.
+
+    As :func:`gseq_model_score` with ``sequences``, for inputs that do not fit
+    in memory or arrive one by one: rows are gathered into batches of
+    ``model.batch_size`` (64 by default) and each batch is scored by
+    :func:`gseq_model_score`. No database is needed.
+
+    Parameters
+    ----------
+    model : object
+        A model as :func:`gseq_model_score` takes it with ``sequences``.
+    sequences : iterable of str or of numpy.ndarray
+        One row per item, read once: DNA strings of length ``model.seq_len``,
+        or int8 or uint8 arrays of shape ``(model.seq_len,)`` with base codes
+        (an ``(n, model.seq_len)`` array is such an iterable). All items of a
+        stream are strings or all are code arrays. A code array is copied when
+        it is read, so the iterable may refill and yield one buffer.
+    heads : list of str, optional
+        As in :func:`gseq_model_score`.
+
+    Yields
+    ------
+    numpy.ndarray
+        ``(n, bins, len(heads))`` in host memory, one per batch, in input
+        order; ``n`` is ``model.batch_size`` except possibly in the last one.
+        An empty input yields nothing.
+
+    Raises
+    ------
+    ValueError
+        All errors are raised by ``next``, not by the call itself. A bad
+        ``model`` or ``heads`` is raised by the first ``next``, before the
+        input is read and also when it is empty. A bad row is raised when it
+        is read: the batches before its batch have been yielded, the other rows
+        of its batch are not scored. Rows are numbered from 0 over the stream.
+
+    Notes
+    -----
+    At most one batch is read before it is yielded, and nothing is read after
+    the caller stops. A model with a ``cache_key`` uses the session cache of
+    model outputs, as in :func:`gseq_model_score`.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> class GcModel:
+    ...     seq_len, bins, bin_size, track_names, batch_size = 4, 1, 4, ["gc"], 2
+    ...     def score(self, codes):      # (n, 4) codes -> (n, 1 bin, 1 head)
+    ...         return ((codes == 1) | (codes == 2)).mean(axis=1)[:, None, None]
+    >>> for out in pm.gseq_model_score_iter(GcModel(), iter(["GCGC", "AATT", "ACGT"])):
+    ...     print(out.ravel().tolist())
+    [1.0, 0.0]
+    [0.5]
+    """
+    fn = "gseq_model_score_iter"
+    if isinstance(sequences, (str, bytes)) or not isinstance(sequences, Iterable):
+        raise ValueError(f"{fn}: sequences must be an iterable of DNA strings or of code arrays, "
+                         f"got {type(sequences).__name__}")
+    # checks the model and the heads before the input is read, also for an empty input
+    gseq_model_score(model, sequences=[], heads=heads)
+    seq_len, size = int(model.seq_len), int(getattr(model, "batch_size", 64))
+    batch: list[Any] = []
+    strings = None
+    for i, row in enumerate(sequences):
+        if strings is None:
+            strings = isinstance(row, str)
+        elif strings != isinstance(row, str):
+            raise ValueError(f"{fn}: sequences must be all strings or all arrays of codes; row {i} "
+                             f"is not {'a string' if strings else 'an array of codes'}")
+        if strings:
+            batch.append(row)
+            _check_sequences(batch[-1:], seq_len, i)
+        else:
+            try:
+                code = np.array(_as_sequences(row))  # a copy: the input may refill one buffer
+            except (RuntimeError, TypeError, ValueError) as exc:
+                raise ValueError(f"{fn}: the sequence in row {i} could not be read: {exc}") from exc
+            _check_sequences(code[None], seq_len, i)
+            batch.append(code.astype(np.int8, copy=False))
+            del code
+        del row
+        if len(batch) == size:
+            yield _score_batch(model, batch, heads)
+    if batch:
+        yield _score_batch(model, batch, heads)
+
+
+def _score_batch(model: Any, batch: list[Any], heads: list[str] | None) -> np.ndarray:
+    """The output of :func:`gseq_model_score` on the rows of ``batch``, which is emptied."""
+    rows: list[str] | np.ndarray = list(batch) if isinstance(batch[0], str) else np.stack(batch)
+    batch.clear()
+    return gseq_model_score(model, sequences=rows, heads=heads)
 
 
 def gtrack_create_from_model(model: Any, heads: list[str] | dict[str, str] | None = None,
@@ -586,8 +976,10 @@ def gtrack_create_from_model(model: Any, heads: list[str] | dict[str, str] | Non
     ----------
     model : object or list of objects
         A model as :func:`gvtrack_create` takes it: ``seq_len``, ``bin_size``,
-        ``track_names`` and ``score(codes)``, with the optional ``batch_size``
-        and ``heads`` parameter of ``score``. It runs on the device it holds.
+        ``track_names`` and ``score(codes)``, with the optional ``bins``,
+        ``batch_size`` and ``heads`` parameter of ``score``. It runs on the
+        device it holds. A declared ``bins`` that is wrong is found at the
+        first batch scored, and no track is created.
         A list is one model per device, the same model loaded on each; they
         must agree on ``seq_len``, ``bin_size``, ``batch_size``, ``stride``,
         ``offset``, the number of output bins and ``track_names``, and no

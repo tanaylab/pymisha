@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha._model_vt import Windows, model_geometry, resolve_stride, run_model, window_codes
@@ -176,18 +176,18 @@ def test_score_nan_passes():
 
 
 def test_model_geometry():
-    m = GcModel(seq_len=40, bins=4, bin_size=8)
+    m = ProbedGcModel(seq_len=40, bins=4, bin_size=8)
     assert model_geometry(m, "vt") == (40, 8, 4, 32) and m.calls == 1
-    big = GcModel(seq_len=40, bins=4, bin_size=8)
+    big = ProbedGcModel(seq_len=40, bins=4, bin_size=8)
     big.score = lambda codes: np.zeros((1, 6, 2))
     with pytest.raises(ValueError, match="vt.*exceeds its seq_len"):
         model_geometry(big, "vt")
-    assert model_geometry(GcModel(seq_len=40, bins=3, bin_size=8), "vt") == (40, 8, 3, 24)
-    bad = GcModel(seq_len=40, bins=4, bin_size=8)
+    assert model_geometry(ProbedGcModel(seq_len=40, bins=3, bin_size=8), "vt") == (40, 8, 3, 24)
+    bad = ProbedGcModel(seq_len=40, bins=4, bin_size=8)
     bad.bin_size = 0
     with pytest.raises(ValueError, match="vt.*bin_size"):
         model_geometry(bad, "vt")
-    bad = GcModel(seq_len=40, bins=4, bin_size=8)
+    bad = ProbedGcModel(seq_len=40, bins=4, bin_size=8)
     bad.score = lambda codes: np.zeros((1, 4))
     with pytest.raises(ValueError, match=r"vt.*expected \(1, bins, 2\)"):
         model_geometry(bad, "vt")
@@ -205,7 +205,7 @@ def test_score_gets_n_as_four():
     fails on them."""
     seen = []
 
-    class Recording(GcModel):
+    class Recording(ProbedGcModel):
         def score(self, codes):
             seen.append(np.array(codes))
             return super().score(codes)

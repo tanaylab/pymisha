@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.40.0 (2026-12-27)
+
+### New features
+
+* `gseq_onehot(..., codes=True)` returns `(N, L)` int8 base codes for genomic intervals or DNA strings, instead of the `(N, 4, L)` one-hot.
+* `gseq_onehot` of no intervals returns an empty array, as it already did for no sequences, instead of refusing them.
+* `gseq_model_score(model, sequences=...)` scores DNA strings or arrays of base codes without an open database, with a model that has no `bin_size`.
+* `gseq_model_score_iter(model, sequences)` scores a stream of DNA strings or code rows, yielding one array per batch of `model.batch_size`.
+* `gseq_model_intervals(model, windows, per_bin=False)` returns the genomic intervals a sequence model's output covers on the windows of `gseq_model_score`, one per window or one per output bin, to read tracks in the same bins with `gextract_matrix`. It takes a live model or the dictionary of `gseq_model_info`, which needs no model and no database.
+* `gseq_model_observed(model, windows, tracks)` returns track values in a model's output bins, as `(windows, bins, tracks)`.
+* `gseq_model_to_intervals(model, windows, values, heads=...)` returns a table of a model's output bins with one column of values per head.
+* `gseq_model_info(model)` returns the sizes of a model's input and output: `seq_len`, `bins`, `bin_size`, `output_span`, `left_crop`, `right_crop` and `track_names`.
+* A sequence model may declare its number of output bins as `bins`; its `score` is then not called on an all-N window to learn it. A `bins` attribute a model already had is now read as this count, and a value that is not a positive integer (or None) is an error.
+
 ## v0.39.0 (2026-12-25)
 
 ### Performance

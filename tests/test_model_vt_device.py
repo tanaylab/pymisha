@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt
@@ -100,7 +100,7 @@ def test_mixed_expression_and_filter():
 
 
 def test_heads_share_one_run():
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     pm.gvtrack_create("gc", m, head="gc")
     pm.gvtrack_create("idx", m, head="idx")
     pm.gextract("gc", _SCOPE, iterator=32, device="cpu")
@@ -157,7 +157,7 @@ def test_function_source_device():
 
 def test_refused_over_limit(monkeypatch):
     monkeypatch.setattr(_model_vt, "MAX_BINS", 100)
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     pm.gvtrack_create("m", m, head="gc")
     with pytest.raises(ValueError, match="output bins.*track"):
         pm.gextract("m", _SCOPE, iterator=32, device="cpu")
@@ -166,7 +166,7 @@ def test_refused_over_limit(monkeypatch):
 
 def test_gpuwindows_model_target_refused_over_limit(monkeypatch):
     monkeypatch.setattr(_model_vt, "MAX_BINS", 20000)
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     pm.gvtrack_create("m", m, head="gc")
     with pytest.raises(ValueError, match="output bins.*track"):
         pm.GpuWindows({"m": "m"}, binsize=32, seq=None, dtype="float32", device="cpu")
@@ -260,7 +260,7 @@ def test_gpuwindows_releases_runs_on_error(monkeypatch):
             super().__init__(*a, **kw)
             made.append(self)
 
-    class Failing(GcModel):
+    class Failing(ProbedGcModel):
         def score(self, codes):
             if self.calls == 2:     # after the geometry call and chr1's run
                 raise RuntimeError("score failed")

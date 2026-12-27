@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 from _potts_oracle import potts_ref_model
 
 import pymisha as pm
@@ -87,7 +87,7 @@ def _library(anchor_free: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def _model() -> GcModel:
-    return GcModel(256, 4, 32)
+    return ProbedGcModel(256, 4, 32)
 
 
 def _create(name: str, family: str, **edits) -> None:
@@ -389,7 +389,7 @@ def test_variants_refuse_vtrack_with_edits():
 def test_variants_score_a_row_window_without_the_substitution_once():
     """gextract_variants on a model: a row's windows that do not hold its substitution are those
     of the row on the reference, and are not scored again."""
-    model = GcModel(256, 4, 32, stride=128)
+    model = ProbedGcModel(256, 4, 32, stride=128)
     pm.gvtrack_create("gc", model, head="gc", func="sum")
     row = pd.DataFrame({"chrom": ["chr1"], "start": [3000], "end": [4280]})
     pm.gextract("gc", row, iterator=row)        # also probes the model's geometry

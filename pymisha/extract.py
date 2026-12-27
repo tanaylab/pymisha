@@ -296,7 +296,7 @@ def _check_dense_bin_sizes(exprs, used_vtracks) -> None:
         if isinstance(src, str):
             sources.add(src)
         elif cfg.get("kind") == "model":
-            sizes.add(int(cfg["src"].bin_size))
+            sizes.add(_model_vt.check_model(src, vt)[1])
             formats.add("dense")
     for src in sources:
         if not gtrack_exists(src):
@@ -621,7 +621,7 @@ def _infer_iterator_from_vtracks(vtrack_names: set[str] | list[str], sparse: boo
             return None
         src = cfg.get("src")
         if cfg.get("kind") == "model":     # iterates the model's bins
-            bin_sizes.add(int(cfg["src"].bin_size))
+            bin_sizes.add(_model_vt.check_model(src, name)[1])
             continue
         if not isinstance(src, str) or not gtrack_exists(src):
             continue

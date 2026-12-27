@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt
@@ -42,7 +42,7 @@ def _clear_vtracks():
 
 
 def _model(cache_key=None, **kw):
-    m = GcModel(_SEQ_LEN, _BINS, _BIN, **kw)
+    m = ProbedGcModel(_SEQ_LEN, _BINS, _BIN, **kw)
     if cache_key is not None:
         m.cache_key = cache_key
     _model_vt.model_geometry(m, "probe")    # the one-window probe, not counted below
