@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt, _shared
@@ -392,7 +392,7 @@ def test_progress_counts_the_pieces(monkeypatch, capfd, func):
     assert err.count("%") == n
 
 
-class _Interrupted(GcModel):
+class _Interrupted(ProbedGcModel):
     """Ctrl-C, a SIGINT to this process, at its call number ``at``."""
 
     def __init__(self, *a, at, **kw):

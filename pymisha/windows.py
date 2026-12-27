@@ -13,6 +13,7 @@ from . import _seq_source
 from ._shared import _check_memory, _check_strand_column, _checkroot, _pymisha, _str2strand_values
 from .expr import _caller_namespace
 from .extract import _gextract_matrix, _maybe_load_intervals_set
+from .sequence import _DNA_CODE_TABLE
 
 _CHANNELS = ("A", "C", "G", "T")
 _ONEHOT_DTYPES = frozenset(_numpy.dtype(t) for t in (bool, "u1", "i1", "i2", "i4", "i8", "f4", "f8"))
@@ -157,8 +158,8 @@ def _chrom_index(names: list[str]) -> dict[str, int]:
 
 def _mask_onehot(out: _numpy.ndarray, chrom: _numpy.ndarray, starts: _numpy.ndarray, ends: _numpy.ndarray,
                  minus: _numpy.ndarray, mask: _pandas.DataFrame) -> None:
-    """Zero the columns of a one-hot ``(N, 4, L)`` whose genome position is in ``mask``."""
-    width = out.shape[2]
+    """Set masked bases to N in a one-hot array or an array of codes."""
+    width = out.shape[-1]
     k = _numpy.arange(width)
     step = max(1, (1 << 22) // max(width, 1))
     for a in range(0, len(out), step):
@@ -166,7 +167,10 @@ def _mask_onehot(out: _numpy.ndarray, chrom: _numpy.ndarray, starts: _numpy.ndar
         pos = _window_positions(starts[sl, None], ends[sl, None], minus[sl, None], k)
         hit = _in_mask(mask, chrom[sl], pos)
         if hit.any():
-            out[sl].transpose(0, 2, 1)[hit] = 0
+            if out.ndim == 2:
+                out[sl][hit] = 4
+            else:
+                out[sl].transpose(0, 2, 1)[hit] = 0
 
 
 def _in_mask(mask: _pandas.DataFrame, chrom: Any, pos: Any, row: Any = None) -> _numpy.ndarray:
@@ -212,21 +216,41 @@ def _load_1d(iv: Any, what: str = "intervals") -> _pandas.DataFrame:
     return iv
 
 
+_BASE_CODES = _numpy.where(_DNA_CODE_TABLE < 0, 4, _DNA_CODE_TABLE).astype(_numpy.int8).tobytes()
+_COMPLEMENT = _numpy.array([3, 2, 1, 0, 4], dtype=_numpy.int8)
+
+
+def _string_codes(seqs: list, width: int) -> _numpy.ndarray:
+    out = _numpy.empty((len(seqs), width), dtype=_numpy.int8)
+    for i, seq in enumerate(seqs):
+        if not isinstance(seq, (str, bytes)):
+            raise ValueError(f"Sequence {i + 1} is not a string")
+        if len(seq) != width:
+            raise ValueError(f"Sequence {i + 1} has {len(seq)} bases, expected {width} "
+                             "(all sequences must have the same length)")
+        try:
+            raw = seq.encode("latin1") if isinstance(seq, str) else seq
+        except UnicodeEncodeError:
+            raise ValueError(f"Sequence {i + 1} has characters outside Latin-1") from None
+        out[i] = _numpy.frombuffer(raw.translate(_BASE_CODES), dtype=_numpy.int8)
+    return out
+
+
 def gseq_onehot(
     x: _pandas.DataFrame | str | list[str],
     pad: bool = False,
     dtype: Any = _numpy.uint8,
     *,
+    codes: bool = False,
     mask: _pandas.DataFrame | None = None,
     seq: str | Any = None,
 ) -> _numpy.ndarray:
-    """One-hot encode genomic intervals or DNA strings.
+    """Encode genomic intervals or DNA strings as one-hot arrays or base codes.
 
-    Returns the one-hot encoding of intervals of equal width, read directly
-    from the genome sequence files in C++ (no Python strings are made), or of
-    strings of equal length.
+    Intervals of equal width are read directly from the genome sequence
+    files in C++. You can also supply strings of equal length.
 
-    The result has shape ``(N, 4, L)``, i.e. ``(batch, channels, length)``:
+    The default result has shape ``(N, 4, L)``, i.e. ``(batch, channels, length)``:
     ``x[n, c, p]`` is 1 when position ``p`` of sequence ``n`` is base ``c``.
     The channels are A, C, G and T, in that order. Lowercase (soft-masked)
     bases are encoded like uppercase ones. Any other character (N, IUPAC
@@ -240,7 +264,7 @@ def gseq_onehot(
     Element ``[n, c, p]`` equals element ``[n, c, p]`` of R misha's
     ``gseq.onehot`` (whose array has dimensions ``c(N, 4, L)``).
 
-    The array takes ``N * 4 * L * dtype.itemsize`` bytes.
+    The one-hot array takes ``N * 4 * L * dtype.itemsize`` bytes.
 
     Parameters
     ----------
@@ -250,10 +274,13 @@ def gseq_onehot(
         as the name of an intervals set; pass ``[seq]`` for a single sequence.
     pad : bool, default False
         For intervals: if True, an interval may run past either end of its
-        chromosome and the positions outside it are all 0, as the "N" of
+        chromosome. Positions outside it read as N, as in
         ``gseq_extract(pad=True)``. If False, such an interval is an error.
     dtype : numpy dtype, default uint8
         One of bool, uint8, int8, int16, int32, int64, float32, float64.
+    codes : bool, default False
+        Return one int8 per base (A=0, C=1, G=2, T=3, other=4). Masked and
+        padded bases have code 4. Leave ``dtype`` at its default.
     mask : DataFrame, optional
         Intervals of the genome (``chrom``, ``start``, ``end``) whose bases
         read as N (all four channels 0), for example held-out regions a
@@ -271,15 +298,19 @@ def gseq_onehot(
     Returns
     -------
     numpy.ndarray
-        Array of shape ``(N, 4, L)``.
+        Array of shape ``(N, 4, L)``, or ``(N, L)`` int8 with ``codes=True``.
+        No windows and no sequences both give ``L`` 0, there being nothing to
+        read a length from.
 
     See Also
     --------
-    gseq_extract, gextract_windows
+    gseq_extract, gextract_windows, gseq_model_score
 
     Examples
     --------
     >>> import pymisha as pm
+    >>> pm.gseq_onehot(["AcGTN"], codes=True).tolist()
+    [[0, 1, 2, 3, 4]]
     >>> _ = pm.gdb_init_examples()
     >>> x = pm.gseq_onehot(pm.gintervals(["1", "1"], [10000, 20000], [10010, 20010]))
     >>> x.shape
@@ -294,7 +325,11 @@ def gseq_onehot(
         raise ValueError("Usage: gseq_onehot(x, pad=False, dtype=numpy.uint8)")
     if not isinstance(pad, (bool, _numpy.bool_)):
         raise ValueError("pad must be True or False")
+    if not isinstance(codes, (bool, _numpy.bool_)):
+        raise ValueError("codes must be True or False")
     dt = _onehot_dtype(dtype)
+    if codes and dt != _numpy.dtype("uint8"):
+        raise ValueError("dtype applies only to one-hot output, leave it at uint8 with codes=True")
 
     if isinstance(x, (list, tuple, _numpy.ndarray, _pandas.Series)):
         for name, value in (("mask", mask), ("seq", seq)):
@@ -302,6 +337,9 @@ def gseq_onehot(
                 raise ValueError(f"{name} needs x given as intervals of the genome")
         seqs = list(x)
         width = len(seqs[0]) if seqs else 0
+        if codes:
+            _check_memory("gseq_onehot", len(seqs) * width, 1, "values", False)
+            return _string_codes(seqs, width)
         _check_memory("gseq_onehot", len(seqs) * 4 * width, dt.itemsize, "values", False)
         out = _numpy.empty((len(seqs), 4, width), dtype=dt)
         if seqs:
@@ -310,20 +348,41 @@ def gseq_onehot(
 
     _checkroot()
     iv = _load_1d(x, "x")
-    if not len(iv):
-        raise ValueError("x is empty")
+    if not len(iv):      # nothing to read, as for an empty list of sequences: width 0
+        return (_numpy.empty((0, 0), dtype=_numpy.int8) if codes
+                else _numpy.empty((0, 4, 0), dtype=dt))
     starts, ends = _whole_coords(iv)
     width = int(ends[0] - starts[0])
     if width <= 0 or ((ends - starts) != width).any():
         raise ValueError("All intervals must have the same positive width")
-    names, codes = _chrom_codes(iv["chrom"])
-    root = "" if seq is None else _seq_source.root_for(seq, names, _chrom_sizes(names))
-    _check_memory("gseq_onehot", len(iv) * 4 * width, dt.itemsize, "values", False)
-    out = _numpy.empty((len(iv), 4, width), dtype=dt)  # every element is written
+    names, chrom = _chrom_codes(iv["chrom"])
+    sizes = _chrom_sizes(names) if seq is not None or (codes and not pad) else None
+    root = "" if seq is None else _seq_source.root_for(seq, names, sizes)
     minus = _minus_strand(iv)
-    _pymisha.pm_seq_onehot(names, codes, starts, minus.astype(_numpy.uint8), out, bool(pad), root)
+    if codes:
+        # pm_seq_codes always pads and reads the plus strand.
+        if not pad:
+            assert sizes is not None
+            bad = _numpy.flatnonzero((starts < 0) | (ends > sizes[chrom]))
+            if len(bad):
+                i = bad[0]
+                raise ValueError(f"Window ({names[chrom[i]]}, {starts[i]}, {ends[i]}) runs past "
+                                 "the end of its chromosome (use pad=True to fill with N)")
+        _check_memory("gseq_onehot", len(iv) * width, 1, "values", False)
+        out = _numpy.empty((len(iv), width), dtype=_numpy.int8)
+        _pymisha.pm_seq_codes(names, chrom, starts, out, root)
+        if minus.any():
+            rows = _numpy.flatnonzero(minus)
+            step = max(1, (1 << 21) // max(width, 1))
+            for i in range(0, len(rows), step):
+                r = rows[i:i + step]
+                out[r] = _COMPLEMENT[out[r, ::-1]]
+    else:
+        _check_memory("gseq_onehot", len(iv) * 4 * width, dt.itemsize, "values", False)
+        out = _numpy.empty((len(iv), 4, width), dtype=dt)
+        _pymisha.pm_seq_onehot(names, chrom, starts, minus.astype(_numpy.uint8), out, bool(pad), root)
     if mask is not None:
-        _mask_onehot(out, _numpy.asarray(names, dtype=object)[codes], starts, ends, minus, mask)
+        _mask_onehot(out, _numpy.asarray(names, dtype=object)[chrom], starts, ends, minus, mask)
     return out
 
 

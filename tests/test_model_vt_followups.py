@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt
@@ -33,7 +33,7 @@ def _clear_vtracks():
     pm.gvtrack_clear()
 
 
-class _Counting(GcModel):
+class _Counting(ProbedGcModel):
     """GcModel that counts the geometry probes: one all-N window."""
 
     def __init__(self, *a, **kw):
@@ -88,7 +88,7 @@ def test_geometry_cache_does_not_keep_the_model():
 
 
 def test_model_geometry_unhashable_model():
-    class Unhashable(GcModel):
+    class Unhashable(ProbedGcModel):
         __hash__ = None     # type: ignore[assignment]
 
         def __eq__(self, other):
@@ -199,7 +199,7 @@ def test_odd_bins_device_equals_cpu(it):
     pd.testing.assert_frame_equal(host, dev, check_dtype=False)
 
 
-class _DictModel(GcModel):
+class _DictModel(ProbedGcModel):
     """GcModel returning a dict: ``gc`` and ``idx`` as (n, bins), ``tot`` (n,) the G/C count of
     the window's whole output span. ``asked`` records the ``heads`` given to each call (None
     when not given); ``kw`` picks how score takes them: "named", "kwargs" or None."""
@@ -218,7 +218,7 @@ class _DictModel(GcModel):
     def _dict(self, codes, heads):
         self.asked.append(None if heads is None else list(heads))
         names = self.track_names
-        base = GcModel(self.seq_len, self.bins, self.bin_size, heads=("gc", "idx"))
+        base = GcModel(self.seq_len, self.n_bins, self.bin_size, heads=("gc", "idx"))
         arr = base.score(codes)
         self.calls += 1
         self.windows += len(arr)

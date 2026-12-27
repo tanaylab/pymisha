@@ -373,12 +373,13 @@ A model is any object with these attributes:
 | `bin_size` | bp per output bin |
 | `track_names` | the names of the heads, the last axis of the output |
 | `score(codes)` | `(n, seq_len)` int8 numpy codes to `(n, bins, len(track_names))` floats, as numpy or torch |
+| `bins` | optional: the number of output bins, a positive integer; without it (or with None) `score` is called once on an all-N window to learn it |
 | `batch_size` | optional: the most windows per `score` call, 64 by default |
 | `stride` | optional: bp between the output spans of successive windows, by default the whole output span |
 | `offset` | optional: bp from the chromosome start to the output span of its first window on a bin-size iterator (tgseq2f's `tile_offset`), 0 by default |
 | `cache_key` | optional: any hashable value; with it the outputs are kept for the session ([below](#the-cache-of-model-outputs)) |
 
-The codes are 0, 1, 2, 3 for A, C, G, T and 4 for any other base and for positions past a chromosome end, as `gseq_extract_edited` writes them: `np.eye(4)[codes]` fails on N, `np.eye(5)[codes][..., :4]` gives N an all-zero column. The output covers the central `bins * bin_size` bp of the window, starting `(seq_len - bins * bin_size) // 2` bp into it; pymisha learns `bins` from one `score` call on an all-N window. `score` may instead return a dict by head name, `(n, bins)` for a profile head and `(n,)` for a head with one value per window. If `score` has a parameter named `heads`, it is given the names of the heads a query reads, in `track_names` order: an array it returns then holds exactly those heads, in that order, and a dict may hold others, which are ignored. Reverse-complement averaging, and anything else inference does per window, happens inside `score`: pymisha scores each window once.
+The codes are 0, 1, 2, 3 for A, C, G, T and 4 for any other base and for positions past a chromosome end, as `gseq_extract_edited` writes them: `np.eye(4)[codes]` fails on N, `np.eye(5)[codes][..., :4]` gives N an all-zero column. The output covers the central `bins * bin_size` bp of the window, starting `(seq_len - bins * bin_size) // 2` bp into it; pymisha reads `bins` from the model if it declares it, and an output with another number of bins is then an error; otherwise it learns it from one `score` call on an all-N window. `score` may instead return a dict by head name, `(n, bins)` for a profile head and `(n,)` for a head with one value per window. A head with one value per window, shape `(n,)`, says nothing about the count and is repeated over the declared bins, so a wrong count is not noticed there. If `score` has a parameter named `heads`, it is given the names of the heads a query reads, in `track_names` order: an array it returns then holds exactly those heads, in that order, and a dict may hold others, which are ignored. Reverse-complement averaging, and anything else inference does per window, happens inside `score`: pymisha scores each window once.
 
 ```python
 import numpy as np
@@ -429,13 +430,58 @@ windows = peaks[["chrom"]].assign(start=mid - half, end=mid - half + model.seq_l
 out = pm.gseq_model_score(model, windows, heads=["ATAC_ES"])      # (len(peaks), bins, 1)
 ```
 
+[`gseq_model_intervals`](../api/sequence.md) returns the part of the genome that output covers, one interval per window, which a model that crops its input needs for reading a track in the same bins:
+
+```python
+iv = pm.gseq_model_intervals(model, windows)
+observed = pm.gextract_matrix("my.atac", iv, iterator=model.bin_size)     # (len(peaks), bins)
+```
+
+With `per_bin=True` it returns one interval per output bin, with `window_idx` and `bin_idx`. Intervals past a chromosome end are not cut; give `gextract_matrix` `pad=True` for them. `gseq_model_info(model)` returns the bins, the bp cropped on each side and the other sizes of a model.
+
+`gseq_model_observed(model, windows, tracks)` returns tracks in the model's bins as `(len(windows), bins, len(tracks))`, and `gseq_model_to_intervals(model, windows, values, heads=names)` turns such an array, or predictions, into a table of genomic bins with one column per name.
+
 `edits=` takes the tables of [edited sequences](#edited-sequences-for-model-interpretation): with `row`, row `r` edits window `r`; with `chrom`, the genome under every window is edited.
+
+### Scoring sequences without a database
+
+For a library of DNA strings, give `sequences=` in place of `windows`.
+Each string must have length `model.seq_len`. You can also pass an int8 or
+uint8 array of codes directly. Both calls below use the model's batch size,
+head selection and output cache.
+
+```python
+seqs = ["A" * model.seq_len, "C" * model.seq_len]
+out = pm.gseq_model_score(model, sequences=seqs, heads=["ATAC_ES"])
+codes = pm.gseq_onehot(seqs, codes=True)
+same = pm.gseq_model_score(model, sequences=codes, heads=["ATAC_ES"])
+```
+
+When the library does not fit in memory, or arrives one sequence at a time, `gseq_model_score_iter` takes any iterable of strings, or of 1D code arrays, and yields the output of one batch of `model.batch_size` rows at a time, in input order. It reads no further than the batch it yields.
+
+```python
+def library():
+    with open("library.txt") as f:          # one sequence per line
+        for line in f:
+            yield line.strip()
+
+for out in pm.gseq_model_score_iter(model, library(), heads=["ATAC_ES"]):
+    ...                                     # (n, bins, 1)
+```
+
+`codes=True` gives one int8 per base (A=0, C=1, G=2, T=3, other=4). To prepare codes from an open genome, use
+`pm.gseq_onehot(windows, codes=True, pad=True, mask=held_out)`. Masked
+and padded bases have code 4. A minus strand gives the reverse complement.
+The model reads supplied sequences in the order and orientation you give them.
+Only genomic windows take `edits=` and `anchor=` or have genomic output intervals.
+A model that fails on code 4 can score sequences of A, C, G and T only if it declares `bins`: the call that learns the
+number of bins is on an all-N window.
 
 ### The cache of model outputs
 
 A model with a `cache_key` has its outputs kept in host memory for the session, per window and head, by the window's base codes. A later query scores only the windows whose sequence was not scored before for the heads it reads: another `func`, other shifts or another iterator over the same windows, or one more edited genome over the same loci, costs forward passes only for what is new. Model virtual tracks and `gseq_model_score` share the cache.
 
-- `cache_key` must change whenever the output for given codes would change: another checkpoint, reverse-complement averaging switched on or off, another precision, weights changed in place. Otherwise old values come back with no error. Models with equal `cache_key`, `seq_len` and `bin_size` share entries; a model without `cache_key` is not cached.
+- `cache_key` must change whenever the output for given codes would change: another checkpoint, reverse-complement averaging switched on or off, another precision, weights changed in place. Otherwise old values come back with no error. Models with equal `cache_key`, `seq_len`, `bin_size` and number of output bins share entries; a model without `cache_key` is not cached.
 - `pm.CONFIG["model_cache_size"]` is about the memory the cache may take, in bytes: the arrays held plus an estimate of 450 bytes per window and head. 1 GB by default. The least recently used entries go first; a lower value takes effect at the next query of a model, and 0 switches the cache off and empties it. `pm.gvtrack_cache_clear()` empties it.
 - With a `cache_key` the outputs are copied to host memory, also from a GPU. Queries run in pieces (over the limit above) and `gtrack_create_from_model` neither read nor fill the cache.
 

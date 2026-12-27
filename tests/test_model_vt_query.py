@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from _dbpath import TESTDB_ROOT
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt, _shared
@@ -200,7 +200,7 @@ def test_frames_centre_bins():
 def test_overlapping_intervals():
     iv = pd.DataFrame({"chrom": ["chr1", "chr1", "chr2"], "start": [1000, 1050, 7000],
                        "end": [1100, 3200, 7100]})
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     for func in ["avg", "sum", "min", "max", "nearest", "stddev", "first", "last", "exists", "size"]:
         pm.gvtrack_create("gc", m, func=func, head="gc", sshift=-10, eshift=10)
         pm.gvtrack_create("idx", m, func=func, head="idx", sshift=-10, eshift=10)
@@ -301,7 +301,7 @@ def test_gscreen_gsummary_gquantiles_gdist():
 def test_refuses_over_limit(monkeypatch):
     # a filter: the query cannot run in pieces
     monkeypatch.setattr(_model_vt, "MAX_BINS", 100)
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     pm.gvtrack_create("m", m, head="gc")
     pm.gvtrack_filter("m", pd.DataFrame({"chrom": ["chr1"], "start": [2000], "end": [3000]}))
     with pytest.raises(ValueError, match="output bins.*track"):

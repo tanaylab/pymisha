@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from _fake_models import GcModel
+from _fake_models import GcModel, ProbedGcModel
 
 import pymisha as pm
 from pymisha import _model_vt
@@ -43,7 +43,7 @@ def test_function_source_without_variants_refused():
 
 
 def test_ref_and_alt_same_window():
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     pm.gvtrack_create("gc", m, head="gc")
     iv = pd.DataFrame({"chrom": "chr1", "start": [10000, 50000], "end": [10064, 50064]})
     # in the frame, in the window [9008, 11056) but outside the frame, outside the window (not paired)
@@ -121,7 +121,7 @@ def test_frame_past_chromosome_end_pairs_nothing():
     assert pm.gextract_variants("gc", iv, variants=_variants("chr1", [10005]), iterator=iv) is None
 
 
-class _Recorder(GcModel):
+class _Recorder(ProbedGcModel):
     """GcModel that records the number of windows of each score call."""
 
     def __init__(self, *a, **kw):
@@ -196,7 +196,7 @@ def test_previous_run_released_before_next(monkeypatch):
 def test_row_over_limit_refused(monkeypatch):
     # one row needs 32 bins x 1 head; a limit of 31 refuses it before any window is scored
     monkeypatch.setattr(_model_vt, "MAX_BINS", 31)
-    m = _model()
+    m = ProbedGcModel(2048, 32, 32)
     pm.gvtrack_create("gc", m, head="gc")
     iv = pd.DataFrame({"chrom": "chr1", "start": [10000], "end": [10064]})
     with pytest.raises(ValueError, match="gc.*output bins.*track"):

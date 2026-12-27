@@ -110,6 +110,8 @@ def test_gseq_onehot_reads_the_other_genome(other):
     iv = loci()
     here = pm.gseq_onehot(iv)
     got = pm.gseq_onehot(iv, seq=other)
+    np.testing.assert_array_equal(pm.gseq_onehot(iv, seq=other, codes=True),
+                                  np.where(got.any(axis=1), got.argmax(axis=1), 4))
     np.testing.assert_array_equal(got, in_genome(other, lambda: pm.gseq_onehot(iv)))
     assert not np.array_equal(got, here)
     # padding, another dtype and the strand go the same way
