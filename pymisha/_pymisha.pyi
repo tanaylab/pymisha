@@ -226,10 +226,11 @@ def pm_chrom_ids(chroms: Sequence[str], /) -> list[int]:
     C++ signature: ``PyArg_ParseTuple(args, "O", &py_chroms)``
     """
 
-def pm_normalize_chroms(chroms: Sequence[str | int], /) -> list[str]:
-    """Normalize chromosome names to canonical DB names.
+def pm_normalize_chroms(chroms: Sequence[str | int], unknown_none: bool = False, /) -> list[Any]:
+    """Normalize chromosome names to canonical DB names; with ``unknown_none`` an
+    unknown name gives None instead of an error.
 
-    C++ signature: ``PyArg_ParseTuple(args, "O", &py_chroms)``
+    C++ signature: ``PyArg_ParseTuple(args, "O|p", &py_chroms, &unknown_none)``
     """
 
 # -- Track Creation & Modification --------------------------------------------

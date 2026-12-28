@@ -69,6 +69,11 @@ A track writer builds the track in a hidden staging directory, `.<name>.tmp.<hos
       show_root_heading: true
       heading_level: 3
 
+::: pymisha.gchrom_names
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: pymisha.gdb_init_examples
     options:
       show_root_heading: true

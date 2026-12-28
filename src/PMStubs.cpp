@@ -78,8 +78,10 @@ bool py_is_missing(PyObject *val)
 std::string py_chrom_name(PyObject *val, Py_ssize_t i)
 {
     if (PyUnicode_Check(val)) {
-        const char *name = PyUnicode_AsUTF8(val);
-        if (name)
+        Py_ssize_t len = 0;
+        const char *name = PyUnicode_AsUTF8AndSize(val, &len);
+        // a name with a NUL inside is not a prefix of itself
+        if (name && (size_t)len == strlen(name))
             return name;
         PyErr_Clear();
         TGLError("Invalid format of interval at index %ld", (long)i + 1);
@@ -998,7 +1000,8 @@ PyObject *pm_normalize_chroms(PyObject *self, PyObject *args)
         PyMisha pymisha(true);
 
         PyObject *py_chroms = NULL;
-        if (!PyArg_ParseTuple(args, "O", &py_chroms)) {
+        int unknown_none = 0;   // an unknown name gives None instead of an error
+        if (!PyArg_ParseTuple(args, "O|p", &py_chroms, &unknown_none)) {
             verror("Invalid arguments to pm_normalize_chroms");
         }
 
@@ -1019,8 +1022,14 @@ PyObject *pm_normalize_chroms(PyObject *self, PyObject *args)
         const GenomeChromKey &chromkey = g_pmdb->chromkey();
 
         for (Py_ssize_t i = 0; i < n; ++i) {
-            int chromid = chromkey.chrom2id(py_chrom_name(items[i], i));
+            std::string name = py_chrom_name(items[i], i);
+            int chromid = unknown_none ? chromkey.find_chromid(name) : chromkey.chrom2id(name);
 
+            if (chromid < 0) {
+                Py_INCREF(Py_None);
+                PyList_SetItem((PyObject *)out, i, Py_None);
+                continue;
+            }
             PyList_SetItem((PyObject *)out, i,
                            PyUnicode_FromString(chromkey.id2chrom(chromid).c_str()));
         }

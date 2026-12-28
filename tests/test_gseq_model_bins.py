@@ -174,3 +174,23 @@ def test_brief_example():
     assert obs.shape == (3, 4, 1)
     assert table.start.tolist() == [12, 14, 16, 18, 8, 10, 12, 14, 12, 14, 16, 18]
     np.testing.assert_array_equal(table["ramp"], _bin_means([12, 8, 12]).ravel())
+
+
+def test_to_intervals_without_indices():
+    info = {"seq_len": 8, "bins": 2, "bin_size": 2}
+    windows = pm.gintervals(["1", "1"], [100, 104], [108, 112]).assign(region_id=["a", "b"])  # overlapping
+    values = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+    full = pm.gseq_model_to_intervals(info, windows, values, heads=["x", "y"])
+    got = pm.gseq_model_to_intervals(info, windows, values, heads=["x", "y"], include_indices=False)
+    pd.testing.assert_frame_equal(got, full.drop(columns=["window_idx", "bin_idx"]))
+    # the two names are free for heads, a real column of windows is still not
+    named = pm.gseq_model_to_intervals(info, windows, values, heads=["window_idx", "bin_idx"],
+                                       include_indices=False)
+    assert list(named.columns) == ["chrom", "start", "end", "region_id", "window_idx", "bin_idx"]
+    np.testing.assert_array_equal(named["window_idx"], values[:, :, 0].ravel())
+    with pytest.raises(ValueError, match="'region_id'"):
+        pm.gseq_model_to_intervals(info, windows, values, heads=["region_id", "y"], include_indices=False)
+    with pytest.raises(ValueError, match="'bin_idx'"):
+        pm.gseq_model_to_intervals(info, windows, values, heads=["x", "bin_idx"])
+    with pytest.raises(ValueError, match="include_indices"):
+        pm.gseq_model_to_intervals(info, windows, values, heads=["x", "y"], include_indices=1)

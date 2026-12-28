@@ -111,6 +111,7 @@ from .gsynth import (
     gsynth_train,
 )
 from .intervals import (
+    gchrom_names,
     gintervals,
     gintervals_2d,
     gintervals_2d_all,
@@ -481,6 +482,7 @@ __all__ = [
     'gintervals_path',
     'gintervals_is_bigset',
     'gintervals_dataset',
+    'gchrom_names',
     'gintervals_chrom_sizes',
     'gintervals_load',
     'gintervals_convert_to_indexed',
