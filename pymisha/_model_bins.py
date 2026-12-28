@@ -78,7 +78,7 @@ def gseq_model_observed(model: Any, windows: pd.DataFrame, tracks: str | list[st
 
 
 def gseq_model_to_intervals(model: Any, windows: pd.DataFrame, values: np.ndarray, *,
-                            heads: list[str]) -> pd.DataFrame:
+                            heads: list[str], include_indices: bool = True) -> pd.DataFrame:
     """
     Return a table of a model's output bins with one column of values per head.
 
@@ -96,6 +96,9 @@ def gseq_model_to_intervals(model: Any, windows: pd.DataFrame, values: np.ndarra
     heads : list of str
         The names of the columns of *values*, in the order of its last axis.
         They are only column names: they are not looked up in the model.
+    include_indices : bool, default True
+        Keep the ``window_idx`` and ``bin_idx`` columns. With False they are
+        left out, and a head may have either name.
 
     Returns
     -------
@@ -103,8 +106,9 @@ def gseq_model_to_intervals(model: Any, windows: pd.DataFrame, values: np.ndarra
         ``gseq_model_intervals(model, windows, per_bin=True)`` followed by one
         column per name in *heads*, of the dtype of *values*:
         ``values[i, b, j]`` is in row ``i * bins + b`` of column ``heads[j]``.
-        Nothing is saved; to save it with :func:`gintervals_save`, drop
-        ``window_idx`` and ``bin_idx`` first if they are not wanted.
+        Nothing is saved; to save it with :func:`gintervals_save`, pass
+        ``include_indices=False`` if ``window_idx`` and ``bin_idx`` are not
+        wanted.
 
     Examples
     --------
@@ -124,12 +128,17 @@ def gseq_model_to_intervals(model: Any, windows: pd.DataFrame, values: np.ndarra
             or len(set(heads)) != len(heads)):
         raise ValueError(f"{fn}: heads must be a non-empty list of distinct, non-empty names, got {heads!r}")
     spans, bins, _ = _output_spans(model, windows)     # one row per window, not yet per bin
-    taken = [h for h in heads if h in spans.columns or h in ("window_idx", "bin_idx")]
+    if not isinstance(include_indices, (bool, np.bool_)):
+        raise ValueError(f"{fn}: include_indices must be True or False")
+    indices = ("window_idx", "bin_idx")
+    taken = [h for h in heads if h in spans.columns or (include_indices and h in indices)]
     if taken:
         raise ValueError(f"{fn}: a head cannot be named {taken[0]!r}, which is a column of the table")
     shape = (len(spans), bins, len(heads))
     if values.shape != shape:
         raise ValueError(f"{fn}: values has shape {values.shape}, expected (windows, bins, heads) = {shape}")
     table = gseq_model_intervals(model, windows, per_bin=True)
+    if not include_indices:
+        table = table.drop(columns=list(indices))
     columns = pd.DataFrame(values.reshape(len(table), len(heads)), columns=list(heads), copy=True)
     return pd.concat([table, columns], axis=1)

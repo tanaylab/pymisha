@@ -14,7 +14,7 @@ import tempfile
 import time
 import urllib.request
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import IO, Any, cast, overload
 
@@ -104,6 +104,52 @@ def _normalize_chroms(chroms: Any) -> Any:
     if isinstance(chroms, (str, int)):
         chroms = [chroms]
     return list(_pymisha.pm_normalize_chroms(list(chroms)))
+
+
+def gchrom_names(labels: Any, unknown: str = "raise") -> list[str | None]:
+    """
+    Return the database's names for chromosome labels, resolving aliases.
+
+    Parameters
+    ----------
+    labels : sequence of str or int
+        Chromosome names or aliases of them, such as ``"1"`` for ``"chr1"``.
+        A whole number is read as its decimal string, as :func:`gintervals`
+        reads it.
+    unknown : {"raise", "none"}, default "raise"
+        What a label that is neither a chromosome nor an alias gives: an
+        error that names it, or ``None`` in its place.
+
+    Returns
+    -------
+    list
+        One name per label, in the order of *labels*, duplicates kept.
+
+    Raises
+    ------
+    ValueError
+        *labels* is a string or not a sequence, or *unknown* is neither
+        ``"raise"`` nor ``"none"``.
+    pymisha.error
+        No database is open, a label is not a string or a whole number, or, with
+        ``unknown="raise"``, a label is unknown. ``unknown="none"`` hides
+        only unknown labels.
+
+    Examples
+    --------
+    >>> import pymisha as pm
+    >>> _ = pm.gdb_init_examples()
+    >>> pm.gchrom_names(["chr1", "1", "X"])
+    ['chr1', 'chr1', 'chrX']
+    >>> pm.gchrom_names(["chr1", "chrM"], unknown="none")
+    ['chr1', None]
+    """
+    if unknown not in ("raise", "none"):
+        raise ValueError(f"gchrom_names: unknown must be 'raise' or 'none', got {unknown!r}")
+    if isinstance(labels, (str, bytes)) or not isinstance(labels, Iterable):
+        raise ValueError("gchrom_names: labels must be a sequence of chromosome names, "
+                         f"got {type(labels).__name__}")
+    return list(_pymisha.pm_normalize_chroms(list(labels), unknown == "none"))
 
 
 def _normalized_chrom_column(values: Any, col: str = "chrom") -> Any:

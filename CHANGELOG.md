@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.41.0 (2026-12-28)
+
+### New features
+
+* `gchrom_names(labels, unknown="raise")` returns the database's names for chromosome labels, resolving aliases. With `unknown="none"` an unknown label gives `None` instead of an error.
+* `gseq_model_to_intervals(..., include_indices=False)` leaves out the `window_idx` and `bin_idx` columns; a head may then have either name.
+
+### Bug fixes
+
+* A chromosome name with a NUL character inside is an error; it was read up to the NUL.
+
 ## v0.40.0 (2026-12-27)
 
 ### New features
